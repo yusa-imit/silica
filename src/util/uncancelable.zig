@@ -23,3 +23,31 @@ pub const Uncancelable = struct {
         std.debug.assert(active == .blocked or self.previous == .unblocked);
     }
 };
+
+// ── Tests ────────────────────────────
+
+test "a cancel request is seen after the outermost guard, not inside it" {
+    const Task = struct {
+        /// Returns whether the request arrived once cancelation was allowed again.
+        fn run(io: Io, started: *Io.Event) error{CanceledInside}!bool {
+            {
+                const outer: Uncancelable = .begin(io);
+                defer outer.end();
+                {
+                    const inner: Uncancelable = .begin(io);
+                    defer inner.end();
+                }
+                started.set(io);
+                // The request arrives during this sleep, which must still run to its end.
+                io.sleep(.fromMilliseconds(50), .awake) catch return error.CanceledInside;
+            }
+            for (0..500) |_| io.sleep(.fromMilliseconds(10), .awake) catch return true;
+            return false;
+        }
+    };
+    const io = std.testing.io;
+    var started: Io.Event = .unset;
+    var future = try io.concurrent(Task.run, .{ io, &started });
+    started.waitUncancelable(io);
+    try std.testing.expect(try future.cancel(io));
+}

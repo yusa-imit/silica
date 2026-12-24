@@ -1165,6 +1165,46 @@ test "Wal recovery discards uncommitted frames" {
     }
 }
 
+test "Wal init keeps the WAL file when its recovery is canceled" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_canceled.db", .{dir_path});
+
+    var data: [512]u8 = @splat(0x5A);
+    {
+        var wal = try Wal.init(io, testing.allocator, path, 512);
+        defer wal.deinit();
+        try wal.writeFrame(3, &data);
+        try wal.commit(4);
+    }
+
+    // The same Io, except that every positional read reports a cancelation.
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = struct {
+        fn read(
+            _: ?*anyopaque,
+            _: Io.File,
+            _: []const []u8,
+            _: u64,
+        ) Io.File.ReadPositionalError!usize {
+            return error.Canceled;
+        }
+    }.read;
+    const canceled_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const canceled = Wal.init(canceled_io, testing.allocator, path, 512);
+    try testing.expectError(error.Canceled, canceled);
+
+    var wal = try Wal.init(io, testing.allocator, path, 512);
+    defer wal.deinit();
+    var restored: [512]u8 = undefined;
+    try testing.expect(try wal.readPage(3, &restored));
+    try testing.expectEqualSlices(u8, &data, &restored);
+}
+
 test "Wal computeFrameChecksum is fixed by the file format" {
     var data: [512]u8 = undefined;
     for (&data, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
