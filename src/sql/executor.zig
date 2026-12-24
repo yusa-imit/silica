@@ -8735,14 +8735,7 @@ pub const OperatorStats = struct {
     /// Number of next() calls that returned a row
     next_calls: u64 = 0,
 
-    pub fn format(
-        self: OperatorStats,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: OperatorStats, writer: *Io.Writer) Io.Writer.Error!void {
         try writer.print("{s}: {d} rows in {d}.{d:0>3} ms (avg {d}.{d:0>3} µs/row)", .{
             self.name,
             self.rows_produced,
