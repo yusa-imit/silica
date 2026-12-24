@@ -775,9 +775,15 @@ pub const PreparedStatement = struct {
     }
 
     /// Execute the prepared statement with currently bound parameters.
+    /// Threads that share the database use `Database.Exclusive.execute` to read the rows.
     pub fn execute(self: *PreparedStatement) !QueryResult {
         self.db.exec_mutex.lockUncancelable(self.db.io);
         defer self.db.exec_mutex.unlock(self.db.io);
+        return self.executeUnlocked();
+    }
+
+    /// Unlocked implementation of execute, for callers that hold exec_mutex.
+    fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         // Validate all parameters are bound
         for (self.bound_flags, 0..) |bound, i| {
             if (!bound) {
@@ -1263,6 +1269,7 @@ pub const Database = struct {
     /// pool/catalog/schema_arena/tm.next_xid are not independently thread-safe,
     /// so every entry point that touches them takes this lock. Not reentrant —
     /// internal recursive calls (triggers, COPY) must use the *Unlocked variants.
+    /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
 
@@ -1440,6 +1447,55 @@ pub const Database = struct {
         self.allocator.destroy(self.pager);
     }
 
+    // ── Exclusive Use ──────────────────────
+
+    /// The database, held by one caller from `Database.acquire` until `release`.
+    ///
+    /// Only the methods here may be used while it is held. The ones of `Database` that take
+    /// `exec_mutex` themselves (`execSQL`, `exec`, `prepare`) would wait forever.
+    pub const Exclusive = struct {
+        db: *Database,
+
+        /// Give the database back. Every result has to be closed by then.
+        pub fn release(self: Exclusive) void {
+            self.db.exec_mutex.unlock(self.db.io);
+        }
+
+        /// See `Database.execSQL`.
+        pub fn execSQL(self: Exclusive, sql: []const u8) EngineError!QueryResult {
+            return self.db.execSQLUnlocked(sql);
+        }
+
+        /// See `Database.prepare`.
+        pub fn prepare(self: Exclusive, allocator: Allocator, sql: []const u8) !PreparedStatement {
+            return self.db.prepareUnlocked(allocator, sql);
+        }
+
+        /// See `PreparedStatement.execute`.
+        pub fn execute(self: Exclusive, statement: *PreparedStatement) !QueryResult {
+            assert(statement.db == self.db);
+            return statement.executeUnlocked();
+        }
+
+        /// See `Database.schemaProvider`. Table descriptions are valid until the next statement.
+        pub fn schemaProvider(self: Exclusive) SchemaProvider {
+            return self.db.schemaProvider();
+        }
+    };
+
+    /// Wait until no other thread uses the database, then hold it until `release`.
+    ///
+    /// `execSQL` only opens a SELECT: `rows.next()` reads its pages from the buffer pool later,
+    /// when `execSQL` has given `exec_mutex` back. The pool has no lock of its own. A plan also
+    /// borrows from `schema_arena`, which any other statement resets. So threads that share a
+    /// `Database` have to hold it from the statement until the result is closed.
+    ///
+    /// Taken uncancelably, like `exec_mutex` everywhere. Not reentrant.
+    pub fn acquire(self: *Database) Exclusive {
+        self.exec_mutex.lockUncancelable(self.io);
+        return .{ .db = self };
+    }
+
     // ── Prepared Statements ──────────────────────
 
     /// Prepare a SQL statement for repeated execution.
@@ -1449,6 +1505,11 @@ pub const Database = struct {
     pub fn prepare(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
+        return self.prepareUnlocked(allocator, sql);
+    }
+
+    /// Unlocked implementation of prepare, for callers that hold exec_mutex.
+    fn prepareUnlocked(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
         // Create arena for AST (will be owned by PreparedStatement)
         const arena = try allocator.create(AstArena);
         arena.* = AstArena.init(allocator);
@@ -10120,6 +10181,7 @@ pub const Database = struct {
     }
 
     /// Execute a full SQL statement including DDL. This is the primary entry point.
+    /// Threads that share the database and read rows need `acquire` around the whole of it.
     pub fn execSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
@@ -48758,19 +48820,9 @@ const ConcurrentTestContext = struct {
     inserted_count: *std.atomic.Value(usize),
 };
 
-// NOTE: Workers only INSERT here — they do not run SELECTs concurrently with
-// other threads' writes. QueryResult.rows is a *lazy* cursor: execSQL() only
-// plans/opens it under Database.exec_mutex, and next() streams pages from the
-// shared BufferPool/BTree *after* execSQL returns and the lock is released.
-// Two threads each holding a live SELECT cursor therefore race on buffer-pool
-// state outside the lock (confirmed experimentally: concurrent cursor.next()
-// calls intermittently return error.InvalidRowData and leak LRU cache
-// entries). Fixing that needs either materializing rows before releasing the
-// lock (col name string lifetime currently borrows arena memory — see
-// Row.columns doc comment — so this requires deep-copying column names too,
-// not just Row.clone()'s shallow array copy) or extending lock ownership
-// through QueryResult.close() (which risks a permanently stuck Database if
-// any caller fails to close() a result). See .claude/memory/next-priorities.md.
+// NOTE: Workers only INSERT here, so a plain execSQL is enough. QueryResult.rows is a *lazy*
+// cursor that streams pages from the shared BufferPool after execSQL has released exec_mutex:
+// threads that read rows need Database.acquire, see the test after this one.
 fn concurrentTestWorker(ctx: ConcurrentTestContext) void {
     const thread_id = ctx.thread_id;
     const statements_per_thread = 20;
@@ -48868,6 +48920,88 @@ test "concurrent multi-threaded SQL execution on shared Database" {
 
     // All 80 inserts should be visible
     try testing.expectEqual(@as(u64, 80), row_count);
+}
+
+// Reads rows while other workers write: each statement holds the database until its result is
+// closed. Returns the first error.
+fn concurrentReadWorker(ctx: ConcurrentTestContext) !void {
+    const rows_expected = 300;
+    var sql_buf: [128]u8 = undefined;
+
+    for (0..20) |i| {
+        const db = ctx.db.acquire();
+        defer db.release();
+
+        if (i % 4 == 3) {
+            const id = 1000 * ctx.thread_id + i;
+            var result = try db.execSQL(try std.fmt.bufPrint(
+                &sql_buf,
+                "INSERT INTO written VALUES ({d}, 'value{d}')",
+                .{ id, id },
+            ));
+            result.close(ctx.allocator);
+            continue;
+        }
+
+        var result = try db.execSQL("SELECT * FROM read_only");
+        defer result.close(ctx.allocator);
+        var rows: usize = 0;
+        while (try result.rows.?.next()) |next| {
+            var row = next;
+            defer row.deinit();
+            try testing.expectEqual(2, row.values.len);
+            rows += 1;
+        }
+        try testing.expectEqual(rows_expected, rows);
+    }
+}
+
+test "threads that acquire a shared Database can read rows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_concurrent_reads.db", .{dir_path});
+
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
+    defer db.close();
+
+    _ = try db.execSQL("CREATE TABLE read_only (id INTEGER, value TEXT)");
+    _ = try db.execSQL("CREATE TABLE written (id INTEGER, value TEXT)");
+    var sql_buf: [128]u8 = undefined;
+    for (0..300) |i| {
+        var result = try db.execSQL(try std.fmt.bufPrint(
+            &sql_buf,
+            "INSERT INTO read_only VALUES ({d}, 'value{d}')",
+            .{ i, i },
+        ));
+        result.close(testing.allocator);
+    }
+
+    var errors = std.atomic.Value(u32).init(0);
+    var inserted_count = std.atomic.Value(usize).init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*thread, thread_id| {
+        thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(ctx: ConcurrentTestContext) void {
+                concurrentReadWorker(ctx) catch |err| {
+                    log.err("worker {d}: {t}", .{ ctx.thread_id, err });
+                    _ = ctx.errors.fetchAdd(1, .release);
+                };
+            }
+        }.run, .{ConcurrentTestContext{
+            .db = &db,
+            .thread_id = thread_id,
+            .allocator = testing.allocator,
+            .errors = &errors,
+            .inserted_count = &inserted_count,
+        }});
+    }
+    for (threads) |thread| thread.join();
+    try testing.expectEqual(0, errors.load(.acquire));
 }
 
 // ── GIN Planner Cutover Tests (Step 7 of GIN Native Storage Wiring) ────────

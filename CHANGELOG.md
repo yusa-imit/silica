@@ -167,6 +167,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed FileWatcher tests to work correctly on all platforms
   - Tests now skip gracefully on unsupported platforms (Windows)
   - Improved test expectations to match actual implementation behavior
+- **Concurrent queries crashed the server** (#194): rows were read from the shared buffer pool after
+  the statement had released its lock. A connection now holds the database until its result is
+  closed. New for threads that share a `Database`: `Database.acquire`, needed to read rows.
+- **Prepared queries with parameters** crashed the server or compared with freed memory: the plan
+  was freed before the rows were read.
 
 ## [1.0.1] - 2026-05-09
 
