@@ -16,6 +16,7 @@ const wire = @import("wire.zig");
 const silica = @import("silica");
 const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
+const PreparedPlan = silica.engine.PreparedStatement;
 const Value = silica.executor.Value;
 
 /// Prepared statement information
@@ -159,13 +160,21 @@ pub const Connection = struct {
 
     /// Handle simple query protocol
     /// Reads a Query message, executes it, and writes the response
+    ///
+    /// `writer` must collect the response in memory. The database is held while rows are
+    /// written to it, so a socket would make every connection wait for the slowest client.
     pub fn handleSimpleQuery(
         self: *Connection,
         query_msg: wire.Query,
         writer: anytype,
     ) !void {
+        // Rows are read from the buffer pool that all connections share, so hold the database
+        // until the result is closed.
+        const db = self.db.acquire();
+        defer db.release();
+
         // Execute query
-        var result = self.db.execSQL(query_msg.query) catch |err| {
+        var result = db.execSQL(query_msg.query) catch |err| {
             // Send error response
             try self.sendError(writer, err);
             return;
@@ -307,6 +316,7 @@ pub const Connection = struct {
     }
 
     /// Handle Execute message (extended query protocol)
+    /// `writer` must collect the response in memory; see `handleSimpleQuery`.
     pub fn handleExecute(
         self: *Connection,
         portal_name: []const u8,
@@ -325,22 +335,29 @@ pub const Connection = struct {
             return;
         };
 
+        // Hold the database until the result is closed; see `handleSimpleQuery`.
+        const db = self.db.acquire();
+        defer db.release();
+
+        // The plan of the statement has to outlive the result: reading rows evaluates its WHERE.
+        var prepared_stmt: ?PreparedPlan = null;
+        defer if (prepared_stmt) |*prepared| prepared.close();
+
         // Execute query with parameter substitution
         var result = blk: {
             // If no parameters, use simple execSQL
             if (portal.param_values.len == 0) {
-                break :blk self.db.execSQL(stmt.query) catch |err| {
+                break :blk db.execSQL(stmt.query) catch |err| {
                     try self.sendError(writer, err);
                     return;
                 };
             }
 
             // Otherwise, use prepare/bind/execute for parameter substitution
-            var prepared_stmt = self.db.prepare(self.allocator, stmt.query) catch |err| {
+            prepared_stmt = db.prepare(self.allocator, stmt.query) catch |err| {
                 try self.sendError(writer, err);
                 return;
             };
-            defer prepared_stmt.close();
 
             // Bind parameters from portal
             for (portal.param_values, 0..) |param_text, i| {
@@ -353,14 +370,14 @@ pub const Connection = struct {
                 else |_|
                     Value{ .text = param_text };
 
-                prepared_stmt.bind(i, value) catch |err| {
+                prepared_stmt.?.bind(i, value) catch |err| {
                     try self.sendError(writer, err);
                     return;
                 };
             }
 
             // Execute prepared statement
-            break :blk prepared_stmt.execute() catch |err| {
+            break :blk db.execute(&prepared_stmt.?) catch |err| {
                 try self.sendError(writer, err);
                 return;
             };
@@ -486,7 +503,11 @@ pub const Connection = struct {
             return;
         };
 
-        var planner = silica.planner.Planner.init(&arena, self.db.schemaProvider());
+        // The planner reads the catalog through the shared buffer pool.
+        const db = self.db.acquire();
+        defer db.release();
+
+        var planner = silica.planner.Planner.init(&arena, db.schemaProvider());
         const plan = planner.plan(stmt) catch {
             try (wire.NoData{}).write(writer);
             return;
@@ -494,7 +515,7 @@ pub const Connection = struct {
 
         const output_schema = silica.planner.deriveOutputSchema(
             &plan,
-            self.db.schemaProvider(),
+            db.schemaProvider(),
             self.allocator,
         ) catch {
             try (wire.NoData{}).write(writer);
