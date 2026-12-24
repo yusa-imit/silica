@@ -887,7 +887,10 @@ fn formatJsonl(
 fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.Allocator) void {
     switch (val) {
         .integer => |v| obj.addNumber(key, v) catch {},
-        .real => |v| obj.addNumber(key, v) catch {},
+        .real => |v| obj.addNumber(key, v) catch |err| {
+            // JSON has no NaN or infinity; without this the key would be missing.
+            if (err == error.NonFiniteNumber) obj.addNull(key) catch {};
+        },
         .text => |v| obj.addString(key, v) catch {},
         .boolean => |v| obj.addBool(key, v) catch {},
         .null_value => obj.addNull(key) catch {},
@@ -5110,6 +5113,27 @@ test "formatJson renders JSON array" {
     try std.testing.expect(std.mem.find(u8, output, "[") != null);
     try std.testing.expect(std.mem.find(u8, output, "\"id\":1") != null);
     try std.testing.expect(std.mem.find(u8, output, "\"name\":\"Alice\"") != null);
+}
+
+test "JSON output writes NaN and infinity as null and keeps the key" {
+    const allocator = std.testing.allocator;
+    const headers = &[_][]const u8{ "a", "b", "c" };
+    var vals = [_]Value{
+        .{ .real = std.math.nan(f64) },
+        .{ .real = -std.math.inf(f64) },
+        .{ .real = 1.5 },
+    };
+    var rows = [_]Row{.{ .columns = headers, .values = &vals, .allocator = allocator }};
+
+    var out_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    formatJson(headers, &rows, allocator, &w);
+    formatJsonl(headers, &rows, allocator, &w);
+    try std.testing.expectEqualStrings(
+        \\[{"a":null,"b":null,"c":1.5}]
+        \\{"a":null,"b":null,"c":1.5}
+        \\
+    , w.buffered());
 }
 
 test "formatJsonl renders JSONL output" {
