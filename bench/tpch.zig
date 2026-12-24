@@ -342,7 +342,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
 }
 
 /// TPC-H Query 1 — Pricing Summary Report
-pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query1(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT
         \\  l_returnflag,
@@ -358,7 +358,7 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\ORDER BY l_returnflag, l_linestatus
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -371,9 +371,9 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q1: Pricing Summary Report",
         .iterations = 1,
@@ -387,7 +387,7 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// TPC-H Query 3 — Shipping Priority Query
-pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query3(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT
         \\  l_orderkey,
@@ -405,7 +405,7 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\LIMIT 10
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -417,9 +417,9 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q3: Shipping Priority",
         .iterations = 1,
@@ -433,7 +433,7 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// TPC-H Query 6 — Forecasting Revenue Change Query
-pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query6(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT SUM(l_extendedprice * l_discount) as revenue
         \\FROM lineitem
@@ -444,7 +444,7 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\  AND l_quantity < 24
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -456,9 +456,9 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q6: Forecasting Revenue Change",
         .iterations = 1,
@@ -472,7 +472,7 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// Run TPC-H benchmark
-pub fn runBenchmark(allocator: Allocator, config: Config) !void {
+pub fn runBenchmark(io: std.Io, allocator: Allocator, config: Config) !void {
     std.debug.print("=== TPC-H Benchmark ===\n", .{});
     std.debug.print("Configuration: SF={d} (lightweight mode)\n", .{config.scale_factor});
 
@@ -497,19 +497,19 @@ pub fn runBenchmark(allocator: Allocator, config: Config) !void {
     // Run queries
     std.debug.print("\n=== Running Queries ===\n", .{});
 
-    const q1_result = try query1(&db, allocator);
+    const q1_result = try query1(io, &db, allocator);
     std.debug.print("Q1: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q1_result.mean_ns)) / 1_000_000.0,
         q1_result.ops_per_sec,
     });
 
-    const q3_result = try query3(&db, allocator);
+    const q3_result = try query3(io, &db, allocator);
     std.debug.print("Q3: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q3_result.mean_ns)) / 1_000_000.0,
         q3_result.ops_per_sec,
     });
 
-    const q6_result = try query6(&db, allocator);
+    const q6_result = try query6(io, &db, allocator);
     std.debug.print("Q6: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q6_result.mean_ns)) / 1_000_000.0,
         q6_result.ops_per_sec,
@@ -518,10 +518,9 @@ pub fn runBenchmark(allocator: Allocator, config: Config) !void {
     std.debug.print("\nTPC-H benchmark complete!\n", .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     // Lightweight configuration for quick testing
     const config = Config{
@@ -533,5 +532,5 @@ pub fn main() !void {
         .lineitems_per_order = 4,
     };
 
-    try runBenchmark(allocator, config);
+    try runBenchmark(io, allocator, config);
 }

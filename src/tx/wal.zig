@@ -208,7 +208,8 @@ pub const Wal = struct {
         }
 
         // Try to open existing WAL file for recovery
-        const file = std.Io.Dir.cwd().openFile(io, 
+        const file = std.Io.Dir.cwd().openFile(
+            io,
             wal_path,
             .{ .mode = .read_write },
         ) catch |err| switch (err) {

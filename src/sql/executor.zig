@@ -12016,10 +12016,10 @@ pub const AggregateOp = struct {
                     @memcpy(pass_rows, input_rows.items);
 
                     const ctx: GroupContext = .{
-                .group_by = active_set,
-                .io = self.io,
-                .allocator = self.allocator,
-            };
+                        .group_by = active_set,
+                        .io = self.io,
+                        .allocator = self.allocator,
+                    };
                     std.sort.block(Row, pass_rows, ctx, GroupContext.lessThan);
 
                     var group_start: usize = 0;

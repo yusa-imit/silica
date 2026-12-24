@@ -9,8 +9,8 @@
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .zuda = .{
-            .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v2.3.0.tar.gz",
-            .hash = "zuda-2.3.0-ih6_-KK64gCLmirCAaYSCL_kL_qq0Kb0_Mgglv-nOPb4",
+            .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
+            .hash = "zuda-3.0.0-ih6_-IH_7gA5ftCT_qUbUANpGG2cwK_KBx2S-FXg4Hao",
         },
     },
     .paths = .{

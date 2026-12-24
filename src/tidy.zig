@@ -888,7 +888,7 @@ fn parseArgs(args: []const []const u8) error{InvalidArgs}!Options {
 /// dot-directories, using an explicit directory stack instead of recursion
 /// (Tiger Style: no recursion on attacker- or at-least-filesystem-shaped
 /// input). All returned paths and the scratch stack live in `arena`.
-fn collectZigFiles(arena: std.mem.Allocator, root: []const u8) ![][]const u8 {
+fn collectZigFiles(io: std.Io, arena: std.mem.Allocator, root: []const u8) ![][]const u8 {
     assert(root.len > 0);
 
     var files = std.ArrayList([]const u8).empty;
@@ -900,11 +900,11 @@ fn collectZigFiles(arena: std.mem.Allocator, root: []const u8) ![][]const u8 {
         dirs_visited += 1;
         assert(dirs_visited <= dirs_max);
 
-        var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
-        defer dir.close();
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+        defer dir.close(io);
 
         var it = dir.iterate();
-        while (try it.next()) |entry| {
+        while (try it.next(io)) |entry| {
             if (entry.name.len > 0 and entry.name[0] == '.') continue;
             const full = try std.fs.path.join(arena, &.{ dir_path, entry.name });
             if (entry.kind == .directory) {
@@ -923,6 +923,7 @@ fn collectZigFiles(arena: std.mem.Allocator, root: []const u8) ![][]const u8 {
 /// any violations to `out`. `arena` backs the file-content and line-index
 /// scratch that the checks themselves allocate.
 fn checkFile(
+    io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     path: []const u8,
@@ -931,10 +932,8 @@ fn checkFile(
     assert(path.len > 0);
     assert(std.mem.endsWith(u8, path, ".zig"));
 
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-
-    const source = try file.readToEndAlloc(arena, file_bytes_max);
+    const limit: std.Io.Limit = .limited(file_bytes_max + 1); // The limit itself is an error.
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit);
     assert(source.len <= file_bytes_max);
 
     try checkLineLength(gpa, path, source, max_cols_default, out);
@@ -948,16 +947,14 @@ fn checkFile(
 
 /// Reads the baseline file at `path`; a missing file is an empty baseline,
 /// not an error — `zig build tidy` must work before the file is created.
-fn readBaselineFile(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+fn readBaselineFile(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     assert(path.len > 0);
 
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| switch (err) {
+    const limit: std.Io.Limit = .limited(baseline_bytes_max + 1); // The limit itself is an error.
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, limit) catch |err| switch (err) {
         error.FileNotFound => return "",
         else => |e| return e,
     };
-    defer file.close();
-
-    const text = try file.readToEndAlloc(arena, baseline_bytes_max);
     assert(text.len <= baseline_bytes_max);
     return text;
 }
@@ -999,6 +996,7 @@ fn printViolation(stderr: *std.Io.Writer, violation: Violation) !void {
 /// result through `options.baseline_path`, and prints every remaining
 /// violation to `stderr`. Returns the count that should fail the build.
 fn run(
+    io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     options: Options,
@@ -1007,13 +1005,13 @@ fn run(
     assert(options.src_dir.len > 0);
     assert(options.baseline_path.len > 0);
 
-    const files = try collectZigFiles(arena, options.src_dir);
+    const files = try collectZigFiles(io, arena, options.src_dir);
 
     var violations = std.ArrayList(Violation).empty;
     defer violations.deinit(gpa);
-    for (files) |path| try checkFile(gpa, arena, path, &violations);
+    for (files) |path| try checkFile(io, gpa, arena, path, &violations);
 
-    const baseline_text = try readBaselineFile(arena, options.baseline_path);
+    const baseline_text = try readBaselineFile(io, arena, options.baseline_path);
     var baseline = try parseBaseline(arena, baseline_text);
     defer baseline.deinit(arena);
 
@@ -1026,20 +1024,16 @@ fn run(
     return @intCast(kept.items.len);
 }
 
-pub fn main() !void {
-    var gpa_state = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const gpa = gpa_state.allocator();
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
 
     var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
+    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    const args = try std.process.argsAlloc(arena);
+    const args = try init.minimal.args.toSlice(arena);
     const options = parseArgs(args) catch |err| switch (err) {
         error.InvalidArgs => {
             try stderr.print("usage: tidy --src <dir> --baseline <file>\n", .{});
@@ -1048,7 +1042,7 @@ pub fn main() !void {
         },
     };
 
-    const violation_count = try run(gpa, arena, options, stderr);
+    const violation_count = try run(io, gpa, arena, options, stderr);
     try stderr.flush();
 
     if (violation_count > 0) std.process.exit(1);

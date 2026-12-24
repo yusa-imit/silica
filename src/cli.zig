@@ -2233,7 +2233,8 @@ fn saveDatabase(
                     var insert_sql: std.ArrayList(u8) = .empty;
                     defer insert_sql.deinit(allocator);
 
-                    insert_sql.print(allocator, 
+                    insert_sql.print(
+                        allocator,
                         "INSERT INTO {s} VALUES (",
                         .{table_name},
                     ) catch continue;
@@ -2738,15 +2739,10 @@ fn handleDotCommand(
                 stdout.writeAll("Logging is already off\n") catch {};
             }
         } else {
-            // Open log file for appending (create if doesn't exist)
+            // Open log file, keeping what it holds (create if doesn't exist).
+            // logQuery writes at offset 0 whatever the file position is, so there is no seek.
             const file = Io.Dir.cwd().createFile(io, rest, .{ .truncate = false }) catch {
                 printError(stderr, "Failed to open log file");
-                return .ok;
-            };
-            // Seek to end for append mode
-            file.seekFromEnd(0) catch {
-                file.close(io);
-                printError(stderr, "Failed to seek to end of log file");
                 return .ok;
             };
             // Close existing log file if any
@@ -11584,7 +11580,7 @@ test "handleDotCommand .once - write next query to file" {
 
     // Simulate query execution with once_file
     var once_file_buf: [4096]u8 = undefined;
-    var once_writer = once_file.?.writer(&once_file_buf);
+    var once_writer = once_file.?.writer(std.testing.io, &once_file_buf);
     const once_out = &once_writer.interface;
 
     var query_result = db.exec("SELECT * FROM users ORDER BY id;") catch return error.SkipZigTest;
@@ -11604,7 +11600,7 @@ test "handleDotCommand .once - write next query to file" {
     once_out.flush() catch {};
 
     // Close once_file (simulating what the REPL does)
-    once_file.?.close();
+    once_file.?.close(std.testing.io);
     once_file = null;
 
     // Verify file was created and contains expected content

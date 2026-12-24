@@ -490,22 +490,22 @@ const App = struct {
     fn clearSchema(self: *App) void {
         for (self.schema_items.items) |item| self.allocator.free(item);
         self.schema_items.deinit(self.allocator);
-        self.schema_items = .{};
+        self.schema_items = .empty;
         self.schema_table_indices.deinit(self.allocator);
-        self.schema_table_indices = .{};
+        self.schema_table_indices = .empty;
     }
 
     fn clearResults(self: *App) void {
         for (self.result_columns.items) |col| self.allocator.free(col);
         self.result_columns.deinit(self.allocator);
-        self.result_columns = .{};
+        self.result_columns = .empty;
 
         for (self.result_rows.items) |row| {
             for (row) |cell| self.allocator.free(cell);
             self.allocator.free(row);
         }
         self.result_rows.deinit(self.allocator);
-        self.result_rows = .{};
+        self.result_rows = .empty;
 
         if (self.result_message.len > 0) {
             self.allocator.free(self.result_message);
@@ -522,7 +522,7 @@ const App = struct {
             if (item.description) |desc| self.allocator.free(desc);
         }
         self.completion_items.deinit(self.allocator);
-        self.completion_items = .{};
+        self.completion_items = .empty;
         if (self.completion_prefix.len > 0) {
             self.allocator.free(self.completion_prefix);
             self.completion_prefix = "";

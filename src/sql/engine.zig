@@ -6234,7 +6234,8 @@ pub const Database = struct {
 
             // Compute MVCC header and row data
             const row_header = if (self.current_txn) |txn| blk: {
-                const cid = self.tm.getCurrentCid(self.io, 
+                const cid = self.tm.getCurrentCid(
+                    self.io,
                     txn.xid,
                 ) catch return EngineError.TransactionError;
                 break :blk TupleHeader.forInsert(txn.xid, cid);
@@ -6465,7 +6466,8 @@ pub const Database = struct {
 
                             // Compute MVCC header for the updated row
                             const new_header = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(self.io, 
+                                const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 break :blk TupleHeader.forInsert(txn.xid, cid);
@@ -9125,7 +9127,8 @@ pub const Database = struct {
                             }
 
                             const new_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(self.io, 
+                                const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -9220,7 +9223,8 @@ pub const Database = struct {
                             }
 
                             const row_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(self.io, 
+                                const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -9438,7 +9442,8 @@ pub const Database = struct {
                             }
 
                             const new_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(self.io, 
+                                const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -11172,7 +11177,7 @@ pub const Database = struct {
 
                 // Return plan text as a single-row result; owned by arena
                 const plan_str = plan_text.toOwnedSlice() catch
-                            return EngineError.OutOfMemory;
+                    return EngineError.OutOfMemory;
 
                 // Keep arena alive - will be freed in QueryResult.close()
                 return .{ .message = plan_str, ._arena = arena };

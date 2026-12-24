@@ -4,14 +4,14 @@ const harness = @import("harness.zig");
 
 /// Microbenchmarks for core database operations
 pub fn main() !void {
-    var gpa = std.heap.DebugAllocator(.{}){};
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
     var suite = harness.BenchmarkSuite.init(allocator, "Microbenchmarks");
     defer suite.deinit();
 
-    const stdout = std.Io.File.stdout().writer();
+    const stdout = std.fs.File.stdout().writer();
 
     // Benchmark 1: Point lookup by primary key
     {
@@ -107,7 +107,7 @@ pub fn main() !void {
 fn setupTestDatabase(allocator: std.mem.Allocator) !silica.Database {
     // Create temporary test database
     const db_path = "bench_test.db";
-    std.Io.Dir.cwd().deleteFile(io, db_path) catch {};
+    std.fs.cwd().deleteFile(db_path) catch {};
 
     var db = try silica.Database.init(allocator, db_path, .{});
 
@@ -137,6 +137,6 @@ fn setupTestDatabase(allocator: std.mem.Allocator) !silica.Database {
 
 fn cleanupTestDatabase(_: std.mem.Allocator, db: *silica.Database) void {
     db.deinit();
-    std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
-    std.Io.Dir.cwd().deleteFile(io, "bench_test.db-wal") catch {};
+    std.fs.cwd().deleteFile("bench_test.db") catch {};
+    std.fs.cwd().deleteFile("bench_test.db-wal") catch {};
 }

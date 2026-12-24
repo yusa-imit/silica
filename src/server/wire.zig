@@ -838,7 +838,7 @@ test "readMessage helper" {
     try buf.writer.writeInt(i32, 13, .big); // 4 + 9
     try buf.writer.writeAll("SELECT 1\x00");
 
-    var stream = std.io.fixedBufferStream(buf.written());
+    var reader: std.Io.Reader = .fixed(buf.written());
     const msg = try readMessage(&reader, allocator);
     defer allocator.free(msg.payload);
 
@@ -1044,7 +1044,7 @@ test "readMessage - invalid length (too small)" {
     try buf.writer.writeByte('Q');
     try buf.writer.writeInt(i32, 3, .big); // invalid: less than 4
 
-    var stream = std.io.fixedBufferStream(buf.written());
+    var reader: std.Io.Reader = .fixed(buf.written());
     const result = readMessage(&reader, allocator);
     try std.testing.expectError(error.InvalidMessage, result);
 }
@@ -1059,7 +1059,7 @@ test "readMessage - unexpected EOF" {
     try buf.writer.writeInt(i32, 100, .big); // claims 100 bytes
     try buf.writer.writeAll("short"); // only 5 bytes
 
-    var stream = std.io.fixedBufferStream(buf.written());
+    var reader: std.Io.Reader = .fixed(buf.written());
     const result = readMessage(&reader, allocator);
     try std.testing.expectError(error.UnexpectedEof, result);
 }
@@ -1183,8 +1183,7 @@ test "Startup message parsing" {
     // Protocol version 3.0 = 196608 (0x00030000)
     try buf.writer.writeInt(i32, 196608, .big);
     // user=alice\0database=testdb\0application_name=psql\0\0
-    try buf.appendSlice(
-        allocator,
+    try buf.writer.writeAll(
         "user\x00alice\x00database\x00testdb\x00application_name\x00psql\x00\x00",
     );
 

@@ -2,10 +2,9 @@ const std = @import("std");
 const silica = @import("silica");
 
 /// Simple benchmark to verify basic operations meet PRD targets
-pub fn main() !void {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     // Clean up any existing test database
     std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
@@ -44,14 +43,14 @@ pub fn main() !void {
 
         var i: usize = 0;
         while (i < iterations) : (i += 1) {
-            const start = std.time.nanoTimestamp();
+            const start = std.Io.Clock.awake.now(io);
             const query = "SELECT * FROM bench_table WHERE id = 500";
             var result_set = try db.exec(query);
             // NOTE: Result consumption would go here, but for now just close
             result_set.close(allocator);
-            const end = std.time.nanoTimestamp();
+            const end = std.Io.Clock.awake.now(io);
 
-            total_ns += @intCast(end - start);
+            total_ns += @intCast(start.durationTo(end).toNanoseconds());
         }
 
         const mean_ns = total_ns / iterations;
@@ -63,7 +62,7 @@ pub fn main() !void {
     // Benchmark 2: Sequential insert (PRD target: > 100K rows/sec)
     {
         const rows = 10000;
-        const start = std.time.nanoTimestamp();
+        const start = std.Io.Clock.awake.now(io);
 
         var i: usize = 0;
         while (i < rows) : (i += 1) {
@@ -73,8 +72,8 @@ pub fn main() !void {
             result.close(allocator);
         }
 
-        const end = std.time.nanoTimestamp();
-        const elapsed_sec = @as(f64, @floatFromInt(end - start)) / 1_000_000_000.0;
+        const end = std.Io.Clock.awake.now(io);
+        const elapsed_sec = @as(f64, @floatFromInt(start.durationTo(end).toNanoseconds())) / 1_000_000_000.0;
         const rows_per_sec = @as(f64, @floatFromInt(rows)) / elapsed_sec;
 
         std.debug.print("Sequential insert: {d:.0} rows/sec (target: > 100K rows/sec) - {s}\n", .{ rows_per_sec, if (rows_per_sec > 100000.0) "PASS" else "FAIL" });
@@ -87,14 +86,14 @@ pub fn main() !void {
 
         var i: usize = 0;
         while (i < iterations) : (i += 1) {
-            const start = std.time.nanoTimestamp();
+            const start = std.Io.Clock.awake.now(io);
             const query = "SELECT * FROM bench_table WHERE id BETWEEN 100 AND 1100";
             var result_set = try db.exec(query);
             // NOTE: Result consumption would go here
             result_set.close(allocator);
-            const end = std.time.nanoTimestamp();
+            const end = std.Io.Clock.awake.now(io);
 
-            total_ns += @intCast(end - start);
+            total_ns += @intCast(start.durationTo(end).toNanoseconds());
         }
 
         const mean_ns = total_ns / iterations;

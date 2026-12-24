@@ -395,7 +395,7 @@ pub fn paymentTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id: 
 }
 
 /// Run TPC-C benchmark
-pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !void {
+pub fn runBenchmark(io: std.Io, allocator: Allocator, config: Config, duration_sec: u64) !void {
     std.debug.print("=== TPC-C Benchmark ===\n", .{});
     std.debug.print("Configuration: {d} warehouses\n", .{config.warehouses});
 
@@ -419,13 +419,12 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
 
     // Run benchmark for specified duration
     std.debug.print("\nRunning transactions for {d} seconds...\n", .{duration_sec});
-    const start = std.time.milliTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var tx_count: u64 = 0;
-    var rng = Random.init(@intCast(std.time.milliTimestamp()));
+    var rng = Random.init(@intCast(std.Io.Clock.real.now(io).toMilliseconds()));
 
     while (true) {
-        const now = std.time.milliTimestamp();
-        if (now - start >= duration_sec * 1000) break;
+        if (start.untilNow(io, .awake).toMilliseconds() >= duration_sec * 1000) break;
 
         const w_id: u32 = rng.range(1, config.warehouses);
         const d_id: u32 = rng.range(1, config.districts_per_warehouse);
@@ -443,8 +442,8 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
         tx_count += 1;
     }
 
-    const end = std.time.milliTimestamp();
-    const elapsed_sec = @as(f64, @floatFromInt(end - start)) / 1000.0;
+    const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+    const elapsed_sec = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
     const tpmC = (@as(f64, @floatFromInt(tx_count)) / elapsed_sec) * 60.0;
 
     std.debug.print("\n=== Results ===\n", .{});
@@ -454,10 +453,9 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
     std.debug.print("Average latency: {d:.2} ms\n", .{(elapsed_sec * 1000.0) / @as(f64, @floatFromInt(tx_count))});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.DebugAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     // Lightweight configuration for quick testing
     const config = Config{
@@ -468,5 +466,5 @@ pub fn main() !void {
         .orders_per_district = 0,
     };
 
-    try runBenchmark(allocator, config, 10); // 10 second run
+    try runBenchmark(io, allocator, config, 10); // 10 second run
 }
