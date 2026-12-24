@@ -340,7 +340,7 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
     }
 
     var lines = std.mem.splitScalar(u8, content, '\n');
-    var continuation_buf = std.ArrayList(u8){};
+    var continuation_buf = std.ArrayList(u8).empty;
     defer continuation_buf.deinit(allocator);
 
     while (lines.next()) |raw_line| {
@@ -354,7 +354,7 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
 
             if (continuation_buf.items.len > 0) {
                 // Continuation line: trim leading whitespace
-                const line_content = std.mem.trimLeft(u8, without_backslash, " \t\r");
+                const line_content = std.mem.trimStart(u8, without_backslash, " \t\r");
                 try continuation_buf.appendSlice(allocator, line_content);
             } else {
                 // First line: keep as-is (will be trimmed later when parsing key=value)
@@ -365,7 +365,7 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
 
         // If we have buffered continuation content, append the current line
         if (continuation_buf.items.len > 0) {
-            const line_trimmed = std.mem.trimLeft(u8, line, " \t\r");
+            const line_trimmed = std.mem.trimStart(u8, line, " \t\r");
             try continuation_buf.appendSlice(allocator, line_trimmed);
             line = continuation_buf.items;
         }
@@ -386,8 +386,8 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
         }
 
         // Find separator (= or :)
-        const sep_eq = std.mem.indexOfScalar(u8, trimmed, '=');
-        const sep_colon = std.mem.indexOfScalar(u8, trimmed, ':');
+        const sep_eq = std.mem.findScalar(u8, trimmed, '=');
+        const sep_colon = std.mem.findScalar(u8, trimmed, ':');
 
         var sep_idx: ?usize = null;
         if (sep_eq) |eq| {
@@ -408,12 +408,12 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
 
         const idx = sep_idx.?;
         const key_part = std.mem.trim(u8, trimmed[0..idx], " \t");
-        var value_part = std.mem.trimLeft(u8, trimmed[idx + 1 ..], " \t");
+        var value_part = std.mem.trimStart(u8, trimmed[idx + 1 ..], " \t");
 
         // Check for multiple separators (e.g., "key = value = extra")
         // Look for another = or : in the value part (before handling quotes/comments)
         const sep_char = trimmed[idx];
-        const has_multiple_seps = std.mem.indexOfScalar(u8, value_part, sep_char);
+        const has_multiple_seps = std.mem.findScalar(u8, value_part, sep_char);
         if (has_multiple_seps != null) {
             // Check if it's inside quotes
             var in_quote_check = false;
@@ -468,7 +468,7 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
             }
         }
 
-        value_part = std.mem.trimRight(u8, value_part[0..value_end], " \t");
+        value_part = std.mem.trimEnd(u8, value_part[0..value_end], " \t");
 
         if (value_part.len == 0) {
             continuation_buf.clearRetainingCapacity();
@@ -484,7 +484,7 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
         }
 
         // Handle escaped quotes in the value
-        var unescaped = std.ArrayList(u8){};
+        var unescaped = std.ArrayList(u8).empty;
         defer unescaped.deinit(allocator);
 
         var i: usize = 0;

@@ -41,7 +41,7 @@ fn materializeRows(
     allocator: std.mem.Allocator,
     iter: *executor_mod.RowIterator,
 ) !std.ArrayList(Row) {
-    var rows: std.ArrayList(Row) = .{};
+    var rows: std.ArrayList(Row) = .empty;
     errdefer {
         for (rows.items) |*row| {
             row.deinit();

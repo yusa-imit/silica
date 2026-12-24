@@ -144,7 +144,7 @@ pub const BaseBackupCoordinator = struct {
         );
 
         // Create backup manifest
-        var files = std.ArrayList(ManifestFile){};
+        var files = std.ArrayList(ManifestFile).empty;
         defer files.deinit(self.allocator);
 
         // In production: enumerate actual database files

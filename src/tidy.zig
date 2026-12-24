@@ -116,7 +116,7 @@ pub fn checkFunctionLength(
     assert(path.len > 0);
     maybe(source.len == 0);
 
-    var lines = std.ArrayList([]const u8){};
+    var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
     var split = std.mem.splitScalar(u8, source, '\n');
     while (split.next()) |line| try lines.append(gpa, line);
@@ -158,7 +158,7 @@ fn matchFnStart(line: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, rest, "fn")) return null;
     rest = rest["fn".len..];
     if (rest.len == 0 or (rest[0] != ' ' and rest[0] != '\t')) return null;
-    rest = std.mem.trimLeft(u8, rest, " \t");
+    rest = std.mem.trimStart(u8, rest, " \t");
 
     var end: usize = 0;
     while (end < rest.len and isWordChar(rest[end])) end += 1;
@@ -172,7 +172,7 @@ fn skipKeyword(line: []const u8, keyword: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, line, keyword)) return line;
     const after = line[keyword.len..];
     if (after.len == 0 or (after[0] != ' ' and after[0] != '\t')) return line;
-    return std.mem.trimLeft(u8, after, " \t");
+    return std.mem.trimStart(u8, after, " \t");
 }
 
 fn isWordChar(c: u8) bool {
@@ -253,7 +253,7 @@ pub fn checkModuleHeader(
 pub fn parseBaseline(gpa: std.mem.Allocator, text: []const u8) !std.ArrayList(BaselineEntry) {
     maybe(text.len == 0);
 
-    var entries = std.ArrayList(BaselineEntry){};
+    var entries = std.ArrayList(BaselineEntry).empty;
     errdefer entries.deinit(gpa);
 
     var lines_seen: u32 = 0;
@@ -360,7 +360,7 @@ pub fn unbaselined(
     maybe(violations.len == 0);
     maybe(baseline.len == 0);
 
-    var kept = std.ArrayList(Violation){};
+    var kept = std.ArrayList(Violation).empty;
     errdefer kept.deinit(gpa);
 
     for (violations) |violation| {
@@ -481,8 +481,8 @@ fn isFunctionLengthCovered(violation: Violation, baseline: []const BaselineEntry
 fn isTestHarnessFile(path: []const u8) bool {
     assert(path.len > 0);
     const basename = std.fs.path.basename(path);
-    return std.mem.indexOf(u8, basename, "test") != null or
-        std.mem.indexOf(u8, basename, "fuzz") != null;
+    return std.mem.find(u8, basename, "test") != null or
+        std.mem.find(u8, basename, "fuzz") != null;
 }
 
 /// Returns the top-level `test "..." {` starting at zero-indented `line`, or
@@ -512,13 +512,13 @@ pub fn checkDebugPrintInLib(
 
     if (isTestHarnessFile(path)) return;
 
-    var lines = std.ArrayList([]const u8){};
+    var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
     var split = std.mem.splitScalar(u8, source, '\n');
     while (split.next()) |line| try lines.append(gpa, line);
     const lines_total: u32 = @intCast(lines.items.len);
 
-    var hit_lines = std.ArrayList(u32){};
+    var hit_lines = std.ArrayList(u32).empty;
     defer hit_lines.deinit(gpa);
 
     var i: u32 = 0;
@@ -527,7 +527,7 @@ pub fn checkDebugPrintInLib(
             i = functionEndLine(lines.items, i) - 1; // Resume after the test block's close.
             continue;
         }
-        if (std.mem.indexOf(u8, lines.items[i], "std.debug.print(") != null) {
+        if (std.mem.find(u8, lines.items[i], "std.debug.print(") != null) {
             try hit_lines.append(gpa, i + 1); // 1-based.
         }
     }
@@ -569,13 +569,13 @@ pub fn checkCatchUnreachable(
 
     if (isTestHarnessFile(path)) return;
 
-    var lines = std.ArrayList([]const u8){};
+    var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
     var split = std.mem.splitScalar(u8, source, '\n');
     while (split.next()) |line| try lines.append(gpa, line);
     const lines_total: u32 = @intCast(lines.items.len);
 
-    var hit_lines = std.ArrayList(u32){};
+    var hit_lines = std.ArrayList(u32).empty;
     defer hit_lines.deinit(gpa);
 
     var i: u32 = 0;
@@ -584,7 +584,7 @@ pub fn checkCatchUnreachable(
             i = functionEndLine(lines.items, i) - 1; // Resume after the test block's close.
             continue;
         }
-        if (std.mem.indexOf(u8, lines.items[i], "catch unreachable") == null) continue;
+        if (std.mem.find(u8, lines.items[i], "catch unreachable") == null) continue;
         if (hasSafetyNear(lines.items, i)) continue;
         try hit_lines.append(gpa, i + 1); // 1-based.
     }
@@ -620,13 +620,13 @@ pub fn checkStdTimeInLib(
 
     if (isTestHarnessFile(path)) return;
 
-    var lines = std.ArrayList([]const u8){};
+    var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
     var split = std.mem.splitScalar(u8, source, '\n');
     while (split.next()) |line| try lines.append(gpa, line);
     const lines_total: u32 = @intCast(lines.items.len);
 
-    var hit_lines = std.ArrayList(u32){};
+    var hit_lines = std.ArrayList(u32).empty;
     defer hit_lines.deinit(gpa);
 
     var i: u32 = 0;
@@ -635,7 +635,7 @@ pub fn checkStdTimeInLib(
             i = functionEndLine(lines.items, i) - 1; // Resume after the test block's close.
             continue;
         }
-        if (std.mem.indexOf(u8, lines.items[i], "std.time.") != null) {
+        if (std.mem.find(u8, lines.items[i], "std.time.") != null) {
             try hit_lines.append(gpa, i + 1); // 1-based.
         }
     }
@@ -660,7 +660,7 @@ fn hasSafetyNear(lines: []const []const u8, index: u32) bool {
     const window_start = index -| catch_safety_window_lines_max;
     var j: u32 = window_start;
     while (j <= index) : (j += 1) {
-        if (std.mem.indexOf(u8, lines[j], "SAFETY:") != null) return true;
+        if (std.mem.find(u8, lines[j], "SAFETY:") != null) return true;
     }
     return false;
 }
@@ -675,17 +675,17 @@ fn hasSafetyNear(lines: []const []const u8, index: u32) bool {
 fn matchStructStart(line: []const u8) ?[]const u8 {
     if (line.len == 0 or line[0] == ' ' or line[0] == '\t') return null;
     if (!std.mem.startsWith(u8, line, "pub const ")) return null;
-    if (std.mem.indexOf(u8, line, "packed struct") != null) return null;
+    if (std.mem.find(u8, line, "packed struct") != null) return null;
 
-    var rest = std.mem.trimLeft(u8, line["pub const ".len..], " \t");
+    var rest = std.mem.trimStart(u8, line["pub const ".len..], " \t");
     var end: usize = 0;
     while (end < rest.len and isWordChar(rest[end])) end += 1;
     if (end == 0) return null;
     const name = rest[0..end];
-    rest = std.mem.trimLeft(u8, rest[end..], " \t");
+    rest = std.mem.trimStart(u8, rest[end..], " \t");
 
     if (!std.mem.startsWith(u8, rest, "=")) return null;
-    rest = std.mem.trimLeft(u8, rest[1..], " \t");
+    rest = std.mem.trimStart(u8, rest[1..], " \t");
     if (!std.mem.startsWith(u8, rest, "struct")) return null;
     // Deliberately does not verify an opening brace follows (unlike a
     // stricter parser would) — `matchFnStart` makes the same tradeoff for
@@ -709,8 +709,8 @@ fn isFormatStruct(lines: []const []const u8, start_index: u32, end_line: u32) bo
     var has_deserialize = false;
     var j = start_index;
     while (j < end_line) : (j += 1) {
-        if (std.mem.indexOf(u8, lines[j], "pub fn serialize") != null) has_serialize = true;
-        if (std.mem.indexOf(u8, lines[j], "pub fn deserialize") != null) has_deserialize = true;
+        if (std.mem.find(u8, lines[j], "pub fn serialize") != null) has_serialize = true;
+        if (std.mem.find(u8, lines[j], "pub fn deserialize") != null) has_deserialize = true;
     }
     return has_serialize and has_deserialize;
 }
@@ -722,7 +722,7 @@ fn firstPubFnLine(lines: []const []const u8, start_index: u32, end_line: u32) u3
     assert(end_line <= lines.len);
     var j = start_index;
     while (j < end_line) : (j += 1) {
-        const trimmed = std.mem.trimLeft(u8, lines[j], " \t");
+        const trimmed = std.mem.trimStart(u8, lines[j], " \t");
         if (std.mem.startsWith(u8, trimmed, "pub fn ")) return j;
     }
     return end_line;
@@ -799,13 +799,13 @@ pub fn checkUsizeInDiskFormat(
 
     if (isTestHarnessFile(path)) return;
 
-    var lines = std.ArrayList([]const u8){};
+    var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
     var split = std.mem.splitScalar(u8, source, '\n');
     while (split.next()) |line| try lines.append(gpa, line);
     const lines_total: u32 = @intCast(lines.items.len);
 
-    var hit_lines = std.ArrayList(u32){};
+    var hit_lines = std.ArrayList(u32).empty;
     defer hit_lines.deinit(gpa);
 
     var i: u32 = 0;
@@ -891,8 +891,8 @@ fn parseArgs(args: []const []const u8) error{InvalidArgs}!Options {
 fn collectZigFiles(arena: std.mem.Allocator, root: []const u8) ![][]const u8 {
     assert(root.len > 0);
 
-    var files = std.ArrayList([]const u8){};
-    var stack = std.ArrayList([]const u8){};
+    var files = std.ArrayList([]const u8).empty;
+    var stack = std.ArrayList([]const u8).empty;
     try stack.append(arena, root);
 
     var dirs_visited: u32 = 0;
@@ -1009,7 +1009,7 @@ fn run(
 
     const files = try collectZigFiles(arena, options.src_dir);
 
-    var violations = std.ArrayList(Violation){};
+    var violations = std.ArrayList(Violation).empty;
     defer violations.deinit(gpa);
     for (files) |path| try checkFile(gpa, arena, path, &violations);
 
@@ -1027,7 +1027,7 @@ fn run(
 }
 
 pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa_state = std.heap.DebugAllocator(.{}){};
     defer _ = gpa_state.deinit();
     const gpa = gpa_state.allocator();
 
@@ -1060,11 +1060,11 @@ const testing = std.testing;
 
 test "checkLineLength flags a line over max_cols but not one at exactly max_cols" {
     const allocator = testing.allocator;
-    const line_100 = "a" ** 100;
-    const line_101 = "b" ** 101;
+    const line_100 = &@as([100]u8, @splat('a'));
+    const line_101 = &@as([101]u8, @splat('b'));
     const src = line_100 ++ "\n" ++ line_101 ++ "\n";
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkLineLength(allocator, "src/example.zig", src, 100, &out);
@@ -1078,9 +1078,9 @@ test "checkLineLength flags a line over max_cols but not one at exactly max_cols
 
 test "checkLineLength reports zero violations when every line fits" {
     const allocator = testing.allocator;
-    const src = "short line\n" ++ ("z" ** 100) ++ "\ntiny\n";
+    const src = "short line\n" ++ @as([100]u8, @splat('z')) ++ "\ntiny\n";
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkLineLength(allocator, "src/example.zig", src, 100, &out);
@@ -1100,7 +1100,7 @@ test "checkFunctionLength flags a function spanning more than max_lines" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkFunctionLength(allocator, "src/example.zig", src, 5, &out);
@@ -1121,7 +1121,7 @@ test "checkFunctionLength allows a function at exactly max_lines" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     // src is exactly 4 lines; max_lines == 4 must be allowed (max_lines+1 is not).
@@ -1146,7 +1146,7 @@ test "checkFunctionLength flags only the offending function among several" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkFunctionLength(allocator, "src/example.zig", src, 5, &out);
@@ -1177,7 +1177,7 @@ test "checkFunctionLength tracks brace depth through nested blocks" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkFunctionLength(allocator, "src/example.zig", src, 5, &out);
@@ -1190,7 +1190,7 @@ test "checkFunctionLength tracks brace depth through nested blocks" {
 test "checkModuleHeader accepts a source starting with a //! doc comment" {
     const src = "//! Does something useful.\nconst std = @import(\"std\");\n";
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(testing.allocator);
 
     try checkModuleHeader(testing.allocator, "src/example.zig", src, &out);
@@ -1207,7 +1207,7 @@ test "checkModuleHeader flags a source whose first line is not a //! doc comment
     };
 
     for (variants) |src| {
-        var out = std.ArrayList(Violation){};
+        var out = std.ArrayList(Violation).empty;
         defer out.deinit(allocator);
 
         try checkModuleHeader(allocator, "src/example.zig", src, &out);
@@ -1357,7 +1357,7 @@ test "checkDebugPrintInLib flags a call in a plain function" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkDebugPrintInLib(allocator, "src/server/server.zig", src, &out);
@@ -1376,7 +1376,7 @@ test "checkDebugPrintInLib does not flag a call inside a top-level test block" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkDebugPrintInLib(allocator, "src/storage/page.zig", src, &out);
@@ -1392,7 +1392,7 @@ test "checkDebugPrintInLib skips harness files entirely by filename" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkDebugPrintInLib(allocator, "src/storage/fuzz.zig", src, &out);
@@ -1413,7 +1413,7 @@ test "checkDebugPrintInLib counts every occurrence in the file on each violation
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkDebugPrintInLib(allocator, "src/sql/engine.zig", src, &out);
@@ -1610,7 +1610,7 @@ test "checkUsizeInDiskFormat flags a usize field in a struct with serialize and 
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/storage/page.zig", src, &out);
@@ -1634,7 +1634,7 @@ test "checkUsizeInDiskFormat does not flag a usize field without serialize and d
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/storage/page.zig", src, &out);
@@ -1662,7 +1662,7 @@ test "checkUsizeInDiskFormat does not flag a format struct with no usize fields"
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/storage/page.zig", src, &out);
@@ -1689,7 +1689,7 @@ test "checkUsizeInDiskFormat counts every usize field occurrence on each violati
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/tx/wal.zig", src, &out);
@@ -1719,7 +1719,7 @@ test "checkUsizeInDiskFormat skips harness files entirely by filename" {
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/storage/fuzz.zig", src, &out);
@@ -1747,7 +1747,7 @@ test "checkUsizeInDiskFormat does not match usize as a substring of a longer ide
         \\};
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkUsizeInDiskFormat(allocator, "src/storage/index.zig", src, &out);
@@ -1831,7 +1831,7 @@ test "checkCatchUnreachable flags an unjustified catch unreachable" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/server/auth.zig", src, &out);
@@ -1850,7 +1850,7 @@ test "checkCatchUnreachable accepts a same-line SAFETY comment" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/server/auth.zig", src, &out);
@@ -1868,7 +1868,7 @@ test "checkCatchUnreachable accepts a SAFETY comment within the preceding window
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/server/auth.zig", src, &out);
@@ -1878,7 +1878,7 @@ test "checkCatchUnreachable accepts a SAFETY comment within the preceding window
 
 test "checkCatchUnreachable rejects a SAFETY comment just outside the window" {
     const allocator = testing.allocator;
-    var src = std.ArrayList(u8){};
+    var src = std.ArrayList(u8).empty;
     defer src.deinit(allocator);
     try src.appendSlice(allocator, "// SAFETY: too far away\n");
     var pad: u32 = 0;
@@ -1887,7 +1887,7 @@ test "checkCatchUnreachable rejects a SAFETY comment just outside the window" {
     }
     try src.appendSlice(allocator, "const y = f() catch unreachable;\n");
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/server/auth.zig", src.items, &out);
@@ -1903,7 +1903,7 @@ test "checkCatchUnreachable skips test blocks and harness files" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/server/auth.zig", src, &out);
@@ -1924,7 +1924,7 @@ test "checkCatchUnreachable counts every unjustified site on each violation" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkCatchUnreachable(allocator, "src/cli.zig", src, &out);
@@ -2002,7 +2002,7 @@ test "checkStdTimeInLib flags every std.time. use and reports the file total" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkStdTimeInLib(allocator, "src/config/file.zig", src, &out);
@@ -2019,7 +2019,7 @@ test "checkStdTimeInLib ignores source with no std.time. use" {
     const allocator = testing.allocator;
     const src = "pub fn f(clock: anytype) i64 { return clock.now(); }\n";
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkStdTimeInLib(allocator, "src/config/file.zig", src, &out);
@@ -2036,7 +2036,7 @@ test "checkStdTimeInLib skips test blocks and harness files" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkStdTimeInLib(allocator, "src/config/file.zig", src, &out);
@@ -2059,7 +2059,7 @@ test "checkStdTimeInLib resumes scanning after a test block" {
         \\}
     ;
 
-    var out = std.ArrayList(Violation){};
+    var out = std.ArrayList(Violation).empty;
     defer out.deinit(allocator);
 
     try checkStdTimeInLib(allocator, "src/config/file.zig", src, &out);

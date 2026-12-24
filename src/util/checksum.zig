@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-const Crc32c = std.hash.crc.Crc32Iscsi;
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 /// Compute CRC32C checksum over the given data.
 pub fn crc32c(data: []const u8) u32 {

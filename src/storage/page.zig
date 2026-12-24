@@ -61,7 +61,7 @@ pub const PageHeader = struct {
 
     pub fn serialize(self: PageHeader, buf: []u8) void {
         std.debug.assert(buf.len >= PAGE_HEADER_SIZE);
-        buf[0] = @intFromEnum(self.page_type);
+        buf[0] = @backingInt(self.page_type);
         buf[1] = self.flags;
         std.mem.writeInt(u16, buf[2..4], self.cell_count, .little);
         std.mem.writeInt(u32, buf[4..8], self.page_id, .little);
@@ -99,7 +99,7 @@ pub const DatabaseHeader = struct {
     freelist_head: u32 = 0, // 0 = no free pages
     schema_version: u32 = 0,
     wal_mode: u8 = 0,
-    reserved: [31]u8 = [_]u8{0} ** 31,
+    reserved: [31]u8 = @splat(0),
 
     pub fn serialize(self: DatabaseHeader, buf: []u8) void {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);

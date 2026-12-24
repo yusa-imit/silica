@@ -2763,7 +2763,7 @@ test "BTree leaf sibling chain after splits" {
     }
 
     // Now walk the chain and collect all keys
-    var collected_keys = std.ArrayList([]const u8){};
+    var collected_keys = std.ArrayList([]const u8).empty;
     defer {
         for (collected_keys.items) |k| {
             allocator.free(k);
@@ -3443,7 +3443,7 @@ test "BTree leaf sibling chain intact after merges" {
     }
 
     // Walk chain, collect keys
-    var collected = std.ArrayList([]const u8){};
+    var collected = std.ArrayList([]const u8).empty;
     defer {
         for (collected.items) |k| allocator.free(k);
         collected.deinit(allocator);
@@ -4210,7 +4210,7 @@ test "BTree delete large value frees overflow pages" {
     var tree = BTree.init(&pool, root_id);
 
     // Insert a large value
-    const large_value = "X" ** 5000;
+    const large_value = &@as([5000]u8, @splat('X'));
     try tree.insert("delete_me", large_value);
 
     // Verify it's there
@@ -4371,8 +4371,8 @@ test "BTree multiple large values with splits" {
 test "BTree overflow value encoding roundtrip" {
     // Test that needsOverflow correctly identifies large values
     try std.testing.expect(!overflow_mod.needsOverflow(4096, "key", "small"));
-    try std.testing.expect(overflow_mod.needsOverflow(4096, "key", "x" ** 2000));
-    try std.testing.expect(overflow_mod.needsOverflow(512, "key", "x" ** 200));
+    try std.testing.expect(overflow_mod.needsOverflow(4096, "key", &@as([2000]u8, @splat('x'))));
+    try std.testing.expect(overflow_mod.needsOverflow(512, "key", &@as([200]u8, @splat('x'))));
 }
 
 test "BTree empty value with overflow encoding" {
@@ -4797,7 +4797,7 @@ test "BTree alternating insert-delete stress" {
     var val_buf: [10]u8 = undefined;
 
     // Alternating: insert 5, delete 3, repeat — stresses split/merge interplay
-    var inserted = std.ArrayList(u32){};
+    var inserted = std.ArrayList(u32).empty;
     defer inserted.deinit(allocator);
     var next_key: u32 = 0;
 
@@ -5027,7 +5027,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
 fn expectAllLeavesSameDepth(pool: *BufferPool, root_id: u32) !void {
     const WorkItem = struct { page_id: u32, depth: u32 };
 
-    var stack = std.ArrayList(WorkItem){};
+    var stack = std.ArrayList(WorkItem).empty;
     defer stack.deinit(std.testing.allocator);
     try stack.append(std.testing.allocator, .{ .page_id = root_id, .depth = 0 });
 

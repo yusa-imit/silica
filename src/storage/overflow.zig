@@ -265,7 +265,7 @@ test "needsOverflow - small value fits inline" {
     // key=10 bytes, value=100 bytes. cell_size = 1+10+1+100 = 112
     // max_inline(4096) = 1018, so 112 < 1018 → no overflow
     const key = "0123456789";
-    const value = "a" ** 100;
+    const value = &@as([100]u8, @splat('a'));
     try std.testing.expect(!needsOverflow(4096, key, value));
 }
 
@@ -273,7 +273,7 @@ test "needsOverflow - large value needs overflow" {
     // key=10 bytes, value=2000 bytes. cell_size = 1+10+2+2000 = 2013
     // max_inline(4096) = 1018, so 2013 > 1018 → overflow needed
     const key = "0123456789";
-    const value = "a" ** 2000;
+    const value = &@as([2000]u8, @splat('a'));
     try std.testing.expect(needsOverflow(4096, key, value));
 }
 
@@ -282,11 +282,11 @@ test "needsOverflow - borderline case" {
     // key=4 bytes → key_len_varint=1, cell = 1+4+val_len_varint+val
     // For val of 1011 bytes: val_len_varint=2, cell = 1+4+2+1011 = 1018 → exactly fits
     const key = "abcd";
-    const value_fits = "x" ** 1011;
+    const value_fits = &@as([1011]u8, @splat('x'));
     try std.testing.expect(!needsOverflow(4096, key, value_fits));
 
     // For val of 1012 bytes: val_len_varint=2, cell = 1+4+2+1012 = 1019 → overflow
-    const value_overflow = "x" ** 1012;
+    const value_overflow = &@as([1012]u8, @splat('x'));
     try std.testing.expect(needsOverflow(4096, key, value_overflow));
 }
 
@@ -331,7 +331,7 @@ test "write and read overflow chain - single page" {
     defer pool.deinit();
 
     // Write 100 bytes of overflow data
-    const overflow_data = "X" ** 100;
+    const overflow_data = &@as([100]u8, @splat('X'));
     const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
     try std.testing.expect(first_page != 0);
 
@@ -410,8 +410,8 @@ test "write and read overflow chain - with inline prefix" {
     defer pool.deinit();
 
     // Simulate a value where 200 bytes are inline and 500 bytes overflow
-    const inline_prefix = "I" ** 200;
-    const overflow_data = "O" ** 500;
+    const inline_prefix = &@as([200]u8, @splat('I'));
+    const overflow_data = &@as([500]u8, @splat('O'));
     const total_len = 700;
 
     const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
@@ -452,7 +452,7 @@ test "free overflow chain" {
     defer pool.deinit();
 
     // Write a chain
-    const overflow_data = "Z" ** 5000;
+    const overflow_data = &@as([5000]u8, @splat('Z'));
     const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
 
     // Record page count before freeing
@@ -583,7 +583,7 @@ test "overflow chain - minimum page size stress" {
 
     // With 512-byte pages, overflow capacity = 512-16-4 = 492 bytes per page
     // 2000 bytes → 5 pages
-    const overflow_data = "M" ** 2000;
+    const overflow_data = &@as([2000]u8, @splat('M'));
     const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
 
     try std.testing.expectEqual(@as(u32, 5), overflowPageCount(page_size, 2000));
@@ -613,14 +613,14 @@ test "free and rewrite overflow chain" {
     defer pool.deinit();
 
     // Write first chain
-    const data1 = "A" ** 5000;
+    const data1 = &@as([5000]u8, @splat('A'));
     const first1 = try writeOverflowChain(&pool, &pager, data1);
 
     // Free it
     try freeOverflowChain(&pool, &pager, first1);
 
     // Write a different chain — should reuse pages
-    const data2 = "B" ** 3000;
+    const data2 = &@as([3000]u8, @splat('B'));
     const first2 = try writeOverflowChain(&pool, &pager, data2);
 
     // Read back and verify
@@ -692,7 +692,7 @@ test "Overflow: CorruptOverflowChain when chain is incomplete" {
     defer pool.deinit();
 
     // Write 2000 bytes across 1 page (should fit in one 4096-byte page)
-    const overflow_data = "X" ** 2000;
+    const overflow_data = &@as([2000]u8, @splat('X'));
     const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
 
     // Now try to read MORE data than what was written (3000 bytes vs 2000 bytes)

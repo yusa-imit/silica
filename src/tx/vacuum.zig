@@ -117,7 +117,7 @@ pub fn vacuumTable(
     var tree = BTree.init(pool, table_root_page_id);
 
     // Phase 1: Scan and collect dead tuple keys
-    var dead_keys = std.ArrayListUnmanaged([]u8){};
+    var dead_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
         for (dead_keys.items) |k| allocator.free(k);
         dead_keys.deinit(allocator);
@@ -125,7 +125,7 @@ pub fn vacuumTable(
 
     // Also collect keys of tuples to freeze, with their row data
     const FreezeEntry = struct { key: []u8, data: []u8 };
-    var freeze_entries = std.ArrayListUnmanaged(FreezeEntry){};
+    var freeze_entries = std.ArrayListUnmanaged(FreezeEntry).empty;
     defer {
         for (freeze_entries.items) |f| {
             allocator.free(f.key);
@@ -135,7 +135,7 @@ pub fn vacuumTable(
     }
 
     // Dead tuple values for index maintenance
-    var dead_values = std.ArrayListUnmanaged([]Value){};
+    var dead_values = std.ArrayListUnmanaged([]Value).empty;
     defer {
         for (dead_values.items) |vals| {
             for (vals) |v| v.free(allocator);
@@ -494,7 +494,7 @@ pub const AutoVacuumDaemon = struct {
     ) ![][]const u8 {
         if (!self.config.enabled) return allocator.alloc([]const u8, 0);
 
-        var result = std.ArrayListUnmanaged([]const u8){};
+        var result = std.ArrayListUnmanaged([]const u8).empty;
         errdefer result.deinit(allocator);
 
         var it = self.table_stats.iterator();

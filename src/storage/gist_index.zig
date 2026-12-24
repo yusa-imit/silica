@@ -217,8 +217,8 @@ pub const Int4RangeOpClass = struct {
         }
 
         const split_point = (min_lo + max_hi) / 2;
-        var group_a = std.ArrayList(usize){};
-        var group_b = std.ArrayList(usize){};
+        var group_a = std.ArrayList(usize).empty;
+        var group_b = std.ArrayList(usize).empty;
         defer group_a.deinit(allocator);
         defer group_b.deinit(allocator);
 
@@ -234,11 +234,11 @@ pub const Int4RangeOpClass = struct {
         // Ensure both groups are non-empty
         if (group_a.items.len == 0) {
             try group_a.append(allocator, min_idx);
-            const idx = std.mem.indexOfScalar(usize, group_b.items, min_idx).?;
+            const idx = std.mem.findScalar(usize, group_b.items, min_idx).?;
             _ = group_b.swapRemove(idx);
         } else if (group_b.items.len == 0) {
             try group_b.append(allocator, max_idx);
-            const idx = std.mem.indexOfScalar(usize, group_a.items, max_idx).?;
+            const idx = std.mem.findScalar(usize, group_a.items, max_idx).?;
             _ = group_a.swapRemove(idx);
         }
 

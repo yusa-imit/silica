@@ -243,7 +243,7 @@ pub const Connection = struct {
         try self.prepared_statements.put(self.allocator, stmt_name_copy, stmt);
 
         // Send ParseComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.parse_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.parse_complete));
         try writer.writeInt(i32, 4, .big); // length (just the length field itself)
     }
 
@@ -302,7 +302,7 @@ pub const Connection = struct {
         try self.portals.put(self.allocator, portal_name_copy, portal);
 
         // Send BindComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.bind_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.bind_complete));
         try writer.writeInt(i32, 4, .big);
     }
 
@@ -427,7 +427,7 @@ pub const Connection = struct {
         }
 
         // Send CloseComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.close_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.close_complete));
         try writer.writeInt(i32, 4, .big);
     }
 
@@ -665,7 +665,7 @@ pub const Connection = struct {
 
     /// Convert Value to text representation
     fn valueToText(self: *Connection, value: Value) ![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(self.allocator);
 
         const writer = buf.writer(self.allocator);
@@ -959,7 +959,7 @@ test "handleParse - store prepared statement" {
         .param_types = &param_types,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleParse(parse_msg, buf.writer(allocator));
@@ -1000,7 +1000,7 @@ test "handleBind - create portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -1016,7 +1016,7 @@ test "handleBind - create portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
 
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
@@ -1057,7 +1057,7 @@ test "handleClose - statement" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -1065,7 +1065,7 @@ test "handleClose - statement" {
     try std.testing.expect(conn.prepared_statements.contains("stmt1"));
 
     // Close the statement
-    var close_buf = std.ArrayListUnmanaged(u8){};
+    var close_buf = std.ArrayListUnmanaged(u8).empty;
     defer close_buf.deinit(allocator);
     try conn.handleClose('S', "stmt1", close_buf.writer(allocator));
 
@@ -1094,7 +1094,7 @@ test "handleSync - send ReadyForQuery" {
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleSync(buf.writer(allocator));
@@ -1298,7 +1298,7 @@ test "handleParse - replace existing statement" {
         .param_types = &param_types1,
     };
 
-    var buf1 = std.ArrayListUnmanaged(u8){};
+    var buf1 = std.ArrayListUnmanaged(u8).empty;
     defer buf1.deinit(allocator);
     try conn.handleParse(parse_msg1, buf1.writer(allocator));
 
@@ -1310,7 +1310,7 @@ test "handleParse - replace existing statement" {
         .param_types = &param_types2,
     };
 
-    var buf2 = std.ArrayListUnmanaged(u8){};
+    var buf2 = std.ArrayListUnmanaged(u8).empty;
     defer buf2.deinit(allocator);
     try conn.handleParse(parse_msg2, buf2.writer(allocator));
 
@@ -1346,7 +1346,7 @@ test "handleParse - unnamed statement" {
         .param_types = &param_types,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
     try conn.handleParse(parse_msg, buf.writer(allocator));
 
@@ -1381,7 +1381,7 @@ test "handleBind - parameter count mismatch" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -1397,7 +1397,7 @@ test "handleBind - parameter count mismatch" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
 
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
@@ -1436,7 +1436,7 @@ test "handleBind - statement not found" {
         .result_formats = &result_formats,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleBind(bind_msg, buf.writer(allocator));
@@ -1471,7 +1471,7 @@ test "handleBind - unnamed portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -1487,7 +1487,7 @@ test "handleBind - unnamed portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
 
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
@@ -1523,7 +1523,7 @@ test "handleClose - portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -1538,7 +1538,7 @@ test "handleClose - portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
@@ -1546,7 +1546,7 @@ test "handleClose - portal" {
     try std.testing.expect(conn.portals.contains("portal1"));
 
     // Close the portal
-    var close_buf = std.ArrayListUnmanaged(u8){};
+    var close_buf = std.ArrayListUnmanaged(u8).empty;
     defer close_buf.deinit(allocator);
     try conn.handleClose('P', "portal1", close_buf.writer(allocator));
 
@@ -1576,7 +1576,7 @@ test "handleClose - nonexistent statement (no error)" {
     defer conn.deinit();
 
     // Close non-existent statement (should succeed silently)
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
     try conn.handleClose('S', "nonexistent", buf.writer(allocator));
 
@@ -1977,7 +1977,7 @@ test "handleParse - very long statement name (255 chars)" {
         .param_types = &[_]i32{},
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleParse(parse_msg, buf.writer(allocator));
@@ -2011,7 +2011,7 @@ test "handleParse - statement name with special characters" {
         .param_types = &[_]i32{},
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleParse(parse_msg, buf.writer(allocator));
@@ -2045,7 +2045,7 @@ test "handleBind - very long portal name" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -2065,7 +2065,7 @@ test "handleBind - very long portal name" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
@@ -2097,16 +2097,16 @@ test "handleClose - close same statement twice (idempotent)" {
         .param_types = &[_]i32{},
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Close it twice - should not error
-    var close_buf1 = std.ArrayListUnmanaged(u8){};
+    var close_buf1 = std.ArrayListUnmanaged(u8).empty;
     defer close_buf1.deinit(allocator);
     try conn.handleClose('S', "stmt", close_buf1.writer(allocator));
 
-    var close_buf2 = std.ArrayListUnmanaged(u8){};
+    var close_buf2 = std.ArrayListUnmanaged(u8).empty;
     defer close_buf2.deinit(allocator);
     try conn.handleClose('S', "stmt", close_buf2.writer(allocator)); // Second close should be no-op
 
@@ -2177,7 +2177,7 @@ test "handleParse - many statements stress" {
             .param_types = &[_]i32{},
         };
 
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
         try conn.handleParse(parse_msg, buf.writer(allocator));
     }
@@ -2282,7 +2282,7 @@ test "handleExecute - max_rows limit" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -2298,13 +2298,13 @@ test "handleExecute - max_rows limit" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
     // Test 1: Execute with max_rows = 0 (all rows)
     {
-        var exec_buf = std.ArrayListUnmanaged(u8){};
+        var exec_buf = std.ArrayListUnmanaged(u8).empty;
         defer exec_buf.deinit(allocator);
         try conn.handleExecute("portal1", 0, exec_buf.writer(allocator));
 
@@ -2318,7 +2318,7 @@ test "handleExecute - max_rows limit" {
 
     // Test 2: Execute with max_rows = 2
     {
-        var exec_buf2 = std.ArrayListUnmanaged(u8){};
+        var exec_buf2 = std.ArrayListUnmanaged(u8).empty;
         defer exec_buf2.deinit(allocator);
         try conn.handleExecute("portal1", 2, exec_buf2.writer(allocator));
 
@@ -2332,7 +2332,7 @@ test "handleExecute - max_rows limit" {
 
     // Test 3: Execute with max_rows = 10 (more than available)
     {
-        var exec_buf3 = std.ArrayListUnmanaged(u8){};
+        var exec_buf3 = std.ArrayListUnmanaged(u8).empty;
         defer exec_buf3.deinit(allocator);
         try conn.handleExecute("portal1", 10, exec_buf3.writer(allocator));
 
@@ -2346,7 +2346,7 @@ test "handleExecute - max_rows limit" {
 
     // Test 4: Execute with max_rows = 1
     {
-        var exec_buf4 = std.ArrayListUnmanaged(u8){};
+        var exec_buf4 = std.ArrayListUnmanaged(u8).empty;
         defer exec_buf4.deinit(allocator);
         try conn.handleExecute("portal1", 1, exec_buf4.writer(allocator));
 
@@ -2390,7 +2390,7 @@ test "handleExecute - max_rows with negative value" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -2405,12 +2405,12 @@ test "handleExecute - max_rows with negative value" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
     // Execute with negative max_rows (should return all rows)
-    var exec_buf = std.ArrayListUnmanaged(u8){};
+    var exec_buf = std.ArrayListUnmanaged(u8).empty;
     defer exec_buf.deinit(allocator);
     try conn.handleExecute("portal1", -1, exec_buf.writer(allocator));
 
@@ -2454,7 +2454,7 @@ test "handleExecute - with parameter binding" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -2470,12 +2470,12 @@ test "handleExecute - with parameter binding" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
     // Execute with parameters
-    var exec_buf = std.ArrayListUnmanaged(u8){};
+    var exec_buf = std.ArrayListUnmanaged(u8).empty;
     defer exec_buf.deinit(allocator);
     try conn.handleExecute("portal1", 0, exec_buf.writer(allocator));
 
@@ -2892,7 +2892,7 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     values[1] = Value{ .text = "test" };
     values[2] = Value{ .boolean = true };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // Call sendRowDescription with the row values
@@ -2982,7 +2982,7 @@ test "sendRowDescription with NULL values defaults to TEXT OID" {
     values[0] = Value.null_value;
     values[1] = Value.null_value;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.sendRowDescription(buf.writer(allocator), &column_names, values);
@@ -3037,7 +3037,7 @@ test "handleDescribe - unknown statement (returns error)" {
     defer conn.deinit();
 
     // Try to describe non-existent statement
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleDescribe('S', "nonexistent", buf.writer(allocator));
@@ -3066,7 +3066,7 @@ test "handleDescribe - unknown portal (returns error)" {
     defer conn.deinit();
 
     // Try to describe non-existent portal
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleDescribe('P', "nonexistent", buf.writer(allocator));
@@ -3102,12 +3102,12 @@ test "handleDescribe - statement with parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('S', "stmt1", describe_buf.writer(allocator));
@@ -3149,12 +3149,12 @@ test "handleDescribe - statement with zero parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('S', "stmt1", describe_buf.writer(allocator));
@@ -3194,7 +3194,7 @@ test "handleDescribe - portal with bound parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
@@ -3210,12 +3210,12 @@ test "handleDescribe - portal with bound parameters" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
+    var bind_buf = std.ArrayListUnmanaged(u8).empty;
     defer bind_buf.deinit(allocator);
     try conn.handleBind(bind_msg, bind_buf.writer(allocator));
 
     // Describe the portal
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('P', "portal1", describe_buf.writer(allocator));
@@ -3253,12 +3253,12 @@ test "handleDescribe - INSERT without RETURNING returns NoData" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('S', "insert_stmt", describe_buf.writer(allocator));
@@ -3307,12 +3307,12 @@ test "handleDescribe - SELECT with columns returns RowDescription" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('S', "select_stmt", describe_buf.writer(allocator));
@@ -3353,12 +3353,12 @@ test "handleDescribe - SELECT with zero rows still sends RowDescription" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
+    var parse_buf = std.ArrayListUnmanaged(u8).empty;
     defer parse_buf.deinit(allocator);
     try conn.handleParse(parse_msg, parse_buf.writer(allocator));
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
+    var describe_buf = std.ArrayListUnmanaged(u8).empty;
     defer describe_buf.deinit(allocator);
 
     try conn.handleDescribe('S', "empty_select", describe_buf.writer(allocator));
@@ -3411,14 +3411,14 @@ test "handleBind - error sets awaiting_sync true and does not send ReadyForQuery
         .result_formats = &result_formats,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleBind(bind_msg, buf.writer(allocator));
 
     try std.testing.expect(conn.awaiting_sync);
     try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.items, 'Z'));
 }
 
 test "handleExecute - error sets awaiting_sync true and does not send ReadyForQuery" {
@@ -3440,14 +3440,14 @@ test "handleExecute - error sets awaiting_sync true and does not send ReadyForQu
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleExecute("nonexistent_portal", 0, buf.writer(allocator));
 
     try std.testing.expect(conn.awaiting_sync);
     try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.items, 'Z'));
 }
 
 test "handleDescribe - error sets awaiting_sync true and does not send ReadyForQuery" {
@@ -3469,14 +3469,14 @@ test "handleDescribe - error sets awaiting_sync true and does not send ReadyForQ
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleDescribe('S', "nonexistent_stmt", buf.writer(allocator));
 
     try std.testing.expect(conn.awaiting_sync);
     try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.items, 'Z'));
 }
 
 test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
@@ -3500,7 +3500,7 @@ test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
 
     conn.awaiting_sync = true;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleSync(buf.writer(allocator));
@@ -3531,12 +3531,12 @@ test "handleSimpleQuery - error does not set awaiting_sync and sends ReadyForQue
         .query = "SELECT * FROM nonexistent_table_xyz",
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try conn.handleSimpleQuery(query_msg, buf.writer(allocator));
 
     try std.testing.expect(!conn.awaiting_sync);
     try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 'Z') != null);
+    try std.testing.expect(std.mem.findScalar(u8, buf.items, 'Z') != null);
 }

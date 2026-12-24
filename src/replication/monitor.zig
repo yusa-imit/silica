@@ -788,7 +788,7 @@ test "ReplicationMonitor: invalid slot name" {
     );
 
     // Slot name too long (>255 characters)
-    const long_name = "a" ** 256;
+    const long_name = &@as([256]u8, @splat('a'));
     try std.testing.expectError(
         error.InvalidSlotName,
         monitor.registerConnection(long_name, "walreceiver", "192.168.1.10", 5432),
@@ -1521,7 +1521,7 @@ test "ReplicationMonitor: rapid threshold crossing" {
         }
     };
     var alert_ctx = AlertContext{
-        .severities = std.ArrayListUnmanaged(AlertSeverity){},
+        .severities = std.ArrayListUnmanaged(AlertSeverity).empty,
         .allocator_ctx = allocator,
     };
     defer alert_ctx.severities.deinit(allocator);

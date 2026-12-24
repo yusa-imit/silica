@@ -121,7 +121,7 @@ const evalExpr = executor_mod.evalExpr;
 /// which is required for proper MVCC isolation across connections.
 const SharedTmRegistry = struct {
     mutex: std.Thread.Mutex = .{},
-    map: std.StringHashMapUnmanaged(SharedTmEntry) = .{},
+    map: std.StringHashMapUnmanaged(SharedTmEntry) = .empty,
     gpa: Allocator,
 
     const SharedTmEntry = struct {
@@ -246,7 +246,7 @@ fn resolveViewPlanColumns(
             // Get the scan columns for type info
             const scan_cols = extractPlanColumns(proj.input);
 
-            var cols = std.ArrayListUnmanaged(ColumnRef){};
+            var cols = std.ArrayListUnmanaged(ColumnRef).empty;
             for (proj.columns) |pc| {
                 // Use alias if provided, else resolve column_ref name
                 const name = pc.alias orelse switch (pc.expr.*) {
@@ -394,7 +394,7 @@ fn intervalIndexKey(allocator: Allocator, iv: Value.Interval) ![]u8 {
 /// Array index key: element count, then each element key behind a u32 length prefix.
 fn arrayIndexKey(allocator: Allocator, arr: []const Value) error{OutOfMemory}![]u8 {
     var total_size: usize = 4; // u32 element count
-    var elem_keys = std.ArrayListUnmanaged([]u8){};
+    var elem_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
         for (elem_keys.items) |k| allocator.free(k);
         elem_keys.deinit(allocator);
@@ -689,9 +689,9 @@ pub const TransactionContext = struct {
     /// For READ COMMITTED: null (fresh snapshot per statement).
     snapshot: ?Snapshot = null,
     /// Stack of named savepoints (most recent last).
-    savepoints: std.ArrayListUnmanaged(Savepoint) = .{},
+    savepoints: std.ArrayListUnmanaged(Savepoint) = .empty,
     /// Physical undo log for issue #125 fix (SAVEPOINT rollback).
-    undo_log: std.ArrayListUnmanaged(UndoRecord) = .{},
+    undo_log: std.ArrayListUnmanaged(UndoRecord) = .empty,
     /// Allocator for savepoint stack and undo log.
     allocator: ?Allocator = null,
 
@@ -838,11 +838,11 @@ const OperatorChain = struct {
     window: ?*WindowOp = null,
     match_recognize: ?*executor_mod.MatchRecognizeOp = null,
     /// Operator chains for set operation sub-queries (need cleanup).
-    set_op_chains: std.ArrayListUnmanaged(*OperatorChain) = .{},
+    set_op_chains: std.ArrayListUnmanaged(*OperatorChain) = .empty,
     /// Materialized CTE results: name → MaterializedOp*.
     cte_materialized: ?std.StringHashMapUnmanaged(*MaterializedOp) = null,
     /// Operator chains for CTE sub-queries (need cleanup).
-    cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .{},
+    cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .empty,
     // For joins, we may need a second scan
     scan2: ?*ScanOp = null,
     /// Per-statement RC snapshot that needs cleanup (owned by this chain).
@@ -860,19 +860,19 @@ const OperatorChain = struct {
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
-    bitmap_index_scans: std.ArrayListUnmanaged(*executor_mod.BitmapIndexScanOp) = .{},
+    bitmap_index_scans: std.ArrayListUnmanaged(*executor_mod.BitmapIndexScanOp) = .empty,
     /// Bitmap AND combinators — a list (not a single optional) because `buildJoin`
     /// shares one `OperatorChain` across both join sides, and each side can
     /// independently trigger a bitmap-AND plan (e.g. two joined FROM-clause
     /// subqueries, each with its own indexed-AND predicate).
-    bitmap_and_ops: std.ArrayListUnmanaged(*executor_mod.BitmapAndOp) = .{},
+    bitmap_and_ops: std.ArrayListUnmanaged(*executor_mod.BitmapAndOp) = .empty,
     /// Bitmap OR combinators — list for the same reason as `bitmap_and_ops`.
-    bitmap_or_ops: std.ArrayListUnmanaged(*executor_mod.BitmapOrOp) = .{},
+    bitmap_or_ops: std.ArrayListUnmanaged(*executor_mod.BitmapOrOp) = .empty,
     /// Bitmap heap scan root operators — list for the same reason as `bitmap_and_ops`.
-    bitmap_heap_scans: std.ArrayListUnmanaged(*executor_mod.BitmapHeapScanOp) = .{},
+    bitmap_heap_scans: std.ArrayListUnmanaged(*executor_mod.BitmapHeapScanOp) = .empty,
     /// Allocated slices for BitmapAndOp/BitmapOrOp inputs (owned by OperatorChain) —
     /// list for the same reason as `bitmap_and_ops`.
-    bitmap_inputs_slices: std.ArrayListUnmanaged([]executor_mod.BitmapPlan) = .{},
+    bitmap_inputs_slices: std.ArrayListUnmanaged([]executor_mod.BitmapPlan) = .empty,
 
     fn freeScanColNames(allocator: Allocator, s: *ScanOp) void {
         for (s.col_names) |name| allocator.free(@constCast(name));
@@ -2471,7 +2471,7 @@ pub const Database = struct {
         ) catch return EngineError.ExecutionError;
 
         // Collect all rows from the SELECT and capture column names
-        var result_rows = std.ArrayListUnmanaged([]Value){};
+        var result_rows = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (result_rows.items) |row_vals| {
                 for (row_vals) |v| v.free(self.allocator);
@@ -2537,7 +2537,7 @@ pub const Database = struct {
         // Build column schema for the new table.
         // Prefer captured_names (from actual execution) for correctness with SELECT *.
         // Fall back to AST-based names when result was empty (named columns only).
-        var columns = std.ArrayListUnmanaged(ast_mod.ColumnDef){};
+        var columns = std.ArrayListUnmanaged(ast_mod.ColumnDef).empty;
         defer {
             for (columns.items) |col| self.allocator.free(col.name);
             columns.deinit(self.allocator);
@@ -2794,7 +2794,7 @@ pub const Database = struct {
                         self.allocator.free(policy_names);
                     }
                     // Build OR condition from all USING expressions for PERMISSIVE policies
-                    var rls_conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .{};
+                    var rls_conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .empty;
                     defer rls_conditions.deinit(self.allocator);
 
                     for (policy_names) |policy_name| {
@@ -2908,7 +2908,7 @@ pub const Database = struct {
             self.allocator.free(policy_names);
         }
 
-        var conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .{};
+        var conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .empty;
         defer conditions.deinit(self.allocator);
 
         for (policy_names) |policy_name| {
@@ -3121,7 +3121,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
             for (array_value.array, 1..) |elem, ord| {
                 const vals = try self.allocator.alloc(executor_mod.Value, unnest_ctx_n_cols);
                 vals[0] = try elem.dupe(self.allocator);
@@ -3186,7 +3186,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             const is_float =
                 start_val == .real or stop_val == .real or
@@ -3342,7 +3342,7 @@ pub const Database = struct {
                 tfsColName(tfs, 2, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             // Parse and iterate JSON object entries
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3389,7 +3389,7 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
                                             try std.fmt.format(
                                                 buf.writer(self.allocator),
@@ -3403,7 +3403,7 @@ pub const Database = struct {
                                     }
                                 } else {
                                     // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
                                     try std.fmt.format(
                                         buf.writer(self.allocator),
@@ -3489,7 +3489,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             // Parse and iterate JSON array elements
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3532,7 +3532,7 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
                                             try std.fmt.format(
                                                 buf.writer(self.allocator),
@@ -3545,7 +3545,7 @@ pub const Database = struct {
                                         },
                                     }
                                 } else {
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
                                     try std.fmt.format(
                                         buf.writer(self.allocator),
@@ -3628,7 +3628,7 @@ pub const Database = struct {
             }
 
             // Convert array elements into rows (with 1-based ordinality if requested)
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
             for (array_value.array, 1..) |elem, ord| {
                 const vals = try self.allocator.alloc(Value, unnest_n_cols);
                 vals[0] = try elem.dupe(self.allocator);
@@ -3703,7 +3703,7 @@ pub const Database = struct {
                 col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "ordinality"));
             }
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // Check if we're dealing with floats or integers
             const is_float =
@@ -3857,7 +3857,7 @@ pub const Database = struct {
                 tfsColName(tfs, 2, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // Parse and iterate JSON object entries
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3901,7 +3901,7 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
                                             try std.fmt.format(
                                                 buf.writer(self.allocator),
@@ -3915,7 +3915,7 @@ pub const Database = struct {
                                     }
                                 } else {
                                     // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
                                     try std.fmt.format(
                                         buf.writer(self.allocator),
@@ -3980,7 +3980,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // NULL → empty result
             if (json_val != .null_value) {
@@ -4036,7 +4036,7 @@ pub const Database = struct {
                                                 ),
                                             },
                                             else => {
-                                                var buf = std.ArrayListUnmanaged(u8){};
+                                                var buf = std.ArrayListUnmanaged(u8).empty;
                                                 defer buf.deinit(self.allocator);
                                                 try std.fmt.format(
                                                     buf.writer(self.allocator),
@@ -4049,7 +4049,7 @@ pub const Database = struct {
                                             },
                                         }
                                     } else {
-                                        var buf = std.ArrayListUnmanaged(u8){};
+                                        var buf = std.ArrayListUnmanaged(u8).empty;
                                         defer buf.deinit(self.allocator);
                                         try std.fmt.format(
                                             buf.writer(self.allocator),
@@ -4110,7 +4110,7 @@ pub const Database = struct {
         }
 
         // Materialize all rows by evaluating their expressions
-        var materialized = std.ArrayListUnmanaged([]Value){};
+        var materialized = std.ArrayListUnmanaged([]Value).empty;
 
         // Create empty row context (VALUES table has no input rows to reference)
         var empty_row = Row{
@@ -4151,7 +4151,7 @@ pub const Database = struct {
         view_info: catalog_mod.Catalog.ViewInfo,
     ) EngineError!RowIterator {
         // Phase 1: Parse and execute the view's SQL (uses temporary arenas)
-        var rows = std.ArrayListUnmanaged([]Value){};
+        var rows = std.ArrayListUnmanaged([]Value).empty;
         var first_row_cols: ?[]const []const u8 = null;
 
         {
@@ -4322,7 +4322,7 @@ pub const Database = struct {
             else blk: {
                 // Strip "table." prefix from inner query column names
                 const inner = row_cols[i];
-                if (std.mem.indexOfScalar(u8, inner, '.')) |dot| {
+                if (std.mem.findScalar(u8, inner, '.')) |dot| {
                     break :blk inner[dot + 1 ..];
                 }
                 break :blk inner;
@@ -4370,7 +4370,7 @@ pub const Database = struct {
         ctes: []const planner_mod.CtePlan,
         ops: *OperatorChain,
     ) EngineError!void {
-        var cte_map = std.StringHashMapUnmanaged(*MaterializedOp){};
+        var cte_map = std.StringHashMapUnmanaged(*MaterializedOp).empty;
 
         for (ctes) |cte| {
             if (cte.recursive) {
@@ -4394,7 +4394,7 @@ pub const Database = struct {
             ) catch return EngineError.ExecutionError;
 
             // Materialize all rows from the CTE query
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
             var first_row_cols: ?[]const []const u8 = null;
 
             while (cte_iter.next() catch return EngineError.ExecutionError) |row_data| {
@@ -4443,7 +4443,7 @@ pub const Database = struct {
                     inner_cols.len,
                 ) catch return EngineError.OutOfMemory;
                 for (inner_cols, 0..) |c, i| {
-                    const base = if (std.mem.indexOfScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
+                    const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
                     names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
                     self.allocator.free(@constCast(c));
                 }
@@ -4522,7 +4522,7 @@ pub const Database = struct {
         }
 
         // Cycle tracking: set of cycle keys seen so far (globally across all iterations)
-        var cycle_seen = std.StringHashMapUnmanaged(void){};
+        var cycle_seen = std.StringHashMapUnmanaged(void).empty;
         defer {
             var it = cycle_seen.keyIterator();
             while (it.next()) |key| self.allocator.free(key.*);
@@ -4545,7 +4545,7 @@ pub const Database = struct {
         // Collect anchor rows and determine column names (without cycle col)
         // all_rows: rows with cycle col appended (if CYCLE clause present)
         // working_rows: rows without cycle col (feed to recursive step)
-        var all_rows = std.ArrayListUnmanaged([]Value){};
+        var all_rows = std.ArrayListUnmanaged([]Value).empty;
         var col_names: ?[]const []const u8 = null;
 
         // Cycle column indices in base cols (determined after first anchor row)
@@ -4566,7 +4566,7 @@ pub const Database = struct {
                         indices[i] = col_names.?.len; // sentinel: not found = out of bounds
                         for (col_names.?, 0..) |cn, j| {
                             const base_cn =
-                                if (std.mem.indexOfScalar(u8, cn, '.')) |dot|
+                                if (std.mem.findScalar(u8, cn, '.')) |dot|
                                     cn[dot + 1 ..]
                                 else
                                     cn;
@@ -4622,7 +4622,7 @@ pub const Database = struct {
         } else col_names.?;
 
         // Step 2: Build initial working set from anchor rows (base cols only)
-        var working_rows = std.ArrayListUnmanaged([]Value){};
+        var working_rows = std.ArrayListUnmanaged([]Value).empty;
         for (all_rows.items) |row_vals| {
             const base_len = if (has_cycle) row_vals.len - 1 else row_vals.len;
             const base_copy = self.allocator.alloc(
@@ -4779,7 +4779,7 @@ pub const Database = struct {
         vals: []const Value,
         col_indices: []const usize,
     ) EngineError![]const u8 {
-        var buf = std.ArrayList(u8){};
+        var buf = std.ArrayList(u8).empty;
         const alloc = self.allocator;
         for (col_indices, 0..) |idx, i| {
             // null-byte separator
@@ -4848,7 +4848,7 @@ pub const Database = struct {
             row.columns.len,
         ) catch return EngineError.OutOfMemory;
         for (row.columns, 0..) |c, i| {
-            const base = if (std.mem.indexOfScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
+            const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
             names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
         }
         return names;
@@ -5475,7 +5475,7 @@ pub const Database = struct {
         self.ssiRegisterRead(table_info.data_root_page_id) catch return null;
 
         // Try to collect OR leaves first (prefer bitmap-OR when ALL disjuncts are indexed)
-        var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate){};
+        var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
         defer or_leaves.deinit(self.allocator);
         if (collectOrLeaves(self, predicate, scan, &or_leaves) catch false) {
             if (or_leaves.items.len >= 2) {
@@ -5486,7 +5486,7 @@ pub const Database = struct {
         or_leaves.clearRetainingCapacity();
 
         // Try to collect AND leaves (prefer bitmap-AND when AND has >=2 indexed-equality conjuncts)
-        var and_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate){};
+        var and_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
         defer and_leaves.deinit(self.allocator);
         collectAndLeaves(self, predicate, scan, &and_leaves) catch return null;
         if (and_leaves.items.len >= 2) {
@@ -5975,7 +5975,7 @@ pub const Database = struct {
         }
 
         // Collect inserted rows if RETURNING clause is present
-        var inserted_rows = std.ArrayListUnmanaged([]Value){};
+        var inserted_rows = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (inserted_rows.items) |row| {
                 for (row) |v| v.free(self.allocator);
@@ -6653,8 +6653,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (values_node.returning) |returning_cols| {
             // Build column names for result set
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -6686,7 +6686,7 @@ pub const Database = struct {
 
             // Build result rows by evaluating RETURNING expressions for each inserted row
             for (inserted_rows.items) |inserted_row| {
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -6857,7 +6857,7 @@ pub const Database = struct {
                     // Determine the value to insert: covering entry or plain row_key
                     const idx_val = if (idx.covering_storage) blk: {
                         // Resolve included_columns to their values
-                        var included_vals_list = std.ArrayListUnmanaged(Value){};
+                        var included_vals_list = std.ArrayListUnmanaged(Value).empty;
                         defer included_vals_list.deinit(self.allocator);
 
                         for (idx.included_columns) |included_name| {
@@ -7075,7 +7075,7 @@ pub const Database = struct {
             .integer => |n| std.fmt.allocPrint(allocator, "{d}", .{n}),
             .real => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
             .text => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7086,7 +7086,7 @@ pub const Database = struct {
                 break :blk buf.toOwnedSlice(allocator);
             },
             .blob => |b| blk: {
-                var hex = std.ArrayListUnmanaged(u8){};
+                var hex = std.ArrayListUnmanaged(u8).empty;
                 errdefer hex.deinit(allocator);
                 try hex.appendSlice(allocator, "X'");
                 for (b) |byte| {
@@ -7105,7 +7105,7 @@ pub const Database = struct {
             ),
             .numeric => |n| executor_mod.formatNumeric(allocator, n),
             .uuid => |u| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.appendSlice(allocator, "'");
                 for (0..16) |i| {
@@ -7117,7 +7117,7 @@ pub const Database = struct {
             },
             .array => allocator.dupe(u8, "ARRAY[]"), // Simplified: arrays to empty ARRAY[]
             .tsvector => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7128,7 +7128,7 @@ pub const Database = struct {
                 break :blk buf.toOwnedSlice(allocator);
             },
             .tsquery => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7201,7 +7201,7 @@ pub const Database = struct {
     /// Substitute NEW.col and OLD.col references in a WHEN condition string with SQL literal
     /// values.
     fn substituteRowRefs(allocator: Allocator, cond: []const u8, ctx: TriggerRowContext) ![]u8 {
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
 
         var i: usize = 0;
@@ -7480,7 +7480,7 @@ pub const Database = struct {
         }
 
         // Build the list of column names being SET in this UPDATE (for UPDATE OF enforcement).
-        var updated_col_names = std.ArrayListUnmanaged([]const u8){};
+        var updated_col_names = std.ArrayListUnmanaged([]const u8).empty;
         defer updated_col_names.deinit(self.allocator);
         for (assignments) |asgn| {
             if (asgn.alias) |col| {
@@ -7511,7 +7511,7 @@ pub const Database = struct {
             };
 
         // Collect key-value pairs to update (can't modify B+Tree while iterating)
-        var updates = std.ArrayListUnmanaged(UpdateEntry){};
+        var updates = std.ArrayListUnmanaged(UpdateEntry).empty;
         defer {
             for (updates.items) |item| {
                 self.allocator.free(item.key);
@@ -8067,8 +8067,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (plan.returning) |returning_cols| {
             // Collect updated rows for RETURNING (from the updates collection)
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -8113,7 +8113,7 @@ pub const Database = struct {
                     self.allocator.free(new_values);
                 }
 
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const ret_col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -8294,7 +8294,7 @@ pub const Database = struct {
 
         // Collect keys to delete (with row values for index maintenance, and the
         // raw pre-delete row bytes for undo-log recording, issue #125 step 3/8).
-        var deletes = std.ArrayListUnmanaged(DeleteEntry){};
+        var deletes = std.ArrayListUnmanaged(DeleteEntry).empty;
         defer {
             for (deletes.items) |d| {
                 self.allocator.free(d.key);
@@ -8531,8 +8531,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (plan.returning) |returning_cols| {
             // Collect deleted rows for RETURNING (from the deletes collection)
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -8563,7 +8563,7 @@ pub const Database = struct {
 
             // Build result rows by evaluating RETURNING expressions for each deleted row
             for (deletes.items) |d| {
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const ret_col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -8689,7 +8689,7 @@ pub const Database = struct {
         }
 
         // Collect source row values and column names. Each element is an owned []Value slice.
-        var source_row_vals_list = std.ArrayListUnmanaged([]Value){};
+        var source_row_vals_list = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (source_row_vals_list.items) |vals| {
                 for (vals) |v| v.free(self.allocator);
@@ -8879,7 +8879,7 @@ pub const Database = struct {
         try self.ssiRegisterWrite(target_info.data_root_page_id);
 
         // Track matched target row keys for WHEN NOT MATCHED BY SOURCE processing.
-        var target_matched = std.StringHashMapUnmanaged(void){};
+        var target_matched = std.StringHashMapUnmanaged(void).empty;
         defer {
             var it = target_matched.keyIterator();
             while (it.next()) |k| self.allocator.free(k.*);
@@ -9163,7 +9163,7 @@ pub const Database = struct {
                                 &target_tree,
                             ) catch return EngineError.StorageError;
 
-                            var row_vals = std.ArrayListUnmanaged(Value){};
+                            var row_vals = std.ArrayListUnmanaged(Value).empty;
                             defer {
                                 for (row_vals.items) |v| v.free(self.allocator);
                                 row_vals.deinit(self.allocator);
@@ -9258,7 +9258,7 @@ pub const Database = struct {
             defer cursor.deinit();
             cursor.seekFirst() catch return EngineError.StorageError;
 
-            var unmatched_keys = std.ArrayListUnmanaged([]u8){};
+            var unmatched_keys = std.ArrayListUnmanaged([]u8).empty;
             defer {
                 for (unmatched_keys.items) |k| self.allocator.free(k);
                 unmatched_keys.deinit(self.allocator);
@@ -9517,14 +9517,14 @@ pub const Database = struct {
             }
 
             // Split line by delimiter
-            var fields = std.ArrayListUnmanaged([]const u8){};
+            var fields = std.ArrayListUnmanaged([]const u8).empty;
             var iter = std.mem.splitScalar(u8, trimmed, stmt.options.delimiter);
             while (iter.next()) |field| {
                 try fields.append(arena_alloc, field);
             }
 
             // Build INSERT SQL
-            var sql_buf = std.ArrayListUnmanaged(u8){};
+            var sql_buf = std.ArrayListUnmanaged(u8).empty;
             defer sql_buf.deinit(arena_alloc);
             try sql_buf.appendSlice(arena_alloc, "INSERT INTO ");
             try sql_buf.appendSlice(arena_alloc, table_name);
@@ -9557,7 +9557,7 @@ pub const Database = struct {
         // Get result set to export
         var result = switch (stmt.source) {
             .table => |n| blk: {
-                var sql_buf = std.ArrayListUnmanaged(u8){};
+                var sql_buf = std.ArrayListUnmanaged(u8).empty;
                 defer sql_buf.deinit(self.allocator);
                 try sql_buf.appendSlice(self.allocator, "SELECT * FROM ");
                 try sql_buf.appendSlice(self.allocator, n);
@@ -9612,7 +9612,7 @@ pub const Database = struct {
         defer file.close();
 
         // Use ArrayListUnmanaged to collect output
-        var output = std.ArrayListUnmanaged(u8){};
+        var output = std.ArrayListUnmanaged(u8).empty;
         defer output.deinit(self.allocator);
 
         // Collect all rows from result
@@ -10102,7 +10102,7 @@ pub const Database = struct {
                         continue;
                     };
 
-                    var keys_to_delete = std.ArrayListUnmanaged([]u8){};
+                    var keys_to_delete = std.ArrayListUnmanaged([]u8).empty;
                     defer {
                         for (keys_to_delete.items) |k| self.allocator.free(k);
                         keys_to_delete.deinit(self.allocator);
@@ -10996,7 +10996,7 @@ pub const Database = struct {
                 var show_op = ShowOp.init(self.allocator, s.parameter, &self.config);
                 defer show_op.close();
 
-                var rows = std.ArrayListUnmanaged([]Value){};
+                var rows = std.ArrayListUnmanaged([]Value).empty;
                 errdefer {
                     for (rows.items) |row_vals| {
                         for (row_vals) |v| v.free(self.allocator);
@@ -11076,7 +11076,7 @@ pub const Database = struct {
                 const optimized = opt.optimize(plan) catch return EngineError.PlanError;
 
                 // Format the plan as text using arena allocator
-                var plan_text = std.ArrayList(u8){};
+                var plan_text = std.ArrayList(u8).empty;
                 defer plan_text.deinit(arena.?.allocator());
 
                 const writer = plan_text.writer(arena.?.allocator());
@@ -11308,7 +11308,7 @@ pub const Database = struct {
         // Scan the table to collect statistics
         var row_count: u64 = 0;
         // col_name -> value list
-        var column_values = std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)){};
+        var column_values = std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)).empty;
         defer {
             var it = column_values.iterator();
             while (it.next()) |entry| {
@@ -11320,7 +11320,7 @@ pub const Database = struct {
 
         // Initialize value lists for each column
         for (table_info.columns) |col| {
-            const list = std.ArrayListUnmanaged([]const u8){};
+            const list = std.ArrayListUnmanaged([]const u8).empty;
             column_values.put(self.allocator, col.name, list) catch return EngineError.OutOfMemory;
         }
 
@@ -11599,7 +11599,7 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
 
         // Create a new indexes array with the updated index
-        var new_indexes = std.ArrayList(catalog_mod.IndexInfo){};
+        var new_indexes = std.ArrayList(catalog_mod.IndexInfo).empty;
         defer new_indexes.deinit(self.allocator);
 
         for (table_info.indexes) |idx| {
@@ -11627,7 +11627,7 @@ pub const Database = struct {
 
     /// Serialize a value to bytes for statistics collection.
     fn serializeValueForStats(self: *Database, val: Value) EngineError![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         const writer = buf.writer(self.allocator);
 
         switch (val) {
@@ -11660,7 +11660,7 @@ pub const Database = struct {
 
     /// Count distinct values in a list.
     fn countDistinct(self: *Database, values: []const []const u8) EngineError!u64 {
-        var seen = std.StringHashMapUnmanaged(void){};
+        var seen = std.StringHashMapUnmanaged(void).empty;
         defer seen.deinit(self.allocator);
 
         for (values) |val| {
@@ -11707,7 +11707,7 @@ pub const Database = struct {
         values: []const []const u8,
     ) EngineError![]stats_mod.HistogramBucket {
         // Filter out NULL values (marked with 0x00 tag)
-        var non_null = std.ArrayListUnmanaged([]const u8){};
+        var non_null = std.ArrayListUnmanaged([]const u8).empty;
         defer non_null.deinit(self.allocator);
 
         for (values) |val| {
@@ -11744,7 +11744,7 @@ pub const Database = struct {
 
         // If only 1 distinct value, create single bucket
         if (distinct_count == 1) {
-            var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket){};
+            var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket).empty;
             errdefer {
                 for (buckets.items) |bucket| {
                     self.allocator.free(bucket.lower);
@@ -11774,7 +11774,7 @@ pub const Database = struct {
         }
 
         // Build equi-depth histogram: divide sorted values into target_bucket_count buckets
-        var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket){};
+        var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket).empty;
         errdefer {
             for (buckets.items) |bucket| {
                 self.allocator.free(bucket.lower);
@@ -11831,7 +11831,7 @@ pub const Database = struct {
     /// efficient.
     fn calculateCorrelation(self: *Database, values: []const []const u8) EngineError!f64 {
         // Filter out NULL values
-        var non_null = std.ArrayListUnmanaged([]const u8){};
+        var non_null = std.ArrayListUnmanaged([]const u8).empty;
         defer non_null.deinit(self.allocator);
 
         for (values) |val| {
@@ -11849,7 +11849,7 @@ pub const Database = struct {
             physical_pos: usize,
         };
 
-        var pairs = std.ArrayListUnmanaged(ValuePos){};
+        var pairs = std.ArrayListUnmanaged(ValuePos).empty;
         defer pairs.deinit(self.allocator);
 
         for (non_null.items, 0..) |val, pos| {
@@ -11867,7 +11867,7 @@ pub const Database = struct {
         }.compare);
 
         // Assign ranks to logical order (handling ties by averaging ranks)
-        var logical_ranks = std.ArrayListUnmanaged(f64){};
+        var logical_ranks = std.ArrayListUnmanaged(f64).empty;
         defer logical_ranks.deinit(self.allocator);
         try logical_ranks.resize(self.allocator, pairs.items.len);
 
@@ -11891,12 +11891,12 @@ pub const Database = struct {
         }
 
         // Compute physical ranks (based on physical_pos, same tie-handling logic)
-        var physical_ranks = std.ArrayListUnmanaged(f64){};
+        var physical_ranks = std.ArrayListUnmanaged(f64).empty;
         defer physical_ranks.deinit(self.allocator);
         try physical_ranks.resize(self.allocator, pairs.items.len);
 
         // Create temporary array sorted by physical position to assign ranks
-        var phys_sorted = std.ArrayListUnmanaged(struct { physical_pos: usize, idx: usize }){};
+        var phys_sorted = std.ArrayListUnmanaged(struct { physical_pos: usize, idx: usize }).empty;
         defer phys_sorted.deinit(self.allocator);
         for (pairs.items, 0..) |pair, idx| {
             phys_sorted.append(
@@ -15702,7 +15702,7 @@ test "MVCC: DELETE then commit makes row invisible in next txn" {
     // Third transaction: should see only rows 1 and 3
     try db.beginTransaction(.read_committed);
     var r3 = try db.execSQL("SELECT id FROM t");
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try r3.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -17580,7 +17580,7 @@ test "SAVEPOINT: replace same-name savepoint" {
     {
         var sel = try db.execSQL("SELECT val FROM sp_rep ORDER BY val ASC");
         defer sel.close(testing.allocator);
-        var vals = std.ArrayListUnmanaged(i64){};
+        var vals = std.ArrayListUnmanaged(i64).empty;
         defer vals.deinit(testing.allocator);
         while (try sel.rows.?.next()) |*row_ptr| {
             var row = row_ptr.*;
@@ -17594,7 +17594,7 @@ test "SAVEPOINT: replace same-name savepoint" {
 
     var sel = try db.execSQL("SELECT val FROM sp_rep ORDER BY val ASC");
     defer sel.close(testing.allocator);
-    var vals = std.ArrayListUnmanaged(i64){};
+    var vals = std.ArrayListUnmanaged(i64).empty;
     defer vals.deinit(testing.allocator);
     while (try sel.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -21300,7 +21300,7 @@ test "UNION ALL with ORDER BY and LIMIT" {
     );
     defer r5.close(testing.allocator);
 
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try r5.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -21550,7 +21550,7 @@ test "SELECT DISTINCT with ORDER BY" {
     var r3 = try db.execSQL("SELECT DISTINCT val FROM t ORDER BY val");
     defer r3.close(testing.allocator);
 
-    var results = std.ArrayListUnmanaged(i64){};
+    var results = std.ArrayListUnmanaged(i64).empty;
     defer results.deinit(testing.allocator);
     while (try r3.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -21653,7 +21653,7 @@ test "SELECT DISTINCT ON returns first row per group" {
     defer r3.close(testing.allocator);
 
     var count: usize = 0;
-    var names = std.ArrayListUnmanaged([]const u8){};
+    var names = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (names.items) |n| testing.allocator.free(@constCast(n));
         names.deinit(testing.allocator);
@@ -24005,7 +24005,7 @@ test "EXPLAIN SELECT returns plan text" {
     // EXPLAIN now returns plan text (not just "OK")
     try testing.expect(r.rows == null);
     try testing.expect(r.message.len > 0);
-    try testing.expect(std.mem.indexOf(u8, r.message, "Scan: t") != null);
+    try testing.expect(std.mem.find(u8, r.message, "Scan: t") != null);
 }
 
 // ── Stabilization: arithmetic edge case ──────────────────
@@ -28793,7 +28793,7 @@ test "SQL function in ORDER BY clause affects sort order" {
     var result2 = try db.exec("SELECT id, num FROM numbers ORDER BY negate(num)");
     defer result2.close(testing.allocator);
 
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result2.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -30752,7 +30752,7 @@ test "EXPLAIN simple SELECT" {
 
     // Result should be a message containing the plan
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan: explain_test_1") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan: explain_test_1") != null);
 }
 
 test "EXPLAIN with JOIN" {
@@ -30772,7 +30772,7 @@ test "EXPLAIN with JOIN" {
 
     try std.testing.expect(result.message.len > 0);
     // Should contain Join node in plan
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null);
 }
 
 test "EXPLAIN ANALYZE SELECT" {
@@ -30789,8 +30789,8 @@ test "EXPLAIN ANALYZE SELECT" {
 
     try std.testing.expect(result.message.len > 0);
     // Should contain plan and note about ANALYZE not yet implemented
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan: explain_test_4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "ANALYZE") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan: explain_test_4") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "ANALYZE") != null);
 }
 
 // ── Comprehensive Edge Case Tests for EXPLAIN ────────────────
@@ -30807,7 +30807,7 @@ test "EXPLAIN edge case: aggregation with GROUP BY" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Aggregate") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Aggregate") != null);
 }
 
 test "EXPLAIN edge case: window function" {
@@ -30824,7 +30824,7 @@ test "EXPLAIN edge case: window function" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Window") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Window") != null);
 }
 
 test "EXPLAIN edge case: CTE (WITH clause)" {
@@ -30843,7 +30843,7 @@ test "EXPLAIN edge case: CTE (WITH clause)" {
 
     try std.testing.expect(result.message.len > 0);
     // Plan should show CTE materialization or scan
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: UNION ALL set operation" {
@@ -30859,8 +30859,8 @@ test "EXPLAIN edge case: UNION ALL set operation" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "SetOp") != null or
-        std.mem.indexOf(u8, result.message, "Union") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "SetOp") != null or
+        std.mem.find(u8, result.message, "Union") != null);
 }
 
 test "EXPLAIN edge case: DISTINCT elimination" {
@@ -30875,8 +30875,8 @@ test "EXPLAIN edge case: DISTINCT elimination" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Distinct") != null or
-        std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Distinct") != null or
+        std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: LEFT JOIN with filter" {
@@ -30895,7 +30895,7 @@ test "EXPLAIN edge case: LEFT JOIN with filter" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null);
 }
 
 test "EXPLAIN edge case: cross join (Cartesian product)" {
@@ -30911,8 +30911,8 @@ test "EXPLAIN edge case: cross join (Cartesian product)" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null or
-        std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null or
+        std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: invalid query returns error" {
@@ -30941,8 +30941,8 @@ test "EXPLAIN ANALYZE edge case: multiple aggregates" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Aggregate") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "ANALYZE") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Aggregate") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "ANALYZE") != null);
 }
 
 test "SQL function NULLIF integration" {
@@ -35371,7 +35371,7 @@ test "json_each — basic object returns key-value rows" {
     defer r.close(testing.allocator);
 
     // Collect all rows (order may vary for JSON object keys)
-    var rows_collected = std.ArrayListUnmanaged(struct { key: []const u8, value: []const u8 }){};
+    var rows_collected = std.ArrayListUnmanaged(struct { key: []const u8, value: []const u8 }).empty;
     defer {
         for (rows_collected.items) |row| {
             testing.allocator.free(row.key);
@@ -35457,7 +35457,7 @@ test "json_each_text — string values are unquoted" {
     defer r.close(testing.allocator);
 
     // Collect rows in a map to handle order variation
-    var rows_map = std.StringHashMapUnmanaged([]const u8){};
+    var rows_map = std.StringHashMapUnmanaged([]const u8).empty;
     defer {
         var iter = rows_map.iterator();
         while (iter.next()) |entry| {
@@ -35667,7 +35667,7 @@ test "json_each with WHERE clause" {
     defer r.close(testing.allocator);
 
     // Collect rows to check count and verify both a and c are present
-    var keys = std.ArrayListUnmanaged([]const u8){};
+    var keys = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (keys.items) |k| testing.allocator.free(k);
         keys.deinit(testing.allocator);
@@ -35715,7 +35715,7 @@ test "LATERAL — json_each expands column from table" {
     var r3 = try db.execSQL("SELECT key, value FROM t, LATERAL json_each(t.data) j");
     defer r3.close(testing.allocator);
 
-    var rows = std.ArrayListUnmanaged([2][]const u8){};
+    var rows = std.ArrayListUnmanaged([2][]const u8).empty;
     defer {
         for (rows.items) |row_pair| {
             testing.allocator.free(row_pair[0]);
@@ -35884,7 +35884,7 @@ test "LATERAL — json_array_elements expands column" {
     var r3 = try db.execSQL("SELECT t.id, e.value FROM t, LATERAL json_array_elements(t.data) e");
     defer r3.close(testing.allocator);
 
-    var values = std.ArrayListUnmanaged([]const u8){};
+    var values = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (values.items) |v| testing.allocator.free(v);
         values.deinit(testing.allocator);
@@ -35993,12 +35993,12 @@ test "row_to_json integration: basic row from table" {
         const json_text = row.values[0].text;
 
         // First row should contain Alice's data
-        if (std.mem.indexOf(u8, json_text, "Alice") != null) {
+        if (std.mem.find(u8, json_text, "Alice") != null) {
             has_alice_json = true;
         }
 
         // Second row should contain Bob's data
-        if (std.mem.indexOf(u8, json_text, "Bob") != null) {
+        if (std.mem.find(u8, json_text, "Bob") != null) {
             has_bob_json = true;
         }
     }
@@ -36054,7 +36054,7 @@ test "row_to_json integration: filtered single row with WHERE" {
         const json_text = row.values[0].text;
 
         // Should contain Bob (id=2) but not Alice or Charlie
-        if (std.mem.indexOf(u8, json_text, "Bob") != null) {
+        if (std.mem.find(u8, json_text, "Bob") != null) {
             found_bob = true;
         }
     }
@@ -36322,7 +36322,7 @@ test "FILTER — with GROUP BY" {
     );
     defer r3.close(testing.allocator);
 
-    var rows = std.ArrayListUnmanaged([2][]const u8){};
+    var rows = std.ArrayListUnmanaged([2][]const u8).empty;
     defer {
         for (rows.items) |row_pair| {
             testing.allocator.free(row_pair[0]);
@@ -43621,7 +43621,7 @@ test "COPY TO with HEADER includes column names" {
     defer testing.allocator.free(content);
 
     // First line should be the header row with both column names separated by comma
-    const first_line_end = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
+    const first_line_end = std.mem.findScalar(u8, content, '\n') orelse content.len;
     const first_line = std.mem.trim(u8, content[0..first_line_end], "\r");
     try testing.expectEqualStrings("id,item_name", first_line);
     // Data row should follow: 10,Widget
@@ -46554,7 +46554,7 @@ test "GinIndexScanOp strategy 1 (overlaps/OR) — returns union of matches" {
     defer gin_scan.close();
 
     var result_count: usize = 0;
-    var found_ids = std.ArrayListUnmanaged(i64){};
+    var found_ids = std.ArrayListUnmanaged(i64).empty;
     defer found_ids.deinit(allocator);
 
     while (try gin_scan.next()) |row| : (result_count += 1) {
@@ -48099,7 +48099,7 @@ test "IS JSON: filters rows in WHERE clause" {
 
     var result = try db.execSQL("SELECT id FROM docs WHERE payload IS JSON ORDER BY id");
     defer result.close(testing.allocator);
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -48322,7 +48322,7 @@ test "GIN cutover — jsonb_ops @> uses native GIN scan and excludes non-matchin
     defer result.close(testing.allocator);
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -48449,7 +48449,7 @@ test "GIN cutover — array_ops @> uses native GIN scan and excludes non-matchin
     defer result.close(testing.allocator);
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -48943,7 +48943,7 @@ test "step 6: Full scan with covering index uses Index Only Scan path" {
 
     // THIS ASSERTION WILL FAIL until step 6 is implemented (plan will say "Scan:" instead of "Index
     // Only Scan:")
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") != null);
 
     // Verify SELECT results are correct (regression guard for incorrect implementations)
     var select_result = try db.execSQL("SELECT name, email FROM users ORDER BY name");
@@ -49032,7 +49032,7 @@ test "step 6: WHERE equality on indexed column uses Index Only Scan path" {
 
     // THIS ASSERTION WILL FAIL until step 6 is implemented (plan will say "Scan:" instead of "Index
     // Only Scan:")
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") != null);
 
     // Verify SELECT results are correct
     var select_result = try db.execSQL(
@@ -49107,9 +49107,9 @@ test "step 6: SELECT * must fallback to heap scan (not in covering index)" {
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan (because category is not covered)
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
     // Should use regular Scan
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Scan: products") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Scan: products") != null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL("SELECT id, name, category FROM products");
@@ -49174,9 +49174,9 @@ test "step 6: Partial coverage fallback to heap scan" {
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan because discount is not covered
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
     // Should use regular Scan
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Scan: sales") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Scan: sales") != null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL("SELECT product, amount, discount FROM sales");
@@ -49239,7 +49239,7 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan (non-covering index)
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL(
@@ -49943,7 +49943,7 @@ test "phase 5: Bitmap-OR basic correctness — two indexed columns with OR predi
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50015,7 +50015,7 @@ test "phase 5: Bitmap-AND basic correctness — two indexed columns with AND pre
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50076,7 +50076,7 @@ test "phase 5: Mixed AND-of-OR predicate falls back correctly (no regression)" {
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50142,7 +50142,7 @@ test "phase 5: OR with one non-indexed column falls back correctly" {
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50208,7 +50208,7 @@ test "phase 5: MVCC visibility through bitmap-OR path — invisible rows do not 
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50776,7 +50776,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: RUNNING LAST() in ALL ROWS PER MATCH g
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify running_last values
-    var running_last_values = std.ArrayListUnmanaged(i64){};
+    var running_last_values = std.ArrayListUnmanaged(i64).empty;
     defer running_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {
@@ -50838,7 +50838,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: FINAL LAST() in ALL ROWS PER MATCH is 
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify final_last values
-    var final_last_values = std.ArrayListUnmanaged(i64){};
+    var final_last_values = std.ArrayListUnmanaged(i64).empty;
     defer final_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {
@@ -50897,7 +50897,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: no keyword defaults to RUNNING (grows 
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify default_last values
-    var default_last_values = std.ArrayListUnmanaged(i64){};
+    var default_last_values = std.ArrayListUnmanaged(i64).empty;
     defer default_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {

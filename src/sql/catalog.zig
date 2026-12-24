@@ -341,7 +341,7 @@ pub fn serializeTableFull(
         pos += 2;
         @memcpy(buf[pos..][0..col.name.len], col.name);
         pos += col.name.len;
-        buf[pos] = @intFromEnum(col.column_type);
+        buf[pos] = @backingInt(col.column_type);
         pos += 1;
         buf[pos] = @bitCast(col.flags);
         pos += 1;
@@ -399,10 +399,10 @@ pub fn serializeTableFull(
         // is_unique and index_type
         buf[pos] = if (idx.is_unique) @as(u8, 1) else @as(u8, 0);
         pos += 1;
-        buf[pos] = @intFromEnum(idx.index_type);
+        buf[pos] = @backingInt(idx.index_type);
         pos += 1;
         // state: building, valid, or invalid
-        buf[pos] = @intFromEnum(idx.state);
+        buf[pos] = @backingInt(idx.state);
         pos += 1;
         // Included columns
         std.mem.writeInt(u16, buf[pos..][0..2], @intCast(idx.included_columns.len), .little);
@@ -413,7 +413,7 @@ pub fn serializeTableFull(
             @memcpy(buf[pos..][0..included_col.len], included_col);
             pos += included_col.len;
         }
-        buf[pos] = @intFromEnum(idx.gin_opclass);
+        buf[pos] = @backingInt(idx.gin_opclass);
         pos += 1;
         buf[pos] = if (idx.covering_storage) @as(u8, 1) else @as(u8, 0);
         pos += 1;
@@ -457,7 +457,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
         if (pos + name_len + 2 > data.len) return error.InvalidSchemaData;
         col.name = try allocator.dupe(u8, data[pos..][0..name_len]);
         pos += name_len;
-        col.column_type = @enumFromInt(data[pos]);
+        col.column_type = @fromBackingInt(@intCast(data[pos]));
         pos += 1;
         col.flags = @bitCast(data[pos]);
         pos += 1;
@@ -559,7 +559,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
                 if (pos + 2 <= data.len) {
                     idx.is_unique = data[pos] != 0;
                     pos += 1;
-                    idx.index_type = @enumFromInt(data[pos]);
+                    idx.index_type = @fromBackingInt(@intCast(data[pos]));
                     pos += 1;
                 } else {
                     idx.is_unique = false;
@@ -568,7 +568,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
 
                 // state: building, valid, or invalid (optional — backward compatible)
                 if (pos + 1 <= data.len) {
-                    idx.state = @enumFromInt(data[pos]);
+                    idx.state = @fromBackingInt(@intCast(data[pos]));
                     pos += 1;
                 } else {
                     idx.state = .valid; // Backward compatibility: old DBs assume valid
@@ -607,7 +607,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
 
                 // gin_opclass (optional — backward compatible, defaults to .none)
                 if (pos + 1 <= data.len) {
-                    idx.gin_opclass = @enumFromInt(data[pos]);
+                    idx.gin_opclass = @fromBackingInt(@intCast(data[pos]));
                     pos += 1;
                 } else {
                     idx.gin_opclass = .none; // Backward compat: old DBs have no native GIN
@@ -787,7 +787,7 @@ pub const Catalog = struct {
         }
 
         // Convert AST table constraints
-        var tc_list = std.ArrayListUnmanaged(TableConstraintInfo){};
+        var tc_list = std.ArrayListUnmanaged(TableConstraintInfo).empty;
         defer {
             for (tc_list.items) |tc| {
                 switch (tc) {
@@ -826,7 +826,7 @@ pub const Catalog = struct {
         }
 
         // Create secondary index B+Trees for PRIMARY KEY and UNIQUE columns
-        var idx_list = std.ArrayListUnmanaged(IndexInfo){};
+        var idx_list = std.ArrayListUnmanaged(IndexInfo).empty;
         defer idx_list.deinit(self.allocator);
 
         // Track which column indices have already been indexed to avoid duplicates
@@ -1342,7 +1342,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -1595,7 +1595,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -1862,7 +1862,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -1928,7 +1928,7 @@ pub const Catalog = struct {
         defer self.allocator.free(data);
 
         var offset: usize = 0;
-        data[offset] = @intFromEnum(base_type);
+        data[offset] = @backingInt(base_type);
         offset += 1;
         data[offset] = has_constraint;
         offset += 1;
@@ -1969,7 +1969,7 @@ pub const Catalog = struct {
 
         return .{
             .name = try self.allocator.dupe(u8, name),
-            .base_type = @enumFromInt(base_type_byte),
+            .base_type = @fromBackingInt(@intCast(base_type_byte)),
             .constraint = constraint_opt,
             .allocator = self.allocator,
         };
@@ -2142,20 +2142,20 @@ pub const Catalog = struct {
             offset += 2;
             @memcpy(data[offset..][0..param.name.len], param.name);
             offset += param.name.len;
-            data[offset] = @intFromEnum(param.data_type);
+            data[offset] = @backingInt(param.data_type);
             offset += 1;
         }
 
         // Serialize return type
-        data[offset] = @intFromEnum(stmt.return_type);
+        data[offset] = @backingInt(stmt.return_type);
         offset += 1;
         switch (stmt.return_type) {
             .scalar => |dt| {
-                data[offset] = @intFromEnum(dt);
+                data[offset] = @backingInt(dt);
                 offset += 1;
             },
             .setof => |dt| {
-                data[offset] = @intFromEnum(dt);
+                data[offset] = @backingInt(dt);
                 offset += 1;
             },
             .table => |cols| {
@@ -2171,7 +2171,7 @@ pub const Catalog = struct {
                     offset += 1;
                     // Store type value (default to untyped if null)
                     const dt = col.data_type orelse .type_integer;
-                    data[offset] = @intFromEnum(dt);
+                    data[offset] = @backingInt(dt);
                     offset += 1;
                 }
             },
@@ -2190,7 +2190,7 @@ pub const Catalog = struct {
         offset += stmt.body.len;
 
         // Serialize volatility
-        data[offset] = @intFromEnum(stmt.volatility);
+        data[offset] = @backingInt(stmt.volatility);
 
         try self.tree.insert(key, data);
     }
@@ -2227,7 +2227,7 @@ pub const Catalog = struct {
             const param_name = try self.allocator.dupe(u8, value[offset..][0..name_len]);
             offset += name_len;
             if (offset >= value.len) return CatalogError.InvalidSchemaData;
-            const param_type: ast.DataType = @enumFromInt(value[offset]);
+            const param_type: ast.DataType = @fromBackingInt(@intCast(value[offset]));
             offset += 1;
             params[i] = .{ .name = param_name, .data_type = param_type };
             allocated_params += 1;
@@ -2243,7 +2243,7 @@ pub const Catalog = struct {
         const return_type: FunctionReturnInfo = blk: {
             if (return_tag_byte == 0) { // scalar
                 if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                const dt: ast.DataType = @enumFromInt(value[offset]);
+                const dt: ast.DataType = @fromBackingInt(@intCast(value[offset]));
                 offset += 1;
                 break :blk .{ .scalar = dt };
             } else if (return_tag_byte == 1) { // table
@@ -2271,7 +2271,7 @@ pub const Catalog = struct {
                     offset += 1;
                     // Read data_type value
                     if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                    const col_type: ast.DataType = @enumFromInt(value[offset]);
+                    const col_type: ast.DataType = @fromBackingInt(@intCast(value[offset]));
                     offset += 1;
                     cols[i] = .{ .name = col_name, .data_type = col_type };
                     allocated_cols += 1;
@@ -2280,7 +2280,7 @@ pub const Catalog = struct {
                 break :blk .{ .table = cols };
             } else if (return_tag_byte == 2) { // setof
                 if (offset >= value.len) return CatalogError.InvalidSchemaData;
-                const dt: ast.DataType = @enumFromInt(value[offset]);
+                const dt: ast.DataType = @fromBackingInt(@intCast(value[offset]));
                 offset += 1;
                 break :blk .{ .setof = dt };
             } else {
@@ -2308,7 +2308,7 @@ pub const Catalog = struct {
 
         // Deserialize volatility
         if (offset >= value.len) return CatalogError.InvalidSchemaData;
-        const volatility: ast.FunctionVolatility = @enumFromInt(value[offset]);
+        const volatility: ast.FunctionVolatility = @fromBackingInt(@intCast(value[offset]));
 
         return .{
             .name = try self.allocator.dupe(u8, name),
@@ -2354,7 +2354,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -2499,11 +2499,11 @@ pub const Catalog = struct {
         offset += stmt.table_name.len;
 
         // Write timing
-        data[offset] = @intFromEnum(stmt.timing);
+        data[offset] = @backingInt(stmt.timing);
         offset += 1;
 
         // Write event
-        data[offset] = @intFromEnum(stmt.event);
+        data[offset] = @backingInt(stmt.event);
         offset += 1;
 
         // Write update columns
@@ -2517,7 +2517,7 @@ pub const Catalog = struct {
         }
 
         // Write level
-        data[offset] = @intFromEnum(stmt.level);
+        data[offset] = @backingInt(stmt.level);
         offset += 1;
 
         // Write when condition
@@ -2568,12 +2568,12 @@ pub const Catalog = struct {
 
         // Deserialize timing
         if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const timing: ast.TriggerTiming = @enumFromInt(value.?[offset]);
+        const timing: ast.TriggerTiming = @fromBackingInt(@intCast(value.?[offset]));
         offset += 1;
 
         // Deserialize event
         if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const event: ast.TriggerEvent = @enumFromInt(value.?[offset]);
+        const event: ast.TriggerEvent = @fromBackingInt(@intCast(value.?[offset]));
         offset += 1;
 
         // Deserialize update columns
@@ -2596,7 +2596,7 @@ pub const Catalog = struct {
 
         // Deserialize level
         if (offset >= value.?.len) return CatalogError.InvalidSchemaData;
-        const level: ast.TriggerLevel = @enumFromInt(value.?[offset]);
+        const level: ast.TriggerLevel = @fromBackingInt(@intCast(value.?[offset]));
         offset += 1;
 
         // Deserialize when condition
@@ -2714,11 +2714,11 @@ pub const Catalog = struct {
         offset += info.table_name.len;
 
         // Write timing
-        data[offset] = @intFromEnum(info.timing);
+        data[offset] = @backingInt(info.timing);
         offset += 1;
 
         // Write event
-        data[offset] = @intFromEnum(info.event);
+        data[offset] = @backingInt(info.event);
         offset += 1;
 
         // Write update columns
@@ -2732,7 +2732,7 @@ pub const Catalog = struct {
         }
 
         // Write level
-        data[offset] = @intFromEnum(info.level);
+        data[offset] = @backingInt(info.level);
         offset += 1;
 
         // Write when condition
@@ -2769,7 +2769,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -2816,7 +2816,7 @@ pub const Catalog = struct {
             }
         }.lessThan);
 
-        var triggers = std.ArrayListUnmanaged(TriggerInfo){};
+        var triggers = std.ArrayListUnmanaged(TriggerInfo).empty;
         errdefer {
             for (triggers.items) |t| t.deinit();
             triggers.deinit(allocator);
@@ -2936,11 +2936,11 @@ pub const Catalog = struct {
         offset += stmt.table_name.len;
 
         // Policy type
-        value_buf[offset] = @intFromEnum(stmt.policy_type);
+        value_buf[offset] = @backingInt(stmt.policy_type);
         offset += 1;
 
         // Command
-        value_buf[offset] = @intFromEnum(stmt.command);
+        value_buf[offset] = @backingInt(stmt.command);
         offset += 1;
 
         // USING expression
@@ -2991,11 +2991,11 @@ pub const Catalog = struct {
         offset += table_name_len;
 
         // Policy type
-        const policy_type: ast.PolicyType = @enumFromInt(value.?[offset]);
+        const policy_type: ast.PolicyType = @fromBackingInt(@intCast(value.?[offset]));
         offset += 1;
 
         // Command
-        const command: ast.PolicyCommand = @enumFromInt(value.?[offset]);
+        const command: ast.PolicyCommand = @fromBackingInt(@intCast(value.?[offset]));
         offset += 1;
 
         // USING expression
@@ -3078,7 +3078,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -3637,7 +3637,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (names.items) |n| allocator.free(n);
             names.deinit(allocator);
@@ -3749,7 +3749,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var members = std.ArrayListUnmanaged([]const u8){};
+        var members = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (members.items) |m| allocator.free(m);
             members.deinit(allocator);
@@ -3790,7 +3790,7 @@ pub const Catalog = struct {
 
         try cursor.seekFirst();
 
-        var roles = std.ArrayListUnmanaged([]const u8){};
+        var roles = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (roles.items) |r| allocator.free(r);
             roles.deinit(allocator);
@@ -3806,7 +3806,7 @@ pub const Catalog = struct {
             {
                 // Parse key: "rolemember:{role}:{member}"
                 const after_prefix = entry.key[rolemember_prefix.len..];
-                if (std.mem.indexOfScalar(u8, after_prefix, ':')) |colon_idx| {
+                if (std.mem.findScalar(u8, after_prefix, ':')) |colon_idx| {
                     const role_name = after_prefix[0..colon_idx];
                     const member_name = after_prefix[colon_idx + 1 ..];
 
@@ -4275,7 +4275,7 @@ test "backward compatibility: deserialize old format without is_unique and index
     // [col_index:u16][root_page_id:u32]
     // Missing: is_unique (1 byte) and index_type (1 byte) and included_columns
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // data_root_page_id
@@ -4287,7 +4287,7 @@ test "backward compatibility: deserialize old format without is_unique and index
     // Column 1: "id", integer, primary_key + not_null
     try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
     try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @intFromEnum(ColumnType.integer));
+    try buf.append(allocator, @backingInt(ColumnType.integer));
     try buf.append(
         allocator,
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
@@ -4296,7 +4296,7 @@ test "backward compatibility: deserialize old format without is_unique and index
     // Column 2: "name", text, not_null
     try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
     try buf.appendSlice(allocator, "name");
-    try buf.append(allocator, @intFromEnum(ColumnType.text));
+    try buf.append(allocator, @backingInt(ColumnType.text));
     try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{ .not_null = true })));
 
     // table_constraint_count = 0
@@ -5157,7 +5157,7 @@ test "Catalog createEnumType with many values" {
 
     // Create 100 enum values
     var values_buf: [100][]const u8 = undefined;
-    var owned_values = std.ArrayListUnmanaged([]const u8){};
+    var owned_values = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (owned_values.items) |v| allocator.free(v);
         owned_values.deinit(allocator);
@@ -7814,8 +7814,8 @@ test "Catalog stats with very long table and column names" {
     defer tc.teardown(allocator);
 
     // 255-character names (common database limit)
-    const long_table = "a" ** 255;
-    const long_column = "b" ** 255;
+    const long_table = &@as([255]u8, @splat('a'));
+    const long_column = &@as([255]u8, @splat('b'));
 
     const stats = ColumnStats{
         .distinct_count = 500,
@@ -8000,9 +8000,9 @@ test "Catalog serialize and deserialize index with INCLUDE columns" {
 // ── INDEX STATE TESTS (CREATE INDEX CONCURRENTLY) ──────────────
 
 test "IndexState enum has correct values" {
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(IndexState.building));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(IndexState.valid));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(IndexState.invalid));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(IndexState.building));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(IndexState.valid));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(IndexState.invalid));
 }
 
 test "IndexInfo defaults to valid state" {
@@ -8435,10 +8435,10 @@ test "Index state persists through serialization/deserialization" {
 // ── GIN OPCLASS TESTS (GIN INDEX NATIVE STORAGE) ───────────────
 
 test "GinOpClass enum has correct values" {
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(GinOpClass.none));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(GinOpClass.array_ops));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(GinOpClass.jsonb_ops));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(GinOpClass.tsvector_ops));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(GinOpClass.none));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(GinOpClass.array_ops));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(GinOpClass.jsonb_ops));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(GinOpClass.tsvector_ops));
 }
 
 test "serialize and deserialize IndexInfo with gin_opclass jsonb_ops" {
@@ -8539,7 +8539,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     // [included_count:u16][...]
     // Missing: gin_opclass (1 byte) at the very end
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // data_root_page_id
@@ -8551,7 +8551,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     // Column 1: "id", integer, primary_key + not_null
     try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
     try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @intFromEnum(ColumnType.integer));
+    try buf.append(allocator, @backingInt(ColumnType.integer));
     try buf.append(
         allocator,
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
@@ -8560,7 +8560,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     // Column 2: "data", jsonb
     try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
     try buf.appendSlice(allocator, "data");
-    try buf.append(allocator, @intFromEnum(ColumnType.jsonb));
+    try buf.append(allocator, @backingInt(ColumnType.jsonb));
     try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
@@ -8579,9 +8579,9 @@ test "backward compatibility: deserialize old format without gin_opclass default
     // is_unique
     try buf.append(allocator, @as(u8, 0));
     // index_type = gin (3)
-    try buf.append(allocator, @intFromEnum(IndexType.gin));
+    try buf.append(allocator, @backingInt(IndexType.gin));
     // state = valid (1)
-    try buf.append(allocator, @intFromEnum(IndexState.valid));
+    try buf.append(allocator, @backingInt(IndexState.valid));
     // included_count = 0
     try buf.writer(allocator).writeInt(u16, 0, .little);
     // NO gin_opclass byte — this is old format
@@ -8709,7 +8709,7 @@ test "backward compatibility: deserialize old format without covering_storage de
     // [included_count:u16][...][gin_opclass:u8]
     // Missing: covering_storage (1 byte) at the very end
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // data_root_page_id
@@ -8721,7 +8721,7 @@ test "backward compatibility: deserialize old format without covering_storage de
     // Column 1: "id", integer, primary_key + not_null
     try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
     try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @intFromEnum(ColumnType.integer));
+    try buf.append(allocator, @backingInt(ColumnType.integer));
     try buf.append(
         allocator,
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
@@ -8730,7 +8730,7 @@ test "backward compatibility: deserialize old format without covering_storage de
     // Column 2: "name", text
     try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
     try buf.appendSlice(allocator, "name");
-    try buf.append(allocator, @intFromEnum(ColumnType.text));
+    try buf.append(allocator, @backingInt(ColumnType.text));
     try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
@@ -8749,13 +8749,13 @@ test "backward compatibility: deserialize old format without covering_storage de
     // is_unique
     try buf.append(allocator, @as(u8, 0));
     // index_type = btree (0)
-    try buf.append(allocator, @intFromEnum(IndexType.btree));
+    try buf.append(allocator, @backingInt(IndexType.btree));
     // state = valid (1)
-    try buf.append(allocator, @intFromEnum(IndexState.valid));
+    try buf.append(allocator, @backingInt(IndexState.valid));
     // included_count = 0
     try buf.writer(allocator).writeInt(u16, 0, .little);
     // gin_opclass = none (0)
-    try buf.append(allocator, @intFromEnum(GinOpClass.none));
+    try buf.append(allocator, @backingInt(GinOpClass.none));
     // NO covering_storage byte — this is old format
 
     const data = try buf.toOwnedSlice(allocator);
@@ -8880,7 +8880,7 @@ test "backward compatibility: deserialize old format without composite_key defau
     // This simulates a catalog serialized after gin_opclass and covering_storage were added,
     // but before composite_key existed.
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // data_root_page_id
@@ -8892,7 +8892,7 @@ test "backward compatibility: deserialize old format without composite_key defau
     // Column 1: "id", integer, primary_key + not_null
     try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
     try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @intFromEnum(ColumnType.integer));
+    try buf.append(allocator, @backingInt(ColumnType.integer));
     try buf.append(
         allocator,
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
@@ -8901,7 +8901,7 @@ test "backward compatibility: deserialize old format without composite_key defau
     // Column 2: "value", text
     try buf.writer(allocator).writeInt(u16, 5, .little); // name_len
     try buf.appendSlice(allocator, "value");
-    try buf.append(allocator, @intFromEnum(ColumnType.text));
+    try buf.append(allocator, @backingInt(ColumnType.text));
     try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
@@ -8920,13 +8920,13 @@ test "backward compatibility: deserialize old format without composite_key defau
     // is_unique
     try buf.append(allocator, @as(u8, 0));
     // index_type = btree (0)
-    try buf.append(allocator, @intFromEnum(IndexType.btree));
+    try buf.append(allocator, @backingInt(IndexType.btree));
     // state = valid (1)
-    try buf.append(allocator, @intFromEnum(IndexState.valid));
+    try buf.append(allocator, @backingInt(IndexState.valid));
     // included_count = 0
     try buf.writer(allocator).writeInt(u16, 0, .little);
     // gin_opclass = none (0)
-    try buf.append(allocator, @intFromEnum(GinOpClass.none));
+    try buf.append(allocator, @backingInt(GinOpClass.none));
     // covering_storage = false (0)
     try buf.append(allocator, @as(u8, 0));
     // NO composite_key byte — this is old format (pre-composite_key)

@@ -133,7 +133,7 @@ fn parseTimeString(s: []const u8) ?i64 {
 
     if (s.len > 8 and s[8] == '.') {
         // Parse fractional seconds
-        var frac_str: [6]u8 = [_]u8{'0'} ** 6;
+        var frac_str: [6]u8 = @splat('0');
         const frac_len = @min(s.len - 9, 6);
         @memcpy(frac_str[0..frac_len], s[9..][0..frac_len]);
         const frac = std.fmt.parseInt(u32, &frac_str, 10) catch return null;
@@ -778,7 +778,7 @@ fn appendStemmedToken(
 fn textToTsvector(allocator: Allocator, text: []const u8) ![]u8 {
     if (text.len == 0) return allocator.dupe(u8, "");
 
-    var tokens = std.ArrayListUnmanaged([]const u8){};
+    var tokens = std.ArrayListUnmanaged([]const u8).empty;
     defer tokens.deinit(allocator);
 
     // Tokenize: split on whitespace and punctuation
@@ -810,7 +810,7 @@ fn textToTsvector(allocator: Allocator, text: []const u8) ![]u8 {
     std.mem.sort([]const u8, tokens.items, {}, S.lessThan);
 
     // Build result: space-separated sorted unique tokens
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayListUnmanaged(u8).empty;
     errdefer result.deinit(allocator);
     defer for (tokens.items) |t| allocator.free(t);
 
@@ -832,7 +832,7 @@ fn textToTsvector(allocator: Allocator, text: []const u8) ![]u8 {
 fn textToTsquery(allocator: Allocator, query: []const u8) ![]u8 {
     if (query.len == 0) return allocator.dupe(u8, "");
 
-    var tokens = std.ArrayListUnmanaged([]const u8){};
+    var tokens = std.ArrayListUnmanaged([]const u8).empty;
     defer tokens.deinit(allocator);
 
     // Tokenize: split on whitespace
@@ -883,7 +883,7 @@ fn textToTsquery(allocator: Allocator, query: []const u8) ![]u8 {
     if (tokens.items.len == 0) return allocator.dupe(u8, "");
 
     // Join with & (implicit AND)
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayListUnmanaged(u8).empty;
     errdefer result.deinit(allocator);
     defer for (tokens.items) |t| allocator.free(t);
 
@@ -1018,7 +1018,7 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
     }
 
     // Parse tsquery tokens (split by " & ")
-    var query_tokens_list = std.ArrayListUnmanaged([]const u8){};
+    var query_tokens_list = std.ArrayListUnmanaged([]const u8).empty;
     defer query_tokens_list.deinit(allocator);
 
     var query_iter = std.mem.splitSequence(u8, tsquery, " & ");
@@ -1033,7 +1033,7 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
     }
 
     // Tokenize document (split on whitespace and punctuation)
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayListUnmanaged(u8).empty;
     errdefer result.deinit(allocator);
 
     var i: usize = 0;
@@ -1042,7 +1042,7 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
     while (i <= document.len) {
         const is_boundary = i == document.len or
             std.ascii.isWhitespace(document[i]) or
-            std.mem.indexOfScalar(u8, ".,;:!?()[]{}\"'", document[i]) != null;
+            std.mem.findScalar(u8, ".,;:!?()[]{}\"'", document[i]) != null;
 
         if (is_boundary) {
             if (token_start) |start| {
@@ -1084,7 +1084,7 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
 
 /// Format an array value as PostgreSQL-compatible text: {elem1,elem2,...}
 pub fn formatArray(allocator: Allocator, elements: []const Value) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8){};
+    var list = std.ArrayListUnmanaged(u8).empty;
     errdefer list.deinit(allocator);
     try list.append(allocator, '{');
     for (elements, 0..) |elem, i| {
@@ -1132,7 +1132,7 @@ fn parseArrayString(allocator: Allocator, s: []const u8) ?[]Value {
         return allocator.alloc(Value, 0) catch return null;
     }
 
-    var elems = std.ArrayListUnmanaged(Value){};
+    var elems = std.ArrayListUnmanaged(Value).empty;
     defer {
         for (elems.items) |e| e.free(allocator);
         elems.deinit(allocator);
@@ -1147,7 +1147,7 @@ fn parseArrayString(allocator: Allocator, s: []const u8) ?[]Value {
         if (inner[i] == '"') {
             // Quoted string element
             i += 1; // skip opening quote
-            var str_buf = std.ArrayListUnmanaged(u8){};
+            var str_buf = std.ArrayListUnmanaged(u8).empty;
             defer str_buf.deinit(allocator);
             while (i < inner.len and inner[i] != '"') {
                 if (inner[i] == '\\' and i + 1 < inner.len) {
@@ -1169,7 +1169,7 @@ fn parseArrayString(allocator: Allocator, s: []const u8) ?[]Value {
             // Unquoted element — try integer, then text
             const start = i;
             while (i < inner.len and inner[i] != ',') i += 1;
-            const token = std.mem.trimRight(u8, inner[start..i], " ");
+            const token = std.mem.trimEnd(u8, inner[start..i], " ");
             if (std.fmt.parseInt(i64, token, 10)) |int_val| {
                 elems.append(allocator, Value{ .integer = int_val }) catch return null;
             } else |_| {
@@ -1469,7 +1469,7 @@ pub const Row = struct {
         // Try "table.column" format first
         for (self.columns, 0..) |col, i| {
             // Check if column name is "table.column"
-            if (std.mem.indexOf(u8, col, ".")) |dot_pos| {
+            if (std.mem.find(u8, col, ".")) |dot_pos| {
                 const col_table = col[0..dot_pos];
                 const col_name = col[dot_pos + 1 ..];
                 if (std.ascii.eqlIgnoreCase(col_table, table) and
@@ -2341,7 +2341,7 @@ fn dupeOom(allocator: Allocator, bytes: []const u8) EvalError![]u8 {
 
 /// Serializes `value` as compact JSON text into a fresh allocation.
 fn jsonToOwned(allocator: Allocator, value: std.json.Value) EvalError![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     std.fmt.format(
@@ -2359,7 +2359,7 @@ fn parseBracedTextPath(allocator: Allocator, t: []const u8) EvalError![]Value {
         return EvalError.TypeError;
     }
     // For simplicity, create a single-element path
-    var arr = std.ArrayListUnmanaged(Value){};
+    var arr = std.ArrayListUnmanaged(Value).empty;
     const inner = t[1 .. t.len - 1];
     arr.append(allocator, Value{ .text = try dupeOom(allocator, inner) }) catch {
         return EvalError.OutOfMemory;
@@ -2916,7 +2916,7 @@ fn valueToJsonString(allocator: Allocator, v: Value) EvalError![]const u8 {
         ) catch return EvalError.OutOfMemory,
         .text => |t| blk: {
             // Escape and quote the string
-            var buf = std.ArrayListUnmanaged(u8){};
+            var buf = std.ArrayListUnmanaged(u8).empty;
             defer buf.deinit(allocator);
             buf.append(allocator, '"') catch return EvalError.OutOfMemory;
             for (t) |c| {
@@ -2949,7 +2949,7 @@ fn appendNewlineIndent(
 /// Pretty-print a compact JSON string: adds newlines and 4-space indentation.
 /// Caller owns the returned string. String content inside quotes is preserved verbatim.
 fn prettyPrintJsonCompact(allocator: Allocator, compact: []const u8) EvalError!Value {
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayListUnmanaged(u8).empty;
     errdefer result.deinit(allocator);
 
     var indent: usize = 0;
@@ -3048,7 +3048,7 @@ fn parseTextArrayPath(arena: Allocator, t: []const u8) Allocator.Error![]Value {
     const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t");
     if (inner.len == 0) return &[_]Value{};
 
-    var elems = std.ArrayListUnmanaged(Value){};
+    var elems = std.ArrayListUnmanaged(Value).empty;
     var it = std.mem.splitScalar(u8, inner, ',');
     while (it.next()) |raw| {
         const seg = std.mem.trim(u8, raw, " \t");
@@ -3312,7 +3312,7 @@ fn evalJsonSet(
     const result_json =
         jsonSetAtPath(aa, parsed.value, path, new_json, true) catch return EvalError.OutOfMemory;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(aa);
     std.fmt.format(
         buf.writer(aa),
@@ -3364,7 +3364,7 @@ fn evalJsonInsert(
         insert_after,
     ) catch return EvalError.OutOfMemory;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(aa);
     std.fmt.format(
         buf.writer(aa),
@@ -3709,7 +3709,7 @@ fn evalArithmetic(left: Value, right: Value, op: ArithOp) Value {
 
 /// CAST(val AS TEXT/VARCHAR); NULL and blob inputs yield NULL.
 fn castToText(allocator: Allocator, val: Value) EvalError!Value {
-    std.debug.assert(@intFromEnum(val) >= 0);
+    std.debug.assert(@backingInt(val) >= 0);
     const s = switch (val) {
         .integer => |v| try printAlloc(allocator, "{d}", .{v}),
         .real => |v| try printAlloc(allocator, "{d}", .{v}),
@@ -3936,7 +3936,7 @@ fn toCharTimestamp(allocator: Allocator, ts_micros: i64, fmt: []const u8) ![]u8 
     const woy: i32 = @divFloor(doy - 1, 7) + 1;
     const wom: i32 = @divFloor(@as(i32, dt.day) - 1, 7) + 1;
 
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
 
     var i: usize = 0;
@@ -4215,7 +4215,7 @@ fn toCharNumber(allocator: Allocator, value: f64, fmt: []const u8) ![]u8 {
     // SAFETY: i64 decimal (max 20 chars incl. sign) fits in 32-byte int_buf
     const int_str = std.fmt.bufPrint(&int_buf, "{d}", .{int_val}) catch unreachable;
 
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
 
     if (int_str.len > int_digit_positions) {
@@ -4223,7 +4223,7 @@ fn toCharNumber(allocator: Allocator, value: f64, fmt: []const u8) ![]u8 {
         for (0..int_digit_positions) |_| try out.append(allocator, '#');
     } else if (has_comma) {
         // Build integer part with commas, scanning format right-to-left
-        var tmp = std.ArrayListUnmanaged(u8){};
+        var tmp = std.ArrayListUnmanaged(u8).empty;
         defer tmp.deinit(allocator);
         var digit_idx: isize = @as(isize, @intCast(int_str.len));
         var fi: usize = int_fmt_part.len;
@@ -4412,7 +4412,7 @@ fn toNumber(text: []const u8, fmt: []const u8) ?f64 {
         text.len >= 2 and text[0] == '<' and text[text.len - 1] == '>';
 
     // Check for MI (trailing minus): last non-space char is '-'
-    const trimmed = std.mem.trimRight(u8, text, " ");
+    const trimmed = std.mem.trimEnd(u8, text, " ");
     const mi_negative = hasFormatToken(fmt, "MI", "mi") and
         trimmed.len > 0 and trimmed[trimmed.len - 1] == '-';
 
@@ -5222,7 +5222,7 @@ fn evalFunctionCall(
     {
         if (fc.args.len % 2 != 0) return EvalError.TypeError;
 
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         buf.append(allocator, '\x7b') catch return EvalError.OutOfMemory;
@@ -5269,7 +5269,7 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "json_build_array") or
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_build_array"))
     {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         buf.append(allocator, '[') catch return EvalError.OutOfMemory;
@@ -5320,7 +5320,7 @@ fn evalFunctionCall(
         const stripped = try stripJsonNulls(arena.allocator(), parsed.value);
 
         // Serialize within the arena scope
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(arena.allocator());
         std.fmt.format(
             buf.writer(arena.allocator()),
@@ -5377,7 +5377,7 @@ fn evalFunctionCall(
         const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
 
-        var path_items = std.ArrayListUnmanaged(Value){};
+        var path_items = std.ArrayListUnmanaged(Value).empty;
         defer {
             for (path_items.items) |item| item.free(allocator);
             path_items.deinit(allocator);
@@ -5398,7 +5398,7 @@ fn evalFunctionCall(
         const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
 
-        var path_items = std.ArrayListUnmanaged(Value){};
+        var path_items = std.ArrayListUnmanaged(Value).empty;
         defer {
             for (path_items.items) |item| item.free(allocator);
             path_items.deinit(allocator);
@@ -5445,7 +5445,7 @@ fn evalFunctionCall(
             const dot_prefix = try std.fmt.allocPrint(allocator, "{s}.", .{alias});
             defer allocator.free(dot_prefix);
 
-            var buf = std.ArrayListUnmanaged(u8){};
+            var buf = std.ArrayListUnmanaged(u8).empty;
             defer buf.deinit(allocator);
 
             try buf.append(allocator, '\x7b');
@@ -5527,7 +5527,7 @@ fn evalFunctionCall(
         if (!is_valid_json) return Value.null_value;
 
         // Pretty print by adding newlines
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
         var indent_level: usize = 0;
 
@@ -5589,7 +5589,7 @@ fn evalFunctionCall(
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
 
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(allocator);
 
         if (fc.args.len == 1) {
@@ -5780,11 +5780,11 @@ fn evalFunctionCall(
                 .text => |t| t,
                 else => &std.ascii.whitespace,
             };
-            return Value{ .text = try allocator.dupe(u8, std.mem.trimLeft(u8, s, chars)) };
+            return Value{ .text = try allocator.dupe(u8, std.mem.trimStart(u8, s, chars)) };
         }
         return Value{ .text = try allocator.dupe(
             u8,
-            std.mem.trimLeft(u8, s, &std.ascii.whitespace),
+            std.mem.trimStart(u8, s, &std.ascii.whitespace),
         ) };
     }
 
@@ -5805,11 +5805,11 @@ fn evalFunctionCall(
                 .text => |t| t,
                 else => &std.ascii.whitespace,
             };
-            return Value{ .text = try allocator.dupe(u8, std.mem.trimRight(u8, s, chars)) };
+            return Value{ .text = try allocator.dupe(u8, std.mem.trimEnd(u8, s, chars)) };
         }
         return Value{ .text = try allocator.dupe(
             u8,
-            std.mem.trimRight(u8, s, &std.ascii.whitespace),
+            std.mem.trimEnd(u8, s, &std.ascii.whitespace),
         ) };
     }
 
@@ -5856,7 +5856,7 @@ fn evalFunctionCall(
             .text => |t| t,
             else => return Value.null_value,
         };
-        if (std.mem.indexOf(u8, s, sub)) |idx| {
+        if (std.mem.find(u8, s, sub)) |idx| {
             return Value{ .integer = @intCast(idx + 1) };
         }
         return Value{ .integer = 0 };
@@ -6056,7 +6056,7 @@ fn evalFunctionCall(
 
     // concat(args...) — concatenate, silently ignoring NULLs
     if (std.ascii.eqlIgnoreCase(fc.name, "concat")) {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(allocator);
         for (fc.args) |arg_expr| {
             const v = try evalExpr(allocator, arg_expr, row, catalog);
@@ -6717,11 +6717,11 @@ fn evalFunctionCall(
         };
 
         // Build result by replacing/deleting characters
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         defer result.deinit(allocator);
 
         for (str) |c| {
-            if (std.mem.indexOfScalar(u8, from, c)) |idx| {
+            if (std.mem.findScalar(u8, from, c)) |idx| {
                 // Character found in 'from'
                 if (idx < to.len) {
                     try result.append(allocator, to[idx]);
@@ -6788,7 +6788,7 @@ fn evalFunctionCall(
             _ = std.base64.standard.Encoder.encode(out, data);
             return Value{ .text = out };
         } else if (std.ascii.eqlIgnoreCase(fmt, "escape")) {
-            var buf = std.ArrayListUnmanaged(u8){};
+            var buf = std.ArrayListUnmanaged(u8).empty;
             defer buf.deinit(allocator);
             for (data) |b| {
                 if (b == '\\') {
@@ -6857,7 +6857,7 @@ fn evalFunctionCall(
             .null_value => return .null_value,
             else => return .null_value,
         };
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
         try buf.append(allocator, '"');
         for (s) |c| {
@@ -6878,7 +6878,7 @@ fn evalFunctionCall(
             .null_value => return .null_value,
             else => return .null_value,
         };
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
         try buf.append(allocator, '\'');
         for (s) |c| {
@@ -6902,7 +6902,7 @@ fn evalFunctionCall(
             .null_value => return .null_value,
             else => return .null_value,
         };
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         defer result.deinit(allocator);
         var first = true;
         for (fc.args[1..]) |arg_expr| {
@@ -6944,7 +6944,7 @@ fn evalFunctionCall(
             else => return .null_value,
         };
 
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         defer result.deinit(allocator);
 
         var i: usize = 0;
@@ -7086,7 +7086,7 @@ fn evalFunctionCall(
         const start: usize = @intCast(@min(@as(i64, @intCast(s.len)), @max(0, from_pos - 1)));
         const del: usize =
             @intCast(@min(@as(i64, @intCast(s.len)) - @as(i64, @intCast(start)), @max(0, for_len)));
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
         try buf.appendSlice(allocator, s[0..start]);
         try buf.appendSlice(allocator, placing);
@@ -7467,7 +7467,7 @@ fn evalFunctionCall(
         } else null;
         defer if (null_str) |ns| allocator.free(ns);
 
-        var elements = std.ArrayListUnmanaged(Value){};
+        var elements = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (elements.items) |elem| elem.free(allocator);
             elements.deinit(allocator);
@@ -7500,7 +7500,7 @@ fn evalFunctionCall(
             const delim = delim_val.text;
             var rest = text;
             while (true) {
-                if (std.mem.indexOf(u8, rest, delim)) |pos| {
+                if (std.mem.find(u8, rest, delim)) |pos| {
                     const part = rest[0..pos];
                     if (null_str != null and std.mem.eql(u8, part, null_str.?)) {
                         try elements.append(allocator, .null_value);
@@ -7561,7 +7561,7 @@ fn evalFunctionCall(
         } else null;
         defer if (null_str) |ns| allocator.free(ns);
 
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(allocator);
         var first = true;
         for (arr) |elem| {
@@ -7610,7 +7610,7 @@ fn evalFunctionCall(
         const elem = try evalExpr(allocator, fc.args[1], row, catalog);
         defer elem.free(allocator);
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7638,7 +7638,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7671,7 +7671,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7736,7 +7736,7 @@ fn evalFunctionCall(
         const elem = try evalExpr(allocator, fc.args[1], row, catalog);
         defer elem.free(allocator);
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7810,7 +7810,7 @@ fn evalFunctionCall(
             return Value{ .array = &.{} };
         }
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7838,7 +7838,7 @@ fn evalFunctionCall(
         const search_val = try evalExpr(allocator, fc.args[1], row, catalog);
         defer search_val.free(allocator);
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -7869,7 +7869,7 @@ fn evalFunctionCall(
         const replace_val = try evalExpr(allocator, fc.args[2], row, catalog);
         defer replace_val.free(allocator);
 
-        var result = std.ArrayListUnmanaged(Value){};
+        var result = std.ArrayListUnmanaged(Value).empty;
         errdefer {
             for (result.items) |v| v.free(allocator);
             result.deinit(allocator);
@@ -8609,7 +8609,7 @@ fn likeMatchIgnoreCase(text: []const u8, pattern: []const u8) bool {
 }
 
 fn similarToConvertPattern(allocator: Allocator, pattern: []const u8) Allocator.Error![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.append(allocator, '^');
@@ -9064,7 +9064,7 @@ pub fn collectRowKeysForEquality(
     const prefix = try compositeIndexKeyPrefix(allocator, idx_key);
     defer allocator.free(prefix);
 
-    var result = std.ArrayListUnmanaged([]u8){};
+    var result = std.ArrayListUnmanaged([]u8).empty;
     errdefer {
         for (result.items) |rk| allocator.free(rk);
         result.deinit(allocator);
@@ -10354,7 +10354,7 @@ pub const SortOp = struct {
     input: RowIterator,
     order_by: []const ast.OrderByItem,
     catalog: ?*Catalog = null,
-    rows: std.ArrayListUnmanaged(Row) = .{},
+    rows: std.ArrayListUnmanaged(Row) = .empty,
     index: usize = 0,
     materialized: bool = false,
 
@@ -10476,7 +10476,7 @@ pub const WindowOp = struct {
     /// Aliases for each window function result column.
     aliases: []const ?[]const u8,
     /// Buffered and augmented rows with window function results.
-    result_rows: std.ArrayListUnmanaged(Row) = .{},
+    result_rows: std.ArrayListUnmanaged(Row) = .empty,
     index: usize = 0,
     materialized: bool = false,
 
@@ -10498,7 +10498,7 @@ pub const WindowOp = struct {
         const alloc = self.allocator;
 
         // 1. Buffer all input rows
-        var input_rows = std.ArrayListUnmanaged(Row){};
+        var input_rows = std.ArrayListUnmanaged(Row).empty;
         while (true) {
             const row = try self.input.next() orelse break;
             input_rows.append(alloc, row) catch return ExecError.OutOfMemory;
@@ -11271,7 +11271,7 @@ pub const MatchRecognizeOp = struct {
     spec: ast.MatchRecognizeSpec,
     catalog: ?*Catalog,
     /// Buffered and processed rows with match results.
-    result_rows: std.ArrayListUnmanaged(Row) = .{},
+    result_rows: std.ArrayListUnmanaged(Row) = .empty,
     index: usize = 0,
     materialized: bool = false,
     /// Global match counter for MATCH_NUMBER() function
@@ -11295,7 +11295,7 @@ pub const MatchRecognizeOp = struct {
         const alloc = self.allocator;
 
         // 1. Buffer all input rows
-        var input_rows = std.ArrayListUnmanaged(Row){};
+        var input_rows = std.ArrayListUnmanaged(Row).empty;
         defer {
             // Only free rows that weren't consumed (moved to result_rows)
             for (input_rows.items) |*row| row.deinit();
@@ -11430,10 +11430,10 @@ pub const MatchRecognizeOp = struct {
         match: *const pattern_match_mod.Match,
     ) ExecError!void {
         // Build output row with PARTITION BY + MEASURE columns
-        var columns = std.ArrayListUnmanaged([]const u8){};
+        var columns = std.ArrayListUnmanaged([]const u8).empty;
         defer columns.deinit(alloc);
 
-        var values = std.ArrayListUnmanaged(Value){};
+        var values = std.ArrayListUnmanaged(Value).empty;
         defer values.deinit(alloc);
 
         // Per SQL:2016, ONE ROW PER MATCH always exposes the PARTITION BY columns — every row
@@ -11486,10 +11486,10 @@ pub const MatchRecognizeOp = struct {
         // matched row's own columns (there is a 1:1 correspondence with input rows here, unlike
         // ONE ROW PER MATCH), plus any MEASURES re-evaluated per row.
         for (match.variable_per_row, 0..) |_, row_offset| {
-            var columns = std.ArrayListUnmanaged([]const u8){};
+            var columns = std.ArrayListUnmanaged([]const u8).empty;
             defer columns.deinit(alloc);
 
-            var values = std.ArrayListUnmanaged(Value){};
+            var values = std.ArrayListUnmanaged(Value).empty;
             defer values.deinit(alloc);
 
             const source_row = &all_rows[match.start + row_offset];
@@ -11870,7 +11870,7 @@ pub const AggregateOp = struct {
     input: RowIterator,
     group_by: []const *const ast.Expr,
     aggregates: []const planner_mod.PlanNode.AggregateExpr,
-    result_rows: std.ArrayListUnmanaged(Row) = .{},
+    result_rows: std.ArrayListUnmanaged(Row) = .empty,
     index: usize = 0,
     materialized: bool = false,
     grouping_sets: ?[]const []const *const ast.Expr = null,
@@ -11891,7 +11891,7 @@ pub const AggregateOp = struct {
 
     fn materialize(self: *AggregateOp) ExecError!void {
         // Collect all input rows
-        var input_rows = std.ArrayListUnmanaged(Row){};
+        var input_rows = std.ArrayListUnmanaged(Row).empty;
         defer {
             for (input_rows.items) |*r| r.deinit();
             input_rows.deinit(self.allocator);
@@ -12126,7 +12126,7 @@ pub const AggregateOp = struct {
             },
             .count => {
                 if (agg.distinct) {
-                    var seen = std.StringHashMapUnmanaged(void){};
+                    var seen = std.StringHashMapUnmanaged(void).empty;
                     defer {
                         var it = seen.keyIterator();
                         while (it.next()) |k| self.allocator.free(k.*);
@@ -12303,7 +12303,7 @@ pub const AggregateOp = struct {
             },
             .json_agg => {
                 // Collect non-null values into a JSON array
-                var values = std.ArrayListUnmanaged(Value){};
+                var values = std.ArrayListUnmanaged(Value).empty;
                 defer {
                     for (values.items) |v| v.free(self.allocator);
                     values.deinit(self.allocator);
@@ -12340,7 +12340,7 @@ pub const AggregateOp = struct {
                 if (values.items.len == 0) return .null_value;
 
                 // Build JSON array string from values
-                var result = std.ArrayListUnmanaged(u8){};
+                var result = std.ArrayListUnmanaged(u8).empty;
                 defer result.deinit(self.allocator);
 
                 result.appendSlice(self.allocator, "[") catch return .null_value;
@@ -12411,7 +12411,7 @@ pub const AggregateOp = struct {
             },
             .array_agg => {
                 // Collect non-null values into a JSON array (same as json_agg)
-                var values = std.ArrayListUnmanaged(Value){};
+                var values = std.ArrayListUnmanaged(Value).empty;
                 defer {
                     for (values.items) |v| v.free(self.allocator);
                     values.deinit(self.allocator);
@@ -12448,7 +12448,7 @@ pub const AggregateOp = struct {
                 if (values.items.len == 0) return .null_value;
 
                 // Build JSON array string from values
-                var result = std.ArrayListUnmanaged(u8){};
+                var result = std.ArrayListUnmanaged(u8).empty;
                 defer result.deinit(self.allocator);
 
                 result.appendSlice(self.allocator, "[") catch return .null_value;
@@ -12519,7 +12519,7 @@ pub const AggregateOp = struct {
             },
             .string_agg => {
                 // Collect non-null text values and concatenate with delimiter
-                var values = std.ArrayListUnmanaged([]const u8){};
+                var values = std.ArrayListUnmanaged([]const u8).empty;
                 defer {
                     for (values.items) |v| self.allocator.free(v);
                     values.deinit(self.allocator);
@@ -12594,7 +12594,7 @@ pub const AggregateOp = struct {
                 defer if (should_free_sep) self.allocator.free(sep);
 
                 // Build result by joining with separator
-                var result = std.ArrayListUnmanaged(u8){};
+                var result = std.ArrayListUnmanaged(u8).empty;
                 defer result.deinit(self.allocator);
 
                 for (values.items, 0..) |v, i| {
@@ -12611,7 +12611,7 @@ pub const AggregateOp = struct {
                 // json_object_agg(key, value) / jsonb_object_agg(key, value)
                 // Aggregates (key, value) pairs into a JSON object string.
                 // NULL keys are skipped; NULL values are included as JSON null.
-                var out = std.ArrayListUnmanaged(u8){};
+                var out = std.ArrayListUnmanaged(u8).empty;
                 defer out.deinit(self.allocator);
                 out.appendSlice(self.allocator, "{") catch return .null_value;
                 var first = true;
@@ -13074,8 +13074,8 @@ pub const AggregateOp = struct {
                 var sum_x: f64 = 0;
                 var sum_y: f64 = 0;
                 var n: f64 = 0;
-                var y_values = std.ArrayListUnmanaged(f64){};
-                var x_values = std.ArrayListUnmanaged(f64){};
+                var y_values = std.ArrayListUnmanaged(f64).empty;
+                var x_values = std.ArrayListUnmanaged(f64).empty;
                 defer y_values.deinit(self.allocator);
                 defer x_values.deinit(self.allocator);
 
@@ -13185,7 +13185,7 @@ pub const AggregateOp = struct {
                 if (fraction < 0.0 or fraction > 1.0) return .null_value;
 
                 // Collect non-NULL values from the ORDER BY expression
-                var vals = std.ArrayListUnmanaged(Value){};
+                var vals = std.ArrayListUnmanaged(Value).empty;
                 defer {
                     for (vals.items) |v| v.free(self.allocator);
                     vals.deinit(self.allocator);
@@ -13256,7 +13256,7 @@ pub const AggregateOp = struct {
                 if (fraction < 0.0 or fraction > 1.0) return .null_value;
 
                 // Collect non-NULL values
-                var vals = std.ArrayListUnmanaged(Value){};
+                var vals = std.ArrayListUnmanaged(Value).empty;
                 defer {
                     for (vals.items) |v| v.free(self.allocator);
                     vals.deinit(self.allocator);
@@ -13313,7 +13313,7 @@ pub const AggregateOp = struct {
                 if (group.len == 0 or agg.order_exprs.len == 0) return .null_value;
 
                 // Collect non-NULL values
-                var vals = std.ArrayListUnmanaged(Value){};
+                var vals = std.ArrayListUnmanaged(Value).empty;
                 defer {
                     for (vals.items) |v| v.free(self.allocator);
                     vals.deinit(self.allocator);
@@ -13528,7 +13528,7 @@ pub const NestedLoopJoinOp = struct {
     join_type: ast.JoinType,
     on_condition: ?*const ast.Expr,
     left_row: ?Row = null,
-    right_rows: std.ArrayListUnmanaged(Row) = .{},
+    right_rows: std.ArrayListUnmanaged(Row) = .empty,
     right_index: usize = 0,
     right_materialized: bool = false,
     left_matched: bool = false,
@@ -13709,9 +13709,9 @@ fn extractJoinKeys(
 ) ?JoinKeys {
     const cond = on_condition orelse return null;
 
-    var left_list = std.ArrayListUnmanaged(usize){};
+    var left_list = std.ArrayListUnmanaged(usize).empty;
     errdefer left_list.deinit(allocator);
-    var right_list = std.ArrayListUnmanaged(usize){};
+    var right_list = std.ArrayListUnmanaged(usize).empty;
     errdefer right_list.deinit(allocator);
 
     // Recursive helper to extract equality predicates
@@ -13834,7 +13834,7 @@ pub const HashJoinOp = struct {
     current_matches: ?[]Row = null,
     match_index: usize = 0,
     left_matched: bool = false,
-    all_right_rows: std.ArrayListUnmanaged(Row) = .{},
+    all_right_rows: std.ArrayListUnmanaged(Row) = .empty,
     hash_table_built: bool = false,
 
     pub fn init(
@@ -14076,8 +14076,8 @@ pub const MergeJoinOp = struct {
     on_condition: ?*const ast.Expr,
     left_row: ?Row = null,
     right_index: usize = 0,
-    right_rows: std.ArrayListUnmanaged(Row) = .{},
-    right_duplicates: std.ArrayListUnmanaged(*Row) = .{}, // Pointers into right_rows
+    right_rows: std.ArrayListUnmanaged(Row) = .empty,
+    right_duplicates: std.ArrayListUnmanaged(*Row) = .empty, // Pointers into right_rows
     duplicate_index: usize = 0,
     left_matched: bool = false,
     materialized: bool = false,
@@ -14357,7 +14357,7 @@ pub const EmptyOp = struct {
         self.done = true;
 
         // LIMIT 0 optimization: return zero rows
-        if (std.mem.indexOf(u8, self.description, "LIMIT 0") != null) {
+        if (std.mem.find(u8, self.description, "LIMIT 0") != null) {
             return null;
         }
 
@@ -14473,9 +14473,9 @@ pub const DistinctOp = struct {
     /// Empty = plain DISTINCT (use all columns).
     on_exprs: []const *const ast.Expr,
     /// Hash set of seen keys for deduplication.
-    seen: std.StringHashMapUnmanaged(void) = .{},
+    seen: std.StringHashMapUnmanaged(void) = .empty,
     /// Track all allocated keys for cleanup.
-    allocated_keys: std.ArrayListUnmanaged([]u8) = .{},
+    allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn init(
         allocator: Allocator,
@@ -14497,7 +14497,7 @@ pub const DistinctOp = struct {
         }
 
         // DISTINCT ON: evaluate each expression and serialize
-        var vals = std.ArrayListUnmanaged(Value){};
+        var vals = std.ArrayListUnmanaged(Value).empty;
         defer {
             for (vals.items) |v| v.free(self.allocator);
             vals.deinit(self.allocator);
@@ -14568,11 +14568,11 @@ pub const SetOpOp = struct {
     reading_left: bool = true,
     /// For deduplication (UNION, INTERSECT, EXCEPT):
     /// Stores serialized row keys that have been seen/materialized.
-    seen: std.StringHashMapUnmanaged(void) = .{},
+    seen: std.StringHashMapUnmanaged(void) = .empty,
     /// For INTERSECT/EXCEPT: materialized right side rows (serialized keys).
     right_set: ?std.StringHashMapUnmanaged(void) = null,
     /// Track all allocated keys for cleanup.
-    allocated_keys: std.ArrayListUnmanaged([]u8) = .{},
+    allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
     initialized: bool = false,
 
     pub fn init(
@@ -14596,7 +14596,7 @@ pub const SetOpOp = struct {
 
     /// Materialize all rows from the right side into a hash set.
     fn materializeRight(self: *SetOpOp) !void {
-        var right_set = std.StringHashMapUnmanaged(void){};
+        var right_set = std.StringHashMapUnmanaged(void).empty;
         while (try self.right.next()) |*r| {
             var row = r.*;
             defer row.deinit();
@@ -19161,7 +19161,7 @@ test "JSON any key exists ?| operator" {
     const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
     const json_val = Value{ .text = json_text };
 
-    var keys_arr = std.ArrayListUnmanaged(Value){};
+    var keys_arr = std.ArrayListUnmanaged(Value).empty;
     defer keys_arr.deinit(allocator);
     try keys_arr.append(allocator, Value{ .text = "x" });
     try keys_arr.append(allocator, Value{ .text = "b" });
@@ -19180,7 +19180,7 @@ test "JSON any key exists with no matches" {
     const json_text = "{\"a\":1,\"b\":2}";
     const json_val = Value{ .text = json_text };
 
-    var keys_arr = std.ArrayListUnmanaged(Value){};
+    var keys_arr = std.ArrayListUnmanaged(Value).empty;
     defer keys_arr.deinit(allocator);
     try keys_arr.append(allocator, Value{ .text = "x" });
     try keys_arr.append(allocator, Value{ .text = "y" });
@@ -19199,7 +19199,7 @@ test "JSON all keys exist ?& operator" {
     const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
     const json_val = Value{ .text = json_text };
 
-    var keys_arr = std.ArrayListUnmanaged(Value){};
+    var keys_arr = std.ArrayListUnmanaged(Value).empty;
     defer keys_arr.deinit(allocator);
     try keys_arr.append(allocator, Value{ .text = "a" });
     try keys_arr.append(allocator, Value{ .text = "b" });
@@ -19218,7 +19218,7 @@ test "JSON all keys exist with one missing" {
     const json_text = "{\"a\":1,\"b\":2}";
     const json_val = Value{ .text = json_text };
 
-    var keys_arr = std.ArrayListUnmanaged(Value){};
+    var keys_arr = std.ArrayListUnmanaged(Value).empty;
     defer keys_arr.deinit(allocator);
     try keys_arr.append(allocator, Value{ .text = "a" });
     try keys_arr.append(allocator, Value{ .text = "c" });
@@ -19237,7 +19237,7 @@ test "JSON path extract #> operator" {
     const json_text = "{\"a\":{\"b\":{\"c\":42}}}";
     const json_val = Value{ .text = json_text };
 
-    var path_arr = std.ArrayListUnmanaged(Value){};
+    var path_arr = std.ArrayListUnmanaged(Value).empty;
     defer {
         for (path_arr.items) |item| item.free(allocator);
         path_arr.deinit(allocator);
@@ -19261,7 +19261,7 @@ test "JSON path extract with array index" {
     const json_text = "{\"items\":[{\"id\":1},{\"id\":2}]}";
     const json_val = Value{ .text = json_text };
 
-    var path_arr = std.ArrayListUnmanaged(Value){};
+    var path_arr = std.ArrayListUnmanaged(Value).empty;
     defer {
         for (path_arr.items) |item| item.free(allocator);
         path_arr.deinit(allocator);
@@ -19347,7 +19347,7 @@ test "JSON delete path #- operator" {
     const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
     const json_val = Value{ .text = json_text };
 
-    var path_arr = std.ArrayListUnmanaged(Value){};
+    var path_arr = std.ArrayListUnmanaged(Value).empty;
     defer {
         for (path_arr.items) |item| item.free(allocator);
         path_arr.deinit(allocator);
@@ -19376,7 +19376,7 @@ test "JSON path extract #> with as_text=false returns valid JSON for object" {
     const allocator = std.testing.allocator;
     // '{"a":{"b":1}}' #> '{a}' → '{"b":1}' (JSON string, not text repr)
     const json_val = Value{ .text = "{\"a\":{\"b\":1}}" };
-    var path_arr = std.ArrayListUnmanaged(Value){};
+    var path_arr = std.ArrayListUnmanaged(Value).empty;
     defer {
         for (path_arr.items) |item| item.free(allocator);
         path_arr.deinit(allocator);
@@ -19707,7 +19707,7 @@ test "to_tsvector: basic tokenization" {
 
 test "appendStemmedToken: lowercases and stems, drops stop words" {
     const allocator = std.testing.allocator;
-    var tokens = std.ArrayListUnmanaged([]const u8){};
+    var tokens = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (tokens.items) |t| allocator.free(t);
         tokens.deinit(allocator);
@@ -19729,7 +19729,7 @@ test "appendStemmedToken: append failure leaks nothing" {
             .{ .fail_index = fail_index },
         );
         const allocator = failing.allocator();
-        var tokens = std.ArrayListUnmanaged([]const u8){};
+        var tokens = std.ArrayListUnmanaged([]const u8).empty;
         defer tokens.deinit(allocator);
 
         if (appendStemmedToken(allocator, &tokens, "running")) |_| {
@@ -21855,9 +21855,9 @@ test "LocksScanOp ORDER BY sorts by pid" {
 
     // Verify we got all 3 pids (order may vary)
     try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expect(std.mem.indexOfScalar(i64, &pids, 100) != null);
-    try std.testing.expect(std.mem.indexOfScalar(i64, &pids, 200) != null);
-    try std.testing.expect(std.mem.indexOfScalar(i64, &pids, 300) != null);
+    try std.testing.expect(std.mem.findScalar(i64, &pids, 100) != null);
+    try std.testing.expect(std.mem.findScalar(i64, &pids, 200) != null);
+    try std.testing.expect(std.mem.findScalar(i64, &pids, 300) != null);
 }
 
 test "LocksScanOp LIMIT restricts result count" {
@@ -23876,10 +23876,10 @@ test "jsonb_pretty formats simple object with indentation" {
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Pretty-printed JSON should contain newline characters
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
     // Should contain indentation (spaces)
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "  ") != null or
-        std.mem.indexOf(u8, result.text, "    ") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "  ") != null or
+        std.mem.find(u8, result.text, "    ") != null);
 }
 
 test "json_pretty formats array with indentation" {
@@ -23895,7 +23895,7 @@ test "json_pretty formats array with indentation" {
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Pretty-printed array should contain newline
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
 }
 
 test "jsonb_pretty returns NULL for NULL input" {
@@ -23938,7 +23938,7 @@ test "json_pretty formats nested object" {
     const result = try evalFunctionCall(allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
 }
 
 test "json_object with single array creates object from alternating keys/values" {
@@ -23954,8 +23954,8 @@ test "json_object with single array creates object from alternating keys/values"
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Result should be valid JSON containing both keys and values
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"a\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"1\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"a\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"1\"") != null);
 }
 
 test "json_object with two arrays creates object from key and value arrays" {
@@ -23971,8 +23971,8 @@ test "json_object with two arrays creates object from key and value arrays" {
     const result = try evalFunctionCall(allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"x\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"10\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"x\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"10\"") != null);
 }
 
 test "json_object returns NULL when first argument is NULL" {
@@ -32705,8 +32705,8 @@ test "row_to_json basic two columns converts to JSON object" {
 
     // JSON should contain "id":1 and "name":"Alice"
     // Expected: {"id":1,"name":"Alice"} or similar
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
 }
 
 test "row_to_json with NULL value converts to null in JSON" {
@@ -32733,8 +32733,8 @@ test "row_to_json with NULL value converts to null in JSON" {
     try std.testing.expect(result == .text);
 
     // JSON should contain "x":null
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"x\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "null") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"x\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "null") != null);
 }
 
 test "row_to_json with no matching prefix returns NULL" {
@@ -32785,8 +32785,8 @@ test "row_to_json with single real-valued column" {
     try std.testing.expect(result == .text);
 
     // Should contain "score":3.14... (unquoted real number)
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"score\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "3.14") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"score\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "3.14") != null);
 }
 
 test "row_to_json with pretty=false produces compact JSON" {
@@ -32819,9 +32819,9 @@ test "row_to_json with pretty=false produces compact JSON" {
 
     // Compact JSON should NOT have newlines (or should be minimal)
     // For now, just verify it contains the field names
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"name\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"active\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"active\"") != null);
 }
 
 test "row_to_json with pretty=true produces formatted JSON" {
@@ -32853,8 +32853,8 @@ test "row_to_json with pretty=true produces formatted JSON" {
 
     // Pretty JSON should contain newlines or indentation
     // At minimum, should be valid JSON with the fields
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
 }
 
 test "row_to_json with NULL argument returns NULL" {
@@ -32927,11 +32927,11 @@ test "row_to_json with mixed data types" {
 
     // Should return valid JSON with all fields
     try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"a\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"b\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"c\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"d\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.text, "\"e\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"a\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"b\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"c\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"d\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "\"e\"") != null);
 }
 
 // ────────────────────────────────
@@ -33973,7 +33973,7 @@ test "step 5: IndexOnlyScanOp iterates covering index B+Tree returning all rows"
     );
 
     // Iterate and collect all rows
-    var rows = std.ArrayListUnmanaged(Row){};
+    var rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (rows.items) |*r| r.deinit();
         rows.deinit(allocator);
@@ -34102,7 +34102,7 @@ test "step 5: IndexOnlyScanOp MVCC filters invisible rows" {
     index_only_scan.mvcc_ctx = mvcc_ctx;
 
     // Iterate and collect visible rows only
-    var rows = std.ArrayListUnmanaged(Row){};
+    var rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (rows.items) |*r| r.deinit();
         rows.deinit(allocator);
@@ -34160,7 +34160,7 @@ test "step 5: IndexOnlyScanOp returns empty result on empty index" {
         &col_names,
     );
 
-    var rows = std.ArrayListUnmanaged(Row){};
+    var rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (rows.items) |*r| r.deinit();
         rows.deinit(allocator);
@@ -34282,7 +34282,7 @@ test "step 5b: IndexOnlyScanOp with composite_key decodes indexed column correct
     // (This is the expected TDD red state for the regression fix)
     index_only_scan.composite_key = true;
 
-    var rows = std.ArrayListUnmanaged(Row){};
+    var rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (rows.items) |*r| r.deinit();
         rows.deinit(allocator);

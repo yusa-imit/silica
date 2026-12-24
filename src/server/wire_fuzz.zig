@@ -170,7 +170,7 @@ test "Fuzz Parse.parse with malformed lengths" {
     var i: usize = 0;
     while (i < 50) : (i += 1) {
         // Generate payload with random length fields
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         // Statement name length
@@ -213,7 +213,7 @@ test "Fuzz Bind.parse with parameter variations" {
 
     var i: usize = 0;
     while (i < 50) : (i += 1) {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         // Portal name
@@ -279,7 +279,7 @@ test "Fuzz Execute.parse with name variations" {
 
     var i: usize = 0;
     while (i < 50) : (i += 1) {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         // Portal name
@@ -304,7 +304,7 @@ test "Fuzz Close.parse with type variations" {
 
     var i: usize = 0;
     while (i < 50) : (i += 1) {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(allocator);
 
         // Close type (random byte)

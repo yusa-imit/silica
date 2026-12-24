@@ -547,7 +547,7 @@ pub const JsonbOpsOpClass = struct {
             .{},
         ) catch return error.InvalidKey;
 
-        var entries = std.ArrayList([]const u8){};
+        var entries = std.ArrayList([]const u8).empty;
         errdefer {
             for (entries.items) |e| allocator.free(e);
             entries.deinit(allocator);
@@ -655,7 +655,7 @@ pub const TsvectorOpsOpClass = struct {
         }
 
         // Split on single space " "
-        var lexemes = std.ArrayList([]const u8){};
+        var lexemes = std.ArrayList([]const u8).empty;
         errdefer {
             for (lexemes.items) |lex| allocator.free(lex);
             lexemes.deinit(allocator);
@@ -727,7 +727,7 @@ pub const TsvectorOpsOpClass = struct {
         }
 
         // Split on " & " (space-ampersand-space)
-        var lexemes = std.ArrayList([]const u8){};
+        var lexemes = std.ArrayList([]const u8).empty;
         errdefer {
             for (lexemes.items) |lex| allocator.free(lex);
             lexemes.deinit(allocator);
@@ -943,7 +943,7 @@ pub const GIN = struct {
         // Strategy 1 (overlaps, e.g. &&/?|): union of all posting lists, deduped.
         // Every other strategy (e.g. 0 = @>/contains-all, ?&): intersection.
         if (strategy == 1) {
-            var result = std.ArrayList(ItemPointer){};
+            var result = std.ArrayList(ItemPointer).empty;
             defer result.deinit(self.allocator);
 
             for (posting_lists) |list| {
@@ -975,7 +975,7 @@ pub const GIN = struct {
         }
 
         // Collect items that appear in all posting lists
-        var result = std.ArrayList(ItemPointer){};
+        var result = std.ArrayList(ItemPointer).empty;
         defer result.deinit(self.allocator);
 
         outer: for (posting_lists[shortest_idx]) |item| {
@@ -1282,7 +1282,7 @@ pub const GIN = struct {
 
     /// Read all tuple IDs from a posting tree chain (follows next_page_id links).
     fn readPostingTree(self: *GIN, tree_page_id: u32) ![]ItemPointer {
-        var all_tuples = std.ArrayList(ItemPointer){};
+        var all_tuples = std.ArrayList(ItemPointer).empty;
         errdefer all_tuples.deinit(self.allocator);
 
         var current_page_id = tree_page_id;

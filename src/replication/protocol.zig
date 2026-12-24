@@ -184,19 +184,19 @@ pub const MessageTag = enum(u8) {
 
 /// Serialize frontend message to bytes
 pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) ![]u8 {
-    var buf = std.ArrayList(u8){};
+    var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     const writer = buf.writer(allocator);
 
     switch (msg) {
         .start_replication => |sr| {
-            try writer.writeByte(@intFromEnum(MessageTag.start_replication));
+            try writer.writeByte(@backingInt(MessageTag.start_replication));
             try writer.writeInt(u32, @intCast(sr.slot_name.len), .little);
             try writer.writeAll(sr.slot_name);
             try writer.writeInt(u64, sr.start_lsn, .little);
         },
         .standby_status => |ss| {
-            try writer.writeByte(@intFromEnum(MessageTag.standby_status));
+            try writer.writeByte(@backingInt(MessageTag.standby_status));
             try writer.writeInt(u64, ss.write_lsn, .little);
             try writer.writeInt(u64, ss.flush_lsn, .little);
             try writer.writeInt(u64, ss.apply_lsn, .little);
@@ -204,21 +204,21 @@ pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) ![]u
             try writer.writeByte(if (ss.reply_requested) 1 else 0);
         },
         .create_slot => |cs| {
-            try writer.writeByte(@intFromEnum(MessageTag.create_slot));
+            try writer.writeByte(@backingInt(MessageTag.create_slot));
             try writer.writeInt(u32, @intCast(cs.slot_name.len), .little);
             try writer.writeAll(cs.slot_name);
             try writer.writeByte(if (cs.temporary) 1 else 0);
         },
         .drop_slot => |ds| {
-            try writer.writeByte(@intFromEnum(MessageTag.drop_slot));
+            try writer.writeByte(@backingInt(MessageTag.drop_slot));
             try writer.writeInt(u32, @intCast(ds.slot_name.len), .little);
             try writer.writeAll(ds.slot_name);
         },
         .identify_system => {
-            try writer.writeByte(@intFromEnum(MessageTag.identify_system));
+            try writer.writeByte(@backingInt(MessageTag.identify_system));
         },
         .base_backup => {
-            try writer.writeByte(@intFromEnum(MessageTag.base_backup));
+            try writer.writeByte(@backingInt(MessageTag.base_backup));
         },
     }
 
@@ -227,16 +227,16 @@ pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) ![]u
 
 /// Serialize backend message to bytes
 pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) ![]u8 {
-    var buf = std.ArrayList(u8){};
+    var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     const writer = buf.writer(allocator);
 
     switch (msg) {
         .copyboth_response => {
-            try writer.writeByte(@intFromEnum(MessageTag.copyboth));
+            try writer.writeByte(@backingInt(MessageTag.copyboth));
         },
         .wal_data => |wd| {
-            try writer.writeByte(@intFromEnum(MessageTag.wal_data));
+            try writer.writeByte(@backingInt(MessageTag.wal_data));
             try writer.writeInt(u64, wd.wal_start, .little);
             try writer.writeInt(u64, wd.wal_end, .little);
             try writer.writeInt(i64, wd.server_timestamp, .little);
@@ -244,13 +244,13 @@ pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) ![]u8 
             try writer.writeAll(wd.data);
         },
         .keepalive => |ka| {
-            try writer.writeByte(@intFromEnum(MessageTag.keepalive));
+            try writer.writeByte(@backingInt(MessageTag.keepalive));
             try writer.writeInt(u64, ka.wal_end, .little);
             try writer.writeInt(i64, ka.server_timestamp, .little);
             try writer.writeByte(if (ka.reply_requested) 1 else 0);
         },
         .system_info => |si| {
-            try writer.writeByte(@intFromEnum(MessageTag.system_info));
+            try writer.writeByte(@backingInt(MessageTag.system_info));
             try writer.writeInt(u32, @intCast(si.system_id.len), .little);
             try writer.writeAll(si.system_id);
             try writer.writeInt(u32, si.timeline_id, .little);
@@ -259,12 +259,12 @@ pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) ![]u8 
             try writer.writeAll(si.database_name);
         },
         .error_response => |er| {
-            try writer.writeByte(@intFromEnum(MessageTag.error_response));
+            try writer.writeByte(@backingInt(MessageTag.error_response));
             try writer.writeInt(u32, @intCast(er.message.len), .little);
             try writer.writeAll(er.message);
         },
         .backup_data => |bd| {
-            try writer.writeByte(@intFromEnum(MessageTag.backup_data));
+            try writer.writeByte(@backingInt(MessageTag.backup_data));
             try writer.writeInt(u32, @intCast(bd.file_path.len), .little);
             try writer.writeAll(bd.file_path);
             try writer.writeInt(u64, bd.file_size, .little);

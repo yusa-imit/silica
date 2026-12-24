@@ -522,7 +522,7 @@ fn deriveOutputSchemaFromNode(
     switch (node.*) {
         .project => |proj| {
             // SELECT statement with explicit columns
-            var fields = std.ArrayListUnmanaged(OutputField){};
+            var fields = std.ArrayListUnmanaged(OutputField).empty;
             const default_table = findScanTable(proj.input);
 
             for (proj.columns) |col| {
@@ -606,7 +606,7 @@ fn deriveOutputSchemaFromNode(
             // INSERT ... VALUES
             // Check if there's a RETURNING clause
             if (vals.returning) |ret| {
-                var fields = std.ArrayListUnmanaged(OutputField){};
+                var fields = std.ArrayListUnmanaged(OutputField).empty;
 
                 for (ret) |result_col| {
                     switch (result_col) {
@@ -769,7 +769,7 @@ pub const Planner = struct {
     arena: *ast.AstArena,
     schema: SchemaProvider,
     /// CTE names currently in scope (for planTableRef to recognize CTE references).
-    cte_names: std.StringHashMapUnmanaged(void) = .{},
+    cte_names: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn init(arena: *ast.AstArena, schema: SchemaProvider) Planner {
         return .{
@@ -833,7 +833,7 @@ pub const Planner = struct {
 
         // 0. Plan CTEs (in definition order)
         const alloc = self.arena.allocator();
-        var cte_plans = std.ArrayListUnmanaged(CtePlan){};
+        var cte_plans = std.ArrayListUnmanaged(CtePlan).empty;
         for (stmt.ctes) |cte| {
             // For recursive CTEs, register name BEFORE planning so self-reference resolves
             if (stmt.recursive) {
@@ -1051,7 +1051,7 @@ pub const Planner = struct {
                 // Check for system tables (pg_stat_activity, pg_locks)
                 if (std.mem.eql(u8, tn.name, "pg_stat_activity")) {
                     // Define pg_stat_activity column schema
-                    var cols = std.ArrayListUnmanaged(ColumnRef){};
+                    var cols = std.ArrayListUnmanaged(ColumnRef).empty;
                     cols.append(
                         alloc,
                         .{ .table = "pg_stat_activity", .column = "pid", .col_type = .integer },
@@ -1112,7 +1112,7 @@ pub const Planner = struct {
 
                 if (std.mem.eql(u8, tn.name, "pg_locks")) {
                     // Define pg_locks column schema
-                    var cols = std.ArrayListUnmanaged(ColumnRef){};
+                    var cols = std.ArrayListUnmanaged(ColumnRef).empty;
                     cols.append(
                         alloc,
                         .{ .table = "pg_locks", .column = "locktype", .col_type = .text },
@@ -1149,7 +1149,7 @@ pub const Planner = struct {
 
                 // Resolve column metadata from schema
                 if (self.schema.getTable(alloc, tn.name)) |info| {
-                    var cols = std.ArrayListUnmanaged(ColumnRef){};
+                    var cols = std.ArrayListUnmanaged(ColumnRef).empty;
                     for (info.columns) |col| {
                         cols.append(alloc, .{
                             .table = tn.name,
@@ -1208,7 +1208,7 @@ pub const Planner = struct {
         columns: []const ast.ResultColumn,
     ) PlanError![]const PlanNode.ProjectColumn {
         const alloc = self.arena.allocator();
-        var result = std.ArrayListUnmanaged(PlanNode.ProjectColumn){};
+        var result = std.ArrayListUnmanaged(PlanNode.ProjectColumn).empty;
 
         for (columns) |col| {
             switch (col) {
@@ -1245,7 +1245,7 @@ pub const Planner = struct {
         columns: []const ast.ResultColumn,
     ) PlanError![]const PlanNode.AggregateExpr {
         const alloc = self.arena.allocator();
-        var aggs = std.ArrayListUnmanaged(PlanNode.AggregateExpr){};
+        var aggs = std.ArrayListUnmanaged(PlanNode.AggregateExpr).empty;
 
         for (columns) |col| {
             switch (col) {
@@ -1275,8 +1275,8 @@ pub const Planner = struct {
         window_defs: []const ast.WindowDef,
     ) PlanError!WindowExtractResult {
         const alloc = self.arena.allocator();
-        var funcs = std.ArrayListUnmanaged(*const ast.Expr){};
-        var aliases = std.ArrayListUnmanaged(?[]const u8){};
+        var funcs = std.ArrayListUnmanaged(*const ast.Expr).empty;
+        var aliases = std.ArrayListUnmanaged(?[]const u8).empty;
 
         for (columns) |col| {
             switch (col) {
@@ -1373,8 +1373,8 @@ pub const Planner = struct {
 
                 // Thread inline ORDER BY (e.g. string_agg(col, ',' ORDER BY col)) into plan
                 const a = self.arena.allocator();
-                var fc_order_exprs = std.ArrayListUnmanaged(*const ast.Expr){};
-                var fc_order_dirs = std.ArrayListUnmanaged(ast.OrderDirection){};
+                var fc_order_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
+                var fc_order_dirs = std.ArrayListUnmanaged(ast.OrderDirection).empty;
                 for (fc.order_by) |item| {
                     fc_order_exprs.append(a, item.expr) catch return null;
                     fc_order_dirs.append(a, item.direction) catch return null;
@@ -1408,8 +1408,8 @@ pub const Planner = struct {
                 };
                 // Collect order_by expressions and directions
                 const a = self.arena.allocator();
-                var order_exprs = std.ArrayListUnmanaged(*const ast.Expr){};
-                var order_dirs = std.ArrayListUnmanaged(ast.OrderDirection){};
+                var order_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
+                var order_dirs = std.ArrayListUnmanaged(ast.OrderDirection).empty;
                 for (osa.order_by) |item| {
                     order_exprs.append(a, item.expr) catch return null;
                     order_dirs.append(a, item.direction) catch return null;
@@ -1456,7 +1456,7 @@ pub const Planner = struct {
 
         // Wrap assignments as project columns
         const alloc = self.arena.allocator();
-        var proj_cols = std.ArrayListUnmanaged(PlanNode.ProjectColumn){};
+        var proj_cols = std.ArrayListUnmanaged(PlanNode.ProjectColumn).empty;
         for (stmt.assignments) |assignment| {
             proj_cols.append(alloc, .{
                 .expr = assignment.value,
@@ -1780,7 +1780,7 @@ fn expandGroupBySpec(alloc: std.mem.Allocator, spec: *const ast.GroupBySpec) !st
 } {
     switch (spec.*) {
         .regular => |cols| {
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr){};
+            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
             try sets.append(alloc, cols);
             return .{
                 .all_cols = cols,
@@ -1789,7 +1789,7 @@ fn expandGroupBySpec(alloc: std.mem.Allocator, spec: *const ast.GroupBySpec) !st
         },
         .rollup => |cols| {
             // ROLLUP(c1,...,cn) → n+1 sets: (c1..cn), (c1..cn-1), ..., (c1), ()
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr){};
+            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
             var i: usize = cols.len + 1;
             while (i > 0) {
                 i -= 1;
@@ -1804,11 +1804,11 @@ fn expandGroupBySpec(alloc: std.mem.Allocator, spec: *const ast.GroupBySpec) !st
             // CUBE(c1,...,cn) → 2^n sets (all subsets), largest first
             const n = cols.len;
             const num_sets: usize = @as(usize, 1) << @as(u6, @intCast(n));
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr){};
+            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
             var m: usize = num_sets;
             while (m > 0) : (m -= 1) {
                 const cur_mask = m - 1;
-                var subset = std.ArrayListUnmanaged(*const ast.Expr){};
+                var subset = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 for (cols, 0..) |col, j| {
                     const shift = @as(u6, @intCast(j));
                     if ((cur_mask >> shift) & 1 == 1) {
@@ -1824,7 +1824,7 @@ fn expandGroupBySpec(alloc: std.mem.Allocator, spec: *const ast.GroupBySpec) !st
         },
         .grouping_sets => |gsets| {
             // Deduplicate columns across all sets using structural equality
-            var all_cols_list = std.ArrayListUnmanaged(*const ast.Expr){};
+            var all_cols_list = std.ArrayListUnmanaged(*const ast.Expr).empty;
             for (gsets) |gset| {
                 for (gset) |col| {
                     var found = false;
@@ -2189,7 +2189,7 @@ test "plan CREATE TABLE" {
 
     try testing.expectEqual(PlanType.create_table, plan.plan_type);
     switch (plan.root.*) {
-        .empty => |e| try testing.expect(std.mem.indexOf(u8, e.description, "products") != null),
+        .empty => |e| try testing.expect(std.mem.find(u8, e.description, "products") != null),
         else => return error.InvalidPlan,
     }
 }
@@ -2204,7 +2204,7 @@ test "plan DROP TABLE" {
 
     try testing.expectEqual(PlanType.drop_table, plan.plan_type);
     switch (plan.root.*) {
-        .empty => |e| try testing.expect(std.mem.indexOf(u8, e.description, "users") != null),
+        .empty => |e| try testing.expect(std.mem.find(u8, e.description, "users") != null),
         else => return error.InvalidPlan,
     }
 }
@@ -2225,8 +2225,8 @@ test "plan CREATE INDEX" {
     try testing.expectEqual(PlanType.create_index, plan.plan_type);
     switch (plan.root.*) {
         .empty => |e| {
-            try testing.expect(std.mem.indexOf(u8, e.description, "idx_name") != null);
-            try testing.expect(std.mem.indexOf(u8, e.description, "users") != null);
+            try testing.expect(std.mem.find(u8, e.description, "idx_name") != null);
+            try testing.expect(std.mem.find(u8, e.description, "users") != null);
         },
         else => return error.InvalidPlan,
     }
@@ -2299,8 +2299,8 @@ test "formatPlan simple select" {
     var w = fbs.writer();
     try formatPlan(plan.root, &w, 0);
     const output = fbs.getWritten();
-    try testing.expect(std.mem.indexOf(u8, output, "Project") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Scan: users") != null);
+    try testing.expect(std.mem.find(u8, output, "Project") != null);
+    try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
 }
 
 test "formatPlanHeader describes one node without children or indentation" {
@@ -2346,9 +2346,9 @@ test "formatPlan with filter and sort" {
     var w = fbs.writer();
     try formatPlan(plan.root, &w, 0);
     const output = fbs.getWritten();
-    try testing.expect(std.mem.indexOf(u8, output, "Sort") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Filter") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Scan") != null);
+    try testing.expect(std.mem.find(u8, output, "Sort") != null);
+    try testing.expect(std.mem.find(u8, output, "Filter") != null);
+    try testing.expect(std.mem.find(u8, output, "Scan") != null);
 }
 
 test "plan SELECT with aggregate functions" {
@@ -2829,9 +2829,9 @@ test "formatPlan set operation" {
     var w = fbs.writer();
     try formatPlan(plan.root, &w, 0);
     const output = fbs.getWritten();
-    try testing.expect(std.mem.indexOf(u8, output, "SetOp: Union All") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Scan: users") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Scan: orders") != null);
+    try testing.expect(std.mem.find(u8, output, "SetOp: Union All") != null);
+    try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
+    try testing.expect(std.mem.find(u8, output, "Scan: orders") != null);
 }
 
 test "plan SELECT DISTINCT" {
@@ -2971,7 +2971,7 @@ test "formatPlan distinct" {
     var w = fbs.writer();
     try formatPlan(plan.root, &w, 0);
     const output = fbs.getWritten();
-    try testing.expect(std.mem.indexOf(u8, output, "Distinct\n") != null);
+    try testing.expect(std.mem.find(u8, output, "Distinct\n") != null);
 }
 
 test "formatPlan distinct on" {
@@ -2992,7 +2992,7 @@ test "formatPlan distinct on" {
     var w = fbs.writer();
     try formatPlan(plan.root, &w, 0);
     const output = fbs.getWritten();
-    try testing.expect(std.mem.indexOf(u8, output, "Distinct On (1 exprs)") != null);
+    try testing.expect(std.mem.find(u8, output, "Distinct On (1 exprs)") != null);
 }
 
 test "plan recursive CTE" {
@@ -4072,9 +4072,9 @@ test "formatPlan: MATCH_RECOGNIZE node outputs MatchRecognize text" {
     const output = fbs.getWritten();
 
     // Verify output contains "MatchRecognize"
-    try testing.expect(std.mem.indexOf(u8, output, "MatchRecognize") != null);
+    try testing.expect(std.mem.find(u8, output, "MatchRecognize") != null);
     // Verify nested Scan line appears
-    try testing.expect(std.mem.indexOf(u8, output, "Scan: orders") != null);
+    try testing.expect(std.mem.find(u8, output, "Scan: orders") != null);
 }
 
 test "formatPlan: MATCH_RECOGNIZE indents nested scan correctly" {

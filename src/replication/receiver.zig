@@ -88,7 +88,7 @@ pub const WalReceiver = struct {
             .last_status_update = std.time.microTimestamp(),
             .connected = false,
             .wal_file = null,
-            .apply_buffer = std.ArrayList(u8){},
+            .apply_buffer = std.ArrayList(u8).empty,
         };
     }
 

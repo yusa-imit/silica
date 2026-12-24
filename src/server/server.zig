@@ -225,7 +225,7 @@ pub const Server = struct {
                 try auth.authenticateTrust(startup.user);
 
                 // Send AuthenticationOk
-                var write_buf = std.ArrayListUnmanaged(u8){};
+                var write_buf = std.ArrayListUnmanaged(u8).empty;
                 defer write_buf.deinit(self.allocator);
                 const writer = write_buf.writer(self.allocator);
 
@@ -238,7 +238,7 @@ pub const Server = struct {
                 const salt = auth.generateMd5Salt(std.crypto.random);
 
                 // Send AuthenticationMD5Password
-                var write_buf = std.ArrayListUnmanaged(u8){};
+                var write_buf = std.ArrayListUnmanaged(u8).empty;
                 defer write_buf.deinit(self.allocator);
                 var writer = write_buf.writer(self.allocator);
 
@@ -275,7 +275,7 @@ pub const Server = struct {
             .scram_sha_256 => {
                 // SCRAM-SHA-256: send challenge (simplified - full SASL exchange TBD)
                 // For now, fall back to AuthenticationCleartextPassword
-                var write_buf = std.ArrayListUnmanaged(u8){};
+                var write_buf = std.ArrayListUnmanaged(u8).empty;
                 defer write_buf.deinit(self.allocator);
                 var writer = write_buf.writer(self.allocator);
 
@@ -310,7 +310,7 @@ pub const Server = struct {
 
         // Send ParameterStatus messages
         {
-            var write_buf = std.ArrayListUnmanaged(u8){};
+            var write_buf = std.ArrayListUnmanaged(u8).empty;
             defer write_buf.deinit(self.allocator);
             const writer = write_buf.writer(self.allocator);
 
@@ -329,7 +329,7 @@ pub const Server = struct {
 
         // Send ReadyForQuery
         {
-            var write_buf = std.ArrayListUnmanaged(u8){};
+            var write_buf = std.ArrayListUnmanaged(u8).empty;
             defer write_buf.deinit(self.allocator);
             const writer = write_buf.writer(self.allocator);
 
@@ -355,7 +355,7 @@ pub const Server = struct {
         }.read);
         const reader = StreamReader{ .context = stream };
 
-        var write_buf = std.ArrayListUnmanaged(u8){};
+        var write_buf = std.ArrayListUnmanaged(u8).empty;
         defer write_buf.deinit(self.allocator);
 
         // Main message loop (startup handshake already completed)

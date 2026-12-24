@@ -100,7 +100,7 @@ pub const Query = struct {
     }
 
     pub fn write(self: Query, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(FrontendMessageType.query));
+        try writer.writeByte(@backingInt(FrontendMessageType.query));
         const len: i32 = @intCast(4 + self.query.len + 1); // length + query + null
         try writer.writeInt(i32, len, .big);
         try writer.writeAll(self.query);
@@ -118,13 +118,13 @@ pub const Parse = struct {
         var offset: usize = 0;
 
         // Statement name (null-terminated)
-        const stmt_name_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse
+        const stmt_name_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse
             return error.InvalidMessage;
         const stmt_name = payload[offset..stmt_name_end];
         offset = stmt_name_end + 1;
 
         // Query string (null-terminated)
-        const query_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse
+        const query_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse
             return error.InvalidMessage;
         const query = payload[offset..query_end];
         offset = query_end + 1;
@@ -170,13 +170,13 @@ pub const Bind = struct {
         var offset: usize = 0;
 
         // Portal name (null-terminated)
-        const portal_name_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse
+        const portal_name_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse
             return error.InvalidMessage;
         const portal_name = payload[offset..portal_name_end];
         offset = portal_name_end + 1;
 
         // Statement name (null-terminated)
-        const stmt_name_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse
+        const stmt_name_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse
             return error.InvalidMessage;
         const stmt_name = payload[offset..stmt_name_end];
         offset = stmt_name_end + 1;
@@ -271,7 +271,7 @@ pub const Execute = struct {
         const reader = stream.reader();
 
         // Portal name (null-terminated string)
-        const name_end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidMessage;
+        const name_end = std.mem.findScalar(u8, payload, 0) orelse return error.InvalidMessage;
         const portal_name = payload[0..name_end];
 
         // Seek past the portal name and null terminator
@@ -300,7 +300,7 @@ pub const Close = struct {
 
         // Name (null-terminated string)
         const name_start = 1;
-        const name_end = std.mem.indexOfScalar(u8, payload[name_start..], 0) orelse
+        const name_end = std.mem.findScalar(u8, payload[name_start..], 0) orelse
             return error.InvalidMessage;
         const name = payload[name_start .. name_start + name_end];
 
@@ -327,7 +327,7 @@ pub const Describe = struct {
 
         // Name (null-terminated string)
         const name_start = 1;
-        const name_end = std.mem.indexOfScalar(u8, payload[name_start..], 0) orelse
+        const name_end = std.mem.findScalar(u8, payload[name_start..], 0) orelse
             return error.InvalidMessage;
         const name = payload[name_start .. name_start + name_end];
 
@@ -343,7 +343,7 @@ pub const ParameterDescription = struct {
     param_types: []const i32, // OID array
 
     pub fn write(self: ParameterDescription, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.parameter_description));
+        try writer.writeByte(@backingInt(BackendMessageType.parameter_description));
 
         // Calculate total length
         const total_len: i32 = 4 + 2 + (@as(i32, @intCast(self.param_types.len)) * 4);
@@ -363,7 +363,7 @@ pub const ParameterDescription = struct {
 pub const NoData = struct {
     pub fn write(self: NoData, writer: anytype) !void {
         _ = self;
-        try writer.writeByte(@intFromEnum(BackendMessageType.no_data));
+        try writer.writeByte(@backingInt(BackendMessageType.no_data));
         try writer.writeInt(i32, 4, .big); // length field only (no payload)
     }
 };
@@ -383,7 +383,7 @@ pub const RowDescription = struct {
     fields: []const Field,
 
     pub fn write(self: RowDescription, writer: anytype, allocator: Allocator) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.row_description));
+        try writer.writeByte(@backingInt(BackendMessageType.row_description));
 
         // Calculate total length
         var total_len: i32 = 4 + 2; // length field + field count
@@ -420,7 +420,7 @@ pub const DataRow = struct {
     columns: []const []const u8,
 
     pub fn write(self: DataRow, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.data_row));
+        try writer.writeByte(@backingInt(BackendMessageType.data_row));
 
         // Calculate total length
         var total_len: i32 = 4 + 2; // length field + column count
@@ -445,7 +445,7 @@ pub const CommandComplete = struct {
     tag: []const u8, // e.g., "SELECT 5", "INSERT 0 3", "UPDATE 2"
 
     pub fn write(self: CommandComplete, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.command_complete));
+        try writer.writeByte(@backingInt(BackendMessageType.command_complete));
         const len: i32 = @intCast(4 + self.tag.len + 1);
         try writer.writeInt(i32, len, .big);
         try writer.writeAll(self.tag);
@@ -458,9 +458,9 @@ pub const ReadyForQuery = struct {
     status: TransactionStatus,
 
     pub fn write(self: ReadyForQuery, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.ready_for_query));
+        try writer.writeByte(@backingInt(BackendMessageType.ready_for_query));
         try writer.writeInt(i32, 5, .big); // length = 4 + 1
-        try writer.writeByte(@intFromEnum(self.status));
+        try writer.writeByte(@backingInt(self.status));
     }
 };
 
@@ -474,7 +474,7 @@ pub const ErrorResponse = struct {
     fields: []const Field,
 
     pub fn write(self: ErrorResponse, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.error_response));
+        try writer.writeByte(@backingInt(BackendMessageType.error_response));
 
         // Calculate total length
         var total_len: i32 = 4 + 1; // length field + terminator
@@ -514,21 +514,21 @@ pub const Startup = struct {
 
         var user: ?[]const u8 = null;
         var database: ?[]const u8 = null;
-        var params = std.StringHashMapUnmanaged([]const u8){};
+        var params = std.StringHashMapUnmanaged([]const u8).empty;
         errdefer params.deinit(allocator);
 
         // Parse key-value pairs
         var offset: usize = 4;
         while (offset < payload.len) {
             // Key (null-terminated)
-            const key_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse break;
+            const key_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse break;
             if (key_end == offset) break; // Empty key = end of params
             const key = payload[offset..key_end];
             offset = key_end + 1;
 
             // Value (null-terminated)
             if (offset >= payload.len) return error.InvalidMessage;
-            const value_end = std.mem.indexOfScalarPos(u8, payload, offset, 0) orelse
+            const value_end = std.mem.findScalarPos(u8, payload, offset, 0) orelse
                 return error.InvalidMessage;
             const value = payload[offset..value_end];
             offset = value_end + 1;
@@ -574,15 +574,15 @@ pub const Authentication = struct {
     salt: ?[4]u8, // for MD5
 
     pub fn write(self: Authentication, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.authentication));
+        try writer.writeByte(@backingInt(BackendMessageType.authentication));
 
         if (self.salt) |salt| {
             try writer.writeInt(i32, 12, .big); // length = 4 + 4 + 4
-            try writer.writeInt(i32, @intFromEnum(self.auth_type), .big);
+            try writer.writeInt(i32, @backingInt(self.auth_type), .big);
             try writer.writeAll(&salt);
         } else {
             try writer.writeInt(i32, 8, .big); // length = 4 + 4
-            try writer.writeInt(i32, @intFromEnum(self.auth_type), .big);
+            try writer.writeInt(i32, @backingInt(self.auth_type), .big);
         }
     }
 };
@@ -593,7 +593,7 @@ pub const ParameterStatus = struct {
     value: []const u8,
 
     pub fn write(self: ParameterStatus, writer: anytype) !void {
-        try writer.writeByte(@intFromEnum(BackendMessageType.parameter_status));
+        try writer.writeByte(@backingInt(BackendMessageType.parameter_status));
         const len: i32 = @intCast(4 + self.name.len + 1 + self.value.len + 1);
         try writer.writeInt(i32, len, .big);
         try writer.writeAll(self.name);
@@ -654,7 +654,7 @@ test "Query message serialization" {
     const allocator = std.testing.allocator;
     const query = Query{ .query = "SELECT 1" };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try query.write(buf.writer(allocator));
@@ -700,7 +700,7 @@ test "RowDescription serialization" {
 
     const row_desc = RowDescription{ .fields = fields };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try row_desc.write(buf.writer(allocator), allocator);
@@ -718,7 +718,7 @@ test "DataRow serialization" {
     const columns = &[_][]const u8{ "1", "Alice" };
     const data_row = DataRow{ .columns = columns };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try data_row.write(buf.writer(allocator));
@@ -734,7 +734,7 @@ test "CommandComplete serialization" {
     const allocator = std.testing.allocator;
     const cmd_complete = CommandComplete{ .tag = "SELECT 5" };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try cmd_complete.write(buf.writer(allocator));
@@ -751,7 +751,7 @@ test "ReadyForQuery serialization" {
     const allocator = std.testing.allocator;
     const ready = ReadyForQuery{ .status = .idle };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try ready.write(buf.writer(allocator));
@@ -772,23 +772,23 @@ test "ErrorResponse serialization" {
 
     const err_resp = ErrorResponse{ .fields = fields };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try err_resp.write(buf.writer(allocator));
 
     try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
     // Verify fields are present
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "ERROR") != null);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "42P01") != null);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "table does not exist") != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "ERROR") != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "42P01") != null);
+    try std.testing.expect(std.mem.find(u8, buf.items, "table does not exist") != null);
 }
 
 test "Parse message parsing" {
     const allocator = std.testing.allocator;
 
     // Construct payload: stmt_name + query + param_count + oids
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "stmt1\x00");
@@ -808,7 +808,7 @@ test "Parse message parsing" {
 test "Bind message parsing" {
     const allocator = std.testing.allocator;
 
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -834,7 +834,7 @@ test "readMessage helper" {
     const allocator = std.testing.allocator;
 
     // Construct a Query message: 'Q' + length + "SELECT 1\0"
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.append(allocator, 'Q');
@@ -884,7 +884,7 @@ test "Parse message - truncated param count" {
 
 test "Parse message - truncated param types" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "stmt1\x00");
@@ -919,7 +919,7 @@ test "Bind message - truncated format count" {
 
 test "Bind message - truncated param formats" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -933,7 +933,7 @@ test "Bind message - truncated param formats" {
 
 test "Bind message - truncated param value count" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -948,7 +948,7 @@ test "Bind message - truncated param value count" {
 
 test "Bind message - truncated param value length" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -964,7 +964,7 @@ test "Bind message - truncated param value length" {
 
 test "Bind message - truncated param value data" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -981,7 +981,7 @@ test "Bind message - truncated param value data" {
 
 test "Bind message - NULL param value" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -1003,7 +1003,7 @@ test "Bind message - NULL param value" {
 
 test "Bind message - truncated result format count" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -1021,7 +1021,7 @@ test "Bind message - truncated result format count" {
 
 test "Bind message - truncated result formats" {
     const allocator = std.testing.allocator;
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.appendSlice(allocator, "portal1\x00");
@@ -1041,7 +1041,7 @@ test "Bind message - truncated result formats" {
 test "readMessage - invalid length (too small)" {
     const allocator = std.testing.allocator;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.append(allocator, 'Q');
@@ -1055,7 +1055,7 @@ test "readMessage - invalid length (too small)" {
 test "readMessage - unexpected EOF" {
     const allocator = std.testing.allocator;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.append(allocator, 'Q');
@@ -1074,7 +1074,7 @@ test "Authentication message - with salt" {
         .salt = [4]u8{ 0x12, 0x34, 0x56, 0x78 },
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try auth.write(buf.writer(allocator));
@@ -1094,7 +1094,7 @@ test "Authentication message - without salt" {
         .salt = null,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try auth.write(buf.writer(allocator));
@@ -1110,7 +1110,7 @@ test "DataRow - empty columns" {
     const allocator = std.testing.allocator;
     const data_row = DataRow{ .columns = &[_][]const u8{} };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try data_row.write(buf.writer(allocator));
@@ -1124,7 +1124,7 @@ test "RowDescription - zero fields" {
     const allocator = std.testing.allocator;
     const row_desc = RowDescription{ .fields = &[_]RowDescription.Field{} };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try row_desc.write(buf.writer(allocator), allocator);
@@ -1138,7 +1138,7 @@ test "ErrorResponse - empty fields" {
     const allocator = std.testing.allocator;
     const err_resp = ErrorResponse{ .fields = &[_]ErrorResponse.Field{} };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try err_resp.write(buf.writer(allocator));
@@ -1152,7 +1152,7 @@ test "Query write - empty query string" {
     const allocator = std.testing.allocator;
     const query = Query{ .query = "" };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try query.write(buf.writer(allocator));
@@ -1166,7 +1166,7 @@ test "CommandComplete - empty tag" {
     const allocator = std.testing.allocator;
     const cmd_complete = CommandComplete{ .tag = "" };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try cmd_complete.write(buf.writer(allocator));
@@ -1180,7 +1180,7 @@ test "Startup message parsing" {
     const allocator = std.testing.allocator;
 
     // Build a startup message payload
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     // Protocol version 3.0 = 196608 (0x00030000)
@@ -1203,7 +1203,7 @@ test "Startup message parsing" {
 test "Startup message - missing user" {
     const allocator = std.testing.allocator;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.writer(allocator).writeInt(i32, 196608, .big);
@@ -1216,7 +1216,7 @@ test "Startup message - missing user" {
 test "Startup message - user without database uses user as database" {
     const allocator = std.testing.allocator;
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try buf.writer(allocator).writeInt(i32, 196608, .big);
@@ -1253,7 +1253,7 @@ test "Describe.parse - statement target" {
     const allocator = std.testing.allocator;
 
     // Payload: 'S' + "stmt1\0"
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.append(allocator, 'S');
@@ -1268,7 +1268,7 @@ test "Describe.parse - portal target" {
     const allocator = std.testing.allocator;
 
     // Payload: 'P' + "portal1\0"
-    var payload = std.ArrayListUnmanaged(u8){};
+    var payload = std.ArrayListUnmanaged(u8).empty;
     defer payload.deinit(allocator);
 
     try payload.append(allocator, 'P');
@@ -1309,7 +1309,7 @@ test "ParameterDescription.write - zero parameters" {
 
     const param_desc = ParameterDescription{ .param_types = &.{} };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try param_desc.write(buf.writer(allocator));
@@ -1328,7 +1328,7 @@ test "ParameterDescription.write - single parameter" {
     const param_types = [_]i32{23}; // INT4 OID
     const param_desc = ParameterDescription{ .param_types = &param_types };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try param_desc.write(buf.writer(allocator));
@@ -1349,7 +1349,7 @@ test "ParameterDescription.write - multiple parameters" {
     const param_types = [_]i32{ 23, 25, 16 }; // INT4, TEXT, BOOL
     const param_desc = ParameterDescription{ .param_types = &param_types };
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try param_desc.write(buf.writer(allocator));
@@ -1374,7 +1374,7 @@ test "NoData.write - produces correct 5-byte message" {
 
     const no_data = NoData{};
 
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
     try no_data.write(buf.writer(allocator));
@@ -1390,13 +1390,13 @@ test "Close message distinguishes Describe from Close (sanity check)" {
     const allocator = std.testing.allocator;
 
     // Close is 'C' + 'S'/'P' + name
-    var close_payload = std.ArrayListUnmanaged(u8){};
+    var close_payload = std.ArrayListUnmanaged(u8).empty;
     defer close_payload.deinit(allocator);
     try close_payload.append(allocator, 'S');
     try close_payload.appendSlice(allocator, "stmt1\x00");
 
     // Describe is 'D' but payload is 'S' + name (no Close prefix)
-    var describe_payload = std.ArrayListUnmanaged(u8){};
+    var describe_payload = std.ArrayListUnmanaged(u8).empty;
     defer describe_payload.deinit(allocator);
     try describe_payload.append(allocator, 'S');
     try describe_payload.appendSlice(allocator, "stmt1\x00");

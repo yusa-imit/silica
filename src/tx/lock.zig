@@ -47,8 +47,8 @@ pub const TableLockMode = enum(u8) {
 
     /// Check if this mode conflicts with another mode using PostgreSQL conflict matrix.
     pub fn conflictsWith(self: TableLockMode, other: TableLockMode) bool {
-        const self_level: u8 = @intFromEnum(self);
-        const other_level: u8 = @intFromEnum(other);
+        const self_level: u8 = @backingInt(self);
+        const other_level: u8 = @backingInt(other);
 
         // Conflict matrix (rows = self, columns = other)
         // AS  RS  RE  S   SRE  E   AE
@@ -248,7 +248,7 @@ pub const WaitForGraph = struct {
         const GraphAdapter = struct {
             graph: *const WaitForGraph,
             allocator_: Allocator,
-            neighbors_buf: std.ArrayListUnmanaged(Edge) = .{},
+            neighbors_buf: std.ArrayListUnmanaged(Edge) = .empty,
 
             const Edge = struct { target: u32 };
 
@@ -534,7 +534,7 @@ pub const LockManager = struct {
         self.wait_for.removeNode(self.allocator, xid);
 
         // Release all row locks
-        var row_targets_to_remove = std.ArrayListUnmanaged(LockTarget){};
+        var row_targets_to_remove = std.ArrayListUnmanaged(LockTarget).empty;
         defer row_targets_to_remove.deinit(self.allocator);
 
         var row_it = self.row_locks.iterator();
@@ -551,7 +551,7 @@ pub const LockManager = struct {
         }
 
         // Release all table locks
-        var table_ids_to_clean = std.ArrayListUnmanaged(u32){};
+        var table_ids_to_clean = std.ArrayListUnmanaged(u32).empty;
         defer table_ids_to_clean.deinit(self.allocator);
 
         var table_it = self.table_locks.iterator();

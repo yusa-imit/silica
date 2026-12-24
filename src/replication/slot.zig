@@ -123,7 +123,7 @@ pub const SlotManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var names = std.ArrayList([]const u8){};
+        var names = std.ArrayList([]const u8).empty;
         errdefer names.deinit(allocator);
 
         var it = self.slots.keyIterator();
@@ -206,7 +206,7 @@ pub const SlotManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        var to_remove = std.ArrayList([]const u8){};
+        var to_remove = std.ArrayList([]const u8).empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.slots.iterator();
@@ -429,7 +429,7 @@ test "SlotManager: invalid slot name" {
     try std.testing.expectError(SlotError.InvalidSlotName, manager.createSlot("", false));
 
     // Name too long (> 255 chars)
-    const long_name = "a" ** 256;
+    const long_name = &@as([256]u8, @splat('a'));
     try std.testing.expectError(SlotError.InvalidSlotName, manager.createSlot(long_name, false));
 }
 

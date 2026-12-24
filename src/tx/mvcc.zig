@@ -544,7 +544,7 @@ pub const TransactionManager = struct {
     /// Clean up completed transactions that are below the VACUUM horizon.
     /// This prevents the active_txns map from growing indefinitely.
     pub fn pruneCompleted(self: *TransactionManager) void {
-        var to_remove = std.ArrayListUnmanaged(u32){};
+        var to_remove = std.ArrayListUnmanaged(u32).empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.active_txns.iterator();
@@ -1850,14 +1850,14 @@ test "deserializeVersionedRow — data too short" {
     const allocator = std.testing.allocator;
 
     // Less than MVCC_ROW_OVERHEAD + 2 bytes
-    const short_data = [_]u8{ROW_VERSION_MVCC} ++ [_]u8{0} ** TUPLE_HEADER_SIZE;
+    const short_data = [_]u8{ROW_VERSION_MVCC} ++ @as([TUPLE_HEADER_SIZE]u8, @splat(0));
     try std.testing.expectError(
         error.InvalidRowData,
         deserializeVersionedRow(allocator, &short_data),
     );
 
     // Too short even for magic byte check
-    const very_short = [_]u8{ROW_VERSION_MVCC} ++ [_]u8{0} ** 5;
+    const very_short = [_]u8{ROW_VERSION_MVCC} ++ @as([5]u8, @splat(0));
     try std.testing.expectError(
         error.InvalidRowData,
         deserializeVersionedRow(allocator, &very_short),
@@ -1877,7 +1877,7 @@ test "deserializeVersionedRow — data too short" {
 
 test "isVersionedRow — detection" {
     // Too short — always false
-    try std.testing.expect(!isVersionedRow(&[_]u8{ROW_VERSION_MVCC} ** 5));
+    try std.testing.expect(!isVersionedRow(&@as([5]u8, @splat(ROW_VERSION_MVCC))));
     try std.testing.expect(!isVersionedRow(&[_]u8{}));
     try std.testing.expect(!isVersionedRow(&[_]u8{ROW_VERSION_MVCC}));
     // Exactly MVCC_ROW_OVERHEAD + 1 (need +2 for col_count) — false
@@ -1886,7 +1886,7 @@ test "isVersionedRow — detection" {
     try std.testing.expect(!isVersionedRow(&almost));
 
     // All zeros — no magic byte → false (legacy row)
-    try std.testing.expect(!isVersionedRow(&[_]u8{0} ** 20));
+    try std.testing.expect(!isVersionedRow(&@as([20]u8, @splat(0))));
 
     // Valid MVCC row with magic byte
     var valid_mvcc: [MVCC_ROW_OVERHEAD + 4]u8 = undefined;

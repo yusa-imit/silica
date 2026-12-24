@@ -1252,7 +1252,7 @@ pub const Analyzer = struct {
 
         // If explicit column names are provided, use them
         if (cte.column_names.len > 0) {
-            var cols = std.ArrayListUnmanaged(ColumnInfo){};
+            var cols = std.ArrayListUnmanaged(ColumnInfo).empty;
             for (cte.column_names) |col_name| {
                 cols.append(a, .{
                     .name = col_name,
@@ -1272,7 +1272,7 @@ pub const Analyzer = struct {
         }
 
         // Derive column names from result columns
-        var cols = std.ArrayListUnmanaged(ColumnInfo){};
+        var cols = std.ArrayListUnmanaged(ColumnInfo).empty;
         for (cte.select.columns, 0..) |col, i| {
             const col_name: []const u8 = switch (col) {
                 .all_columns => "*",
@@ -1352,7 +1352,7 @@ pub const Analyzer = struct {
                     );
                 }
 
-                var pattern_vars = std.ArrayListUnmanaged([]const u8){};
+                var pattern_vars = std.ArrayListUnmanaged([]const u8).empty;
                 defer pattern_vars.deinit(self.allocator);
                 self.collectPatternVariables(mr.spec.pattern, &pattern_vars);
 

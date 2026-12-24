@@ -24,7 +24,7 @@ const CostEstimator = cost_mod.CostEstimator;
 
 pub const RequiredColumns = struct {
     all: bool = false,
-    columns: std.ArrayListUnmanaged([]const u8) = .{},
+    columns: std.ArrayListUnmanaged([]const u8) = .empty,
 };
 
 // ── Optimizer ──────────────────────────
@@ -76,14 +76,14 @@ pub const Optimizer = struct {
         allocator: std.mem.Allocator,
         root: *const PlanNode,
     ) std.mem.Allocator.Error!std.StringHashMapUnmanaged(RequiredColumns) {
-        var scan_names = std.StringHashMapUnmanaged(void){};
+        var scan_names = std.StringHashMapUnmanaged(void).empty;
         defer scan_names.deinit(allocator);
 
         // Pass 1: collect scan names from tree
         try self.collectScanNames(root, &scan_names, allocator);
 
         // Initialize result map with RequiredColumns for each scan
-        var result = std.StringHashMapUnmanaged(RequiredColumns){};
+        var result = std.StringHashMapUnmanaged(RequiredColumns).empty;
         var scan_iter = scan_names.keyIterator();
         while (scan_iter.next()) |name_ptr| {
             try result.put(allocator, name_ptr.*, RequiredColumns{});
@@ -655,7 +655,7 @@ pub const Optimizer = struct {
         const req = map.get(key) orelse return scan.columns;
         if (req.all) return scan.columns;
 
-        var filtered = std.ArrayListUnmanaged(planner_mod.ColumnRef){};
+        var filtered = std.ArrayListUnmanaged(planner_mod.ColumnRef).empty;
         for (scan.columns) |col| {
             for (req.columns.items) |name| {
                 if (std.ascii.eqlIgnoreCase(col.column, name)) {
@@ -1111,7 +1111,7 @@ test "optimize LIMIT 0 → empty" {
     const optimized = try opt.optimize(.{ .root = limit_node, .plan_type = .select_query });
 
     switch (optimized.root.*) {
-        .empty => |e| try testing.expect(std.mem.indexOf(u8, e.description, "LIMIT 0") != null),
+        .empty => |e| try testing.expect(std.mem.find(u8, e.description, "LIMIT 0") != null),
         else => return error.InvalidPlan,
     }
 }

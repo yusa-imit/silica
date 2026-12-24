@@ -151,7 +151,7 @@ pub const ConfigManager = struct {
 
     /// Get all parameters as name/value pairs
     pub fn getAll(self: *const ConfigManager, allocator: Allocator) ![]ParamEntry {
-        var list = std.ArrayListUnmanaged(ParamEntry){};
+        var list = std.ArrayListUnmanaged(ParamEntry).empty;
         defer list.deinit(allocator);
 
         var iter = self.values.iterator();

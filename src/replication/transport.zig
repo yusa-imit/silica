@@ -58,7 +58,7 @@ const StreamReader = struct {
 pub fn parseFrontendMessage(allocator: Allocator, reader: anytype) !FrontendMessage {
     // Read tag byte
     const tag_byte = try reader.readByte();
-    const tag: MessageTag = @enumFromInt(tag_byte);
+    const tag: MessageTag = @fromBackingInt(@intCast(tag_byte));
 
     // Parse variant-specific fields based on tag
     return switch (tag) {
@@ -147,7 +147,7 @@ fn readLengthPrefixedBytes(allocator: Allocator, reader: anytype) ![]u8 {
 pub fn parseBackendMessage(allocator: Allocator, reader: anytype) !BackendMessage {
     // Read tag byte
     const tag_byte = try reader.readByte();
-    const tag: MessageTag = @enumFromInt(tag_byte);
+    const tag: MessageTag = @fromBackingInt(@intCast(tag_byte));
 
     // Parse variant-specific fields based on tag
     return switch (tag) {
@@ -462,7 +462,7 @@ test "readLengthPrefixedBytes: truncated payload fails without leaking" {
 
 test "parseBackendMessage: truncated backup_data frees earlier fields" {
     const wire = [_]u8{
-        @intFromEnum(MessageTag.backup_data),
+        @backingInt(MessageTag.backup_data),
         2, 0, 0, 0, 'a', 'b', // file_path
         1, 0, 0, 0, 0, 0, 0, 0, // file_size
         9, 0, 0, 0, 'x', // data claims 9 bytes, only 1 present
@@ -477,7 +477,7 @@ test "parseBackendMessage: truncated backup_data frees earlier fields" {
 
 test "parseBackendMessage: truncated system_info frees system_id" {
     const wire = [_]u8{
-        @intFromEnum(MessageTag.system_info),
+        @backingInt(MessageTag.system_info),
         2, 0, 0, 0, 'i', 'd', // system_id
         7, 0, 0, 0, // timeline_id
         1, 0, 0, 0, 0, 0, 0, 0, // wal_position

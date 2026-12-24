@@ -106,7 +106,7 @@ fn runServer(
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -203,7 +203,7 @@ pub fn main() !void {
     var stdin_buf: [8192]u8 = undefined;
     var reader = stdin.reader(&stdin_buf);
 
-    var input_buf = std.ArrayListUnmanaged(u8){};
+    var input_buf = std.ArrayListUnmanaged(u8).empty;
     defer input_buf.deinit(allocator);
 
     var is_continuation = false;
@@ -296,7 +296,7 @@ pub fn main() !void {
         input_buf.appendSlice(allocator, trimmed) catch continue;
 
         // Check if statement is complete (ends with ';')
-        const accumulated = std.mem.trimRight(u8, input_buf.items, " \t\r\n");
+        const accumulated = std.mem.trimEnd(u8, input_buf.items, " \t\r\n");
         if (accumulated.len == 0) continue;
 
         if (accumulated[accumulated.len - 1] != ';') {
@@ -655,7 +655,7 @@ fn displayRows(
     _ = stderr;
 
     // Collect all rows (we need them all for table mode column widths)
-    var all_rows = std.ArrayListUnmanaged(Row){};
+    var all_rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (all_rows.items) |*row| row.deinit();
         all_rows.deinit(allocator);
@@ -797,7 +797,7 @@ fn formatTable(
         defer table.deinit();
 
         // Convert all rows to string slices
-        var str_rows = std.ArrayListUnmanaged([]const []const u8){};
+        var str_rows = std.ArrayListUnmanaged([]const []const u8).empty;
         defer {
             for (str_rows.items) |row| {
                 for (row) |cell| allocator.free(cell);
@@ -882,7 +882,7 @@ fn formatCsv(
 
 fn writeCsvField(writer: anytype, field: []const u8) !void {
     // Quote field if it contains separator, quotes, or newlines
-    const needs_quoting = std.mem.indexOfAny(u8, field, ",\"\n\r") != null;
+    const needs_quoting = std.mem.findAny(u8, field, ",\"\n\r") != null;
 
     if (needs_quoting) {
         try writer.writeByte('"');
@@ -1871,7 +1871,7 @@ fn readAndExecuteFile(
     defer allocator.free(content);
 
     // Split content into statements by lines first to handle comments
-    var statement_buf = std.ArrayListUnmanaged(u8){};
+    var statement_buf = std.ArrayListUnmanaged(u8).empty;
     defer statement_buf.deinit(allocator);
     var statement_count: usize = 0;
 
@@ -2228,7 +2228,7 @@ fn saveDatabase(
         defer table_info.deinit(source_db.allocator);
 
         // Build CREATE TABLE statement
-        var create_sql: std.ArrayList(u8) = .{};
+        var create_sql: std.ArrayList(u8) = .empty;
         defer create_sql.deinit(allocator);
 
         if (!buildCreateTableSql(allocator, &create_sql, table_name, table_info)) {
@@ -2281,7 +2281,7 @@ fn saveDatabase(
                     }
 
                     // Build INSERT statement
-                    var insert_sql: std.ArrayList(u8) = .{};
+                    var insert_sql: std.ArrayList(u8) = .empty;
                     defer insert_sql.deinit(allocator);
 
                     insert_sql.writer(allocator).print(
@@ -2344,7 +2344,7 @@ fn saveDatabase(
             // Skip auto-generated indexes (PRIMARY KEY, UNIQUE)
             if (idx.index_name.len == 0) continue;
 
-            var create_index_sql: std.ArrayList(u8) = .{};
+            var create_index_sql: std.ArrayList(u8) = .empty;
             defer create_index_sql.deinit(allocator);
 
             create_index_sql.writer(allocator).writeAll("CREATE ") catch continue;
@@ -2497,7 +2497,7 @@ fn importCsvFile(
         if (trimmed.len == 0) continue;
 
         // Parse CSV fields (simple split by separator)
-        var values: std.ArrayList([]const u8) = .{};
+        var values: std.ArrayList([]const u8) = .empty;
         defer values.deinit(allocator);
 
         var field_iter = std.mem.splitSequence(u8, trimmed, csv_separator);
@@ -2511,7 +2511,7 @@ fn importCsvFile(
         // Build INSERT statement
         if (values.items.len == 0) continue;
 
-        var sql_buf: std.ArrayList(u8) = .{};
+        var sql_buf: std.ArrayList(u8) = .empty;
         defer sql_buf.deinit(allocator);
 
         buildCsvInsert(allocator, &sql_buf, table_name, values.items) catch {
@@ -2648,7 +2648,7 @@ fn handleDotCommand(
     } else if (std.mem.eql(u8, cmd, ".help")) {
         printHelp(stdout);
     } else if (std.mem.startsWith(u8, cmd, ".headers")) {
-        const rest = std.mem.trimLeft(u8, cmd[8..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[8..], " \t");
         if (rest.len == 0) {
             // Show current headers setting
             const setting = if (show_headers.*) "on" else "off";
@@ -2663,7 +2663,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .headers on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".timer")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         if (rest.len == 0) {
             // Show current timer setting
             const setting = if (show_timer.*) "on" else "off";
@@ -2678,7 +2678,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .timer on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".stats")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         if (rest.len == 0) {
             // Show current stats setting
             const setting = if (show_stats.*) "on" else "off";
@@ -2693,7 +2693,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .stats on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".bail")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current bail setting
             const setting = if (bail_on_error.*) "on" else "off";
@@ -2708,7 +2708,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .bail on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".eqp")) {
-        const rest = std.mem.trimLeft(u8, cmd[4..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[4..], " \t");
         if (rest.len == 0) {
             // Show current eqp setting
             const setting = if (show_eqp.*) "on" else "off";
@@ -2723,7 +2723,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .eqp on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".output")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             // Reset output to stdout
             if (output_file.*) |f| {
@@ -2747,7 +2747,7 @@ fn handleDotCommand(
             stdout.print("Output redirected to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".once")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .once FILENAME");
         } else {
@@ -2764,7 +2764,7 @@ fn handleDotCommand(
             stdout.print("Next output will be written to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".log")) {
-        const rest = std.mem.trimLeft(u8, cmd[4..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[4..], " \t");
         if (rest.len == 0) {
             // Show current log status
             if (log_file.* != null) {
@@ -2801,7 +2801,7 @@ fn handleDotCommand(
             stdout.print("Logging to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".mode")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current mode
             const mode_name = @tagName(mode.*);
@@ -2815,7 +2815,7 @@ fn handleDotCommand(
             }
         }
     } else if (std.mem.startsWith(u8, cmd, ".separator")) {
-        const rest = std.mem.trimLeft(u8, cmd[10..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[10..], " \t");
         if (rest.len == 0) {
             // Show current separator
             stdout.print("Separator: \"{s}\"\n", .{csv_separator.*}) catch {};
@@ -2831,31 +2831,31 @@ fn handleDotCommand(
     } else if (std.mem.eql(u8, cmd, ".tables")) {
         listTables(allocator, db, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".indexes")) {
-        const rest = std.mem.trimLeft(u8, cmd[8..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[8..], " \t");
         const table_name = if (rest.len > 0) rest else null;
         showIndexes(allocator, db, table_name, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".schema")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         const table_name = if (rest.len > 0) rest else null;
         showSchema(allocator, db, table_name, stdout, stderr);
     } else if (std.mem.eql(u8, cmd, ".dump")) {
         dumpDatabase(allocator, db, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".backup")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .backup FILENAME");
         } else {
             backupDatabase(db_path, rest, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".save")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .save FILENAME");
         } else {
             saveDatabase(allocator, db, db_path, rest, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".import")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .import FILE TABLE");
         } else {
@@ -2880,7 +2880,7 @@ fn handleDotCommand(
             importCsvFile(allocator, db, csv_file, table_name, csv_separator.*, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".read")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .read FILENAME");
         } else {
@@ -2903,7 +2903,7 @@ fn handleDotCommand(
             );
         }
     } else if (std.mem.startsWith(u8, cmd, ".cd")) {
-        const rest = std.mem.trimLeft(u8, cmd[3..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[3..], " \t");
         if (rest.len == 0) {
             // Show current directory
             const cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch {
@@ -2926,7 +2926,7 @@ fn handleDotCommand(
             stdout.print("Changed directory to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".open")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current database path
             stdout.print("Current database: {s}\n", .{db_path}) catch {};
@@ -2940,7 +2940,7 @@ fn handleDotCommand(
             return .{ .reopen = new_path };
         }
     } else if (std.mem.startsWith(u8, cmd, ".nullvalue")) {
-        const rest = std.mem.trimLeft(u8, cmd[10..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[10..], " \t");
         if (rest.len == 0) {
             // Show current null display string
             stdout.print("Nullvalue: \"{s}\"\n", .{null_display.*}) catch {};
@@ -2950,11 +2950,11 @@ fn handleDotCommand(
             stdout.print("Nullvalue set to: \"{s}\"\n", .{null_display.*}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".echo")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         // Print the literal text argument (useful in scripts for progress messages)
         stdout.print("{s}\n", .{rest}) catch {};
     } else if (std.mem.startsWith(u8, cmd, ".print")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         // Alias for .echo (SQLite compatibility)
         stdout.print("{s}\n", .{rest}) catch {};
     } else if (std.mem.eql(u8, cmd, ".changes")) {
@@ -2999,7 +2999,7 @@ fn handleDotCommand(
         stdout.writeAll("      prompt: ") catch {};
         stdout.print("\"{s}\" \"{s}\"\n", .{ main_prompt.*, continue_prompt.* }) catch {};
     } else if (std.mem.startsWith(u8, cmd, ".prompt")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             // Show current prompts
             stdout.print("Main: \"{s}\"\n", .{main_prompt.*}) catch {};
@@ -3023,7 +3023,7 @@ fn handleDotCommand(
     } else if (std.mem.startsWith(u8, cmd, ".system") or std.mem.startsWith(u8, cmd, ".shell")) {
         // .shell is SQLite-compatible alias for .system
         const offset: usize = if (std.mem.startsWith(u8, cmd, ".system")) 7 else 6;
-        const rest = std.mem.trimLeft(u8, cmd[offset..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[offset..], " \t");
         if (rest.len == 0) {
             const usage = if (offset == 7)
                 "Usage: .system CMD ARGS..."
@@ -3209,7 +3209,7 @@ fn sqlHighlighter(buf: []const u8, writer: std.io.AnyWriter) anyerror!void {
 const Validation = enum { complete, incomplete };
 
 fn sqlValidator(buf: []const u8) Validation {
-    const trimmed = std.mem.trimRight(u8, buf, " \t\r\n");
+    const trimmed = std.mem.trimEnd(u8, buf, " \t\r\n");
     if (trimmed.len == 0) return .complete;
     if (trimmed[trimmed.len - 1] == ';') return .complete;
     if (trimmed[0] == '.') return .complete;
@@ -3217,7 +3217,7 @@ fn sqlValidator(buf: []const u8) Validation {
 }
 
 fn sqlCompleter(buf: []const u8, allocator: std.mem.Allocator) anyerror![]const []const u8 {
-    const trimmed = std.mem.trimRight(u8, buf, " \t");
+    const trimmed = std.mem.trimEnd(u8, buf, " \t");
     if (trimmed.len == 0) return &.{};
 
     var word_start = trimmed.len;
@@ -3226,7 +3226,7 @@ fn sqlCompleter(buf: []const u8, allocator: std.mem.Allocator) anyerror![]const 
     const prefix = trimmed[word_start..];
     if (prefix.len == 0) return &.{};
 
-    var results = std.ArrayListUnmanaged([]const u8){};
+    var results = std.ArrayListUnmanaged([]const u8).empty;
 
     for (sql_keywords) |kw| {
         if (kw.len >= prefix.len and std.ascii.startsWithIgnoreCase(kw, prefix)) {
@@ -3333,8 +3333,8 @@ test "printUsage does not error" {
     var w = fbs.writer();
     printUsage(&w);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Usage: silica") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "<database>") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Usage: silica") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<database>") != null);
 }
 
 test "printError formats error message" {
@@ -3343,8 +3343,8 @@ test "printError formats error message" {
     var w = fbs.writer();
     printError(&w, "something went wrong");
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "error") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "something went wrong") != null);
+    try std.testing.expect(std.mem.find(u8, output, "error") != null);
+    try std.testing.expect(std.mem.find(u8, output, "something went wrong") != null);
 }
 
 test "version string is set" {
@@ -3377,7 +3377,7 @@ test "sqlHighlighter does not error on valid SQL" {
     try sqlHighlighter("SELECT * FROM users WHERE id = 1;", fbs.writer().any());
     const output = fbs.getWritten();
     try std.testing.expect(output.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, output, "users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "users") != null);
 }
 
 test "sqlHighlighter empty input" {
@@ -3462,12 +3462,12 @@ test "handleDotCommand help" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".help") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".quit") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".mode") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".databases") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".dbinfo") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".read") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".help") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".quit") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".mode") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".databases") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".dbinfo") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".read") != null);
 }
 
 test "handleDotCommand databases" {
@@ -3530,12 +3530,12 @@ test "handleDotCommand databases" {
     const output = fbs.getWritten();
 
     // Verify output contains SQLite-compatible format
-    try std.testing.expect(std.mem.indexOf(u8, output, "seq") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "file") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "main") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
+    try std.testing.expect(std.mem.find(u8, output, "seq") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "file") != null);
+    try std.testing.expect(std.mem.find(u8, output, "0") != null);
+    try std.testing.expect(std.mem.find(u8, output, "main") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
 }
 
 test "handleDotCommand databases - memory database" {
@@ -3591,8 +3591,8 @@ test "handleDotCommand databases - memory database" {
     const output = fbs.getWritten();
 
     // Verify output shows :memory: database
-    try std.testing.expect(std.mem.indexOf(u8, output, ":memory:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "main") != null);
+    try std.testing.expect(std.mem.find(u8, output, ":memory:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "main") != null);
 }
 
 test "handleDotCommand dbinfo" {
@@ -3655,15 +3655,15 @@ test "handleDotCommand dbinfo" {
     const output = fbs.getWritten();
 
     // Verify output contains database statistics
-    try std.testing.expect(std.mem.indexOf(u8, output, "database page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "number of pages") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "file size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "freelist count") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "schema version") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "database path") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "4096") != null); // Default page size
+    try std.testing.expect(std.mem.find(u8, output, "database page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "number of pages") != null);
+    try std.testing.expect(std.mem.find(u8, output, "page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "file size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "freelist count") != null);
+    try std.testing.expect(std.mem.find(u8, output, "schema version") != null);
+    try std.testing.expect(std.mem.find(u8, output, "database path") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
+    try std.testing.expect(std.mem.find(u8, output, "4096") != null); // Default page size
 }
 
 test "handleDotCommand dbinfo - memory database" {
@@ -3719,9 +3719,9 @@ test "handleDotCommand dbinfo - memory database" {
     const output = fbs.getWritten();
 
     // Verify output shows database info for :memory:
-    try std.testing.expect(std.mem.indexOf(u8, output, ":memory:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "database page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "4096") != null);
+    try std.testing.expect(std.mem.find(u8, output, ":memory:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "database page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "4096") != null);
 }
 
 test "handleDotCommand quit" {
@@ -3774,7 +3774,7 @@ test "handleDotCommand quit" {
     );
     try std.testing.expectEqual(DotCommandResult.quit, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bye!") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bye!") != null);
 }
 
 test "handleDotCommand clear" {
@@ -3828,7 +3828,7 @@ test "handleDotCommand clear" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
     // Verify ANSI clear screen escape sequence
-    try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[2J\x1b[H") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b[2J\x1b[H") != null);
 }
 
 test "handleDotCommand unknown" {
@@ -3881,7 +3881,7 @@ test "handleDotCommand unknown" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Unknown command") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "Unknown command") != null);
 }
 
 test "handleDotCommand mode set" {
@@ -3934,7 +3934,7 @@ test "handleDotCommand mode set" {
     );
     try std.testing.expectEqual(OutputMode.csv, mode);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "csv") != null);
+    try std.testing.expect(std.mem.find(u8, output, "csv") != null);
 }
 
 test "handleDotCommand mode show" {
@@ -3986,7 +3986,7 @@ test "handleDotCommand mode show" {
         &ew,
     );
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "json") != null);
+    try std.testing.expect(std.mem.find(u8, output, "json") != null);
 }
 
 test "handleDotCommand mode invalid" {
@@ -4039,7 +4039,7 @@ test "handleDotCommand mode invalid" {
     );
     try std.testing.expectEqual(OutputMode.table, mode); // unchanged
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Invalid mode") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "Invalid mode") != null);
 }
 
 test "handleDotCommand tables" {
@@ -4096,7 +4096,7 @@ test "handleDotCommand tables" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "users") != null);
 }
 
 test "handleDotCommand schema - all tables" {
@@ -4160,13 +4160,13 @@ test "handleDotCommand schema - all tables" {
     const output = fbs.getWritten();
 
     // Verify both tables appear
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE posts") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE posts") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
 
     // Verify column types and constraints
-    try std.testing.expect(std.mem.indexOf(u8, output, "id INTEGER PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name TEXT NOT NULL") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE (title)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id INTEGER PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name TEXT NOT NULL") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE (title)") != null);
 }
 
 test "handleDotCommand schema - specific table" {
@@ -4228,13 +4228,13 @@ test "handleDotCommand schema - specific table" {
     const output = fbs.getWritten();
 
     // Verify only users table appears
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "posts") == null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "posts") == null);
 
     // Verify constraints
-    try std.testing.expect(std.mem.indexOf(u8, output, "PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "AUTOINCREMENT") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE") != null);
+    try std.testing.expect(std.mem.find(u8, output, "PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "AUTOINCREMENT") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE") != null);
 }
 
 test "handleDotCommand schema - with composite primary key" {
@@ -4296,7 +4296,7 @@ test "handleDotCommand schema - with composite primary key" {
     const output = fbs.getWritten();
 
     // Verify composite primary key
-    try std.testing.expect(std.mem.indexOf(u8, output, "PRIMARY KEY (user_id, role_id)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "PRIMARY KEY (user_id, role_id)") != null);
 }
 
 test "handleDotCommand schema - table not found" {
@@ -4350,7 +4350,7 @@ test "handleDotCommand schema - table not found" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Table not found") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "Table not found") != null);
 }
 
 test "handleDotCommand schema - no tables" {
@@ -4411,7 +4411,7 @@ test "handleDotCommand schema - no tables" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand indexes - named index" {
@@ -4476,8 +4476,8 @@ test "handleDotCommand indexes - named index" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_email") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "email") != null);
+    try std.testing.expect(std.mem.find(u8, output, "idx_email") != null);
+    try std.testing.expect(std.mem.find(u8, output, "email") != null);
 }
 
 test "handleDotCommand indexes - all tables" {
@@ -4547,9 +4547,9 @@ test "handleDotCommand indexes - all tables" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
     // Verify both indexes appear
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_title") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE") != null);
+    try std.testing.expect(std.mem.find(u8, output, "idx_name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "idx_title") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE") != null);
 }
 
 test "handleDotCommand indexes - no indexes" {
@@ -4613,7 +4613,7 @@ test "handleDotCommand indexes - no indexes" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No indexes found") != null);
+    try std.testing.expect(std.mem.find(u8, output, "No indexes found") != null);
 }
 
 test "handleDotCommand indexes - table not found" {
@@ -4674,7 +4674,7 @@ test "handleDotCommand indexes - table not found" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Table not found") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "Table not found") != null);
 }
 
 test "handleDotCommand indexes - no tables" {
@@ -4735,7 +4735,7 @@ test "handleDotCommand indexes - no tables" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand dump - basic table" {
@@ -4809,21 +4809,21 @@ test "handleDotCommand dump - basic table" {
     const output = fbs.getWritten();
 
     // Verify output contains expected SQL
-    try std.testing.expect(std.mem.indexOf(u8, output, "BEGIN TRANSACTION") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "id INTEGER PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name TEXT NOT NULL") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, "BEGIN TRANSACTION") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id INTEGER PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name TEXT NOT NULL") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO users VALUES (1, 'Alice')",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO users VALUES (2, 'Bob')",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "COMMIT") != null);
+    try std.testing.expect(std.mem.find(u8, output, "COMMIT") != null);
 }
 
 test "handleDotCommand dump - empty database" {
@@ -4884,7 +4884,7 @@ test "handleDotCommand dump - empty database" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand dump - with indexes" {
@@ -4959,9 +4959,9 @@ test "handleDotCommand dump - with indexes" {
     const output = fbs.getWritten();
 
     // Verify CREATE TABLE and CREATE INDEX statements
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE products") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE INDEX idx_sku ON products") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE products") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE INDEX idx_sku ON products") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO products VALUES (1, 'ABC123')",
@@ -4977,7 +4977,7 @@ test "processSQL parses valid SQL" {
     var ew = efbs.writer();
     processSQL(std.testing.allocator, "SELECT 1;", &w, &ew);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Parsed: SELECT") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Parsed: SELECT") != null);
 }
 
 test "processSQL reports parse errors" {
@@ -4989,7 +4989,7 @@ test "processSQL reports parse errors" {
     var ew = efbs.writer();
     processSQL(std.testing.allocator, "INVALID SYNTAX;", &w, &ew);
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "error") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "error") != null);
 }
 
 test "buildHistoryPath returns path" {
@@ -5017,7 +5017,7 @@ test "printStmtInfo formats statement types" {
         var w = fbs.writer();
         printStmtInfo(&w, .{ .select = .{ .columns = &.{.all_columns} } });
         const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "SELECT") != null);
+        try std.testing.expect(std.mem.find(u8, output, "SELECT") != null);
     }
     {
         var buf: [256]u8 = undefined;
@@ -5025,7 +5025,7 @@ test "printStmtInfo formats statement types" {
         var w = fbs.writer();
         printStmtInfo(&w, .{ .insert = .{ .table = "users" } });
         const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "INSERT INTO users") != null);
+        try std.testing.expect(std.mem.find(u8, output, "INSERT INTO users") != null);
     }
     {
         var buf: [256]u8 = undefined;
@@ -5033,7 +5033,7 @@ test "printStmtInfo formats statement types" {
         var w = fbs.writer();
         printStmtInfo(&w, .{ .create_table = .{ .name = "test" } });
         const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE test") != null);
+        try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE test") != null);
     }
     {
         var buf: [256]u8 = undefined;
@@ -5041,7 +5041,7 @@ test "printStmtInfo formats statement types" {
         var w = fbs.writer();
         printStmtInfo(&w, .{ .drop_table = .{ .name = "test" } });
         const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "DROP TABLE test") != null);
+        try std.testing.expect(std.mem.find(u8, output, "DROP TABLE test") != null);
     }
     {
         var buf: [256]u8 = undefined;
@@ -5049,7 +5049,7 @@ test "printStmtInfo formats statement types" {
         var w = fbs.writer();
         printStmtInfo(&w, .{ .transaction = .{ .begin = .{} } });
         const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "BEGIN") != null);
+        try std.testing.expect(std.mem.find(u8, output, "BEGIN") != null);
     }
 }
 
@@ -5135,14 +5135,14 @@ test "formatTable renders bordered table" {
     const output = fbs.getWritten();
 
     try std.testing.expect(output.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Alice") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bob") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bob") != null);
     // Should have table borders
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "│",
-    ) != null or std.mem.indexOf(u8, output, "|") != null);
+    ) != null or std.mem.find(u8, output, "|") != null);
 }
 
 test "formatCsv renders CSV output" {
@@ -5167,8 +5167,8 @@ test "formatCsv renders CSV output" {
     formatCsv(headers, &rows, allocator, true, ",", "NULL", &w);
     const output = fbs.getWritten();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "id,name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "1,Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id,name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "1,Alice") != null);
 }
 
 test "formatJson renders JSON array" {
@@ -5193,9 +5193,9 @@ test "formatJson renders JSON array" {
     formatJson(headers, &rows, allocator, &w);
     const output = fbs.getWritten();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"id\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"name\":\"Alice\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "[") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"id\":1") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"name\":\"Alice\"") != null);
 }
 
 test "formatJsonl renders JSONL output" {
@@ -5226,8 +5226,8 @@ test "formatJsonl renders JSONL output" {
     formatJsonl(headers, &rows, allocator, &w);
     const output = fbs.getWritten();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"val\":null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"val\":true") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"val\":null") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"val\":true") != null);
 }
 
 test "formatPlain renders key-value pairs" {
@@ -5252,8 +5252,8 @@ test "formatPlain renders key-value pairs" {
     formatPlain(headers, &rows, allocator, true, "NULL", &w);
     const output = fbs.getWritten();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "id = 42") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name = World") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id = 42") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name = World") != null);
 }
 
 test "handleDotCommand .read executes SQL from file" {
@@ -5333,7 +5333,7 @@ test "handleDotCommand .read executes SQL from file" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 3 statement(s)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Executed 3 statement(s)") != null);
 
     // Verify data was inserted
     var query_result = db.exec("SELECT COUNT(*) FROM users;") catch unreachable;
@@ -5413,7 +5413,7 @@ test "handleDotCommand .read handles file not found" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "File not found") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "File not found") != null);
 }
 
 test "handleDotCommand .read skips SQL comments" {
@@ -5492,7 +5492,7 @@ test "handleDotCommand .read skips SQL comments" {
 
     const output = fbs.getWritten();
     // Should execute 2 statements (CREATE TABLE + INSERT), not 4 (skipped comments)
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 2 statement(s)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Executed 2 statement(s)") != null);
 }
 
 test "handleDotCommand .read requires filename" {
@@ -5556,7 +5556,7 @@ test "handleDotCommand .read requires filename" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .read FILENAME") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .read FILENAME") != null);
 }
 
 test "handleDotCommand .output to file" {
@@ -5625,7 +5625,7 @@ test "handleDotCommand .output to file" {
     try std.testing.expect(output_file != null);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Output redirected to: test_output_results.txt",
@@ -5731,7 +5731,7 @@ test "handleDotCommand .output reset to stdout" {
     try std.testing.expect(output_file == null);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Output reset to stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Output reset to stdout") != null);
 }
 
 test "handleDotCommand .output already stdout" {
@@ -5797,7 +5797,7 @@ test "handleDotCommand .output already stdout" {
     try std.testing.expect(output_file == null);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Output is already stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Output is already stdout") != null);
 }
 
 test "handleDotCommand .output file creation error" {
@@ -5864,7 +5864,7 @@ test "handleDotCommand .output file creation error" {
     try std.testing.expect(output_file == null); // Should remain null on error
 
     const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Failed to open output file") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Failed to open output file") != null);
 }
 
 test "handleDotCommand .output in help text" {
@@ -5918,7 +5918,7 @@ test "handleDotCommand .output in help text" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".output") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".output") != null);
 }
 
 test "handleDotCommand .timer on" {
@@ -5984,7 +5984,7 @@ test "handleDotCommand .timer on" {
     try std.testing.expectEqual(true, show_timer); // Should be enabled now
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer enabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Timer enabled") != null);
 }
 
 test "handleDotCommand .timer off" {
@@ -6050,7 +6050,7 @@ test "handleDotCommand .timer off" {
     try std.testing.expectEqual(false, show_timer); // Should be disabled now
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer disabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Timer disabled") != null);
 }
 
 test "handleDotCommand .timer shows current setting" {
@@ -6115,7 +6115,7 @@ test "handleDotCommand .timer shows current setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Timer: on") != null);
 }
 
 test "handleDotCommand .timer invalid argument" {
@@ -6181,7 +6181,7 @@ test "handleDotCommand .timer invalid argument" {
     try std.testing.expectEqual(true, show_timer); // Should remain unchanged
 
     const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .timer on|off") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .timer on|off") != null);
 }
 
 test "handleDotCommand .help includes .timer" {
@@ -6245,7 +6245,7 @@ test "handleDotCommand .help includes .timer" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".timer") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".timer") != null);
 }
 
 test "handleDotCommand .headers on" {
@@ -6311,7 +6311,7 @@ test "handleDotCommand .headers on" {
     try std.testing.expectEqual(true, show_headers); // Should be enabled now
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers enabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Headers enabled") != null);
 }
 
 test "handleDotCommand .headers off" {
@@ -6377,7 +6377,7 @@ test "handleDotCommand .headers off" {
     try std.testing.expectEqual(false, show_headers); // Should be disabled now
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers disabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Headers disabled") != null);
 }
 
 test "handleDotCommand .headers shows current setting" {
@@ -6442,7 +6442,7 @@ test "handleDotCommand .headers shows current setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Headers: on") != null);
 }
 
 test "handleDotCommand .headers invalid argument" {
@@ -6508,7 +6508,7 @@ test "handleDotCommand .headers invalid argument" {
     try std.testing.expectEqual(true, show_headers); // Should remain unchanged
 
     const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .headers on|off") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .headers on|off") != null);
 }
 
 test "handleDotCommand .help includes .headers" {
@@ -6572,7 +6572,7 @@ test "handleDotCommand .help includes .headers" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".headers") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".headers") != null);
 }
 
 test "handleDotCommand .separator set custom separator" {
@@ -6638,7 +6638,7 @@ test "handleDotCommand .separator set custom separator" {
     try std.testing.expectEqualStrings("|", csv_separator);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "|") != null);
+    try std.testing.expect(std.mem.find(u8, output, "|") != null);
 }
 
 test "handleDotCommand .separator show current separator" {
@@ -6703,7 +6703,7 @@ test "handleDotCommand .separator show current separator" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "\",\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\",\"") != null);
 }
 
 test "handleDotCommand .separator pipe then query with CSV output" {
@@ -6793,8 +6793,8 @@ test "handleDotCommand .separator pipe then query with CSV output" {
 
     const output = fbs.getWritten();
     // Verify output uses pipe separator
-    try std.testing.expect(std.mem.indexOf(u8, output, "id|name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "1|Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id|name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "1|Alice") != null);
 }
 
 test "handleDotCommand .help includes .separator" {
@@ -6859,7 +6859,7 @@ test "handleDotCommand .help includes .separator" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".separator") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".separator") != null);
 }
 
 test "handleDotCommand .nullvalue set custom string" {
@@ -6925,8 +6925,8 @@ test "handleDotCommand .nullvalue set custom string" {
     try std.testing.expectEqualStrings("<empty>", null_display);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Nullvalue set to:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "<empty>") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Nullvalue set to:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<empty>") != null);
 }
 
 test "handleDotCommand .nullvalue show current string" {
@@ -6991,8 +6991,8 @@ test "handleDotCommand .nullvalue show current string" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Nullvalue:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "NULL") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Nullvalue:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "NULL") != null);
 }
 
 test "handleDotCommand .nullvalue with NULL values in query" {
@@ -7082,7 +7082,7 @@ test "handleDotCommand .nullvalue with NULL values in query" {
 
     const output = fbs.getWritten();
     // Verify that NULL is displayed as "<empty>"
-    try std.testing.expect(std.mem.indexOf(u8, output, "<empty>") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<empty>") != null);
 }
 
 test "handleDotCommand .help includes .nullvalue" {
@@ -7147,7 +7147,7 @@ test "handleDotCommand .help includes .nullvalue" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".nullvalue") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".nullvalue") != null);
 }
 
 test "handleDotCommand .echo prints literal text" {
@@ -7212,7 +7212,7 @@ test "handleDotCommand .echo prints literal text" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Hello, World!") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Hello, World!") != null);
 }
 
 test "handleDotCommand .echo with no text" {
@@ -7343,7 +7343,7 @@ test "handleDotCommand .help includes .echo" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".echo") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".echo") != null);
 }
 
 test "handleDotCommand .help includes .clear" {
@@ -7408,7 +7408,7 @@ test "handleDotCommand .help includes .clear" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".clear") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".clear") != null);
 }
 
 test "handleDotCommand .print prints literal text" {
@@ -7473,7 +7473,7 @@ test "handleDotCommand .print prints literal text" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "SQLite-style output") != null);
+    try std.testing.expect(std.mem.find(u8, output, "SQLite-style output") != null);
 }
 
 test "handleDotCommand .print with no text" {
@@ -7604,7 +7604,7 @@ test "handleDotCommand .help includes .print" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".print") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".print") != null);
 }
 
 test "handleDotCommand .show displays all settings" {
@@ -7670,12 +7670,12 @@ test "handleDotCommand .show displays all settings" {
 
     const output = fbs.getWritten();
     // Verify all settings are displayed
-    try std.testing.expect(std.mem.indexOf(u8, output, "mode: csv") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "headers: off") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "timer: off") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "separator: \"|\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "nullvalue: \"<empty>\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "output: stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "mode: csv") != null);
+    try std.testing.expect(std.mem.find(u8, output, "headers: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "timer: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "separator: \"|\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "nullvalue: \"<empty>\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "output: stdout") != null);
 }
 
 test "handleDotCommand .show with defaults" {
@@ -7742,12 +7742,12 @@ test "handleDotCommand .show with defaults" {
 
     const output = fbs.getWritten();
     // Verify default settings
-    try std.testing.expect(std.mem.indexOf(u8, output, "mode: table") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "headers: on") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "timer: on") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "separator: \",\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "nullvalue: \"NULL\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "output: stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "mode: table") != null);
+    try std.testing.expect(std.mem.find(u8, output, "headers: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "timer: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "separator: \",\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "nullvalue: \"NULL\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "output: stdout") != null);
 }
 
 test "handleDotCommand .help includes .show" {
@@ -7812,7 +7812,7 @@ test "handleDotCommand .help includes .show" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".show") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".show") != null);
 }
 
 test "handleDotCommand .backup creates backup file" {
@@ -7899,7 +7899,7 @@ test "handleDotCommand .backup creates backup file" {
         "Database backed up to: {s}",
         .{backup_path},
     );
-    try std.testing.expect(std.mem.indexOf(u8, output, expect_msg) != null);
+    try std.testing.expect(std.mem.find(u8, output, expect_msg) != null);
 
     // Verify backup file exists
     const backup_file = std.fs.cwd().openFile(backup_path, .{}) catch return error.SkipZigTest;
@@ -7978,7 +7978,7 @@ test "handleDotCommand .backup requires filename" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .backup FILENAME") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .backup FILENAME") != null);
 }
 
 test "handleDotCommand .backup prevents same file backup" {
@@ -8044,7 +8044,7 @@ test "handleDotCommand .backup prevents same file backup" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         err_output,
         "Cannot backup to the same file",
@@ -8126,7 +8126,7 @@ test "handleDotCommand .backup handles existing file error" {
 
     const err_output = efbs.getWritten();
     // Error message should indicate file already exists
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "already exists") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "already exists") != null);
 }
 
 test "handleDotCommand .help includes .backup" {
@@ -8181,8 +8181,8 @@ test "handleDotCommand .help includes .backup" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".backup") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, ".backup") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Create a backup copy of the database file",
@@ -8267,7 +8267,7 @@ test "handleDotCommand .save creates file from :memory: database" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Database saved to") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Database saved to") != null);
 
     // Verify the saved file exists and contains correct data
     var saved_db = Database.open(allocator, save_path, .{}) catch return error.SkipZigTest;
@@ -8337,7 +8337,7 @@ test "handleDotCommand .save requires filename" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .save FILENAME") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .save FILENAME") != null);
 }
 
 test "handleDotCommand .save prevents overwriting existing file" {
@@ -8413,7 +8413,7 @@ test "handleDotCommand .save prevents overwriting existing file" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "already exists") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "already exists") != null);
 }
 
 test "handleDotCommand .save works with file-based databases (uses backup)" {
@@ -8501,11 +8501,11 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
 
     // Verify file was saved (should use backup mechanism)
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "backed up to",
-    ) != null or std.mem.indexOf(u8, output, "saved to") != null);
+    ) != null or std.mem.find(u8, output, "saved to") != null);
 }
 
 test "handleDotCommand .help includes .save" {
@@ -8560,8 +8560,8 @@ test "handleDotCommand .help includes .save" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".save") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Save database to file") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".save") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Save database to file") != null);
 }
 
 test "handleDotCommand .import imports CSV data" {
@@ -8639,7 +8639,7 @@ test "handleDotCommand .import imports CSV data" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Imported 3 rows") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Imported 3 rows") != null);
 
     // Verify data was imported
     var verify_result = db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -8728,7 +8728,7 @@ test "handleDotCommand .import with custom separator" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Imported 2 rows") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Imported 2 rows") != null);
 }
 
 test "handleDotCommand .import missing arguments" {
@@ -8783,7 +8783,7 @@ test "handleDotCommand .import missing arguments" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Usage: .import FILE TABLE") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "Usage: .import FILE TABLE") != null);
 }
 
 test "handleDotCommand .import file not found" {
@@ -8838,7 +8838,7 @@ test "handleDotCommand .import file not found" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "CSV file not found") != null);
+    try std.testing.expect(std.mem.find(u8, eoutput, "CSV file not found") != null);
 }
 
 test "handleDotCommand .help includes .import" {
@@ -8893,8 +8893,8 @@ test "handleDotCommand .help includes .import" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".import") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, ".import") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Import CSV data from file into table",
@@ -8985,7 +8985,7 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "3") != null); // 3 rows inserted
+    try std.testing.expect(std.mem.find(u8, output, "3") != null); // 3 rows inserted
 }
 
 test "handleDotCommand .changes shows rows affected by UPDATE" {
@@ -9073,7 +9073,7 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "2") != null); // 2 rows updated
+    try std.testing.expect(std.mem.find(u8, output, "2") != null); // 2 rows updated
 }
 
 test "handleDotCommand .changes shows rows affected by DELETE" {
@@ -9161,7 +9161,7 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "3") != null); // 3 rows deleted
+    try std.testing.expect(std.mem.find(u8, output, "3") != null); // 3 rows deleted
 }
 
 test "handleDotCommand .changes shows 0 for SELECT" {
@@ -9249,7 +9249,7 @@ test "handleDotCommand .changes shows 0 for SELECT" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "0") != null); // SELECT doesn't change rows
+    try std.testing.expect(std.mem.find(u8, output, "0") != null); // SELECT doesn't change rows
 }
 
 test "handleDotCommand .help includes .changes" {
@@ -9304,8 +9304,8 @@ test "handleDotCommand .help includes .changes" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".changes") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, ".changes") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Show number of rows changed by last DML statement",
@@ -9365,7 +9365,7 @@ test "handleDotCommand .bail on" {
     try std.testing.expect(bail_on_error == true);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail on error enabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bail on error enabled") != null);
 }
 
 test "handleDotCommand .bail off" {
@@ -9421,7 +9421,7 @@ test "handleDotCommand .bail off" {
     try std.testing.expect(bail_on_error == false);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail on error disabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bail on error disabled") != null);
 }
 
 test "handleDotCommand .bail - show setting" {
@@ -9476,7 +9476,7 @@ test "handleDotCommand .bail - show setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bail: off") != null);
 }
 
 test "handleDotCommand .bail invalid argument" {
@@ -9531,7 +9531,7 @@ test "handleDotCommand .bail invalid argument" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .bail on|off") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .bail on|off") != null);
 }
 
 test "handleDotCommand .show includes bail" {
@@ -9586,7 +9586,7 @@ test "handleDotCommand .show includes bail" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "bail: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "bail: off") != null);
 }
 
 test "handleDotCommand .help includes .bail" {
@@ -9641,8 +9641,8 @@ test "handleDotCommand .help includes .bail" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".bail") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, ".bail") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Stop script execution on first error",
@@ -9700,7 +9700,7 @@ test "readAndExecuteFile with bail_on_error off - continues on error" {
 
     // With bail_on_error=false, all 3 statements should execute (one fails, two succeed)
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 3 statement(s)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Executed 3 statement(s)") != null);
 
     // Verify that the third statement executed successfully
     var result = db.exec("SELECT COUNT(*) FROM test;") catch return error.SkipZigTest;
@@ -9762,7 +9762,7 @@ test "readAndExecuteFile with bail_on_error on - stops on error" {
 
     // With bail_on_error=true, execution should stop after the error
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         err_output,
         "Script execution stopped due to bail on error setting",
@@ -9843,7 +9843,7 @@ test "handleDotCommand .log FILENAME - enable logging" {
     try std.testing.expect(log_file != null);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Logging to: test_query.log") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Logging to: test_query.log") != null);
 }
 
 test "handleDotCommand .log off - disable logging" {
@@ -9906,7 +9906,7 @@ test "handleDotCommand .log off - disable logging" {
     try std.testing.expect(log_file == null);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Logging is already off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Logging is already off") != null);
 }
 
 test "handleDotCommand .log - show current status (off)" {
@@ -9968,7 +9968,7 @@ test "handleDotCommand .log - show current status (off)" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "log: off") != null);
 }
 
 test "handleDotCommand .log - show current status (on)" {
@@ -10061,7 +10061,7 @@ test "handleDotCommand .log - show current status (on)" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "log: on") != null);
 }
 
 test "handleDotCommand .show - includes log setting" {
@@ -10123,8 +10123,8 @@ test "handleDotCommand .show - includes log setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "log:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "off") != null);
 }
 
 test "handleDotCommand .help - includes .log" {
@@ -10186,7 +10186,7 @@ test "handleDotCommand .help - includes .log" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".log") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".log") != null);
 }
 
 test "handleDotCommand .cd - show current directory" {
@@ -10248,7 +10248,7 @@ test "handleDotCommand .cd - show current directory" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Current directory:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Current directory:") != null);
 }
 
 test "handleDotCommand .cd DIRECTORY - change directory" {
@@ -10322,7 +10322,7 @@ test "handleDotCommand .cd DIRECTORY - change directory" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Changed directory to:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Changed directory to:") != null);
 
     // Restore original directory
     const original_cwd_z = allocator.dupeZ(u8, original_cwd) catch return error.SkipZigTest;
@@ -10389,8 +10389,8 @@ test "handleDotCommand .open - show current database" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Current database:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
+    try std.testing.expect(std.mem.find(u8, output, "Current database:") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
 }
 
 test "handleDotCommand .open FILENAME - return reopen result" {
@@ -10528,7 +10528,7 @@ test "handleDotCommand .help includes .open" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".open") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".open") != null);
 }
 
 test "handleDotCommand .help includes .cd" {
@@ -10590,7 +10590,7 @@ test "handleDotCommand .help includes .cd" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".cd") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".cd") != null);
 }
 
 test "handleDotCommand .version shows version info" {
@@ -10652,11 +10652,11 @@ test "handleDotCommand .version shows version info" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Silica") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Dependencies:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "sailor v2.0.0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "zuda v2.0.1") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Silica") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Zig") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Dependencies:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "sailor v2.0.0") != null);
+    try std.testing.expect(std.mem.find(u8, output, "zuda v2.0.1") != null);
 }
 
 test "handleDotCommand .help includes .version" {
@@ -10718,7 +10718,7 @@ test "handleDotCommand .help includes .version" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".version") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".version") != null);
 }
 
 test "handleDotCommand .stats on - enable stats" {
@@ -10781,7 +10781,7 @@ test "handleDotCommand .stats on - enable stats" {
     try std.testing.expect(show_stats == true);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats enabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Stats enabled") != null);
 }
 
 test "handleDotCommand .stats off - disable stats" {
@@ -10844,7 +10844,7 @@ test "handleDotCommand .stats off - disable stats" {
     try std.testing.expect(show_stats == false);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats disabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Stats disabled") != null);
 }
 
 test "handleDotCommand .stats - show current stats setting" {
@@ -10906,7 +10906,7 @@ test "handleDotCommand .stats - show current stats setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Stats: off") != null);
 }
 
 test "handleDotCommand .show - includes stats setting" {
@@ -10968,7 +10968,7 @@ test "handleDotCommand .show - includes stats setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "stats: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "stats: on") != null);
 }
 
 test "handleDotCommand .help - includes .stats command" {
@@ -11030,8 +11030,8 @@ test "handleDotCommand .help - includes .stats command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".stats") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Show execution statistics") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".stats") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Show execution statistics") != null);
 }
 
 test "handleDotCommand .eqp on - enable automatic explain" {
@@ -11094,7 +11094,7 @@ test "handleDotCommand .eqp on - enable automatic explain" {
     try std.testing.expect(show_eqp == true);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP enabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "EQP enabled") != null);
 }
 
 test "handleDotCommand .eqp off - disable automatic explain" {
@@ -11157,7 +11157,7 @@ test "handleDotCommand .eqp off - disable automatic explain" {
     try std.testing.expect(show_eqp == false);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP disabled") != null);
+    try std.testing.expect(std.mem.find(u8, output, "EQP disabled") != null);
 }
 
 test "handleDotCommand .eqp - show current eqp setting" {
@@ -11219,7 +11219,7 @@ test "handleDotCommand .eqp - show current eqp setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "EQP: on") != null);
 }
 
 test "handleDotCommand .show - includes eqp setting" {
@@ -11281,7 +11281,7 @@ test "handleDotCommand .show - includes eqp setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "eqp: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "eqp: on") != null);
 }
 
 test "handleDotCommand .prompt MAIN CONTINUE - set custom prompts" {
@@ -11345,7 +11345,7 @@ test "handleDotCommand .prompt MAIN CONTINUE - set custom prompts" {
     try std.testing.expectEqualStrings("...", continue_prompt);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Prompts updated") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Prompts updated") != null);
 }
 
 test "handleDotCommand .prompt - show current prompts" {
@@ -11407,8 +11407,8 @@ test "handleDotCommand .prompt - show current prompts" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Main: \"custom> \"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Continue: \">>>\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Main: \"custom> \"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Continue: \">>>\"") != null);
 }
 
 test "handleDotCommand .prompt - error on missing argument" {
@@ -11470,7 +11470,7 @@ test "handleDotCommand .prompt - error on missing argument" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         error_output,
         "Usage: .prompt MAIN CONTINUE",
@@ -11536,7 +11536,7 @@ test "handleDotCommand .show - includes prompt setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "prompt: \"my_db> \" \"...\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "prompt: \"my_db> \" \"...\"") != null);
 }
 
 test "handleDotCommand .help - includes .prompt command" {
@@ -11598,7 +11598,7 @@ test "handleDotCommand .help - includes .prompt command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".prompt") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".prompt") != null);
 }
 
 test "handleDotCommand .help - includes .eqp command" {
@@ -11660,8 +11660,8 @@ test "handleDotCommand .help - includes .eqp command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".eqp") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, ".eqp") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Automatically EXPLAIN query plans",
@@ -11743,7 +11743,7 @@ test "handleDotCommand .once - write next query to file" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Next output will be written to: test_once_output.txt",
@@ -11785,9 +11785,9 @@ test "handleDotCommand .once - write next query to file" {
     ) catch return error.SkipZigTest;
     defer allocator.free(file_content);
 
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "id,name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "1,Alice") != null);
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "2,Bob") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "id,name") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "1,Alice") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "2,Bob") != null);
 }
 
 test "handleDotCommand .once - requires filename" {
@@ -11850,7 +11850,7 @@ test "handleDotCommand .once - requires filename" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .once FILENAME") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .once FILENAME") != null);
 }
 
 test "handleDotCommand .show - includes once setting" {
@@ -11913,8 +11913,8 @@ test "handleDotCommand .show - includes once setting" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "once:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "off") != null); // Default is off
+    try std.testing.expect(std.mem.find(u8, output, "once:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "off") != null); // Default is off
 }
 
 test "handleDotCommand .help - includes .once command" {
@@ -11976,8 +11976,8 @@ test "handleDotCommand .help - includes .once command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".once") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Write next query output to file") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".once") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Write next query output to file") != null);
 }
 
 test "handleDotCommand .system - executes shell command" {
@@ -12039,7 +12039,7 @@ test "handleDotCommand .system - executes shell command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Hello") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Hello") != null);
 }
 
 test "handleDotCommand .system - missing command shows error" {
@@ -12101,7 +12101,7 @@ test "handleDotCommand .system - missing command shows error" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .system CMD ARGS...") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .system CMD ARGS...") != null);
 }
 
 test "handleDotCommand .help - includes .system command" {
@@ -12163,7 +12163,7 @@ test "handleDotCommand .help - includes .system command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".system") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".system") != null);
 }
 
 test "handleDotCommand .shell - executes shell command (SQLite alias)" {
@@ -12225,7 +12225,7 @@ test "handleDotCommand .shell - executes shell command (SQLite alias)" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "World") != null);
+    try std.testing.expect(std.mem.find(u8, output, "World") != null);
 }
 
 test "handleDotCommand .shell - missing command shows error" {
@@ -12287,7 +12287,7 @@ test "handleDotCommand .shell - missing command shows error" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .shell CMD ARGS...") != null);
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .shell CMD ARGS...") != null);
 }
 
 test "handleDotCommand .help - includes .shell command" {
@@ -12349,7 +12349,7 @@ test "handleDotCommand .help - includes .shell command" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".shell") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".shell") != null);
 }
 
 test "reportScriptEnd - complete script prints count only" {
@@ -12400,7 +12400,7 @@ test "csvInsertErrorMessage - maps known errors and falls back" {
 
 test "buildCsvInsert - quotes values and doubles embedded quotes" {
     const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .{};
+    var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(gpa);
 
     const values = [_][]const u8{ "1", "it's", "" };
@@ -12410,7 +12410,7 @@ test "buildCsvInsert - quotes values and doubles embedded quotes" {
 
 test "buildCsvInsert - single value has no separator" {
     const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .{};
+    var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(gpa);
 
     const values = [_][]const u8{"x"};
@@ -12428,7 +12428,7 @@ test "reportScriptEnd - unterminated statement warns" {
 
     try std.testing.expectEqualStrings("Executed 0 statement(s) from b.sql\n", fbs.getWritten());
     const warning = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, warning, "Unterminated statement") != null);
+    try std.testing.expect(std.mem.find(u8, warning, "Unterminated statement") != null);
 }
 
 // Import wire_fuzz tests

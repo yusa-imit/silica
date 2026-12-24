@@ -93,7 +93,7 @@ pub const ColumnStats = struct {
 
 /// Serialize table statistics to bytes for catalog storage.
 pub fn serializeTableStats(allocator: Allocator, stats: TableStats) ![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     errdefer buf.deinit(allocator);
 
     const writer = buf.writer(allocator);
@@ -120,7 +120,7 @@ pub fn deserializeTableStats(data: []const u8) !TableStats {
 
 /// Serialize column statistics to bytes for catalog storage.
 pub fn serializeColumnStats(allocator: Allocator, stats: ColumnStats) ![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     errdefer buf.deinit(allocator);
 
     const writer = buf.writer(allocator);
@@ -175,7 +175,7 @@ pub fn deserializeColumnStats(allocator: Allocator, data: []const u8) !ColumnSta
     const mcv_count = std.mem.readInt(u16, data[pos..][0..2], .little);
     pos += 2;
 
-    var mcvs = std.ArrayListUnmanaged(MostCommonValue){};
+    var mcvs = std.ArrayListUnmanaged(MostCommonValue).empty;
     errdefer {
         for (mcvs.items) |mcv| mcv.deinit(allocator);
         mcvs.deinit(allocator);
@@ -193,7 +193,7 @@ pub fn deserializeColumnStats(allocator: Allocator, data: []const u8) !ColumnSta
     const bucket_count = std.mem.readInt(u16, data[pos..][0..2], .little);
     pos += 2;
 
-    var buckets = std.ArrayListUnmanaged(HistogramBucket){};
+    var buckets = std.ArrayListUnmanaged(HistogramBucket).empty;
     errdefer {
         for (buckets.items) |bucket| bucket.deinit(allocator);
         buckets.deinit(allocator);
@@ -417,7 +417,7 @@ test "ColumnStats with many MCVs" {
     const alloc = testing.allocator;
 
     // Create 10 MCVs to test serialization of larger arrays
-    var mcv_list = std.ArrayListUnmanaged(MostCommonValue){};
+    var mcv_list = std.ArrayListUnmanaged(MostCommonValue).empty;
     defer {
         for (mcv_list.items) |mcv| mcv.deinit(alloc);
         mcv_list.deinit(alloc);
@@ -457,7 +457,7 @@ test "ColumnStats with many histogram buckets" {
     const alloc = testing.allocator;
 
     // Create 20 histogram buckets
-    var bucket_list = std.ArrayListUnmanaged(HistogramBucket){};
+    var bucket_list = std.ArrayListUnmanaged(HistogramBucket).empty;
     defer {
         for (bucket_list.items) |bucket| bucket.deinit(alloc);
         bucket_list.deinit(alloc);
@@ -531,7 +531,7 @@ test "ColumnStats truncated histogram bucket data" {
     const alloc = testing.allocator;
 
     // Create a buffer with a truncated histogram bucket (missing upper bound)
-    var buf = std.ArrayListUnmanaged(u8){};
+    var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(alloc);
 
     const writer = buf.writer(alloc);

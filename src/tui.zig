@@ -313,19 +313,19 @@ const App = struct {
 
     // Schema tree (flat list with indented columns)
     // display items (table names + indented columns)
-    schema_items: std.ArrayListUnmanaged([]const u8) = .{},
+    schema_items: std.ArrayListUnmanaged([]const u8) = .empty,
     // indices into schema_items that are table names
-    schema_table_indices: std.ArrayListUnmanaged(usize) = .{},
+    schema_table_indices: std.ArrayListUnmanaged(usize) = .empty,
     schema_selected: usize = 0,
     schema_offset: usize = 0,
 
     // SQL input
-    input_text: std.ArrayListUnmanaged(u8) = .{},
+    input_text: std.ArrayListUnmanaged(u8) = .empty,
     input_cursor: usize = 0,
 
     // Query results
-    result_columns: std.ArrayListUnmanaged([]const u8) = .{},
-    result_rows: std.ArrayListUnmanaged([]const []const u8) = .{},
+    result_columns: std.ArrayListUnmanaged([]const u8) = .empty,
+    result_rows: std.ArrayListUnmanaged([]const []const u8) = .empty,
     result_selected: usize = 0,
     result_offset: usize = 0,
     result_message: []const u8 = "",
@@ -335,7 +335,7 @@ const App = struct {
     status_right: []const u8 = "",
 
     // Autocomplete
-    completion_items: std.ArrayListUnmanaged(CompletionItem) = .{},
+    completion_items: std.ArrayListUnmanaged(CompletionItem) = .empty,
     completion_selected: usize = 0,
     completion_visible: bool = false,
     completion_prefix: []const u8 = "",
@@ -2982,7 +2982,7 @@ fn renderMindMap(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
 /// Failed queries count as Error only; an empty history yields all zeros.
 fn radarFractions(entries: []const QueryHistoryEntry) [RADAR_AXES.len]f32 {
     std.debug.assert(entries.len <= QUERY_HISTORY_MAX);
-    var counts = [_]f32{0} ** RADAR_AXES.len;
+    var counts: [RADAR_AXES.len]f32 = @splat(0);
     const verbs = [_][]const u8{ "select", "insert", "update", "delete" };
 
     for (entries) |entry| {
@@ -2998,7 +2998,7 @@ fn radarFractions(entries: []const QueryHistoryEntry) [RADAR_AXES.len]f32 {
     }
 
     const total: f32 = @floatFromInt(@max(entries.len, 1));
-    var fractions = [_]f32{0} ** RADAR_AXES.len;
+    var fractions: [RADAR_AXES.len]f32 = @splat(0);
     for (&fractions, counts) |*fraction, count| fraction.* = count / total;
     return fractions;
 }
@@ -3547,9 +3547,9 @@ fn renderDotPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
 
     // Accumulate total duration and count per query type (0=SELECT 1=INSERT 2=UPDATE 3=DELETE
     // 4=DDL)
-    var total_duration: [DOTPLOT_ITEM_COUNT]u64 = .{0} ** DOTPLOT_ITEM_COUNT;
-    var type_count: [DOTPLOT_ITEM_COUNT]u64 = .{0} ** DOTPLOT_ITEM_COUNT;
-    var avg_duration: [DOTPLOT_ITEM_COUNT]f32 = .{0.0} ** DOTPLOT_ITEM_COUNT;
+    var total_duration: [DOTPLOT_ITEM_COUNT]u64 = @splat(0);
+    var type_count: [DOTPLOT_ITEM_COUNT]u64 = @splat(0);
+    var avg_duration: [DOTPLOT_ITEM_COUNT]f32 = @splat(0.0);
     var max_avg: f32 = 1.0;
 
     if (actual_count == 0) {
@@ -3721,7 +3721,7 @@ fn renderViolinPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
     var values: [VIOLIN_SERIES_COUNT][QUERY_HISTORY_MAX]f32 = std.mem.zeroes(
         [VIOLIN_SERIES_COUNT][QUERY_HISTORY_MAX]f32,
     );
-    var counts: [VIOLIN_SERIES_COUNT]usize = .{0} ** VIOLIN_SERIES_COUNT;
+    var counts: [VIOLIN_SERIES_COUNT]usize = @splat(0);
 
     if (actual_count == 0) {
         // Placeholder data when no queries yet
@@ -3859,7 +3859,7 @@ fn renderBoxPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
     var values: [BOXPLOT_SERIES_COUNT][QUERY_HISTORY_MAX]f32 = std.mem.zeroes(
         [BOXPLOT_SERIES_COUNT][QUERY_HISTORY_MAX]f32,
     );
-    var counts: [BOXPLOT_SERIES_COUNT]usize = .{0} ** BOXPLOT_SERIES_COUNT;
+    var counts: [BOXPLOT_SERIES_COUNT]usize = @splat(0);
 
     if (actual_count == 0) {
         // Placeholder data when no queries yet
@@ -4742,8 +4742,8 @@ test "getSqlKeywordHelp returns help for known keywords" {
 }
 
 test "getSqlKeywordHelp returns null for input longer than any keyword" {
-    const at_limit = "A" ** sql_keyword_length_max;
-    const over_limit = "A" ** (sql_keyword_length_max + 1);
+    const at_limit = &@as([sql_keyword_length_max]u8, @splat('A'));
+    const over_limit = &@as([sql_keyword_length_max + 1]u8, @splat('A'));
     try std.testing.expect(getSqlKeywordHelp(at_limit) == null);
     try std.testing.expect(getSqlKeywordHelp(over_limit) == null);
     try std.testing.expectEqualStrings(
@@ -4866,11 +4866,11 @@ test "getTableHelp shows table metadata tooltip" {
     const help_text = help.?;
 
     // Verify tooltip contains expected information
-    try testing.expect(std.mem.indexOf(u8, help_text, "Table: users") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "3 columns") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "id: integer") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "name: text") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "age: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "Table: users") != null);
+    try testing.expect(std.mem.find(u8, help_text, "3 columns") != null);
+    try testing.expect(std.mem.find(u8, help_text, "id: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "name: text") != null);
+    try testing.expect(std.mem.find(u8, help_text, "age: integer") != null);
 }
 
 test "getTableHelp handles nonexistent tables" {
@@ -4913,11 +4913,11 @@ test "getTableHelp truncates long column lists" {
     const help_text = help.?;
 
     // Should show "5 columns" and first 3 columns + "..."
-    try testing.expect(std.mem.indexOf(u8, help_text, "5 columns") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "...") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "id: integer") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "name: text") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "price: real") != null);
+    try testing.expect(std.mem.find(u8, help_text, "5 columns") != null);
+    try testing.expect(std.mem.find(u8, help_text, "...") != null);
+    try testing.expect(std.mem.find(u8, help_text, "id: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "name: text") != null);
+    try testing.expect(std.mem.find(u8, help_text, "price: real") != null);
 }
 
 test "detail_visible starts as false" {
