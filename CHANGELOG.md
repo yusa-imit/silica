@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Zig 0.17.1** is now required (was 0.15.x); sailor v4.0.0, zuda v3.0.0. File formats, WAL format,
   wire protocol and SQL behaviour are unchanged. `SELECT version()` reports `Zig 0.17`.
+- WAL frame checksums no longer depend on how std keeps its CRC32C state. Zig 0.17 has a second,
+  SSE4.2 version for x86-64 that would have changed them and made existing WAL files unreadable.
+- The shell's JSON modes print NaN and infinity as `null` (was `nan`, which is not JSON).
 - **Breaking (Zig API)**: `io: std.Io` is the first argument of `Database.open`, `Pager.init`,
   `Wal.init`, `LockManager.init`, `FileWatcher.init`, `Server.init`, `evalExpr`, `vacuumTable`,
   `TableStats.init`, the query operators that evaluate expressions and every replication object, which

@@ -1165,6 +1165,15 @@ test "Wal recovery discards uncommitted frames" {
     }
 }
 
+test "Wal computeFrameChecksum is fixed by the file format" {
+    var data: [512]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    // CRC32C over page_id, 0, salt_1, salt_2 and the page. A build that computes another value
+    // drops every committed frame that an earlier build wrote.
+    const expected = 0x98c46fa4;
+    try testing.expectEqual(expected, computeFrameChecksum(7, 0x11223344, 0x55667788, &data));
+}
+
 test "Wal computeFrameChecksum sensitivity" {
     var data: [512]u8 = undefined;
     @memset(&data, 0xAB);

@@ -267,6 +267,19 @@ fn watchFileKqueue(
     }
 }
 
+/// Add `file_path` to an inotify instance and return the watch descriptor.
+fn addInotifyWatch(inotify_fd: std.posix.fd_t, file_path: []const u8, mask: u32) !i32 {
+    const linux = std.os.linux;
+    const path_z = try std.posix.toPosixPath(file_path);
+    const watch_rc = linux.inotify_add_watch(inotify_fd, &path_z, mask);
+    return switch (linux.errno(watch_rc)) {
+        .SUCCESS => @intCast(watch_rc),
+        .NOENT => error.FileNotFound, // Deleted before the watch was added.
+        .ACCES => error.AccessDenied,
+        else => |err| std.posix.unexpectedErrno(err),
+    };
+}
+
 /// Watch a file using inotify (Linux)
 fn watchFileInotify(
     file_fd: std.posix.fd_t,
@@ -291,10 +304,7 @@ fn watchFileInotify(
 
     // Add watch for file modifications (IN_MODIFY event)
     const IN_MODIFY: u32 = 0x00000002;
-    const path_z = try std.posix.toPosixPath(file_path);
-    const watch_rc = linux.inotify_add_watch(inotify_fd, &path_z, IN_MODIFY);
-    if (linux.errno(watch_rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(watch_rc));
-    const watch_fd: i32 = @intCast(watch_rc);
+    const watch_fd = try addInotifyWatch(inotify_fd, file_path, IN_MODIFY);
     defer _ = linux.inotify_rm_watch(inotify_fd, watch_fd);
 
     // Event loop: wait for file changes
