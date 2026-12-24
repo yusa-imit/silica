@@ -14,6 +14,7 @@
 //!   SERIALIZABLE    — snapshot + SSI conflict detection (future)
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const executor_mod = @import("../sql/executor.zig");
 const Value = executor_mod.Value;
@@ -208,7 +209,7 @@ pub fn isTupleVisible(
     current_xid: u32,
     current_cid: u16,
 ) bool {
-    return isTupleVisibleWithTm(header, snapshot, current_xid, current_cid, null);
+    return visibleWith(header, snapshot, current_xid, current_cid, null);
 }
 
 /// Determine tuple visibility, optionally consulting TransactionManager for
@@ -217,11 +218,26 @@ pub fn isTupleVisible(
 /// committed (the original behavior). With a TM reference, aborted
 /// transactions are correctly identified as invisible.
 pub fn isTupleVisibleWithTm(
+    io: Io,
     header: TupleHeader,
     snapshot: Snapshot,
     current_xid: u32,
     current_cid: u16,
     tm: ?*TransactionManager,
+) bool {
+    const status: ?StatusSource = if (tm) |t| .{ .io = io, .tm = t } else null;
+    return visibleWith(header, snapshot, current_xid, current_cid, status);
+}
+
+/// Where `visibleWith` looks up commit status; the lookup locks the manager, hence `io`.
+const StatusSource = struct { io: Io, tm: *TransactionManager };
+
+fn visibleWith(
+    header: TupleHeader,
+    snapshot: Snapshot,
+    current_xid: u32,
+    current_cid: u16,
+    status: ?StatusSource,
 ) bool {
     // Rule 1: Is the creating transaction visible?
     const xmin_visible = blk: {
@@ -241,9 +257,9 @@ pub fn isTupleVisibleWithTm(
         if (header.flags.xmin_committed) break :blk true;
         // Consult TransactionManager if available (correct aborted detection)
         // Only check TM for XIDs in range [snapshot.xmin, snapshot.xmax)
-        if (tm) |t| {
-            if (t.isAborted(header.xmin)) break :blk false;
-            if (t.isCommitted(header.xmin)) break :blk true;
+        if (status) |s| {
+            if (s.tm.isAborted(s.io, header.xmin)) break :blk false;
+            if (s.tm.isCommitted(s.io, header.xmin)) break :blk true;
         }
         // Fall back to snapshot
         break :blk snapshot.isVisible(header.xmin);
@@ -270,9 +286,9 @@ pub fn isTupleVisibleWithTm(
         if (header.flags.xmax_committed) break :blk true;
         // Consult TransactionManager if available
         // Only check TM for XIDs in range [snapshot.xmin, snapshot.xmax)
-        if (tm) |t| {
-            if (t.isAborted(header.xmax)) break :blk false;
-            if (t.isCommitted(header.xmax)) break :blk true;
+        if (status) |s| {
+            if (s.tm.isAborted(s.io, header.xmax)) break :blk false;
+            if (s.tm.isCommitted(s.io, header.xmax)) break :blk true;
         }
         // Fall back to snapshot
         break :blk snapshot.isVisible(header.xmax);
@@ -286,6 +302,10 @@ pub fn isTupleVisibleWithTm(
 
 /// Manages transaction IDs, snapshots, and transaction state.
 /// Thread-safe when shared across multiple connections.
+///
+/// The engine keeps one manager per database path for the life of the process, longer than any
+/// `Database` and its `Io`, so `io` is passed per call and never stored here. The critical sections
+/// are short and do no I/O, so the lock is taken uncancelably.
 pub const TransactionManager = struct {
     allocator: Allocator,
     /// Next transaction ID to assign.
@@ -295,7 +315,7 @@ pub const TransactionManager = struct {
     /// Oldest active XID (for VACUUM horizon).
     oldest_active_xid: u32,
     /// Mutex for thread-safe access (required when TM is shared across connections).
-    mutex: std.Thread.Mutex = .{},
+    mutex: Io.Mutex = .init,
     /// SSI tracker for SERIALIZABLE isolation level.
     ssi_tracker: SsiTracker,
 
@@ -331,9 +351,9 @@ pub const TransactionManager = struct {
     }
 
     /// Begin a new transaction. Returns the assigned XID.
-    pub fn begin(self: *TransactionManager, isolation: IsolationLevel) !u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn begin(self: *TransactionManager, io: Io, isolation: IsolationLevel) !u32 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         if (self.next_xid > MAX_XID) return error.TransactionIdWraparound;
 
@@ -365,9 +385,9 @@ pub const TransactionManager = struct {
     }
 
     /// Take a snapshot of currently active transactions (thread-safe).
-    pub fn takeSnapshot(self: *TransactionManager) !Snapshot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn takeSnapshot(self: *TransactionManager, io: Io) !Snapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         return self.takeSnapshotLocked();
     }
 
@@ -405,9 +425,9 @@ pub const TransactionManager = struct {
     /// Get a snapshot for the current statement in a transaction.
     /// READ COMMITTED: fresh snapshot every time.
     /// REPEATABLE READ / SERIALIZABLE: reuse transaction snapshot.
-    pub fn getSnapshot(self: *TransactionManager, xid: u32) !Snapshot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn getSnapshot(self: *TransactionManager, io: Io, xid: u32) !Snapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
@@ -419,9 +439,9 @@ pub const TransactionManager = struct {
     }
 
     /// Advance the command ID for a transaction (called per statement).
-    pub fn advanceCid(self: *TransactionManager, xid: u32) !u16 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn advanceCid(self: *TransactionManager, io: Io, xid: u32) !u16 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
@@ -432,18 +452,18 @@ pub const TransactionManager = struct {
     }
 
     /// Get the current command ID for a transaction.
-    pub fn getCurrentCid(self: *TransactionManager, xid: u32) !u16 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn getCurrentCid(self: *TransactionManager, io: Io, xid: u32) !u16 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         return info.current_cid;
     }
 
     /// Reset the command ID for a transaction (used by ROLLBACK TO SAVEPOINT).
-    pub fn resetCid(self: *TransactionManager, xid: u32, cid: u16) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn resetCid(self: *TransactionManager, io: Io, xid: u32, cid: u16) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
@@ -451,9 +471,9 @@ pub const TransactionManager = struct {
     }
 
     /// Commit a transaction.
-    pub fn commit(self: *TransactionManager, xid: u32) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn commit(self: *TransactionManager, io: Io, xid: u32) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
@@ -481,9 +501,9 @@ pub const TransactionManager = struct {
     }
 
     /// Abort (rollback) a transaction.
-    pub fn abort(self: *TransactionManager, xid: u32) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn abort(self: *TransactionManager, io: Io, xid: u32) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
@@ -505,38 +525,38 @@ pub const TransactionManager = struct {
     }
 
     /// Get the state of a transaction.
-    pub fn getState(self: *TransactionManager, xid: u32) ?TransactionState {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn getState(self: *TransactionManager, io: Io, xid: u32) ?TransactionState {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.get(xid) orelse return null;
         return info.state;
     }
 
     /// Check if a transaction is committed.
-    pub fn isCommitted(self: *TransactionManager, xid: u32) bool {
+    pub fn isCommitted(self: *TransactionManager, io: Io, xid: u32) bool {
         if (xid == FROZEN_XID or xid == BOOTSTRAP_XID) return true;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.get(xid) orelse return true; // Unknown = committed (pruned)
         return info.state == .committed;
     }
 
     /// Check if a transaction is aborted.
-    pub fn isAborted(self: *TransactionManager, xid: u32) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn isAborted(self: *TransactionManager, io: Io, xid: u32) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.get(xid) orelse return false;
         return info.state == .aborted;
     }
 
     /// Get the oldest active XID — VACUUM horizon.
-    pub fn getVacuumHorizon(self: *TransactionManager) u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn getVacuumHorizon(self: *TransactionManager, io: Io) u32 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.oldest_active_xid;
     }
@@ -544,7 +564,7 @@ pub const TransactionManager = struct {
     /// Clean up completed transactions that are below the VACUUM horizon.
     /// This prevents the active_txns map from growing indefinitely.
     pub fn pruneCompleted(self: *TransactionManager) void {
-        var to_remove = std.ArrayListUnmanaged(u32){};
+        var to_remove = std.ArrayListUnmanaged(u32).empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.active_txns.iterator();
@@ -575,9 +595,9 @@ pub const TransactionManager = struct {
     /// Register a read by a SERIALIZABLE transaction on a table.
     /// This tracks rw-antidependencies for SSI conflict detection.
     /// IMPORTANT: Caller must NOT hold the mutex - this function acquires it.
-    pub fn registerRead(self: *TransactionManager, xid: u32, table_page_id: u32) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn registerRead(self: *TransactionManager, io: Io, xid: u32, table_page_id: u32) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.get(xid) orelse return error.TransactionNotFound;
         if (info.isolation != .serializable) return; // Only track SERIALIZABLE
@@ -589,9 +609,9 @@ pub const TransactionManager = struct {
     /// Register a write by a SERIALIZABLE transaction on a table.
     /// This tracks rw-antidependencies for SSI conflict detection.
     /// IMPORTANT: Caller must NOT hold the mutex - this function acquires it.
-    pub fn registerWrite(self: *TransactionManager, xid: u32, table_page_id: u32) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn registerWrite(self: *TransactionManager, io: Io, xid: u32, table_page_id: u32) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const info = self.active_txns.get(xid) orelse return error.TransactionNotFound;
         if (info.isolation != .serializable) return; // Only track SERIALIZABLE
@@ -759,24 +779,26 @@ pub const SsiTracker = struct {
     /// Register a read (for standalone tests - wraps around TM mutex).
     pub fn registerRead(
         self: *SsiTracker,
+        io: Io,
         xid: u32,
         table_page_id: u32,
         tm: *TransactionManager,
     ) !void {
-        tm.mutex.lock();
-        defer tm.mutex.unlock();
+        tm.mutex.lockUncancelable(io);
+        defer tm.mutex.unlock(io);
         try self.registerReadLocked(xid, table_page_id, &tm.active_txns);
     }
 
     /// Register a write (for standalone tests - wraps around TM mutex).
     pub fn registerWrite(
         self: *SsiTracker,
+        io: Io,
         xid: u32,
         table_page_id: u32,
         tm: *TransactionManager,
     ) !void {
-        tm.mutex.lock();
-        defer tm.mutex.unlock();
+        tm.mutex.lockUncancelable(io);
+        defer tm.mutex.unlock(io);
         try self.registerWriteLocked(xid, table_page_id, &tm.active_txns);
     }
 
@@ -1192,22 +1214,22 @@ test "TransactionManager — begin and commit" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
     try std.testing.expectEqual(FIRST_NORMAL_XID, xid1);
 
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     try std.testing.expectEqual(FIRST_NORMAL_XID + 1, xid2);
 
-    try std.testing.expectEqual(TransactionState.active, tm.getState(xid1).?);
-    try std.testing.expectEqual(TransactionState.active, tm.getState(xid2).?);
+    try std.testing.expectEqual(TransactionState.active, tm.getState(std.testing.io, xid1).?);
+    try std.testing.expectEqual(TransactionState.active, tm.getState(std.testing.io, xid2).?);
 
-    try tm.commit(xid1);
-    try std.testing.expectEqual(TransactionState.committed, tm.getState(xid1).?);
-    try std.testing.expect(tm.isCommitted(xid1));
+    try tm.commit(std.testing.io, xid1);
+    try std.testing.expectEqual(TransactionState.committed, tm.getState(std.testing.io, xid1).?);
+    try std.testing.expect(tm.isCommitted(std.testing.io, xid1));
 
-    try tm.abort(xid2);
-    try std.testing.expectEqual(TransactionState.aborted, tm.getState(xid2).?);
-    try std.testing.expect(tm.isAborted(xid2));
+    try tm.abort(std.testing.io, xid2);
+    try std.testing.expectEqual(TransactionState.aborted, tm.getState(std.testing.io, xid2).?);
+    try std.testing.expect(tm.isAborted(std.testing.io, xid2));
 }
 
 test "TransactionManager — snapshot for READ COMMITTED" {
@@ -1215,11 +1237,11 @@ test "TransactionManager — snapshot for READ COMMITTED" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Each getSnapshot for READ COMMITTED returns a fresh snapshot
-    var snap1 = try tm.getSnapshot(xid1);
+    var snap1 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1.deinit();
 
     // Both xid1 and xid2 should be active in the snapshot
@@ -1227,15 +1249,15 @@ test "TransactionManager — snapshot for READ COMMITTED" {
     try std.testing.expect(snap1.isActive(xid2));
 
     // Commit xid2 and take another snapshot
-    try tm.commit(xid2);
-    var snap2 = try tm.getSnapshot(xid1);
+    try tm.commit(std.testing.io, xid2);
+    var snap2 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap2.deinit();
 
     // Now xid2 should not be active
     try std.testing.expect(snap2.isActive(xid1));
     try std.testing.expect(!snap2.isActive(xid2));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "TransactionManager — snapshot for REPEATABLE READ" {
@@ -1243,21 +1265,21 @@ test "TransactionManager — snapshot for REPEATABLE READ" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.repeatable_read);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .repeatable_read);
 
     // xid2 snapshot was taken at begin time, should see xid1 as active
-    const snap = try tm.getSnapshot(xid2);
+    const snap = try tm.getSnapshot(std.testing.io, xid2);
     try std.testing.expect(snap.isActive(xid1));
     try std.testing.expect(snap.isActive(xid2));
 
     // Commit xid1 — but xid2's snapshot shouldn't change
-    try tm.commit(xid1);
-    const snap_again = try tm.getSnapshot(xid2);
+    try tm.commit(std.testing.io, xid1);
+    const snap_again = try tm.getSnapshot(std.testing.io, xid2);
     // Same snapshot object — still sees xid1 as active
     try std.testing.expect(snap_again.isActive(xid1));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "TransactionManager — advanceCid" {
@@ -1265,18 +1287,18 @@ test "TransactionManager — advanceCid" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
 
-    const cid0 = try tm.advanceCid(xid);
+    const cid0 = try tm.advanceCid(std.testing.io, xid);
     try std.testing.expectEqual(@as(u16, 0), cid0);
 
-    const cid1 = try tm.advanceCid(xid);
+    const cid1 = try tm.advanceCid(std.testing.io, xid);
     try std.testing.expectEqual(@as(u16, 1), cid1);
 
-    const current = try tm.getCurrentCid(xid);
+    const current = try tm.getCurrentCid(std.testing.io, xid);
     try std.testing.expectEqual(@as(u16, 2), current);
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "TransactionManager — VACUUM horizon" {
@@ -1284,15 +1306,15 @@ test "TransactionManager — VACUUM horizon" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     _ = xid2;
 
-    try std.testing.expectEqual(xid1, tm.getVacuumHorizon());
+    try std.testing.expectEqual(xid1, tm.getVacuumHorizon(std.testing.io));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
     // After committing xid1, oldest active should be xid2
-    try std.testing.expectEqual(FIRST_NORMAL_XID + 1, tm.getVacuumHorizon());
+    try std.testing.expectEqual(FIRST_NORMAL_XID + 1, tm.getVacuumHorizon(std.testing.io));
 }
 
 test "TransactionManager — pruneCompleted" {
@@ -1300,23 +1322,23 @@ test "TransactionManager — pruneCompleted" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    const xid3 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    const xid3 = try tm.begin(std.testing.io, .read_committed);
 
-    try tm.commit(xid1);
-    try tm.abort(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.abort(std.testing.io, xid2);
     // xid3 is still active
 
     tm.pruneCompleted();
 
     // xid1 and xid2 should be pruned (< oldest_active = xid3)
-    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(xid1));
-    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(xid2));
+    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(std.testing.io, xid1));
+    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(std.testing.io, xid2));
     // xid3 should still be there
-    try std.testing.expectEqual(TransactionState.active, tm.getState(xid3).?);
+    try std.testing.expectEqual(TransactionState.active, tm.getState(std.testing.io, xid3).?);
 
-    try tm.commit(xid3);
+    try tm.commit(std.testing.io, xid3);
 }
 
 test "TransactionManager — error on committed/aborted begin operations" {
@@ -1324,12 +1346,12 @@ test "TransactionManager — error on committed/aborted begin operations" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
 
     // Committing again should fail
-    try std.testing.expectError(error.TransactionNotActive, tm.commit(xid));
-    try std.testing.expectError(error.TransactionNotActive, tm.abort(xid));
+    try std.testing.expectError(error.TransactionNotActive, tm.commit(std.testing.io, xid));
+    try std.testing.expectError(error.TransactionNotActive, tm.abort(std.testing.io, xid));
 }
 
 test "TransactionManager — unknown transaction" {
@@ -1337,9 +1359,9 @@ test "TransactionManager — unknown transaction" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    try std.testing.expectError(error.TransactionNotFound, tm.commit(99));
-    try std.testing.expectError(error.TransactionNotFound, tm.abort(99));
-    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(99));
+    try std.testing.expectError(error.TransactionNotFound, tm.commit(std.testing.io, 99));
+    try std.testing.expectError(error.TransactionNotFound, tm.abort(std.testing.io, 99));
+    try std.testing.expectEqual(@as(?TransactionState, null), tm.getState(std.testing.io, 99));
 }
 
 test "versioned row serialization roundtrip" {
@@ -1419,26 +1441,26 @@ test "multiple concurrent transactions with visibility" {
     defer tm.deinit();
 
     // Three concurrent transactions
-    const xid_a = try tm.begin(.read_committed);
-    const xid_b = try tm.begin(.read_committed);
-    const xid_c = try tm.begin(.read_committed);
+    const xid_a = try tm.begin(std.testing.io, .read_committed);
+    const xid_b = try tm.begin(std.testing.io, .read_committed);
+    const xid_c = try tm.begin(std.testing.io, .read_committed);
 
     // Transaction A inserts a row
     const header_a = TupleHeader.forInsert(xid_a, 0);
 
     // Before A commits: B should not see A's row
     {
-        var snap_b = try tm.getSnapshot(xid_b);
+        var snap_b = try tm.getSnapshot(std.testing.io, xid_b);
         defer snap_b.deinit();
         try std.testing.expect(!isTupleVisible(header_a, snap_b, xid_b, 0));
     }
 
     // A commits
-    try tm.commit(xid_a);
+    try tm.commit(std.testing.io, xid_a);
 
     // After A commits: B should see A's row (READ COMMITTED = fresh snapshot)
     {
-        var snap_b = try tm.getSnapshot(xid_b);
+        var snap_b = try tm.getSnapshot(std.testing.io, xid_b);
         defer snap_b.deinit();
         try std.testing.expect(isTupleVisible(header_a, snap_b, xid_b, 0));
     }
@@ -1449,22 +1471,22 @@ test "multiple concurrent transactions with visibility" {
 
     // Before B commits: C should still see the row (delete not committed)
     {
-        var snap_c = try tm.getSnapshot(xid_c);
+        var snap_c = try tm.getSnapshot(std.testing.io, xid_c);
         defer snap_c.deinit();
         try std.testing.expect(isTupleVisible(header_b, snap_c, xid_c, 0));
     }
 
     // B commits
-    try tm.commit(xid_b);
+    try tm.commit(std.testing.io, xid_b);
 
     // After B commits: C should NOT see the row
     {
-        var snap_c = try tm.getSnapshot(xid_c);
+        var snap_c = try tm.getSnapshot(std.testing.io, xid_c);
         defer snap_c.deinit();
         try std.testing.expect(!isTupleVisible(header_b, snap_c, xid_c, 0));
     }
 
-    try tm.commit(xid_c);
+    try tm.commit(std.testing.io, xid_c);
 }
 
 // ── Stabilization: Edge Case Tests ───────────────────
@@ -1645,12 +1667,15 @@ test "TransactionManager — XID boundary at MAX_XID" {
     tm.next_xid = MAX_XID;
 
     // Should succeed: MAX_XID is assignable
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
     try std.testing.expectEqual(MAX_XID, xid);
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 
     // Now next_xid = MAX_XID + 1, should fail
-    try std.testing.expectError(error.TransactionIdWraparound, tm.begin(.read_committed));
+    try std.testing.expectError(
+        error.TransactionIdWraparound,
+        tm.begin(std.testing.io, .read_committed),
+    );
 }
 
 test "TransactionManager — CID overflow" {
@@ -1658,7 +1683,7 @@ test "TransactionManager — CID overflow" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
 
     // Set CID near max via direct manipulation (skip 65534 calls)
     const info = tm.active_txns.getPtr(xid).?;
@@ -1666,12 +1691,12 @@ test "TransactionManager — CID overflow" {
 
     // Should return the max CID value but then error on next call
     // Actually, advanceCid returns current and increments, so at maxInt it should error
-    try std.testing.expectError(error.CommandIdOverflow, tm.advanceCid(xid));
+    try std.testing.expectError(error.CommandIdOverflow, tm.advanceCid(std.testing.io, xid));
 
     // Verify it didn't wrap
     try std.testing.expectEqual(std.math.maxInt(u16), info.current_cid);
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "TransactionManager — takeSnapshot with no active transactions" {
@@ -1680,16 +1705,16 @@ test "TransactionManager — takeSnapshot with no active transactions" {
     defer tm.deinit();
 
     // Begin and immediately commit a transaction
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
 
     // Begin another just to take a snapshot from
-    const xid2 = try tm.begin(.read_committed);
-    try tm.commit(xid2);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid2);
 
     // All committed, take raw snapshot (only xid1 and xid2 are in map, both committed)
     // Only getSnapshot checks active state, takeSnapshot just scans
-    var snap = try tm.takeSnapshot();
+    var snap = try tm.takeSnapshot(std.testing.io);
     defer snap.deinit();
 
     // No active txns: active_xids should be empty
@@ -1705,19 +1730,19 @@ test "TransactionManager — isCommitted special XIDs" {
     defer tm.deinit();
 
     // FROZEN_XID and BOOTSTRAP_XID are always committed
-    try std.testing.expect(tm.isCommitted(FROZEN_XID));
-    try std.testing.expect(tm.isCommitted(BOOTSTRAP_XID));
+    try std.testing.expect(tm.isCommitted(std.testing.io, FROZEN_XID));
+    try std.testing.expect(tm.isCommitted(std.testing.io, BOOTSTRAP_XID));
 
     // Unknown XID (pruned) is considered committed
-    try std.testing.expect(tm.isCommitted(999));
+    try std.testing.expect(tm.isCommitted(std.testing.io, 999));
 
     // Active transaction is NOT committed
-    const xid = try tm.begin(.read_committed);
-    try std.testing.expect(!tm.isCommitted(xid));
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try std.testing.expect(!tm.isCommitted(std.testing.io, xid));
 
     // After commit, it IS committed
-    try tm.commit(xid);
-    try std.testing.expect(tm.isCommitted(xid));
+    try tm.commit(std.testing.io, xid);
+    try std.testing.expect(tm.isCommitted(std.testing.io, xid));
 }
 
 test "TransactionManager — isAborted edge cases" {
@@ -1726,20 +1751,20 @@ test "TransactionManager — isAborted edge cases" {
     defer tm.deinit();
 
     // Unknown XID → not aborted
-    try std.testing.expect(!tm.isAborted(999));
+    try std.testing.expect(!tm.isAborted(std.testing.io, 999));
 
     // Active → not aborted
-    const xid = try tm.begin(.read_committed);
-    try std.testing.expect(!tm.isAborted(xid));
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try std.testing.expect(!tm.isAborted(std.testing.io, xid));
 
     // Committed → not aborted
-    try tm.commit(xid);
-    try std.testing.expect(!tm.isAborted(xid));
+    try tm.commit(std.testing.io, xid);
+    try std.testing.expect(!tm.isAborted(std.testing.io, xid));
 
     // Aborted → aborted
-    const xid2 = try tm.begin(.read_committed);
-    try tm.abort(xid2);
-    try std.testing.expect(tm.isAborted(xid2));
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.abort(std.testing.io, xid2);
+    try std.testing.expect(tm.isAborted(std.testing.io, xid2));
 }
 
 test "TransactionManager — pruneCompleted with nothing to prune" {
@@ -1747,17 +1772,17 @@ test "TransactionManager — pruneCompleted with nothing to prune" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // All active — prune should do nothing
     tm.pruneCompleted();
 
-    try std.testing.expectEqual(TransactionState.active, tm.getState(xid1).?);
-    try std.testing.expectEqual(TransactionState.active, tm.getState(xid2).?);
+    try std.testing.expectEqual(TransactionState.active, tm.getState(std.testing.io, xid1).?);
+    try std.testing.expectEqual(TransactionState.active, tm.getState(std.testing.io, xid2).?);
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "TransactionManager — all transactions aborted vacuum horizon" {
@@ -1765,18 +1790,18 @@ test "TransactionManager — all transactions aborted vacuum horizon" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Record xid2 before aborting — horizon must advance past it
     const last_xid = xid2;
 
-    try tm.abort(xid1);
-    try tm.abort(xid2);
+    try tm.abort(std.testing.io, xid1);
+    try tm.abort(std.testing.io, xid2);
 
     // With no active transactions, horizon must be strictly above both aborted XIDs,
     // meaning old versions below the horizon are safe for vacuum.
-    const horizon = tm.getVacuumHorizon();
+    const horizon = tm.getVacuumHorizon(std.testing.io);
     try std.testing.expect(horizon > last_xid);
     try std.testing.expect(horizon > xid1);
 }
@@ -1786,20 +1811,20 @@ test "TransactionManager — SERIALIZABLE isolation snapshot lifecycle" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
     // Serializable gets snapshot at begin (same as repeatable_read)
-    const snap = try tm.getSnapshot(xid2);
+    const snap = try tm.getSnapshot(std.testing.io, xid2);
     try std.testing.expect(snap.isActive(xid1));
     try std.testing.expect(snap.isActive(xid2));
 
     // Commit xid1 — serializable snapshot should NOT change
-    try tm.commit(xid1);
-    const snap_after = try tm.getSnapshot(xid2);
+    try tm.commit(std.testing.io, xid1);
+    const snap_after = try tm.getSnapshot(std.testing.io, xid2);
     try std.testing.expect(snap_after.isActive(xid1)); // Still sees xid1 as active
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "serializeVersionedRow — empty values" {
@@ -1850,14 +1875,14 @@ test "deserializeVersionedRow — data too short" {
     const allocator = std.testing.allocator;
 
     // Less than MVCC_ROW_OVERHEAD + 2 bytes
-    const short_data = [_]u8{ROW_VERSION_MVCC} ++ [_]u8{0} ** TUPLE_HEADER_SIZE;
+    const short_data = [_]u8{ROW_VERSION_MVCC} ++ @as([TUPLE_HEADER_SIZE]u8, @splat(0));
     try std.testing.expectError(
         error.InvalidRowData,
         deserializeVersionedRow(allocator, &short_data),
     );
 
     // Too short even for magic byte check
-    const very_short = [_]u8{ROW_VERSION_MVCC} ++ [_]u8{0} ** 5;
+    const very_short = [_]u8{ROW_VERSION_MVCC} ++ @as([5]u8, @splat(0));
     try std.testing.expectError(
         error.InvalidRowData,
         deserializeVersionedRow(allocator, &very_short),
@@ -1877,7 +1902,7 @@ test "deserializeVersionedRow — data too short" {
 
 test "isVersionedRow — detection" {
     // Too short — always false
-    try std.testing.expect(!isVersionedRow(&[_]u8{ROW_VERSION_MVCC} ** 5));
+    try std.testing.expect(!isVersionedRow(&@as([5]u8, @splat(ROW_VERSION_MVCC))));
     try std.testing.expect(!isVersionedRow(&[_]u8{}));
     try std.testing.expect(!isVersionedRow(&[_]u8{ROW_VERSION_MVCC}));
     // Exactly MVCC_ROW_OVERHEAD + 1 (need +2 for col_count) — false
@@ -1886,7 +1911,7 @@ test "isVersionedRow — detection" {
     try std.testing.expect(!isVersionedRow(&almost));
 
     // All zeros — no magic byte → false (legacy row)
-    try std.testing.expect(!isVersionedRow(&[_]u8{0} ** 20));
+    try std.testing.expect(!isVersionedRow(&@as([20]u8, @splat(0))));
 
     // Valid MVCC row with magic byte
     var valid_mvcc: [MVCC_ROW_OVERHEAD + 4]u8 = undefined;
@@ -1971,14 +1996,14 @@ test "TransactionManager — getSnapshot errors for non-active transaction" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
 
     // getSnapshot on committed transaction should fail
-    try std.testing.expectError(error.TransactionNotActive, tm.getSnapshot(xid));
+    try std.testing.expectError(error.TransactionNotActive, tm.getSnapshot(std.testing.io, xid));
 
     // getSnapshot on unknown transaction should fail
-    try std.testing.expectError(error.TransactionNotFound, tm.getSnapshot(999));
+    try std.testing.expectError(error.TransactionNotFound, tm.getSnapshot(std.testing.io, 999));
 }
 
 test "TransactionManager — advanceCid errors" {
@@ -1987,12 +2012,12 @@ test "TransactionManager — advanceCid errors" {
     defer tm.deinit();
 
     // Unknown transaction
-    try std.testing.expectError(error.TransactionNotFound, tm.advanceCid(999));
+    try std.testing.expectError(error.TransactionNotFound, tm.advanceCid(std.testing.io, 999));
 
     // Committed transaction
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
-    try std.testing.expectError(error.TransactionNotActive, tm.advanceCid(xid));
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
+    try std.testing.expectError(error.TransactionNotActive, tm.advanceCid(std.testing.io, xid));
 }
 
 test "TransactionManager — getCurrentCid errors" {
@@ -2000,7 +2025,7 @@ test "TransactionManager — getCurrentCid errors" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    try std.testing.expectError(error.TransactionNotFound, tm.getCurrentCid(999));
+    try std.testing.expectError(error.TransactionNotFound, tm.getCurrentCid(std.testing.io, 999));
 }
 
 test "TransactionManager — resetCid" {
@@ -2008,22 +2033,22 @@ test "TransactionManager — resetCid" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
 
     // Advance CID a few times
-    _ = try tm.advanceCid(xid);
-    _ = try tm.advanceCid(xid);
-    _ = try tm.advanceCid(xid);
-    try std.testing.expectEqual(@as(u16, 3), try tm.getCurrentCid(xid));
+    _ = try tm.advanceCid(std.testing.io, xid);
+    _ = try tm.advanceCid(std.testing.io, xid);
+    _ = try tm.advanceCid(std.testing.io, xid);
+    try std.testing.expectEqual(@as(u16, 3), try tm.getCurrentCid(std.testing.io, xid));
 
     // Reset CID to 1 (as if rolling back to a savepoint)
-    try tm.resetCid(xid, 1);
-    try std.testing.expectEqual(@as(u16, 1), try tm.getCurrentCid(xid));
+    try tm.resetCid(std.testing.io, xid, 1);
+    try std.testing.expectEqual(@as(u16, 1), try tm.getCurrentCid(std.testing.io, xid));
 
     // Can advance again from the reset position
-    const cid = try tm.advanceCid(xid);
+    const cid = try tm.advanceCid(std.testing.io, xid);
     try std.testing.expectEqual(@as(u16, 1), cid);
-    try std.testing.expectEqual(@as(u16, 2), try tm.getCurrentCid(xid));
+    try std.testing.expectEqual(@as(u16, 2), try tm.getCurrentCid(std.testing.io, xid));
 }
 
 test "TransactionManager — resetCid errors" {
@@ -2032,12 +2057,12 @@ test "TransactionManager — resetCid errors" {
     defer tm.deinit();
 
     // Error for non-existent transaction
-    try std.testing.expectError(error.TransactionNotFound, tm.resetCid(999, 0));
+    try std.testing.expectError(error.TransactionNotFound, tm.resetCid(std.testing.io, 999, 0));
 
     // Error for non-active transaction
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
-    try std.testing.expectError(error.TransactionNotActive, tm.resetCid(xid, 0));
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
+    try std.testing.expectError(error.TransactionNotActive, tm.resetCid(std.testing.io, xid, 0));
 }
 
 test "isTupleVisibleWithTm — aborted xmin without hint flags consults TM" {
@@ -2046,11 +2071,11 @@ test "isTupleVisibleWithTm — aborted xmin without hint flags consults TM" {
     defer tm.deinit();
 
     // Start and abort a transaction
-    const xid1 = try tm.begin(.read_committed);
-    try tm.abort(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    try tm.abort(std.testing.io, xid1);
 
     // Start an observer transaction
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Create tuple with no hint flags — TM must be consulted
     const h = TupleHeader{
@@ -2060,17 +2085,17 @@ test "isTupleVisibleWithTm — aborted xmin without hint flags consults TM" {
         .flags = .{}, // No hint flags
     };
 
-    var snap = try tm.getSnapshot(xid2);
+    var snap = try tm.getSnapshot(std.testing.io, xid2);
     defer snap.deinit();
 
     // Without TM: snapshot would treat xid1 as committed (pruned/not-active) → visible
     // With TM: correctly identifies xid1 as aborted → invisible
-    try std.testing.expect(!isTupleVisibleWithTm(h, snap, xid2, 0, &tm));
+    try std.testing.expect(!isTupleVisibleWithTm(std.testing.io, h, snap, xid2, 0, &tm));
 
     // Without TM reference: falls back to snapshot → incorrectly visible
     try std.testing.expect(isTupleVisible(h, snap, xid2, 0));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "isTupleVisibleWithTm — aborted xmax without hint flags consults TM" {
@@ -2078,13 +2103,13 @@ test "isTupleVisibleWithTm — aborted xmax without hint flags consults TM" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid_inserter = try tm.begin(.read_committed);
-    const xid_deleter = try tm.begin(.read_committed);
-    const xid_observer = try tm.begin(.read_committed);
+    const xid_inserter = try tm.begin(std.testing.io, .read_committed);
+    const xid_deleter = try tm.begin(std.testing.io, .read_committed);
+    const xid_observer = try tm.begin(std.testing.io, .read_committed);
 
     // Commit inserter, abort deleter
-    try tm.commit(xid_inserter);
-    try tm.abort(xid_deleter);
+    try tm.commit(std.testing.io, xid_inserter);
+    try tm.abort(std.testing.io, xid_deleter);
 
     // Tuple: committed insert, aborted delete — should be visible
     const h = TupleHeader{
@@ -2094,13 +2119,13 @@ test "isTupleVisibleWithTm — aborted xmax without hint flags consults TM" {
         .flags = .{ .xmin_committed = true }, // xmax has no hint flags
     };
 
-    var snap = try tm.getSnapshot(xid_observer);
+    var snap = try tm.getSnapshot(std.testing.io, xid_observer);
     defer snap.deinit();
 
     // With TM: xmax aborted → delete rolled back → tuple IS visible
-    try std.testing.expect(isTupleVisibleWithTm(h, snap, xid_observer, 0, &tm));
+    try std.testing.expect(isTupleVisibleWithTm(std.testing.io, h, snap, xid_observer, 0, &tm));
 
-    try tm.commit(xid_observer);
+    try tm.commit(std.testing.io, xid_observer);
 }
 
 test "isTupleVisible — own txn future delete not yet visible" {
@@ -2157,31 +2182,31 @@ test "TransactionManager — REPEATABLE READ snapshot stability across commits" 
     defer tm.deinit();
 
     // xid1 starts first
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // xid2 starts with REPEATABLE READ
-    const xid2 = try tm.begin(.repeatable_read);
+    const xid2 = try tm.begin(std.testing.io, .repeatable_read);
 
     // xid3 starts after xid2's snapshot
-    const xid3 = try tm.begin(.read_committed);
+    const xid3 = try tm.begin(std.testing.io, .read_committed);
 
     // xid1 commits
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     // xid2's snapshot should still see xid1 as active (snapshot taken at begin)
-    const snap = try tm.getSnapshot(xid2);
+    const snap = try tm.getSnapshot(std.testing.io, xid2);
     try std.testing.expect(snap.isActive(xid1)); // Still in original snapshot
 
     // xid3 is also active in xid2's snapshot since it started before snapshot
     try std.testing.expect(snap.isActive(xid3));
 
     // Calling getSnapshot again returns the SAME snapshot (no re-allocation)
-    const snap2 = try tm.getSnapshot(xid2);
+    const snap2 = try tm.getSnapshot(std.testing.io, xid2);
     try std.testing.expectEqual(snap.xmin, snap2.xmin);
     try std.testing.expectEqual(snap.xmax, snap2.xmax);
 
-    try tm.commit(xid3);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid3);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "TransactionManager — READ COMMITTED fresh snapshot per statement" {
@@ -2189,23 +2214,23 @@ test "TransactionManager — READ COMMITTED fresh snapshot per statement" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // First snapshot: xid1 is active
-    var snap1 = try tm.getSnapshot(xid2);
+    var snap1 = try tm.getSnapshot(std.testing.io, xid2);
     defer snap1.deinit();
     try std.testing.expect(snap1.isActive(xid1));
 
     // Commit xid1
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     // Second snapshot: xid1 is NO LONGER active (fresh snapshot)
-    var snap2 = try tm.getSnapshot(xid2);
+    var snap2 = try tm.getSnapshot(std.testing.io, xid2);
     defer snap2.deinit();
     try std.testing.expect(!snap2.isActive(xid1));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "TransactionManager — multiple concurrent transactions snapshot" {
@@ -2216,11 +2241,11 @@ test "TransactionManager — multiple concurrent transactions snapshot" {
     // Start 5 concurrent transactions
     var xids: [5]u32 = undefined;
     for (&xids) |*xid| {
-        xid.* = try tm.begin(.read_committed);
+        xid.* = try tm.begin(std.testing.io, .read_committed);
     }
 
     // Take snapshot from xid[0]
-    var snap = try tm.getSnapshot(xids[0]);
+    var snap = try tm.getSnapshot(std.testing.io, xids[0]);
     defer snap.deinit();
 
     // All 5 should be active
@@ -2231,7 +2256,7 @@ test "TransactionManager — multiple concurrent transactions snapshot" {
 
     // Commit all
     for (xids) |xid| {
-        try tm.commit(xid);
+        try tm.commit(std.testing.io, xid);
     }
 }
 
@@ -2240,19 +2265,19 @@ test "TransactionManager — commit then abort sequence" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
-    try tm.commit(xid);
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid);
 
     // Double-commit should fail
-    try std.testing.expectError(error.TransactionNotActive, tm.commit(xid));
+    try std.testing.expectError(error.TransactionNotActive, tm.commit(std.testing.io, xid));
 
     // Abort after commit should also fail
-    try std.testing.expectError(error.TransactionNotActive, tm.abort(xid));
+    try std.testing.expectError(error.TransactionNotActive, tm.abort(std.testing.io, xid));
 
     // Abort then commit
-    const xid2 = try tm.begin(.read_committed);
-    try tm.abort(xid2);
-    try std.testing.expectError(error.TransactionNotActive, tm.commit(xid2));
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.abort(std.testing.io, xid2);
+    try std.testing.expectError(error.TransactionNotActive, tm.commit(std.testing.io, xid2));
 }
 
 test "Snapshot.isVisible — special XIDs" {
@@ -2306,8 +2331,8 @@ test "SsiTracker — registerRead tracks read set" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid = try tm.begin(.serializable);
-    try tracker.registerRead(xid, 100, &tm);
+    const xid = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
 
     try std.testing.expectEqual(@as(usize, 1), tracker.trackedTxnCount());
 
@@ -2315,7 +2340,7 @@ test "SsiTracker — registerRead tracks read set" {
     const read_set = tracker.read_sets.get(xid).?;
     try std.testing.expect(read_set.get(100) != null);
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "SsiTracker — registerWrite tracks write set" {
@@ -2325,13 +2350,13 @@ test "SsiTracker — registerWrite tracks write set" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid = try tm.begin(.serializable);
-    try tracker.registerWrite(xid, 200, &tm);
+    const xid = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerWrite(std.testing.io, xid, 200, &tm);
 
     const write_set = tracker.write_sets.get(xid).?;
     try std.testing.expect(write_set.get(200) != null);
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "SsiTracker — no conflict with single transaction" {
@@ -2341,9 +2366,9 @@ test "SsiTracker — no conflict with single transaction" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid = try tm.begin(.serializable);
-    try tracker.registerRead(xid, 100, &tm);
-    try tracker.registerWrite(xid, 100, &tm);
+    const xid = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid, 100, &tm);
 
     // Single transaction: no rw-edges to other txns
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid));
@@ -2351,7 +2376,7 @@ test "SsiTracker — no conflict with single transaction" {
 
     // Should commit successfully
     try tracker.checkCommit(xid);
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "SsiTracker — rw-antidependency: T1 reads, T2 writes same table" {
@@ -2362,12 +2387,12 @@ test "SsiTracker — rw-antidependency: T1 reads, T2 writes same table" {
     defer tracker.deinit();
 
     // T1 begins and reads table 100
-    const xid1 = try tm.begin(.serializable);
-    try tracker.registerRead(xid1, 100, &tm);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
 
     // T2 begins (concurrent with T1) and writes to table 100
-    const xid2 = try tm.begin(.serializable);
-    try tracker.registerWrite(xid2, 100, &tm);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // rw-antidependency: T1 →rw→ T2 (T1 read, T2 wrote)
     try std.testing.expectEqual(@as(usize, 1), tracker.rwOutCount(xid1));
@@ -2379,8 +2404,8 @@ test "SsiTracker — rw-antidependency: T1 reads, T2 writes same table" {
     // T2 has rw-in but no rw-out → can commit
     try tracker.checkCommit(xid2);
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
     tracker.finishTransaction(xid1);
     tracker.finishTransaction(xid2);
 }
@@ -2393,17 +2418,17 @@ test "SsiTracker — dangerous structure: T1 reads A writes B, T2 reads B writes
     defer tracker.deinit();
 
     // Classic write skew: T1 reads A, writes B; T2 reads B, writes A
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
     // T1 reads A
-    try tracker.registerRead(xid1, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
     // T2 reads B
-    try tracker.registerRead(xid2, 200, &tm);
+    try tracker.registerRead(std.testing.io, xid2, 200, &tm);
     // T1 writes B (creates rw-edge: T2 →rw→ T1, because T2 read B)
-    try tracker.registerWrite(xid1, 200, &tm);
+    try tracker.registerWrite(std.testing.io, xid1, 200, &tm);
     // T2 writes A (creates rw-edge: T1 →rw→ T2, because T1 read A)
-    try tracker.registerWrite(xid2, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // T1 has rw-in (from T2 writing A that T1 read) AND rw-out (T2 read B that T1 wrote)
     // → T1 is a pivot → dangerous structure
@@ -2417,14 +2442,14 @@ test "SsiTracker — dangerous structure: T1 reads A writes B, T2 reads B writes
     try std.testing.expectError(error.SerializationFailure, tracker.checkCommit(xid2));
 
     // Abort T1, clean up
-    try tm.abort(xid1);
+    try tm.abort(std.testing.io, xid1);
     tracker.finishTransaction(xid1);
 
     // After T1 is gone, T2 should no longer be a pivot
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid2));
     try tracker.checkCommit(xid2);
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
     tracker.finishTransaction(xid2);
 }
 
@@ -2435,16 +2460,16 @@ test "SsiTracker — no conflict when accessing different tables" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
     // T1 reads/writes table A
-    try tracker.registerRead(xid1, 100, &tm);
-    try tracker.registerWrite(xid1, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid1, 100, &tm);
 
     // T2 reads/writes table B (completely different)
-    try tracker.registerRead(xid2, 200, &tm);
-    try tracker.registerWrite(xid2, 200, &tm);
+    try tracker.registerRead(std.testing.io, xid2, 200, &tm);
+    try tracker.registerWrite(std.testing.io, xid2, 200, &tm);
 
     // No rw-antidependencies — they don't conflict
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid1));
@@ -2452,8 +2477,8 @@ test "SsiTracker — no conflict when accessing different tables" {
     try tracker.checkCommit(xid1);
     try tracker.checkCommit(xid2);
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "SsiTracker — one-way dependency is safe" {
@@ -2463,12 +2488,12 @@ test "SsiTracker — one-way dependency is safe" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
     // T1 reads A, T2 writes A → T1 →rw→ T2
-    try tracker.registerRead(xid1, 100, &tm);
-    try tracker.registerWrite(xid2, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // T1 has rw-out only → safe to commit
     try std.testing.expectEqual(@as(usize, 1), tracker.rwOutCount(xid1));
@@ -2480,8 +2505,8 @@ test "SsiTracker — one-way dependency is safe" {
     try std.testing.expectEqual(@as(usize, 1), tracker.rwInCount(xid2));
     try tracker.checkCommit(xid2);
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "SsiTracker — finishTransaction cleans up all state" {
@@ -2491,18 +2516,18 @@ test "SsiTracker — finishTransaction cleans up all state" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
-    try tracker.registerRead(xid1, 100, &tm);
-    try tracker.registerWrite(xid2, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // T1 →rw→ T2 edge exists
     try std.testing.expectEqual(@as(usize, 1), tracker.rwOutCount(xid1));
     try std.testing.expectEqual(@as(usize, 1), tracker.rwInCount(xid2));
 
     // Finish T1
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
     tracker.finishTransaction(xid1);
 
     // All T1 state should be gone
@@ -2510,7 +2535,7 @@ test "SsiTracker — finishTransaction cleans up all state" {
     // T2's rw-in from T1 should also be cleaned up
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid2));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
     tracker.finishTransaction(xid2);
     try std.testing.expectEqual(@as(usize, 0), tracker.trackedTxnCount());
 }
@@ -2522,21 +2547,21 @@ test "SsiTracker — three-way cycle detection" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
-    const xid3 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
+    const xid3 = try tm.begin(std.testing.io, .serializable);
 
     // T1 reads A, T2 writes A → T1 →rw→ T2
-    try tracker.registerRead(xid1, 100, &tm);
-    try tracker.registerWrite(xid2, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // T2 reads B, T3 writes B → T2 →rw→ T3
-    try tracker.registerRead(xid2, 200, &tm);
-    try tracker.registerWrite(xid3, 200, &tm);
+    try tracker.registerRead(std.testing.io, xid2, 200, &tm);
+    try tracker.registerWrite(std.testing.io, xid3, 200, &tm);
 
     // T3 reads C, T1 writes C → T3 →rw→ T1
-    try tracker.registerRead(xid3, 300, &tm);
-    try tracker.registerWrite(xid1, 300, &tm);
+    try tracker.registerRead(std.testing.io, xid3, 300, &tm);
+    try tracker.registerWrite(std.testing.io, xid1, 300, &tm);
 
     // All three are pivots: T1 (out to T2, in from T3),
     // T2 (out to T3, in from T1), T3 (out to T1, in from T2)
@@ -2545,16 +2570,16 @@ test "SsiTracker — three-way cycle detection" {
     try std.testing.expectError(error.SerializationFailure, tracker.checkCommit(xid3));
 
     // Abort T1 breaks the cycle
-    try tm.abort(xid1);
+    try tm.abort(std.testing.io, xid1);
     tracker.finishTransaction(xid1);
 
     // T2: had rw-out to T3 and rw-in from T1, T1 is gone → only rw-out
     try tracker.checkCommit(xid2);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
     tracker.finishTransaction(xid2);
 
     try tracker.checkCommit(xid3);
-    try tm.commit(xid3);
+    try tm.commit(std.testing.io, xid3);
     tracker.finishTransaction(xid3);
 }
 
@@ -2565,19 +2590,19 @@ test "SsiTracker — write then read by another txn" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
     // T1 writes first, T2 reads the same table
-    try tracker.registerWrite(xid1, 100, &tm);
-    try tracker.registerRead(xid2, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid1, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid2, 100, &tm);
 
     // T2 →rw→ T1 (T2 read, T1 already wrote — T1's write not visible to T2)
     try std.testing.expectEqual(@as(usize, 1), tracker.rwOutCount(xid2));
     try std.testing.expectEqual(@as(usize, 1), tracker.rwInCount(xid1));
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "SsiTracker — committed txn not visible does not create spurious edges" {
@@ -2588,20 +2613,20 @@ test "SsiTracker — committed txn not visible does not create spurious edges" {
     defer tracker.deinit();
 
     // T1 starts and commits before T2 starts
-    const xid1 = try tm.begin(.serializable);
-    try tracker.registerWrite(xid1, 100, &tm);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerWrite(std.testing.io, xid1, 100, &tm);
+    try tm.commit(std.testing.io, xid1);
     tracker.finishTransaction(xid1);
 
     // T2 starts — T1 is already committed, T2's snapshot sees T1 as committed
-    const xid2 = try tm.begin(.serializable);
-    try tracker.registerRead(xid2, 100, &tm);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid2, 100, &tm);
 
     // No rw-edge because T1's write IS visible to T2 (T1 committed before T2 started)
     try std.testing.expectEqual(@as(usize, 0), tracker.rwOutCount(xid2));
     try tracker.checkCommit(xid2);
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "SsiTracker — multiple reads on same table are deduplicated" {
@@ -2611,16 +2636,16 @@ test "SsiTracker — multiple reads on same table are deduplicated" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid = try tm.begin(.serializable);
-    try tracker.registerRead(xid, 100, &tm);
-    try tracker.registerRead(xid, 100, &tm);
-    try tracker.registerRead(xid, 100, &tm);
+    const xid = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
 
     // Read set should have only one entry for table 100
     const read_set = tracker.read_sets.get(xid).?;
     try std.testing.expectEqual(@as(usize, 1), read_set.count());
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "visibility: concurrent READ COMMITTED sees committed changes" {
@@ -2629,12 +2654,12 @@ test "visibility: concurrent READ COMMITTED sees committed changes" {
     defer tm.deinit();
 
     // T1: READ COMMITTED, begins first
-    const xid1 = try tm.begin(.read_committed);
-    var snap1_initial = try tm.getSnapshot(xid1); // Initial snapshot
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    var snap1_initial = try tm.getSnapshot(std.testing.io, xid1); // Initial snapshot
     defer snap1_initial.deinit();
 
     // T2: modifies data and commits
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     // Simulate T2 modifying a tuple
     const header2 = TupleHeader{
         .xmin = xid2,
@@ -2642,16 +2667,16 @@ test "visibility: concurrent READ COMMITTED sees committed changes" {
         .cid = 0,
         .flags = .{},
     };
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // T1 creates a NEW snapshot (per-statement in READ COMMITTED)
-    var snap1_after = try tm.getSnapshot(xid1);
+    var snap1_after = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_after.deinit();
 
     // T1 should now see T2's committed changes
     try std.testing.expect(isTupleVisible(header2, snap1_after, xid1, 0));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "visibility: REPEATABLE READ does NOT see concurrent commits" {
@@ -2660,27 +2685,27 @@ test "visibility: REPEATABLE READ does NOT see concurrent commits" {
     defer tm.deinit();
 
     // T1: REPEATABLE READ, begins first
-    const xid1 = try tm.begin(.repeatable_read);
-    const snap1 = try tm.getSnapshot(xid1);
+    const xid1 = try tm.begin(std.testing.io, .repeatable_read);
+    const snap1 = try tm.getSnapshot(std.testing.io, xid1);
 
     // T2: modifies data and commits AFTER T1's snapshot
-    const xid2 = try tm.begin(.repeatable_read);
+    const xid2 = try tm.begin(std.testing.io, .repeatable_read);
     const header2 = TupleHeader{
         .xmin = xid2,
         .xmax = 0,
         .cid = 0,
         .flags = .{},
     };
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // T1 reuses the SAME snapshot (transaction-level in REPEATABLE READ)
-    const snap1_same = try tm.getSnapshot(xid1);
+    const snap1_same = try tm.getSnapshot(std.testing.io, xid1);
     try std.testing.expectEqual(snap1.xmin, snap1_same.xmin);
 
     // T1 should NOT see T2's committed changes (tuple created after snapshot)
     try std.testing.expect(!isTupleVisible(header2, snap1_same, xid1, 0));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "visibility: tuple deleted by concurrent txn becomes invisible after commit" {
@@ -2689,35 +2714,35 @@ test "visibility: tuple deleted by concurrent txn becomes invisible after commit
     defer tm.deinit();
 
     // T0: creates tuple and commits
-    const xid0 = try tm.begin(.read_committed);
+    const xid0 = try tm.begin(std.testing.io, .read_committed);
     const header = TupleHeader{
         .xmin = xid0,
         .xmax = 0,
         .cid = 0,
         .flags = .{},
     };
-    try tm.commit(xid0);
+    try tm.commit(std.testing.io, xid0);
 
     // T1: READ COMMITTED, sees the tuple
-    const xid1 = try tm.begin(.read_committed);
-    var snap1 = try tm.getSnapshot(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    var snap1 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1.deinit();
     try std.testing.expect(isTupleVisible(header, snap1, xid1, 0));
 
     // T2: deletes the tuple (sets xmax) and commits
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     var header_deleted = header;
     header_deleted.xmax = xid2;
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // T1 creates new snapshot (per-statement)
-    var snap1_after = try tm.getSnapshot(xid1);
+    var snap1_after = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_after.deinit();
 
     // T1 should NOT see the tuple anymore (deleted by committed T2)
     try std.testing.expect(!isTupleVisible(header_deleted, snap1_after, xid1, 0));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 // Re-enabled after bug #1 (DuplicateKey) was fixed in issue #1.
@@ -2728,35 +2753,39 @@ test "visibility: in-progress delete is invisible to other txns" {
     defer tm.deinit();
 
     // T0: creates tuple and commits
-    const xid0 = try tm.begin(.read_committed);
+    const xid0 = try tm.begin(std.testing.io, .read_committed);
     const header = TupleHeader{
         .xmin = xid0,
         .xmax = 0,
         .cid = 0,
         .flags = .{},
     };
-    try tm.commit(xid0);
+    try tm.commit(std.testing.io, xid0);
 
     // T1: begins
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // T2: deletes the tuple but does NOT commit yet
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     var header_deleting = header;
     header_deleting.xmax = xid2;
 
     // T1 should STILL see the tuple (T2's delete is in-progress)
-    var snap1 = try tm.getSnapshot(xid1);
+    var snap1 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1.deinit();
-    try std.testing.expect(isTupleVisibleWithTm(header_deleting, snap1, xid1, 0, &tm));
+    try std.testing.expect(
+        isTupleVisibleWithTm(std.testing.io, header_deleting, snap1, xid1, 0, &tm),
+    );
 
     // After T2 aborts, tuple should still be visible
-    try tm.abort(xid2);
-    var snap1_after = try tm.getSnapshot(xid1);
+    try tm.abort(std.testing.io, xid2);
+    var snap1_after = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_after.deinit();
-    try std.testing.expect(isTupleVisibleWithTm(header_deleting, snap1_after, xid1, 0, &tm));
+    try std.testing.expect(
+        isTupleVisibleWithTm(std.testing.io, header_deleting, snap1_after, xid1, 0, &tm),
+    );
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "isTupleVisible — snapshot boundary xmin equals xid" {
@@ -2853,17 +2882,17 @@ test "TransactionManager — concurrent reads and writes isolation" {
     defer tm.deinit();
 
     // T1: READ COMMITTED
-    const xid1 = try tm.begin(.read_committed);
-    var snap1_before = try tm.getSnapshot(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    var snap1_before = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_before.deinit();
 
     // T2: modifies and commits
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
     const header_t2 = TupleHeader.forInsert(xid2, 0);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // T1 takes fresh snapshot after T2 commits
-    var snap1_after = try tm.getSnapshot(xid1);
+    var snap1_after = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_after.deinit();
 
     // T1 should see T2's changes (new snapshot)
@@ -2871,7 +2900,7 @@ test "TransactionManager — concurrent reads and writes isolation" {
     // But T1's earlier snapshot should not see T2 (T2 was active)
     try std.testing.expect(!isTupleVisible(header_t2, snap1_before, xid1, 0));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "TransactionManager — VACUUM horizon advances correctly" {
@@ -2879,28 +2908,28 @@ test "TransactionManager — VACUUM horizon advances correctly" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    const xid3 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    const xid3 = try tm.begin(std.testing.io, .read_committed);
 
     // Horizon is at xid1 (oldest active)
-    try std.testing.expectEqual(xid1, tm.getVacuumHorizon());
+    try std.testing.expectEqual(xid1, tm.getVacuumHorizon(std.testing.io));
 
     // Commit xid1
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     // Horizon advances to xid2 (next oldest active)
-    try std.testing.expectEqual(xid2, tm.getVacuumHorizon());
+    try std.testing.expectEqual(xid2, tm.getVacuumHorizon(std.testing.io));
 
     // Commit xid2
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // Horizon advances to xid3
-    try std.testing.expectEqual(xid3, tm.getVacuumHorizon());
+    try std.testing.expectEqual(xid3, tm.getVacuumHorizon(std.testing.io));
 
     // Commit xid3 — no active transactions
-    try tm.commit(xid3);
-    const final_horizon = tm.getVacuumHorizon();
+    try tm.commit(std.testing.io, xid3);
+    const final_horizon = tm.getVacuumHorizon(std.testing.io);
     // Horizon should be at or beyond all committed XIDs
     try std.testing.expect(final_horizon > xid3);
 }
@@ -2912,17 +2941,17 @@ test "SsiTracker — single transaction no rw-edges" {
     var tracker = SsiTracker.init(allocator);
     defer tracker.deinit();
 
-    const xid = try tm.begin(.serializable);
+    const xid = try tm.begin(std.testing.io, .serializable);
 
     // Single transaction reads and writes — no other txns to conflict
-    try tracker.registerRead(xid, 100, &tm);
-    try tracker.registerWrite(xid, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid, 100, &tm);
+    try tracker.registerWrite(std.testing.io, xid, 100, &tm);
 
     // No rw-edges to self
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid));
     try std.testing.expectEqual(@as(usize, 0), tracker.rwOutCount(xid));
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "SsiTracker — sequential transactions no conflict" {
@@ -2933,20 +2962,20 @@ test "SsiTracker — sequential transactions no conflict" {
     defer tracker.deinit();
 
     // T1 starts, reads, commits BEFORE T2 starts
-    const xid1 = try tm.begin(.serializable);
-    try tracker.registerRead(xid1, 100, &tm);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tm.commit(std.testing.io, xid1);
     tracker.finishTransaction(xid1);
 
     // T2 starts AFTER T1 commits — T1 not in T2's snapshot
-    const xid2 = try tm.begin(.serializable);
-    try tracker.registerWrite(xid2, 100, &tm);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
+    try tracker.registerWrite(std.testing.io, xid2, 100, &tm);
 
     // No rw-antidependency because T1 committed before T2's snapshot
     try std.testing.expectEqual(@as(usize, 0), tracker.rwOutCount(xid2));
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid2));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "SsiTracker — multiple readers on same table no rw-edges" {
@@ -2957,11 +2986,11 @@ test "SsiTracker — multiple readers on same table no rw-edges" {
     defer tracker.deinit();
 
     // T1 and T2 both read the same table (no conflict between readers)
-    const xid1 = try tm.begin(.serializable);
-    const xid2 = try tm.begin(.serializable);
+    const xid1 = try tm.begin(std.testing.io, .serializable);
+    const xid2 = try tm.begin(std.testing.io, .serializable);
 
-    try tracker.registerRead(xid1, 100, &tm);
-    try tracker.registerRead(xid2, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid1, 100, &tm);
+    try tracker.registerRead(std.testing.io, xid2, 100, &tm);
 
     // Multiple readers on same table — no rw-antidependencies
     try std.testing.expectEqual(@as(usize, 0), tracker.rwOutCount(xid1));
@@ -2969,8 +2998,8 @@ test "SsiTracker — multiple readers on same table no rw-edges" {
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid1));
     try std.testing.expectEqual(@as(usize, 0), tracker.rwInCount(xid2));
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "TupleHeader — all field transitions (forInsert→markDeleted→markUpdated)" {
@@ -3027,33 +3056,33 @@ test "TransactionManager — READ COMMITTED gets fresh snapshots per statement" 
     defer tm.deinit();
 
     // T1 READ COMMITTED — should get fresh snapshot each call
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // First snapshot: only T1 active
-    var snap1_1 = try tm.getSnapshot(xid1);
+    var snap1_1 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_1.deinit();
     try std.testing.expect(snap1_1.isActive(xid1));
     const len1 = snap1_1.active_xids.len;
 
     // T2 begins (concurrent)
-    const xid2 = try tm.begin(.read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // T1 gets fresh snapshot: now includes T2
-    var snap1_2 = try tm.getSnapshot(xid1);
+    var snap1_2 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_2.deinit();
     try std.testing.expect(snap1_2.isActive(xid1));
     try std.testing.expect(snap1_2.isActive(xid2));
     try std.testing.expectEqual(len1 + 1, snap1_2.active_xids.len);
 
     // T2 commits
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 
     // T1 gets another fresh snapshot: T2 is no longer active
-    var snap1_3 = try tm.getSnapshot(xid1);
+    var snap1_3 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_3.deinit();
     try std.testing.expect(!snap1_3.isActive(xid2));
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "TransactionManager — REPEATABLE READ reuses snapshot across calls" {
@@ -3062,11 +3091,11 @@ test "TransactionManager — REPEATABLE READ reuses snapshot across calls" {
     defer tm.deinit();
 
     // T1 REPEATABLE READ — snapshot taken at begin
-    const xid1 = try tm.begin(.repeatable_read);
+    const xid1 = try tm.begin(std.testing.io, .repeatable_read);
 
     // Multiple calls to getSnapshot should return same (frozen) snapshot
-    const snap1a = try tm.getSnapshot(xid1);
-    const snap1b = try tm.getSnapshot(xid1);
+    const snap1a = try tm.getSnapshot(std.testing.io, xid1);
+    const snap1b = try tm.getSnapshot(std.testing.io, xid1);
 
     // Same snapshot values (not dereferencing pointers, just values)
     try std.testing.expectEqual(snap1a.xmin, snap1b.xmin);
@@ -3075,7 +3104,7 @@ test "TransactionManager — REPEATABLE READ reuses snapshot across calls" {
 
     // Both getSnapshot calls return the same underlying snapshot, so we don't
     // need to deinit both — only one deinit from TM at commit
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "isTupleVisible — xmax boundary with own txn at exact snapshot.xmax" {

@@ -20,7 +20,7 @@ All packages include:
 ## Prerequisites
 
 ### All Platforms
-- **Zig 0.15.0+**: Required for building from source
+- **Zig 0.17.1 or later 0.17.x**: Required for building from source
 - **Git**: For cloning the repository
 
 ### Debian/Ubuntu
@@ -425,9 +425,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y debhelper devscripts
           # Install Zig
-          wget https://ziglang.org/download/0.15.2/zig-linux-x86_64-0.15.2.tar.xz
-          tar -xf zig-linux-x86_64-0.15.2.tar.xz
-          echo "$PWD/zig-linux-x86_64-0.15.2" >> $GITHUB_PATH
+          wget https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> $GITHUB_PATH
       - name: Build .deb package
         run: |
           dpkg-buildpackage -us -uc
@@ -449,9 +449,9 @@ jobs:
         run: |
           dnf install -y rpm-build rpmdevtools wget tar xz
           # Install Zig
-          wget https://ziglang.org/download/0.15.2/zig-linux-x86_64-0.15.2.tar.xz
-          tar -xf zig-linux-x86_64-0.15.2.tar.xz
-          echo "$PWD/zig-linux-x86_64-0.15.2" >> $GITHUB_PATH
+          wget https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          tar -xf zig-x86_64-linux-0.17.1.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.1" >> $GITHUB_PATH
       - name: Setup RPM build tree
         run: rpmdev-setuptree
       - name: Build .rpm package

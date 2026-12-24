@@ -373,8 +373,7 @@ test "parse statement with reserved keyword as identifier without quotes should 
 test "parse deeply nested expressions beyond reasonable limit should fail" {
     // Generate a deeply nested expression
     var buf: [10000]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const writer = fbs.writer();
+    var writer: std.Io.Writer = .fixed(&buf);
     writer.writeAll("SELECT ") catch unreachable;
     for (0..500) |_| {
         writer.writeAll("(") catch unreachable;
@@ -385,5 +384,5 @@ test "parse deeply nested expressions beyond reasonable limit should fail" {
     }
     writer.writeAll(" FROM users") catch unreachable;
 
-    try expectParseFail(fbs.getWritten());
+    try expectParseFail(writer.buffered());
 }

@@ -7,7 +7,6 @@ const harness = @import("harness");
 ///
 /// TPC-C models a wholesale supplier with warehouses, districts, and customers.
 /// It measures transaction throughput in new-order transactions per minute (tpmC).
-
 const Allocator = std.mem.Allocator;
 const Database = silica.engine.Database;
 const Value = silica.engine.Value;
@@ -270,10 +269,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const i_price = @as(f64, @floatFromInt(rng.range(100, 10000))) / 100.0;
         const i_data = rng.text(&buf, 50);
 
-        const sql = std.fmt.bufPrint(&buf,
-            "INSERT INTO item VALUES ({d}, {d}, '{s}', {d:.2}, '{s}')",
-            .{ i_id, rng.range(1, 10000), i_name, i_price, i_data }
-        ) catch continue;
+        const sql = std.fmt.bufPrint(&buf, "INSERT INTO item VALUES ({d}, {d}, '{s}', {d:.2}, '{s}')", .{ i_id, rng.range(1, 10000), i_name, i_price, i_data }) catch continue;
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -287,10 +283,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const w_tax = @as(f64, @floatFromInt(rng.range(0, 2000))) / 10000.0;
         const w_ytd = 300000.00;
 
-        const w_sql = std.fmt.bufPrint(&buf,
-            "INSERT INTO warehouse VALUES ({d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2})",
-            .{ w_id, w_name, w_tax, w_ytd }
-        ) catch continue;
+        const w_sql = std.fmt.bufPrint(&buf, "INSERT INTO warehouse VALUES ({d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2})", .{ w_id, w_name, w_tax, w_ytd }) catch continue;
         var w_result = try db.exec(w_sql);
         w_result.close(allocator);
 
@@ -300,10 +293,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
             const s_quantity = rng.range(10, 100);
             const s_data = rng.text(&buf, 50);
 
-            const s_sql = std.fmt.bufPrint(&buf,
-                "INSERT INTO stock VALUES ({d}, {d}, {d}, 'D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10', 0, 0, 0, '{s}')",
-                .{ s_i_id, w_id, s_quantity, s_data }
-            ) catch continue;
+            const s_sql = std.fmt.bufPrint(&buf, "INSERT INTO stock VALUES ({d}, {d}, {d}, 'D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8', 'D9', 'D10', 0, 0, 0, '{s}')", .{ s_i_id, w_id, s_quantity, s_data }) catch continue;
             var s_result = try db.exec(s_sql);
             s_result.close(allocator);
         }
@@ -315,10 +305,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
             const d_tax = @as(f64, @floatFromInt(rng.range(0, 2000))) / 10000.0;
             const d_ytd = 30000.00;
 
-            const d_sql = std.fmt.bufPrint(&buf,
-                "INSERT INTO district VALUES ({d}, {d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2}, 3001)",
-                .{ d_id, w_id, d_name, d_tax, d_ytd }
-            ) catch continue;
+            const d_sql = std.fmt.bufPrint(&buf, "INSERT INTO district VALUES ({d}, {d}, '{s}', 'St1', 'St2', 'City', 'ST', '12345', {d:.4}, {d:.2}, 3001)", .{ d_id, w_id, d_name, d_tax, d_ytd }) catch continue;
             var d_result = try db.exec(d_sql);
             d_result.close(allocator);
 
@@ -330,10 +317,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
                 const c_credit = if (rng.range(0, 9) == 0) "BC" else "GC";
                 const c_discount = @as(f64, @floatFromInt(rng.range(0, 5000))) / 10000.0;
 
-                const c_sql = std.fmt.bufPrint(&buf,
-                    "INSERT INTO customer VALUES ({d}, {d}, {d}, '{s}', 'OE', '{s}', 'St1', 'St2', 'City', 'ST', '12345', '1234567890', '2024-01-01', '{s}', 50000.00, {d:.4}, -10.00, 10.00, 1, 0, 'Data')",
-                    .{ c_id, d_id, w_id, c_first, c_last, c_credit, c_discount }
-                ) catch continue;
+                const c_sql = std.fmt.bufPrint(&buf, "INSERT INTO customer VALUES ({d}, {d}, {d}, '{s}', 'OE', '{s}', 'St1', 'St2', 'City', 'ST', '12345', '1234567890', '2024-01-01', '{s}', 50000.00, {d:.4}, -10.00, 10.00, 1, 0, 'Data')", .{ c_id, d_id, w_id, c_first, c_last, c_credit, c_discount }) catch continue;
                 var c_result = try db.exec(c_sql);
                 c_result.close(allocator);
             }
@@ -347,10 +331,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
 pub fn newOrderTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id: u32, c_id: u32) !void {
     // 1. Get next order ID from district
     var buf: [512]u8 = undefined;
-    const get_next_o_id_sql = try std.fmt.bufPrint(&buf,
-        "SELECT d_next_o_id FROM district WHERE d_w_id = {d} AND d_id = {d}",
-        .{ w_id, d_id }
-    );
+    const get_next_o_id_sql = try std.fmt.bufPrint(&buf, "SELECT d_next_o_id FROM district WHERE d_w_id = {d} AND d_id = {d}", .{ w_id, d_id });
     var result1 = try db.exec(get_next_o_id_sql);
     defer result1.close(allocator);
 
@@ -364,26 +345,17 @@ pub fn newOrderTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id:
     }
 
     // 2. Increment next_o_id
-    const update_district_sql = try std.fmt.bufPrint(&buf,
-        "UPDATE district SET d_next_o_id = {d} WHERE d_w_id = {d} AND d_id = {d}",
-        .{ o_id + 1, w_id, d_id }
-    );
+    const update_district_sql = try std.fmt.bufPrint(&buf, "UPDATE district SET d_next_o_id = {d} WHERE d_w_id = {d} AND d_id = {d}", .{ o_id + 1, w_id, d_id });
     var result2 = try db.exec(update_district_sql);
     result2.close(allocator);
 
     // 3. Insert new order
-    const insert_order_sql = try std.fmt.bufPrint(&buf,
-        "INSERT INTO orders VALUES ({d}, {d}, {d}, {d}, '2024-01-01', NULL, 5, 1)",
-        .{ o_id, d_id, w_id, c_id }
-    );
+    const insert_order_sql = try std.fmt.bufPrint(&buf, "INSERT INTO orders VALUES ({d}, {d}, {d}, {d}, '2024-01-01', NULL, 5, 1)", .{ o_id, d_id, w_id, c_id });
     var result3 = try db.exec(insert_order_sql);
     result3.close(allocator);
 
     // 4. Insert new_order entry
-    const insert_new_order_sql = try std.fmt.bufPrint(&buf,
-        "INSERT INTO new_order VALUES ({d}, {d}, {d})",
-        .{ o_id, d_id, w_id }
-    );
+    const insert_new_order_sql = try std.fmt.bufPrint(&buf, "INSERT INTO new_order VALUES ({d}, {d}, {d})", .{ o_id, d_id, w_id });
     var result4 = try db.exec(insert_new_order_sql);
     result4.close(allocator);
 
@@ -391,10 +363,7 @@ pub fn newOrderTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id:
     var ol_number: u32 = 1;
     while (ol_number <= 5) : (ol_number += 1) {
         const i_id = (ol_number * 1000) % 100000 + 1; // Random item
-        const insert_ol_sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO order_line VALUES ({d}, {d}, {d}, {d}, {d}, {d}, NULL, 5, 100.0, 'Info')",
-            .{ o_id, d_id, w_id, ol_number, i_id, w_id }
-        );
+        const insert_ol_sql = try std.fmt.bufPrint(&buf, "INSERT INTO order_line VALUES ({d}, {d}, {d}, {d}, {d}, {d}, NULL, 5, 100.0, 'Info')", .{ o_id, d_id, w_id, ol_number, i_id, w_id });
         var result5 = try db.exec(insert_ol_sql);
         result5.close(allocator);
     }
@@ -405,53 +374,41 @@ pub fn paymentTransaction(db: *Database, allocator: Allocator, w_id: u32, d_id: 
     var buf: [512]u8 = undefined;
 
     // 1. Update warehouse YTD
-    const update_warehouse_sql = try std.fmt.bufPrint(&buf,
-        "UPDATE warehouse SET w_ytd = w_ytd + {d:.2} WHERE w_id = {d}",
-        .{ h_amount, w_id }
-    );
+    const update_warehouse_sql = try std.fmt.bufPrint(&buf, "UPDATE warehouse SET w_ytd = w_ytd + {d:.2} WHERE w_id = {d}", .{ h_amount, w_id });
     var result1 = try db.exec(update_warehouse_sql);
     result1.close(allocator);
 
     // 2. Update district YTD
-    const update_district_sql = try std.fmt.bufPrint(&buf,
-        "UPDATE district SET d_ytd = d_ytd + {d:.2} WHERE d_w_id = {d} AND d_id = {d}",
-        .{ h_amount, w_id, d_id }
-    );
+    const update_district_sql = try std.fmt.bufPrint(&buf, "UPDATE district SET d_ytd = d_ytd + {d:.2} WHERE d_w_id = {d} AND d_id = {d}", .{ h_amount, w_id, d_id });
     var result2 = try db.exec(update_district_sql);
     result2.close(allocator);
 
     // 3. Update customer balance
-    const update_customer_sql = try std.fmt.bufPrint(&buf,
-        "UPDATE customer SET c_balance = c_balance - {d:.2}, c_ytd_payment = c_ytd_payment + {d:.2}, c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = {d} AND c_d_id = {d} AND c_id = {d}",
-        .{ h_amount, h_amount, w_id, d_id, c_id }
-    );
+    const update_customer_sql = try std.fmt.bufPrint(&buf, "UPDATE customer SET c_balance = c_balance - {d:.2}, c_ytd_payment = c_ytd_payment + {d:.2}, c_payment_cnt = c_payment_cnt + 1 WHERE c_w_id = {d} AND c_d_id = {d} AND c_id = {d}", .{ h_amount, h_amount, w_id, d_id, c_id });
     var result3 = try db.exec(update_customer_sql);
     result3.close(allocator);
 
     // 4. Insert history record
-    const insert_history_sql = try std.fmt.bufPrint(&buf,
-        "INSERT INTO history VALUES ({d}, {d}, {d}, {d}, {d}, '2024-01-01', {d:.2}, 'Payment')",
-        .{ c_id, d_id, w_id, d_id, w_id, h_amount }
-    );
+    const insert_history_sql = try std.fmt.bufPrint(&buf, "INSERT INTO history VALUES ({d}, {d}, {d}, {d}, {d}, '2024-01-01', {d:.2}, 'Payment')", .{ c_id, d_id, w_id, d_id, w_id, h_amount });
     var result4 = try db.exec(insert_history_sql);
     result4.close(allocator);
 }
 
 /// Run TPC-C benchmark
-pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !void {
+pub fn runBenchmark(io: std.Io, allocator: Allocator, config: Config, duration_sec: u64) !void {
     std.debug.print("=== TPC-C Benchmark ===\n", .{});
     std.debug.print("Configuration: {d} warehouses\n", .{config.warehouses});
 
     // Clean up old test database
-    std.fs.cwd().deleteFile("tpcc_bench.db") catch {};
-    std.fs.cwd().deleteFile("tpcc_bench.db-wal") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
 
     // Create database and schema
-    var db = try Database.open(allocator, "tpcc_bench.db", .{ .wal_mode = true });
+    var db = try Database.open(io, allocator, "tpcc_bench.db", .{ .wal_mode = true });
     defer {
         db.close();
-        std.fs.cwd().deleteFile("tpcc_bench.db") catch {};
-        std.fs.cwd().deleteFile("tpcc_bench.db-wal") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
     }
 
     std.debug.print("\nCreating TPC-C schema...\n", .{});
@@ -462,13 +419,12 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
 
     // Run benchmark for specified duration
     std.debug.print("\nRunning transactions for {d} seconds...\n", .{duration_sec});
-    const start = std.time.milliTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var tx_count: u64 = 0;
-    var rng = Random.init(@intCast(std.time.milliTimestamp()));
+    var rng = Random.init(@intCast(std.Io.Clock.real.now(io).toMilliseconds()));
 
     while (true) {
-        const now = std.time.milliTimestamp();
-        if (now - start >= duration_sec * 1000) break;
+        if (start.untilNow(io, .awake).toMilliseconds() >= duration_sec * 1000) break;
 
         const w_id: u32 = rng.range(1, config.warehouses);
         const d_id: u32 = rng.range(1, config.districts_per_warehouse);
@@ -486,8 +442,8 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
         tx_count += 1;
     }
 
-    const end = std.time.milliTimestamp();
-    const elapsed_sec = @as(f64, @floatFromInt(end - start)) / 1000.0;
+    const elapsed_ms = start.untilNow(io, .awake).toMilliseconds();
+    const elapsed_sec = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
     const tpmC = (@as(f64, @floatFromInt(tx_count)) / elapsed_sec) * 60.0;
 
     std.debug.print("\n=== Results ===\n", .{});
@@ -497,10 +453,9 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
     std.debug.print("Average latency: {d:.2} ms\n", .{(elapsed_sec * 1000.0) / @as(f64, @floatFromInt(tx_count))});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     // Lightweight configuration for quick testing
     const config = Config{
@@ -511,5 +466,5 @@ pub fn main() !void {
         .orders_per_district = 0,
     };
 
-    try runBenchmark(allocator, config, 10); // 10 second run
+    try runBenchmark(io, allocator, config, 10); // 10 second run
 }

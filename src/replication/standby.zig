@@ -2,16 +2,19 @@
 //! while WAL is applied in the background.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 /// Standby mode coordinator - manages read-only access on replicas
 /// while WAL is being applied in the background
 pub const StandbyCoordinator = struct {
+    /// Used for `mutex`. Must outlive this object.
+    io: Io,
     allocator: Allocator,
     mode: StandbyMode,
     wal_apply_in_progress: bool,
     read_only_txns: std.ArrayListUnmanaged(u64), // List of active read-only transaction IDs
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
 
     pub const StandbyMode = enum {
         /// Not in standby mode (this is the primary)
@@ -30,13 +33,14 @@ pub const StandbyCoordinator = struct {
     };
 
     /// Initialize standby coordinator
-    pub fn init(allocator: Allocator, mode: StandbyMode) Error!StandbyCoordinator {
+    pub fn init(io: Io, allocator: Allocator, mode: StandbyMode) Error!StandbyCoordinator {
         return StandbyCoordinator{
+            .io = io,
             .allocator = allocator,
             .mode = mode,
             .wal_apply_in_progress = false,
-            .read_only_txns = .{},
-            .mutex = std.Thread.Mutex{},
+            .read_only_txns = .empty,
+            .mutex = .init,
         };
     }
 
@@ -61,16 +65,16 @@ pub const StandbyCoordinator = struct {
             return Error.NotInStandbyMode;
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         try self.read_only_txns.append(self.allocator, txn_id);
     }
 
     /// Unregister a read-only transaction when it commits/aborts
     pub fn unregisterReadOnlyTxn(self: *StandbyCoordinator, txn_id: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Find and remove the transaction
         for (self.read_only_txns.items, 0..) |id, i| {
@@ -90,23 +94,23 @@ pub const StandbyCoordinator = struct {
 
     /// Notify that WAL apply is starting
     pub fn beginWalApply(self: *StandbyCoordinator) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.wal_apply_in_progress = true;
     }
 
     /// Notify that WAL apply has finished
     pub fn endWalApply(self: *StandbyCoordinator) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.wal_apply_in_progress = false;
     }
 
     /// Check if there are active read-only transactions
     /// Used by WAL receiver to determine if it needs to wait
     pub fn hasActiveReadOnlyTxns(self: *StandbyCoordinator) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.read_only_txns.items.len > 0;
     }
 
@@ -120,8 +124,8 @@ pub const StandbyCoordinator = struct {
     pub fn checkConflict(self: *StandbyCoordinator, _: u64) Error!bool {
         // Basic implementation: no conflicts yet
         // Future: check if WAL apply is touching data the query is reading
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.wal_apply_in_progress) {
             // Simplified conflict detection: if WAL is being applied,
@@ -141,8 +145,8 @@ pub const StandbyCoordinator = struct {
 
     /// Transition from standby mode to read-write (promotion)
     pub fn transitionToReadWrite(self: *StandbyCoordinator) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Wait for active read-only transactions to finish
         // Production version would use a condition variable
@@ -162,7 +166,7 @@ pub const StandbyCoordinator = struct {
 // ============================================================================
 
 test "StandbyCoordinator init disabled mode" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .disabled);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .disabled);
     defer coord.deinit();
 
     try std.testing.expect(!coord.isStandbyMode());
@@ -170,7 +174,7 @@ test "StandbyCoordinator init disabled mode" {
 }
 
 test "StandbyCoordinator init hot standby mode" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try std.testing.expect(coord.isStandbyMode());
@@ -178,7 +182,7 @@ test "StandbyCoordinator init hot standby mode" {
 }
 
 test "StandbyCoordinator register and unregister read-only txn" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -195,7 +199,7 @@ test "StandbyCoordinator register and unregister read-only txn" {
 }
 
 test "StandbyCoordinator write operations not allowed in standby mode" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     const result = coord.checkWriteAllowed();
@@ -203,14 +207,14 @@ test "StandbyCoordinator write operations not allowed in standby mode" {
 }
 
 test "StandbyCoordinator write operations allowed on primary" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .disabled);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .disabled);
     defer coord.deinit();
 
     try coord.checkWriteAllowed(); // Should not error
 }
 
 test "StandbyCoordinator WAL apply tracking" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try std.testing.expect(!coord.wal_apply_in_progress);
@@ -223,7 +227,7 @@ test "StandbyCoordinator WAL apply tracking" {
 }
 
 test "StandbyCoordinator conflict detection during WAL apply" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // No conflict when WAL apply is not in progress
@@ -241,7 +245,7 @@ test "StandbyCoordinator conflict detection during WAL apply" {
 }
 
 test "StandbyCoordinator register txn fails in disabled mode" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .disabled);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .disabled);
     defer coord.deinit();
 
     const result = coord.registerReadOnlyTxn(100);
@@ -249,7 +253,7 @@ test "StandbyCoordinator register txn fails in disabled mode" {
 }
 
 test "StandbyCoordinator hasActiveReadOnlyTxns" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try std.testing.expect(!coord.hasActiveReadOnlyTxns());
@@ -262,7 +266,7 @@ test "StandbyCoordinator hasActiveReadOnlyTxns" {
 }
 
 test "StandbyCoordinator unregister non-existent txn (no-op)" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -271,7 +275,7 @@ test "StandbyCoordinator unregister non-existent txn (no-op)" {
 }
 
 test "StandbyCoordinator multiple unregister same txn" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -281,7 +285,7 @@ test "StandbyCoordinator multiple unregister same txn" {
 }
 
 test "StandbyCoordinator warm standby mode (future feature)" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .warm);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .warm);
     defer coord.deinit();
 
     try std.testing.expect(coord.isStandbyMode());
@@ -297,7 +301,7 @@ test "StandbyCoordinator warm standby mode (future feature)" {
 // ============================================================================
 
 test "StandbyCoordinator concurrent txn registration" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // Register many transactions concurrently (simulated)
@@ -318,7 +322,7 @@ test "StandbyCoordinator concurrent txn registration" {
 }
 
 test "StandbyCoordinator large transaction ID" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     const large_txn_id: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -330,7 +334,7 @@ test "StandbyCoordinator large transaction ID" {
 }
 
 test "StandbyCoordinator multiple WAL apply cycles" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // Cycle 1
@@ -353,7 +357,7 @@ test "StandbyCoordinator multiple WAL apply cycles" {
 }
 
 test "StandbyCoordinator register duplicate transaction ID" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -366,7 +370,7 @@ test "StandbyCoordinator register duplicate transaction ID" {
 }
 
 test "StandbyCoordinator cancelConflictingQuery" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -377,7 +381,7 @@ test "StandbyCoordinator cancelConflictingQuery" {
 }
 
 test "StandbyCoordinator empty state operations" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // Operations on empty state should be no-op or return expected values
@@ -388,7 +392,7 @@ test "StandbyCoordinator empty state operations" {
 }
 
 test "StandbyCoordinator conflict check with zero txn ID" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     const conflict = try coord.checkConflict(0);
@@ -396,7 +400,7 @@ test "StandbyCoordinator conflict check with zero txn ID" {
 }
 
 test "StandbyCoordinator register after unregister same txn" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try coord.registerReadOnlyTxn(100);
@@ -406,7 +410,7 @@ test "StandbyCoordinator register after unregister same txn" {
 }
 
 test "StandbyCoordinator — memory stress test with many transactions" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // Register 1000 transactions
@@ -430,7 +434,7 @@ test "StandbyCoordinator — memory stress test with many transactions" {
 }
 
 test "StandbyCoordinator — transitionToReadWrite from hot standby" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     try std.testing.expect(coord.isStandbyMode());
@@ -445,7 +449,7 @@ test "StandbyCoordinator — transitionToReadWrite from hot standby" {
 }
 
 test "StandbyCoordinator — transitionToReadWrite clears active transactions" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     // Register some transactions
@@ -460,7 +464,7 @@ test "StandbyCoordinator — transitionToReadWrite clears active transactions" {
 }
 
 test "StandbyCoordinator — transitionToReadWrite clears WAL apply flag" {
-    var coord = try StandbyCoordinator.init(std.testing.allocator, .hot);
+    var coord = try StandbyCoordinator.init(std.testing.io, std.testing.allocator, .hot);
     defer coord.deinit();
 
     coord.beginWalApply();

@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Zig 0.17.1** is now required (was 0.15.x); sailor v4.0.0, zuda v3.0.0. File formats, WAL format,
+  wire protocol and SQL behaviour are unchanged. `SELECT version()` reports `Zig 0.17`.
+- WAL frame checksums no longer depend on how std keeps its CRC32C state. Zig 0.17 has a second,
+  SSE4.2 version for x86-64 that would have changed them and made existing WAL files unreadable.
+- The shell's JSON modes print NaN and infinity as `null` (was `nan`, which is not JSON).
+- **Breaking (Zig API)**: `io: std.Io` is the first argument of `Database.open`, `Pager.init`,
+  `Wal.init`, `LockManager.init`, `FileWatcher.init`, `Server.init`, `evalExpr`, `vacuumTable`,
+  `TableStats.init`, the query operators that evaluate expressions and every replication object, which
+  keep it; `TransactionManager` methods, `ConfigLoader.load`, `loadConfigFile` and `findConfigFile`
+  take it per call. `MvccContext` has an `io` field. Calls on a `Database` are never cut short by a
+  cancelation.
+- **Breaking (Zig API)**: `~/.config/silica/silica.conf` is found only when
+  `OpenOptions.environ_map` is set, because a library can no longer read the environment by itself.
+  The `silica` program sets it.
+- **Breaking (Zig API)**: `replication_transport.setReceiveTimeout` is gone; `receiveFrontendMessage`
+  and `receiveBackendMessage` take an `Io.Timeout` and return `error.Timeout` instead of
+  `error.WouldBlock`. A number split over two TCP segments no longer ends the stream.
 - **Line length** (plan 001 tidy part 2, final batch): wrapped or shortened every line over 100
   bytes in `sql/engine.zig` (1,184 lines) and removed the last `line_length:` entry from
   `tidy_baseline.txt`; the line-length baseline is now empty. Behaviour is unchanged.

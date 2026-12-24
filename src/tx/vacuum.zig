@@ -14,6 +14,7 @@
 //! current and future transactions.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const mvcc_mod = @import("mvcc.zig");
 const TupleHeader = mvcc_mod.TupleHeader;
@@ -52,14 +53,14 @@ pub const VacuumResult = struct {
 ///   - xmin is aborted (row was inserted by a rolled-back transaction)
 ///   - xmin is committed AND xmax is committed AND xmax < vacuum_horizon
 ///     (row was deleted and no active transaction can see it)
-pub fn isDeadTuple(header: TupleHeader, tm: *TransactionManager, vacuum_horizon: u32) bool {
+pub fn isDeadTuple(io: Io, header: TupleHeader, tm: *TransactionManager, vacuum_horizon: u32) bool {
     // Case 1: Inserting transaction aborted → dead
     if (header.flags.xmin_aborted) return true;
     if (!header.flags.xmin_committed) {
         // No hint flags — check TM
-        if (tm.isAborted(header.xmin)) return true;
+        if (tm.isAborted(io, header.xmin)) return true;
         // If xmin is still active, we can't touch this tuple
-        if (!tm.isCommitted(header.xmin)) return false;
+        if (!tm.isCommitted(io, header.xmin)) return false;
     }
 
     // xmin is committed — check xmax
@@ -68,8 +69,8 @@ pub fn isDeadTuple(header: TupleHeader, tm: *TransactionManager, vacuum_horizon:
     // Case 2: Deleting transaction aborted → not dead (delete was rolled back)
     if (header.flags.xmax_aborted) return false;
     if (!header.flags.xmax_committed) {
-        if (tm.isAborted(header.xmax)) return false;
-        if (!tm.isCommitted(header.xmax)) return false; // Delete still in progress
+        if (tm.isAborted(io, header.xmax)) return false;
+        if (!tm.isCommitted(io, header.xmax)) return false; // Delete still in progress
     }
 
     // xmax is committed — dead if xmax < vacuum_horizon
@@ -84,13 +85,18 @@ pub fn isDeadTuple(header: TupleHeader, tm: *TransactionManager, vacuum_horizon:
 ///   - It is not deleted (xmax == INVALID_XID)
 ///   - Its xmin < vacuum_horizon (all transactions can see it)
 ///   - It is not already frozen
-pub fn canFreezeTuple(header: TupleHeader, tm: *TransactionManager, vacuum_horizon: u32) bool {
+pub fn canFreezeTuple(
+    io: Io,
+    header: TupleHeader,
+    tm: *TransactionManager,
+    vacuum_horizon: u32,
+) bool {
     if (header.isFrozen()) return false;
     if (header.xmax != mvcc_mod.INVALID_XID) return false;
 
     // Check xmin is committed
     if (header.flags.xmin_aborted) return false;
-    if (!header.flags.xmin_committed and !tm.isCommitted(header.xmin)) return false;
+    if (!header.flags.xmin_committed and !tm.isCommitted(io, header.xmin)) return false;
 
     return header.xmin < vacuum_horizon;
 }
@@ -104,6 +110,7 @@ pub fn canFreezeTuple(header: TupleHeader, tm: *TransactionManager, vacuum_horiz
 ///
 /// Returns statistics about the operation.
 pub fn vacuumTable(
+    io: Io,
     allocator: Allocator,
     pool: *BufferPool,
     table_root_page_id: u32,
@@ -112,12 +119,11 @@ pub fn vacuumTable(
     fsm_opt: ?*FreeSpaceMap,
 ) !VacuumResult {
     var result = VacuumResult{};
-    const vacuum_horizon = tm.getVacuumHorizon();
-
+    const vacuum_horizon = tm.getVacuumHorizon(io);
     var tree = BTree.init(pool, table_root_page_id);
 
     // Phase 1: Scan and collect dead tuple keys
-    var dead_keys = std.ArrayListUnmanaged([]u8){};
+    var dead_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
         for (dead_keys.items) |k| allocator.free(k);
         dead_keys.deinit(allocator);
@@ -125,7 +131,7 @@ pub fn vacuumTable(
 
     // Also collect keys of tuples to freeze, with their row data
     const FreezeEntry = struct { key: []u8, data: []u8 };
-    var freeze_entries = std.ArrayListUnmanaged(FreezeEntry){};
+    var freeze_entries = std.ArrayListUnmanaged(FreezeEntry).empty;
     defer {
         for (freeze_entries.items) |f| {
             allocator.free(f.key);
@@ -135,7 +141,7 @@ pub fn vacuumTable(
     }
 
     // Dead tuple values for index maintenance
-    var dead_values = std.ArrayListUnmanaged([]Value){};
+    var dead_values = std.ArrayListUnmanaged([]Value).empty;
     defer {
         for (dead_values.items) |vals| {
             for (vals) |v| v.free(allocator);
@@ -163,7 +169,7 @@ pub fn vacuumTable(
                 entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE],
             );
 
-            if (isDeadTuple(header, tm, vacuum_horizon)) {
+            if (isDeadTuple(io, header, tm, vacuum_horizon)) {
                 // Collect key for deletion
                 try dead_keys.append(allocator, entry.key);
 
@@ -177,7 +183,7 @@ pub fn vacuumTable(
                 try dead_values.append(allocator, values);
 
                 result.tuples_removed += 1;
-            } else if (canFreezeTuple(header, tm, vacuum_horizon)) {
+            } else if (canFreezeTuple(io, header, tm, vacuum_horizon)) {
                 // Create frozen version of the row
                 var frozen_data = try allocator.dupe(u8, entry.value);
                 errdefer allocator.free(frozen_data);
@@ -494,7 +500,7 @@ pub const AutoVacuumDaemon = struct {
     ) ![][]const u8 {
         if (!self.config.enabled) return allocator.alloc([]const u8, 0);
 
-        var result = std.ArrayListUnmanaged([]const u8){};
+        var result = std.ArrayListUnmanaged([]const u8).empty;
         errdefer result.deinit(allocator);
 
         var it = self.table_stats.iterator();
@@ -551,7 +557,7 @@ test "isDeadTuple — aborted xmin with hint flag" {
         .cid = 0,
         .flags = .{ .xmin_aborted = true },
     };
-    try std.testing.expect(isDeadTuple(header, &tm, 10));
+    try std.testing.expect(isDeadTuple(std.testing.io, header, &tm, 10));
 }
 
 test "isDeadTuple — aborted xmin via TM lookup" {
@@ -559,8 +565,8 @@ test "isDeadTuple — aborted xmin via TM lookup" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
-    try tm.abort(xid);
+    const xid = try tm.begin(std.testing.io, .read_committed);
+    try tm.abort(std.testing.io, xid);
 
     const header = TupleHeader{
         .xmin = xid,
@@ -568,7 +574,7 @@ test "isDeadTuple — aborted xmin via TM lookup" {
         .cid = 0,
         .flags = .{}, // no hints
     };
-    try std.testing.expect(isDeadTuple(header, &tm, 10));
+    try std.testing.expect(isDeadTuple(std.testing.io, header, &tm, 10));
 }
 
 test "isDeadTuple — committed delete below horizon" {
@@ -576,10 +582,10 @@ test "isDeadTuple — committed delete below horizon" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 
     const header = TupleHeader{
         .xmin = xid1,
@@ -589,8 +595,8 @@ test "isDeadTuple — committed delete below horizon" {
     };
 
     // vacuum_horizon = next_xid (no active txns), both below → dead
-    const horizon = tm.getVacuumHorizon();
-    try std.testing.expect(isDeadTuple(header, &tm, horizon));
+    const horizon = tm.getVacuumHorizon(std.testing.io);
+    try std.testing.expect(isDeadTuple(std.testing.io, header, &tm, horizon));
 }
 
 test "isDeadTuple — committed delete above horizon" {
@@ -598,19 +604,19 @@ test "isDeadTuple — committed delete above horizon" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
     // xid2 still active — horizon = xid2
 
     var header = TupleHeader.forInsert(xid1, 0);
     header.flags.xmin_committed = true;
     header.markDeleted(xid2, 0);
     // xmax = xid2 which is still active → not dead
-    const horizon = tm.getVacuumHorizon();
-    try std.testing.expect(!isDeadTuple(header, &tm, horizon));
+    const horizon = tm.getVacuumHorizon(std.testing.io);
+    try std.testing.expect(!isDeadTuple(std.testing.io, header, &tm, horizon));
 
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid2);
 }
 
 test "isDeadTuple — live tuple (no xmax)" {
@@ -624,7 +630,7 @@ test "isDeadTuple — live tuple (no xmax)" {
         .cid = 0,
         .flags = .{ .xmin_committed = true },
     };
-    try std.testing.expect(!isDeadTuple(header, &tm, 10));
+    try std.testing.expect(!isDeadTuple(std.testing.io, header, &tm, 10));
 }
 
 test "isDeadTuple — aborted delete (xmax aborted)" {
@@ -639,7 +645,7 @@ test "isDeadTuple — aborted delete (xmax aborted)" {
         .flags = .{ .xmin_committed = true, .xmax_aborted = true },
     };
     // Delete was rolled back → tuple is live, not dead
-    try std.testing.expect(!isDeadTuple(header, &tm, 10));
+    try std.testing.expect(!isDeadTuple(std.testing.io, header, &tm, 10));
 }
 
 test "isDeadTuple — active xmin (in-progress insert)" {
@@ -647,7 +653,7 @@ test "isDeadTuple — active xmin (in-progress insert)" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
 
     const header = TupleHeader{
         .xmin = xid,
@@ -656,9 +662,9 @@ test "isDeadTuple — active xmin (in-progress insert)" {
         .flags = .{}, // no hints, active in TM
     };
     // Active insert — cannot vacuum
-    try std.testing.expect(!isDeadTuple(header, &tm, 10));
+    try std.testing.expect(!isDeadTuple(std.testing.io, header, &tm, 10));
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "isDeadTuple — active delete (xmax active)" {
@@ -666,7 +672,7 @@ test "isDeadTuple — active delete (xmax active)" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid = try tm.begin(.read_committed);
+    const xid = try tm.begin(std.testing.io, .read_committed);
 
     const header = TupleHeader{
         .xmin = 3,
@@ -675,9 +681,9 @@ test "isDeadTuple — active delete (xmax active)" {
         .flags = .{ .xmin_committed = true }, // no xmax hints
     };
     // Delete in progress — not dead yet
-    try std.testing.expect(!isDeadTuple(header, &tm, 10));
+    try std.testing.expect(!isDeadTuple(std.testing.io, header, &tm, 10));
 
-    try tm.commit(xid);
+    try tm.commit(std.testing.io, xid);
 }
 
 test "canFreezeTuple — eligible for freezing" {
@@ -692,7 +698,7 @@ test "canFreezeTuple — eligible for freezing" {
         .flags = .{ .xmin_committed = true },
     };
     // xmin=3 < vacuum_horizon=10, committed, not deleted → can freeze
-    try std.testing.expect(canFreezeTuple(header, &tm, 10));
+    try std.testing.expect(canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
 test "canFreezeTuple — already frozen" {
@@ -706,7 +712,7 @@ test "canFreezeTuple — already frozen" {
         .cid = 0,
         .flags = .{},
     };
-    try std.testing.expect(!canFreezeTuple(header, &tm, 10));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
 test "canFreezeTuple — deleted tuple" {
@@ -721,7 +727,7 @@ test "canFreezeTuple — deleted tuple" {
         .flags = .{ .xmin_committed = true },
     };
     // Has xmax → can't freeze (it's being deleted)
-    try std.testing.expect(!canFreezeTuple(header, &tm, 10));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
 test "canFreezeTuple — xmin above horizon" {
@@ -736,7 +742,7 @@ test "canFreezeTuple — xmin above horizon" {
         .flags = .{ .xmin_committed = true },
     };
     // xmin=15 >= vacuum_horizon=10 → can't freeze yet
-    try std.testing.expect(!canFreezeTuple(header, &tm, 10));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
 test "canFreezeTuple — aborted xmin" {
@@ -751,7 +757,7 @@ test "canFreezeTuple — aborted xmin" {
         .flags = .{ .xmin_aborted = true },
     };
     // Aborted insert → should be dead, not frozen
-    try std.testing.expect(!canFreezeTuple(header, &tm, 10));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
 /// Helper: allocate and initialize a root leaf page for a fresh B+Tree.
@@ -771,7 +777,7 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -783,7 +789,7 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -798,8 +804,8 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     defer tm.deinit();
 
     // Insert some rows: 2 committed, 1 from aborted transaction
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Row 1: committed insert (xid1)
     {
@@ -834,8 +840,8 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
-    try tm.abort(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.abort(std.testing.io, xid2);
 
     // Create a minimal TableInfo (no indexes)
     var table_info = catalog_mod.TableInfo{
@@ -846,7 +852,15 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     };
 
     // Vacuum should remove the aborted row
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_removed);
@@ -860,7 +874,7 @@ test "vacuumTable — removes committed deletes below horizon" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -872,7 +886,7 @@ test "vacuumTable — removes committed deletes below horizon" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -885,8 +899,8 @@ test "vacuumTable — removes committed deletes below horizon" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Insert a row (xid1), then delete it (xid2)
     {
@@ -903,8 +917,8 @@ test "vacuumTable — removes committed deletes below horizon" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -915,7 +929,15 @@ test "vacuumTable — removes committed deletes below horizon" {
 
     // Both xid1 and xid2 committed, no active txns → horizon = next_xid
     // xmax (xid2) < horizon → dead
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_removed);
@@ -928,7 +950,7 @@ test "vacuumTable — freezes old committed tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -936,7 +958,7 @@ test "vacuumTable — freezes old committed tuples" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -949,7 +971,7 @@ test "vacuumTable — freezes old committed tuples" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // Insert a committed, live row
     {
@@ -964,7 +986,7 @@ test "vacuumTable — freezes old committed tuples" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -973,7 +995,15 @@ test "vacuumTable — freezes old committed tuples" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1002,7 +1032,7 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1010,7 +1040,7 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1040,7 +1070,15 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     // Legacy rows should be scanned but not removed or frozen
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
@@ -1054,7 +1092,7 @@ test "vacuumTable — empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1062,7 +1100,7 @@ test "vacuumTable — empty table" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1082,7 +1120,15 @@ test "vacuumTable — empty table" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 0), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1094,10 +1140,10 @@ test "isDeadTuple — horizon boundary" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 
     const vacuum_horizon: u32 = xid2; // horizon = xid2
 
@@ -1109,7 +1155,7 @@ test "isDeadTuple — horizon boundary" {
             .cid = 0,
             .flags = .{ .xmin_committed = true, .xmax_committed = true },
         };
-        try std.testing.expect(!isDeadTuple(h, &tm, vacuum_horizon));
+        try std.testing.expect(!isDeadTuple(std.testing.io, h, &tm, vacuum_horizon));
     }
 
     // xmax == horizon - 1 → dead
@@ -1120,7 +1166,7 @@ test "isDeadTuple — horizon boundary" {
             .cid = 0,
             .flags = .{ .xmin_committed = true, .xmax_committed = true },
         };
-        try std.testing.expect(isDeadTuple(h, &tm, vacuum_horizon));
+        try std.testing.expect(isDeadTuple(std.testing.io, h, &tm, vacuum_horizon));
     }
 }
 
@@ -1129,8 +1175,8 @@ test "isDeadTuple — already frozen tuple with xmax" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
 
     // Frozen xmin, committed xmax below horizon
     const h = TupleHeader{
@@ -1142,7 +1188,9 @@ test "isDeadTuple — already frozen tuple with xmax" {
 
     // xmin is FROZEN_XID (= BOOTSTRAP_XID = 1), which isCommitted returns true for
     // xmax is committed and < horizon → dead
-    try std.testing.expect(isDeadTuple(h, &tm, tm.getVacuumHorizon()));
+    try std.testing.expect(
+        isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — already frozen returns false" {
@@ -1156,7 +1204,7 @@ test "canFreezeTuple — already frozen returns false" {
         .cid = 0,
         .flags = .{ .xmin_committed = true },
     };
-    try std.testing.expect(!canFreezeTuple(h, &tm, 100));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, h, &tm, 100));
 }
 
 test "canFreezeTuple — deleted tuple cannot be frozen" {
@@ -1164,8 +1212,8 @@ test "canFreezeTuple — deleted tuple cannot be frozen" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
 
     // xmax is set (tuple is deleted) → cannot freeze
     const h = TupleHeader{
@@ -1174,7 +1222,9 @@ test "canFreezeTuple — deleted tuple cannot be frozen" {
         .cid = 0,
         .flags = .{ .xmin_committed = true, .xmax_committed = true },
     };
-    try std.testing.expect(!canFreezeTuple(h, &tm, tm.getVacuumHorizon()));
+    try std.testing.expect(
+        !canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — aborted xmin cannot be frozen" {
@@ -1182,8 +1232,8 @@ test "canFreezeTuple — aborted xmin cannot be frozen" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    try tm.abort(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    try tm.abort(std.testing.io, xid1);
 
     const h = TupleHeader{
         .xmin = xid1,
@@ -1191,7 +1241,9 @@ test "canFreezeTuple — aborted xmin cannot be frozen" {
         .cid = 0,
         .flags = .{ .xmin_aborted = true },
     };
-    try std.testing.expect(!canFreezeTuple(h, &tm, tm.getVacuumHorizon()));
+    try std.testing.expect(
+        !canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — xmin at horizon cannot be frozen" {
@@ -1199,8 +1251,8 @@ test "canFreezeTuple — xmin at horizon cannot be frozen" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
 
     // xmin == vacuum_horizon → cannot freeze (must be strictly less than)
     const h = TupleHeader{
@@ -1210,7 +1262,7 @@ test "canFreezeTuple — xmin at horizon cannot be frozen" {
         .flags = .{ .xmin_committed = true },
     };
     // Set horizon to exactly xid1
-    try std.testing.expect(!canFreezeTuple(h, &tm, xid1));
+    try std.testing.expect(!canFreezeTuple(std.testing.io, h, &tm, xid1));
 }
 
 test "isDeadTuple — active xmin means not dead" {
@@ -1218,7 +1270,7 @@ test "isDeadTuple — active xmin means not dead" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // No hint flags, xmin is active → TM says not committed → not dead
     const h = TupleHeader{
@@ -1227,9 +1279,11 @@ test "isDeadTuple — active xmin means not dead" {
         .cid = 0,
         .flags = .{},
     };
-    try std.testing.expect(!isDeadTuple(h, &tm, tm.getVacuumHorizon()));
+    try std.testing.expect(
+        !isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 }
 
 test "isDeadTuple — xmax aborted means not dead" {
@@ -1237,10 +1291,10 @@ test "isDeadTuple — xmax aborted means not dead" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
-    try tm.commit(xid1);
-    try tm.abort(xid2);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
+    try tm.commit(std.testing.io, xid1);
+    try tm.abort(std.testing.io, xid2);
 
     // xmin committed, xmax aborted (without hint flags, TM consulted)
     const h = TupleHeader{
@@ -1249,7 +1303,9 @@ test "isDeadTuple — xmax aborted means not dead" {
         .cid = 0,
         .flags = .{ .xmin_committed = true }, // no xmax flags
     };
-    try std.testing.expect(!isDeadTuple(h, &tm, tm.getVacuumHorizon()));
+    try std.testing.expect(
+        !isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "vacuumTable — all tuples dead" {
@@ -1258,7 +1314,7 @@ test "vacuumTable — all tuples dead" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1266,7 +1322,7 @@ test "vacuumTable — all tuples dead" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1279,8 +1335,8 @@ test "vacuumTable — all tuples dead" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // Insert 3 rows, all deleted
     var i: u64 = 1;
@@ -1298,8 +1354,8 @@ test "vacuumTable — all tuples dead" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
-    try tm.commit(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.commit(std.testing.io, xid2);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -1308,7 +1364,15 @@ test "vacuumTable — all tuples dead" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 3), result.tuples_removed);
@@ -1321,7 +1385,7 @@ test "vacuumTable — all tuples live and freezable" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1329,7 +1393,7 @@ test "vacuumTable — all tuples live and freezable" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1342,7 +1406,7 @@ test "vacuumTable — all tuples live and freezable" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // Insert 3 live rows (no xmax)
     var i: u64 = 1;
@@ -1358,7 +1422,7 @@ test "vacuumTable — all tuples live and freezable" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -1367,7 +1431,15 @@ test "vacuumTable — all tuples live and freezable" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1395,7 +1467,7 @@ test "vacuum updates FSM after dead tuple removal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1403,7 +1475,7 @@ test "vacuum updates FSM after dead tuple removal" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1420,8 +1492,8 @@ test "vacuum updates FSM after dead tuple removal" {
     defer fsm.deinit();
 
     // Insert rows: 3 committed + 3 from aborted transaction
-    const xid1 = try tm.begin(.read_committed);
-    const xid2 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
+    const xid2 = try tm.begin(std.testing.io, .read_committed);
 
     // 3 committed rows
     for (1..4) |i| {
@@ -1445,8 +1517,8 @@ test "vacuum updates FSM after dead tuple removal" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
-    try tm.abort(xid2);
+    try tm.commit(std.testing.io, xid1);
+    try tm.abort(std.testing.io, xid2);
 
     // FSM should have no entries before vacuum
     try std.testing.expectEqual(@as(u8, 0), fsm.getCategory(tree.root_page_id));
@@ -1457,7 +1529,15 @@ test "vacuum updates FSM after dead tuple removal" {
         .table_constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, &fsm);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        &fsm,
+    );
 
     // Should have removed 3 aborted rows
     try std.testing.expectEqual(@as(u64, 3), result.tuples_removed);
@@ -1476,7 +1556,7 @@ test "vacuum FSM reflects free space correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1484,7 +1564,7 @@ test "vacuum FSM reflects free space correctly" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1501,7 +1581,7 @@ test "vacuum FSM reflects free space correctly" {
     defer fsm.deinit();
 
     // All rows committed — vacuum should freeze but not remove
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     for (1..6) |i| {
         const header = TupleHeader.forInsert(xid1, @intCast(i - 1));
@@ -1513,7 +1593,7 @@ test "vacuum FSM reflects free space correctly" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -1521,7 +1601,15 @@ test "vacuum FSM reflects free space correctly" {
         .table_constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, &fsm);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        &fsm,
+    );
 
     // No removals, only freezing
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1881,7 +1969,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1889,7 +1977,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1902,7 +1990,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    const xid1 = try tm.begin(.read_committed);
+    const xid1 = try tm.begin(std.testing.io, .read_committed);
 
     // Insert a committed row
     {
@@ -1917,7 +2005,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
         try tree.insert(&key_buf, data);
     }
 
-    try tm.commit(xid1);
+    try tm.commit(std.testing.io, xid1);
 
     var table_info = catalog_mod.TableInfo{
         .name = "test",
@@ -1928,7 +2016,15 @@ test "vacuumTable — handles B+Tree errors gracefully" {
 
     // Vacuum should succeed even when tree operations might fail internally
     // (they use catch {} to continue)
-    const result = try vacuumTable(allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_frozen);
@@ -1940,7 +2036,7 @@ test "vacuumTable — handles invalid root page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1952,7 +2048,7 @@ test "vacuumTable — handles invalid root page" {
 
     const pager = try allocator.create(Pager);
     defer allocator.destroy(pager);
-    pager.* = try Pager.init(allocator, test_path, .{});
+    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const pool = try allocator.create(BufferPool);
@@ -1971,7 +2067,7 @@ test "vacuumTable — handles invalid root page" {
     };
 
     // Should handle invalid root gracefully
-    const result = vacuumTable(allocator, pool, 999999, &tm, &table_info, null);
+    const result = vacuumTable(std.testing.io, allocator, pool, 999999, &tm, &table_info, null);
 
     // Either succeeds with empty result or returns error
     if (result) |r| {

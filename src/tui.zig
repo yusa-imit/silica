@@ -1,6 +1,7 @@
 //! Terminal UI database browser for Silica, built on sailor's TUI library.
 
 const std = @import("std");
+const Io = std.Io;
 const sailor = @import("sailor");
 const silica = @import("silica");
 const tui = sailor.tui;
@@ -305,6 +306,8 @@ const BOXPLOT_SERIES_LABELS = [BOXPLOT_SERIES_COUNT][]const u8{
 // ── Application State ────────────────────────
 
 const App = struct {
+    /// Used for clocks and files. Must outlive the app.
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     db_path: []const u8,
@@ -313,19 +316,19 @@ const App = struct {
 
     // Schema tree (flat list with indented columns)
     // display items (table names + indented columns)
-    schema_items: std.ArrayListUnmanaged([]const u8) = .{},
+    schema_items: std.ArrayListUnmanaged([]const u8) = .empty,
     // indices into schema_items that are table names
-    schema_table_indices: std.ArrayListUnmanaged(usize) = .{},
+    schema_table_indices: std.ArrayListUnmanaged(usize) = .empty,
     schema_selected: usize = 0,
     schema_offset: usize = 0,
 
     // SQL input
-    input_text: std.ArrayListUnmanaged(u8) = .{},
+    input_text: std.ArrayListUnmanaged(u8) = .empty,
     input_cursor: usize = 0,
 
     // Query results
-    result_columns: std.ArrayListUnmanaged([]const u8) = .{},
-    result_rows: std.ArrayListUnmanaged([]const []const u8) = .{},
+    result_columns: std.ArrayListUnmanaged([]const u8) = .empty,
+    result_rows: std.ArrayListUnmanaged([]const []const u8) = .empty,
     result_selected: usize = 0,
     result_offset: usize = 0,
     result_message: []const u8 = "",
@@ -335,7 +338,7 @@ const App = struct {
     status_right: []const u8 = "",
 
     // Autocomplete
-    completion_items: std.ArrayListUnmanaged(CompletionItem) = .{},
+    completion_items: std.ArrayListUnmanaged(CompletionItem) = .empty,
     completion_selected: usize = 0,
     completion_visible: bool = false,
     completion_prefix: []const u8 = "",
@@ -461,8 +464,14 @@ const App = struct {
     boxplot_visible: bool = false,
     boxplot_focused: usize = 0,
 
-    fn init(allocator: std.mem.Allocator, db: *Database, db_path: []const u8) App {
+    fn init(
+        io: Io,
+        allocator: std.mem.Allocator,
+        db: *Database,
+        db_path: []const u8,
+    ) App {
         return .{
+            .io = io,
             .allocator = allocator,
             .db = db,
             .db_path = db_path,
@@ -481,22 +490,22 @@ const App = struct {
     fn clearSchema(self: *App) void {
         for (self.schema_items.items) |item| self.allocator.free(item);
         self.schema_items.deinit(self.allocator);
-        self.schema_items = .{};
+        self.schema_items = .empty;
         self.schema_table_indices.deinit(self.allocator);
-        self.schema_table_indices = .{};
+        self.schema_table_indices = .empty;
     }
 
     fn clearResults(self: *App) void {
         for (self.result_columns.items) |col| self.allocator.free(col);
         self.result_columns.deinit(self.allocator);
-        self.result_columns = .{};
+        self.result_columns = .empty;
 
         for (self.result_rows.items) |row| {
             for (row) |cell| self.allocator.free(cell);
             self.allocator.free(row);
         }
         self.result_rows.deinit(self.allocator);
-        self.result_rows = .{};
+        self.result_rows = .empty;
 
         if (self.result_message.len > 0) {
             self.allocator.free(self.result_message);
@@ -513,7 +522,7 @@ const App = struct {
             if (item.description) |desc| self.allocator.free(desc);
         }
         self.completion_items.deinit(self.allocator);
-        self.completion_items = .{};
+        self.completion_items = .empty;
         if (self.completion_prefix.len > 0) {
             self.allocator.free(self.completion_prefix);
             self.completion_prefix = "";
@@ -681,9 +690,9 @@ const App = struct {
 
         self.clearResults();
 
-        const start_ms = std.time.milliTimestamp();
+        const start = Io.Clock.awake.now(self.io);
         var result = self.db.exec(self.input_text.items) catch |err| {
-            const elapsed: u64 = @intCast(@max(0, std.time.milliTimestamp() - start_ms));
+            const elapsed: u64 = @intCast(start.untilNow(self.io, .awake).toMilliseconds());
             self.recordQueryTime(elapsed);
             self.recordQueryHistory(self.input_text.items, false, elapsed);
             self.recordActivity(self.input_text.items, false);
@@ -702,7 +711,7 @@ const App = struct {
             return;
         };
         defer result.close(self.allocator);
-        const elapsed: u64 = @intCast(@max(0, std.time.milliTimestamp() - start_ms));
+        const elapsed: u64 = @intCast(start.untilNow(self.io, .awake).toMilliseconds());
         self.recordQueryTime(elapsed);
         self.recordQueryHistory(self.input_text.items, true, elapsed);
         self.recordActivity(self.input_text.items, true);
@@ -812,9 +821,10 @@ const App = struct {
     }
 
     fn loadHexData(self: *App) void {
-        const file = std.fs.cwd().openFile(self.db_path, .{}) catch return;
-        defer file.close();
-        const n = file.read(&self.hex_data) catch return;
+        const io = self.io;
+        const file = Io.Dir.cwd().openFile(io, self.db_path, .{}) catch return;
+        defer file.close(io);
+        const n = file.readPositionalAll(io, &self.hex_data, 0) catch return;
         self.hex_data_len = n;
     }
 
@@ -2982,7 +2992,7 @@ fn renderMindMap(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
 /// Failed queries count as Error only; an empty history yields all zeros.
 fn radarFractions(entries: []const QueryHistoryEntry) [RADAR_AXES.len]f32 {
     std.debug.assert(entries.len <= QUERY_HISTORY_MAX);
-    var counts = [_]f32{0} ** RADAR_AXES.len;
+    var counts: [RADAR_AXES.len]f32 = @splat(0);
     const verbs = [_][]const u8{ "select", "insert", "update", "delete" };
 
     for (entries) |entry| {
@@ -2998,7 +3008,7 @@ fn radarFractions(entries: []const QueryHistoryEntry) [RADAR_AXES.len]f32 {
     }
 
     const total: f32 = @floatFromInt(@max(entries.len, 1));
-    var fractions = [_]f32{0} ** RADAR_AXES.len;
+    var fractions: [RADAR_AXES.len]f32 = @splat(0);
     for (&fractions, counts) |*fraction, count| fraction.* = count / total;
     return fractions;
 }
@@ -3547,9 +3557,9 @@ fn renderDotPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
 
     // Accumulate total duration and count per query type (0=SELECT 1=INSERT 2=UPDATE 3=DELETE
     // 4=DDL)
-    var total_duration: [DOTPLOT_ITEM_COUNT]u64 = .{0} ** DOTPLOT_ITEM_COUNT;
-    var type_count: [DOTPLOT_ITEM_COUNT]u64 = .{0} ** DOTPLOT_ITEM_COUNT;
-    var avg_duration: [DOTPLOT_ITEM_COUNT]f32 = .{0.0} ** DOTPLOT_ITEM_COUNT;
+    var total_duration: [DOTPLOT_ITEM_COUNT]u64 = @splat(0);
+    var type_count: [DOTPLOT_ITEM_COUNT]u64 = @splat(0);
+    var avg_duration: [DOTPLOT_ITEM_COUNT]f32 = @splat(0.0);
     var max_avg: f32 = 1.0;
 
     if (actual_count == 0) {
@@ -3721,7 +3731,7 @@ fn renderViolinPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
     var values: [VIOLIN_SERIES_COUNT][QUERY_HISTORY_MAX]f32 = std.mem.zeroes(
         [VIOLIN_SERIES_COUNT][QUERY_HISTORY_MAX]f32,
     );
-    var counts: [VIOLIN_SERIES_COUNT]usize = .{0} ** VIOLIN_SERIES_COUNT;
+    var counts: [VIOLIN_SERIES_COUNT]usize = @splat(0);
 
     if (actual_count == 0) {
         // Placeholder data when no queries yet
@@ -3859,7 +3869,7 @@ fn renderBoxPlot(app: *App, buf: *tui.Buffer, area: tui.Rect) void {
     var values: [BOXPLOT_SERIES_COUNT][QUERY_HISTORY_MAX]f32 = std.mem.zeroes(
         [BOXPLOT_SERIES_COUNT][QUERY_HISTORY_MAX]f32,
     );
-    var counts: [BOXPLOT_SERIES_COUNT]usize = .{0} ** BOXPLOT_SERIES_COUNT;
+    var counts: [BOXPLOT_SERIES_COUNT]usize = @splat(0);
 
     if (actual_count == 0) {
         // Placeholder data when no queries yet
@@ -4186,7 +4196,7 @@ fn writeScreenLeave(w: *std.Io.Writer) void {
     w.flush() catch {}; // Best effort: nothing to recover on a dead terminal.
 }
 
-pub fn run(allocator: std.mem.Allocator, db: *Database, db_path: []const u8) !void {
+pub fn run(io: Io, allocator: std.mem.Allocator, db: *Database, db_path: []const u8) !void {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows) {
         return error.NotATty;
@@ -4197,23 +4207,23 @@ pub fn run(allocator: std.mem.Allocator, db: *Database, db_path: []const u8) !vo
     defer term.deinit();
 
     // Enter raw mode
-    var raw = try sailor.term.RawMode.enter(std.posix.STDIN_FILENO);
+    var raw = try sailor.term.RawMode.enter(io, std.posix.STDIN_FILENO);
     defer raw.deinit();
 
     // Hide cursor & enter alternate screen
-    const stdout = std.fs.File.stdout();
+    const stdout = Io.File.stdout();
     var stdout_buf: [4096]u8 = undefined;
-    var writer = stdout.writer(&stdout_buf);
+    var writer = stdout.writer(io, &stdout_buf);
 
     writeScreenEnter(&writer.interface);
 
     defer {
-        var dw = stdout.writer(&stdout_buf);
+        var dw = stdout.writer(io, &stdout_buf);
         writeScreenLeave(&dw.interface);
     }
 
     // Initialize app state
-    var app = App.init(allocator, db, db_path);
+    var app = App.init(io, allocator, db, db_path);
     defer app.deinit();
     app.refreshSchema();
     app.updateStatus();
@@ -4232,7 +4242,7 @@ pub fn run(allocator: std.mem.Allocator, db: *Database, db_path: []const u8) !vo
         const diff_ops = try tui.buffer.diff(allocator, term.previous, term.current);
         defer allocator.free(diff_ops);
 
-        var render_writer = stdout.writer(&stdout_buf);
+        var render_writer = stdout.writer(io, &stdout_buf);
         try localRenderDiff(diff_ops, &render_writer.interface);
         render_writer.interface.flush() catch {};
 
@@ -4242,12 +4252,12 @@ pub fn run(allocator: std.mem.Allocator, db: *Database, db_path: []const u8) !vo
         term.previous.cells = tmp_cells;
 
         // Read input
-        const byte = sailor.term.readByte(50) catch null;
+        const byte = sailor.term.readByte(io, 50) catch null;
         if (byte) |b| {
             if (b == 27) {
                 // Escape sequence
-                const b2 = sailor.term.readByte(20) catch null;
-                const b3 = sailor.term.readByte(20) catch null;
+                const b2 = sailor.term.readByte(io, 20) catch null;
+                const b3 = sailor.term.readByte(io, 20) catch null;
                 app.handleEscapeSequence(b2, b3);
             } else {
                 app.handleKey(b);
@@ -4262,6 +4272,7 @@ test "App init and deinit" {
     // App.init doesn't require a real database - test basic struct creation
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4275,6 +4286,7 @@ test "App init and deinit" {
 test "App handleKey Tab cycles focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4296,6 +4308,7 @@ test "App handleKey Tab cycles focus" {
 test "App handleKey Ctrl+C quits" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4310,6 +4323,7 @@ test "App handleKey Ctrl+C quits" {
 test "App handleKey Ctrl+Q quits" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4323,6 +4337,7 @@ test "App handleKey Ctrl+Q quits" {
 test "App input text editing" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4359,6 +4374,7 @@ test "App input text editing" {
 test "App schema navigation" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4390,6 +4406,7 @@ test "App schema navigation" {
 test "App results navigation" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4418,6 +4435,7 @@ test "App results navigation" {
 test "App input cursor movement with arrows" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4469,6 +4487,7 @@ test "valueToString all types" {
 test "renderUI does not crash with empty state" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4489,6 +4508,7 @@ test "renderUI does not crash with empty state" {
 test "renderUI with populated data" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "mydb.db",
@@ -4536,6 +4556,7 @@ test "Pane enum values" {
 test "App clearResults cleans up memory" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4566,6 +4587,7 @@ test "App clearResults cleans up memory" {
 test "handleEscapeSequence ignores invalid sequences" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4587,6 +4609,7 @@ test "handleEscapeSequence ignores invalid sequences" {
 test "input insert in middle" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4611,6 +4634,7 @@ test "input insert in middle" {
 test "backspace at position 0 does nothing" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4742,8 +4766,8 @@ test "getSqlKeywordHelp returns help for known keywords" {
 }
 
 test "getSqlKeywordHelp returns null for input longer than any keyword" {
-    const at_limit = "A" ** sql_keyword_length_max;
-    const over_limit = "A" ** (sql_keyword_length_max + 1);
+    const at_limit = &@as([sql_keyword_length_max]u8, @splat('A'));
+    const over_limit = &@as([sql_keyword_length_max + 1]u8, @splat('A'));
     try std.testing.expect(getSqlKeywordHelp(at_limit) == null);
     try std.testing.expect(getSqlKeywordHelp(over_limit) == null);
     try std.testing.expectEqualStrings(
@@ -4848,13 +4872,13 @@ test "getTableHelp shows table metadata tooltip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_table_help_users.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create test table
@@ -4866,18 +4890,18 @@ test "getTableHelp shows table metadata tooltip" {
     const help_text = help.?;
 
     // Verify tooltip contains expected information
-    try testing.expect(std.mem.indexOf(u8, help_text, "Table: users") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "3 columns") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "id: integer") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "name: text") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "age: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "Table: users") != null);
+    try testing.expect(std.mem.find(u8, help_text, "3 columns") != null);
+    try testing.expect(std.mem.find(u8, help_text, "id: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "name: text") != null);
+    try testing.expect(std.mem.find(u8, help_text, "age: integer") != null);
 }
 
 test "getTableHelp handles nonexistent tables" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Query nonexistent table should return null
@@ -4893,13 +4917,13 @@ test "getTableHelp truncates long column lists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_table_help_products.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with more than 3 columns
@@ -4913,16 +4937,17 @@ test "getTableHelp truncates long column lists" {
     const help_text = help.?;
 
     // Should show "5 columns" and first 3 columns + "..."
-    try testing.expect(std.mem.indexOf(u8, help_text, "5 columns") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "...") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "id: integer") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "name: text") != null);
-    try testing.expect(std.mem.indexOf(u8, help_text, "price: real") != null);
+    try testing.expect(std.mem.find(u8, help_text, "5 columns") != null);
+    try testing.expect(std.mem.find(u8, help_text, "...") != null);
+    try testing.expect(std.mem.find(u8, help_text, "id: integer") != null);
+    try testing.expect(std.mem.find(u8, help_text, "name: text") != null);
+    try testing.expect(std.mem.find(u8, help_text, "price: real") != null);
 }
 
 test "detail_visible starts as false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4935,6 +4960,7 @@ test "detail_visible starts as false" {
 test "detail_selected starts as 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4947,6 +4973,7 @@ test "detail_selected starts as 0" {
 test "pressing Enter in results pane with rows shows detail overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -4976,6 +5003,7 @@ test "pressing Enter in results pane with rows shows detail overlay" {
 test "pressing Enter in results pane resets detail_selected to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5007,6 +5035,7 @@ test "pressing Enter in results pane resets detail_selected to 0" {
 test "pressing Enter in results pane with no rows keeps detail closed" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5026,6 +5055,7 @@ test "pressing Enter in results pane with no rows keeps detail closed" {
 test "pressing Escape in detail view closes it" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5054,6 +5084,7 @@ test "pressing Escape in detail view closes it" {
 test "pressing arrow down in detail view moves selection" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5088,6 +5119,7 @@ test "pressing arrow down in detail view moves selection" {
 test "pressing arrow up in detail view moves selection" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5119,6 +5151,7 @@ test "pressing arrow up in detail view moves selection" {
 test "detail_selected clamps to 0 when pressing up" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5147,6 +5180,7 @@ test "detail_selected clamps to 0 when pressing up" {
 test "detail_selected clamps at max columns when pressing down" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5180,10 +5214,10 @@ test "detail_selected clamps at max columns when pressing down" {
 
 test "App spinner_frame initializes to 0" {
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
-    var app = App.init(allocator, &db, ":memory:");
+    var app = App.init(std.testing.io, allocator, &db, ":memory:");
     defer app.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), app.spinner_frame);
@@ -5211,10 +5245,10 @@ test "Spinner widget currentFrame returns braille characters" {
 
 test "renderStatusBar renders spinner at different frame values without crash" {
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
-    var app = App.init(allocator, &db, ":memory:");
+    var app = App.init(std.testing.io, allocator, &db, ":memory:");
     defer app.deinit();
 
     // Create an 80×1 buffer
@@ -5258,10 +5292,10 @@ test "renderStatusBar renders spinner at different frame values without crash" {
 
 test "spinner_frame value changes which frame is rendered" {
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
-    var app = App.init(allocator, &db, ":memory:");
+    var app = App.init(std.testing.io, allocator, &db, ":memory:");
     defer app.deinit();
 
     // Create an 80×1 buffer
@@ -5370,6 +5404,7 @@ test "minimapViewportHeight returns 1 for small area" {
 test "App ring_menu opens on 'm' key" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5387,6 +5422,7 @@ test "App ring_menu opens on 'm' key" {
 test "App ring_menu closes on second 'm' key" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5405,6 +5441,7 @@ test "App ring_menu closes on second 'm' key" {
 test "App ring_menu navigate right/down increments selected" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5432,6 +5469,7 @@ test "App ring_menu navigate right/down increments selected" {
 test "App ring_menu navigate left/up decrements selected with wraparound" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5458,6 +5496,7 @@ test "App ring_menu navigate left/up decrements selected with wraparound" {
 test "App ring_menu ESC closes menu" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5476,6 +5515,7 @@ test "App ring_menu ESC closes menu" {
 test "App ring_menu Enter Quit sets should_quit" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5498,6 +5538,7 @@ test "App ring_menu Enter Quit sets should_quit" {
 test "App ring_menu Enter Schema focuses schema pane" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5521,6 +5562,7 @@ test "App ring_menu Enter Schema focuses schema pane" {
 test "App ring_menu Enter Clear clears input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5552,6 +5594,7 @@ test "App ring_menu Enter Clear clears input" {
 test "App timer initializes hidden" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5565,6 +5608,7 @@ test "App timer initializes hidden" {
 test "App handleKey 't' toggles timer_visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5586,6 +5630,7 @@ test "App handleKey 't' toggles timer_visible" {
 test "App timer closed by bare ESC when no overlays open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5606,6 +5651,7 @@ test "App timer closed by bare ESC when no overlays open" {
 test "App timer NOT closed by bare ESC when detail overlay is visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5625,6 +5671,7 @@ test "App timer NOT closed by bare ESC when detail overlay is visible" {
 test "App timer NOT closed by bare ESC when ring_menu is visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5644,6 +5691,7 @@ test "App timer NOT closed by bare ESC when ring_menu is visible" {
 test "App 't' key does NOT toggle timer when ring_menu is visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5664,6 +5712,7 @@ test "App 't' key does NOT toggle timer when ring_menu is visible" {
 test "App query_lap_count initializes to zero" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5677,6 +5726,7 @@ test "App query_lap_count initializes to zero" {
 test "App query_laps array does not overflow on 33+ queries" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5706,6 +5756,7 @@ test "App query_laps array does not overflow on 33+ queries" {
 test "App renderUI does not crash with timer_visible = true" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5733,6 +5784,7 @@ test "App renderUI does not crash with timer_visible = true" {
 test "kanban_visible starts as false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5745,6 +5797,7 @@ test "kanban_visible starts as false" {
 test "App handleKey 'b' opens kanban board" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5761,6 +5814,7 @@ test "App handleKey 'b' opens kanban board" {
 test "App handleKey 'b' toggles kanban closed" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5780,6 +5834,7 @@ test "App handleKey 'b' toggles kanban closed" {
 test "App ESC closes kanban board" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5798,6 +5853,7 @@ test "App ESC closes kanban board" {
 test "recordQueryHistory stores success entry" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5815,6 +5871,7 @@ test "recordQueryHistory stores success entry" {
 test "recordQueryHistory stores failure entry" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5832,6 +5889,7 @@ test "recordQueryHistory stores failure entry" {
 test "recordQueryHistory ring buffer wraps at QUERY_HISTORY_MAX" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5853,6 +5911,7 @@ test "recordQueryHistory ring buffer wraps at QUERY_HISTORY_MAX" {
 test "kanban right arrow increments focused_col" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5872,6 +5931,7 @@ test "kanban right arrow increments focused_col" {
 test "kanban left arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5892,6 +5952,7 @@ test "kanban left arrow clamps at 0" {
 test "kanban down arrow increments focused_card" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5916,6 +5977,7 @@ test "kanban down arrow increments focused_card" {
 test "bracket_visible starts as false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5928,6 +5990,7 @@ test "bracket_visible starts as false" {
 test "App handleKey 'p' from results focus opens bracket" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5945,6 +6008,7 @@ test "App handleKey 'p' from results focus opens bracket" {
 test "App handleKey 'p' from input focus does NOT open bracket" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5960,6 +6024,7 @@ test "App handleKey 'p' from input focus does NOT open bracket" {
 test "App handleKey 'p' toggles bracket closed" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -5979,6 +6044,7 @@ test "App handleKey 'p' toggles bracket closed" {
 test "App ESC closes bracket" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6000,6 +6066,7 @@ test "App ESC closes bracket" {
 test "bracket right arrow increments focused_round" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6019,6 +6086,7 @@ test "bracket right arrow increments focused_round" {
 test "bracket left arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6039,6 +6107,7 @@ test "bracket left arrow clamps at 0" {
 test "bracket down arrow increments focused_match" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6059,6 +6128,7 @@ test "bracket down arrow increments focused_match" {
 test "bracket up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6083,6 +6153,7 @@ test "bracket up arrow clamps at 0" {
 test "App handleKey 'a' from results focus opens activity overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6104,6 +6175,7 @@ test "App handleKey 'a' from results focus opens activity overlay" {
 test "App handleKey 'a' from input focus does NOT open activity overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6121,6 +6193,7 @@ test "App handleKey 'a' from input focus does NOT open activity overlay" {
 test "App handleKey 'a' toggles activity overlay closed" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6140,6 +6213,7 @@ test "App handleKey 'a' toggles activity overlay closed" {
 test "App handleKey 'a' from schema focus opens activity overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6157,6 +6231,7 @@ test "App handleKey 'a' from schema focus opens activity overlay" {
 test "App ESC closes activity overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6177,6 +6252,7 @@ test "App ESC closes activity overlay" {
 test "activity down arrow increments focused when overlay visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6198,6 +6274,7 @@ test "activity down arrow increments focused when overlay visible" {
 test "activity up arrow decrements focused at positive position" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6219,6 +6296,7 @@ test "activity up arrow decrements focused at positive position" {
 test "activity up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6239,6 +6317,7 @@ test "activity up arrow clamps at 0" {
 test "activity log: recordActivity increments count and sets correct kind" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6266,6 +6345,7 @@ test "activity log: recordActivity increments count and sets correct kind" {
 test "activity log: ring buffer wraps at ACTIVITY_LOG_MAX" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6298,6 +6378,7 @@ test "activity log: ring buffer wraps at ACTIVITY_LOG_MAX" {
 test "gantt: 'g' key toggles gantt_visible when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6324,6 +6405,7 @@ test "gantt: 'g' key toggles gantt_visible when not in input focus" {
 test "gantt: 'g' key does nothing when in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6341,6 +6423,7 @@ test "gantt: 'g' key does nothing when in input focus" {
 test "gantt: opens with focused at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6359,6 +6442,7 @@ test "gantt: opens with focused at 0" {
 test "gantt: ESC closes gantt overlay (bare ESC)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6379,6 +6463,7 @@ test "gantt: ESC closes gantt overlay (bare ESC)" {
 test "gantt: down arrow increments gantt_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6400,6 +6485,7 @@ test "gantt: down arrow increments gantt_focused" {
 test "gantt: down arrow clamps at query_history_count boundary" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6421,6 +6507,7 @@ test "gantt: down arrow clamps at query_history_count boundary" {
 test "gantt: up arrow decrements gantt_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6442,6 +6529,7 @@ test "gantt: up arrow decrements gantt_focused" {
 test "gantt: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6462,6 +6550,7 @@ test "gantt: up arrow clamps at 0" {
 test "gantt: opening resets focused to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6482,6 +6571,7 @@ test "gantt: opening resets focused to 0" {
 test "gantt: closing via 'g' key hides overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6507,6 +6597,7 @@ test "gantt: closing via 'g' key hides overlay" {
 test "flow: 'f' key toggles flow_visible when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6533,6 +6624,7 @@ test "flow: 'f' key toggles flow_visible when not in input focus" {
 test "flow: 'f' key does nothing when in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6550,6 +6642,7 @@ test "flow: 'f' key does nothing when in input focus" {
 test "flow: opens with focused at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6568,6 +6661,7 @@ test "flow: opens with focused at 0" {
 test "flow: ESC closes flow overlay (bare ESC)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6588,6 +6682,7 @@ test "flow: ESC closes flow overlay (bare ESC)" {
 test "flow: down arrow increments flow_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6608,6 +6703,7 @@ test "flow: down arrow increments flow_focused" {
 test "flow: down arrow clamps at FLOW_NODE_COUNT boundary" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6628,6 +6724,7 @@ test "flow: down arrow clamps at FLOW_NODE_COUNT boundary" {
 test "flow: up arrow decrements flow_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6648,6 +6745,7 @@ test "flow: up arrow decrements flow_focused" {
 test "flow: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6668,6 +6766,7 @@ test "flow: up arrow clamps at 0" {
 test "flow: opening resets focused to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6688,6 +6787,7 @@ test "flow: opening resets focused to 0" {
 test "flow: closing via 'f' key hides overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6709,6 +6809,7 @@ test "flow: closing via 'f' key hides overlay" {
 test "mind: mind_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6722,6 +6823,7 @@ test "mind: mind_visible starts false" {
 test "mind: 'n' key toggles mind_visible true when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6742,6 +6844,7 @@ test "mind: 'n' key toggles mind_visible true when not in input focus" {
 test "mind: 'n' key toggles mind_visible false when open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6763,6 +6866,7 @@ test "mind: 'n' key toggles mind_visible false when open" {
 test "mind: 'n' key does nothing when in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6780,6 +6884,7 @@ test "mind: 'n' key does nothing when in input focus" {
 test "mind: opening resets mind_focused to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6800,6 +6905,7 @@ test "mind: opening resets mind_focused to 0" {
 test "mind: ESC closes mind overlay (bare ESC)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6820,6 +6926,7 @@ test "mind: ESC closes mind overlay (bare ESC)" {
 test "mind: up arrow decrements mind_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6840,6 +6947,7 @@ test "mind: up arrow decrements mind_focused" {
 test "mind: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6860,6 +6968,7 @@ test "mind: up arrow clamps at 0" {
 test "mind: down arrow increments mind_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6880,6 +6989,7 @@ test "mind: down arrow increments mind_focused" {
 test "mind: down arrow clamps at schema_table_indices boundary" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6905,6 +7015,7 @@ test "mind: down arrow clamps at schema_table_indices boundary" {
 test "radar: radar_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6917,6 +7028,7 @@ test "radar: radar_visible starts false" {
 test "radar: 'r' key toggles radar_visible true when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6934,6 +7046,7 @@ test "radar: 'r' key toggles radar_visible true when not in input focus" {
 test "radar: 'r' key toggles radar_visible false when open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6952,6 +7065,7 @@ test "radar: 'r' key toggles radar_visible false when open" {
 test "radar: 'r' key does nothing when in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6967,6 +7081,7 @@ test "radar: 'r' key does nothing when in input focus" {
 test "radar: opening resets radar_focused to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -6984,6 +7099,7 @@ test "radar: opening resets radar_focused to 0" {
 test "radar: ESC closes radar overlay (bare ESC)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7001,6 +7117,7 @@ test "radar: ESC closes radar overlay (bare ESC)" {
 test "radar: right arrow increments radar_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7018,6 +7135,7 @@ test "radar: right arrow increments radar_focused" {
 test "radar: right arrow clamps at 1 (max series index)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7035,6 +7153,7 @@ test "radar: right arrow clamps at 1 (max series index)" {
 test "radar: left arrow decrements radar_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7052,6 +7171,7 @@ test "radar: left arrow decrements radar_focused" {
 test "radar: left arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7071,6 +7191,7 @@ test "radar: left arrow clamps at 0" {
 test "hex: hex_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7083,6 +7204,7 @@ test "hex: hex_visible starts false" {
 test "hex: hex_cursor starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7095,6 +7217,7 @@ test "hex: hex_cursor starts at 0" {
 test "hex: 'x' key toggles hex_visible on" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7112,6 +7235,7 @@ test "hex: 'x' key toggles hex_visible on" {
 test "hex: 'x' key toggles hex_visible off" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7130,6 +7254,7 @@ test "hex: 'x' key toggles hex_visible off" {
 test "hex: 'x' key ignored in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7145,6 +7270,7 @@ test "hex: 'x' key ignored in input focus" {
 test "hex: ESC closes hex overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7162,6 +7288,7 @@ test "hex: ESC closes hex overlay" {
 test "hex: right arrow increments hex_cursor" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7180,6 +7307,7 @@ test "hex: right arrow increments hex_cursor" {
 test "hex: left arrow decrements hex_cursor" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7197,6 +7325,7 @@ test "hex: left arrow decrements hex_cursor" {
 test "hex: hex_cursor clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7214,6 +7343,7 @@ test "hex: hex_cursor clamps at 0" {
 test "hex: hex_cursor clamps at data boundary" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7234,6 +7364,7 @@ test "hex: hex_cursor clamps at data boundary" {
 test "treemap: treemap_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7246,6 +7377,7 @@ test "treemap: treemap_visible starts false" {
 test "treemap: treemap_focused starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7258,6 +7390,7 @@ test "treemap: treemap_focused starts at 0" {
 test "treemap: 'w' key toggles treemap_visible on when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7275,6 +7408,7 @@ test "treemap: 'w' key toggles treemap_visible on when not in input focus" {
 test "treemap: 'w' key toggles treemap_visible off when already open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7293,6 +7427,7 @@ test "treemap: 'w' key toggles treemap_visible off when already open" {
 test "treemap: 'w' key does nothing when in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7308,6 +7443,7 @@ test "treemap: 'w' key does nothing when in input focus" {
 test "treemap: opening resets treemap_focused to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7325,6 +7461,7 @@ test "treemap: opening resets treemap_focused to 0" {
 test "treemap: bare ESC closes treemap overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7342,6 +7479,7 @@ test "treemap: bare ESC closes treemap overlay" {
 test "treemap: down arrow increments treemap_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7359,6 +7497,7 @@ test "treemap: down arrow increments treemap_focused" {
 test "treemap: right arrow increments treemap_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7376,6 +7515,7 @@ test "treemap: right arrow increments treemap_focused" {
 test "treemap: treemap_focused clamps at max (63)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7393,6 +7533,7 @@ test "treemap: treemap_focused clamps at max (63)" {
 test "treemap: treemap_focused clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7412,6 +7553,7 @@ test "treemap: treemap_focused clamps at 0" {
 test "matrix: matrix_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7424,6 +7566,7 @@ test "matrix: matrix_visible starts false" {
 test "matrix: matrix_focused_row starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7436,6 +7579,7 @@ test "matrix: matrix_focused_row starts at 0" {
 test "matrix: matrix_focused_col starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7448,6 +7592,7 @@ test "matrix: matrix_focused_col starts at 0" {
 test "matrix: 'v' key toggles matrix_visible on when not in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7465,6 +7610,7 @@ test "matrix: 'v' key toggles matrix_visible on when not in input focus" {
 test "matrix: 'v' key toggles matrix_visible off when already open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7483,6 +7629,7 @@ test "matrix: 'v' key toggles matrix_visible off when already open" {
 test "matrix: 'v' key does nothing in input focus" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7498,6 +7645,7 @@ test "matrix: 'v' key does nothing in input focus" {
 test "matrix: opening resets matrix_focused_row and matrix_focused_col to 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7517,6 +7665,7 @@ test "matrix: opening resets matrix_focused_row and matrix_focused_col to 0" {
 test "matrix: bare ESC closes matrix overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7534,6 +7683,7 @@ test "matrix: bare ESC closes matrix overlay" {
 test "matrix: down arrow increments matrix_focused_row" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7551,6 +7701,7 @@ test "matrix: down arrow increments matrix_focused_row" {
 test "matrix: right arrow increments matrix_focused_col" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7568,6 +7719,7 @@ test "matrix: right arrow increments matrix_focused_col" {
 test "matrix: matrix_focused_row clamps at MATRIX_ROWS-1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7585,6 +7737,7 @@ test "matrix: matrix_focused_row clamps at MATRIX_ROWS-1" {
 test "matrix: matrix_focused_col clamps at MATRIX_COLS-1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7602,6 +7755,7 @@ test "matrix: matrix_focused_col clamps at MATRIX_COLS-1" {
 test "sankey: 's' key opens sankey overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7619,6 +7773,7 @@ test "sankey: 's' key opens sankey overlay when focus is schema" {
 test "sankey: 's' key closes sankey overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7636,6 +7791,7 @@ test "sankey: 's' key closes sankey overlay when already visible" {
 test "sankey: 's' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7653,6 +7809,7 @@ test "sankey: 's' key does nothing when focus is input" {
 test "sankey: 's' key resets sankey_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7670,6 +7827,7 @@ test "sankey: 's' key resets sankey_focused to 0 on open" {
 test "sankey: bare ESC closes sankey overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7687,6 +7845,7 @@ test "sankey: bare ESC closes sankey overlay" {
 test "sankey: down arrow increments sankey_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7704,6 +7863,7 @@ test "sankey: down arrow increments sankey_focused" {
 test "sankey: up arrow decrements sankey_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7721,6 +7881,7 @@ test "sankey: up arrow decrements sankey_focused" {
 test "sankey: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7738,6 +7899,7 @@ test "sankey: up arrow clamps at 0" {
 test "sankey: down arrow clamps at SANKEY_NODE_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7755,6 +7917,7 @@ test "sankey: down arrow clamps at SANKEY_NODE_COUNT - 1" {
 test "sankey: opening sankey does not affect other overlays" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7777,6 +7940,7 @@ test "sankey: opening sankey does not affect other overlays" {
 test "bubble: bubble_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7789,6 +7953,7 @@ test "bubble: bubble_visible starts false" {
 test "bubble: 'u' key opens bubble overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7806,6 +7971,7 @@ test "bubble: 'u' key opens bubble overlay when focus is schema" {
 test "bubble: 'u' key closes bubble overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7823,6 +7989,7 @@ test "bubble: 'u' key closes bubble overlay when already visible" {
 test "bubble: 'u' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7840,6 +8007,7 @@ test "bubble: 'u' key does nothing when focus is input" {
 test "bubble: 'u' key resets bubble_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7857,6 +8025,7 @@ test "bubble: 'u' key resets bubble_focused to 0 on open" {
 test "bubble: bare ESC closes bubble overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7874,6 +8043,7 @@ test "bubble: bare ESC closes bubble overlay" {
 test "bubble: down arrow increments bubble_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7891,6 +8061,7 @@ test "bubble: down arrow increments bubble_focused" {
 test "bubble: up arrow decrements bubble_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7908,6 +8079,7 @@ test "bubble: up arrow decrements bubble_focused" {
 test "bubble: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7925,6 +8097,7 @@ test "bubble: up arrow clamps at 0" {
 test "bubble: down arrow clamps at QUERY_HISTORY_MAX - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7944,6 +8117,7 @@ test "bubble: down arrow clamps at QUERY_HISTORY_MAX - 1" {
 test "chord: chord_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7956,6 +8130,7 @@ test "chord: chord_visible starts false" {
 test "chord: 'c' key opens chord overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7973,6 +8148,7 @@ test "chord: 'c' key opens chord overlay when focus is schema" {
 test "chord: 'c' key closes chord overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -7990,6 +8166,7 @@ test "chord: 'c' key closes chord overlay when already visible" {
 test "chord: 'c' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8007,6 +8184,7 @@ test "chord: 'c' key does nothing when focus is input" {
 test "chord: 'c' key resets chord_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8024,6 +8202,7 @@ test "chord: 'c' key resets chord_focused to 0 on open" {
 test "chord: bare ESC closes chord overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8041,6 +8220,7 @@ test "chord: bare ESC closes chord overlay" {
 test "chord: down arrow increments chord_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8058,6 +8238,7 @@ test "chord: down arrow increments chord_focused" {
 test "chord: up arrow decrements chord_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8075,6 +8256,7 @@ test "chord: up arrow decrements chord_focused" {
 test "chord: up arrow clamps at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8092,6 +8274,7 @@ test "chord: up arrow clamps at 0" {
 test "chord: down arrow clamps at CHORD_NODE_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8111,6 +8294,7 @@ test "chord: down arrow clamps at CHORD_NODE_COUNT - 1" {
 test "waterfall: waterfall_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8123,6 +8307,7 @@ test "waterfall: waterfall_visible starts false" {
 test "waterfall: 'e' key opens waterfall overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8140,6 +8325,7 @@ test "waterfall: 'e' key opens waterfall overlay when focus is schema" {
 test "waterfall: 'e' key closes waterfall overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8157,6 +8343,7 @@ test "waterfall: 'e' key closes waterfall overlay when already visible" {
 test "waterfall: 'e' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8174,6 +8361,7 @@ test "waterfall: 'e' key does nothing when focus is input" {
 test "waterfall: 'e' key resets waterfall_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8191,6 +8379,7 @@ test "waterfall: 'e' key resets waterfall_focused to 0 on open" {
 test "waterfall: ESC closes waterfall overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8208,6 +8397,7 @@ test "waterfall: ESC closes waterfall overlay" {
 test "waterfall: up arrow decrements waterfall_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8225,6 +8415,7 @@ test "waterfall: up arrow decrements waterfall_focused" {
 test "waterfall: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8242,6 +8433,7 @@ test "waterfall: up arrow does not go below 0" {
 test "waterfall: down arrow increments waterfall_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8259,6 +8451,7 @@ test "waterfall: down arrow increments waterfall_focused" {
 test "waterfall: down arrow does not exceed WATERFALL_BAR_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8278,6 +8471,7 @@ test "waterfall: down arrow does not exceed WATERFALL_BAR_COUNT - 1" {
 test "funnel: funnel_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8290,6 +8484,7 @@ test "funnel: funnel_visible starts false" {
 test "funnel: 'l' key opens funnel overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8307,6 +8502,7 @@ test "funnel: 'l' key opens funnel overlay when focus is schema" {
 test "funnel: 'l' key closes funnel overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8324,6 +8520,7 @@ test "funnel: 'l' key closes funnel overlay when already visible" {
 test "funnel: 'l' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8341,6 +8538,7 @@ test "funnel: 'l' key does nothing when focus is input" {
 test "funnel: 'l' key resets funnel_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8358,6 +8556,7 @@ test "funnel: 'l' key resets funnel_focused to 0 on open" {
 test "funnel: ESC closes funnel overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8374,6 +8573,7 @@ test "funnel: ESC closes funnel overlay" {
 test "funnel: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8391,6 +8591,7 @@ test "funnel: up arrow does not go below 0" {
 test "funnel: down arrow increments funnel_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8408,6 +8609,7 @@ test "funnel: down arrow increments funnel_focused" {
 test "funnel: down arrow does not exceed FUNNEL_STAGE_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8425,6 +8627,7 @@ test "funnel: down arrow does not exceed FUNNEL_STAGE_COUNT - 1" {
 test "funnel: up arrow decrements funnel_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8442,6 +8645,7 @@ test "funnel: up arrow decrements funnel_focused" {
 test "funnel: funnel_focused starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8454,6 +8658,7 @@ test "funnel: funnel_focused starts at 0" {
 test "dotplot: dotplot_visible starts false" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8466,6 +8671,7 @@ test "dotplot: dotplot_visible starts false" {
 test "dotplot: 'd' key opens dotplot overlay when focus is schema" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8483,6 +8689,7 @@ test "dotplot: 'd' key opens dotplot overlay when focus is schema" {
 test "dotplot: 'd' key closes dotplot overlay when already visible" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8500,6 +8707,7 @@ test "dotplot: 'd' key closes dotplot overlay when already visible" {
 test "dotplot: 'd' key does nothing when focus is input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8517,6 +8725,7 @@ test "dotplot: 'd' key does nothing when focus is input" {
 test "dotplot: 'd' key resets dotplot_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8534,6 +8743,7 @@ test "dotplot: 'd' key resets dotplot_focused to 0 on open" {
 test "dotplot: ESC closes dotplot overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8550,6 +8760,7 @@ test "dotplot: ESC closes dotplot overlay" {
 test "dotplot: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8567,6 +8778,7 @@ test "dotplot: up arrow does not go below 0" {
 test "dotplot: down arrow increments dotplot_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8584,6 +8796,7 @@ test "dotplot: down arrow increments dotplot_focused" {
 test "dotplot: down arrow does not exceed DOTPLOT_ITEM_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8601,6 +8814,7 @@ test "dotplot: down arrow does not exceed DOTPLOT_ITEM_COUNT - 1" {
 test "dotplot: up arrow decrements dotplot_focused" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8618,6 +8832,7 @@ test "dotplot: up arrow decrements dotplot_focused" {
 test "dotplot: dotplot_focused starts at 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8632,6 +8847,7 @@ test "dotplot: dotplot_focused starts at 0" {
 test "radialbar: 'h' key toggles radialbar_visible to true when focus != .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8647,6 +8863,7 @@ test "radialbar: 'h' key toggles radialbar_visible to true when focus != .input"
 test "radialbar: 'h' key does not toggle when focus == .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8662,6 +8879,7 @@ test "radialbar: 'h' key does not toggle when focus == .input" {
 test "radialbar: 'h' key closes radialbar (toggle off)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8679,6 +8897,7 @@ test "radialbar: 'h' key closes radialbar (toggle off)" {
 test "radialbar: 'h' key sets radialbar_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8695,6 +8914,7 @@ test "radialbar: 'h' key sets radialbar_focused to 0 on open" {
 test "radialbar: up arrow navigates radialbar_focused backward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8712,6 +8932,7 @@ test "radialbar: up arrow navigates radialbar_focused backward" {
 test "radialbar: down arrow navigates radialbar_focused forward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8729,6 +8950,7 @@ test "radialbar: down arrow navigates radialbar_focused forward" {
 test "radialbar: down arrow does not exceed RADIALBAR_ARC_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8746,6 +8968,7 @@ test "radialbar: down arrow does not exceed RADIALBAR_ARC_COUNT - 1" {
 test "radialbar: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8763,6 +8986,7 @@ test "radialbar: up arrow does not go below 0" {
 test "radialbar: ESC closes radialbar overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8781,6 +9005,7 @@ test "radialbar: ESC closes radialbar overlay" {
 test "radialbar: radialbar_focused resets to 0 when toggled open again" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8807,6 +9032,7 @@ test "radialbar: radialbar_focused resets to 0 when toggled open again" {
 test "radialbar: other overlays are unaffected when radialbar is toggled" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8833,6 +9059,7 @@ test "radialbar: other overlays are unaffected when radialbar is toggled" {
 test "streamgraph: 'y' key toggles streamgraph_visible to true when focus != .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8848,6 +9075,7 @@ test "streamgraph: 'y' key toggles streamgraph_visible to true when focus != .in
 test "streamgraph: 'y' key does not toggle when focus == .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8863,6 +9091,7 @@ test "streamgraph: 'y' key does not toggle when focus == .input" {
 test "streamgraph: 'y' key closes streamgraph (toggle off)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8880,6 +9109,7 @@ test "streamgraph: 'y' key closes streamgraph (toggle off)" {
 test "streamgraph: 'y' key sets streamgraph_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8896,6 +9126,7 @@ test "streamgraph: 'y' key sets streamgraph_focused to 0 on open" {
 test "streamgraph: up arrow navigates streamgraph_focused backward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8913,6 +9144,7 @@ test "streamgraph: up arrow navigates streamgraph_focused backward" {
 test "streamgraph: down arrow navigates streamgraph_focused forward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8930,6 +9162,7 @@ test "streamgraph: down arrow navigates streamgraph_focused forward" {
 test "streamgraph: down arrow does not exceed STREAMGRAPH_LAYER_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8947,6 +9180,7 @@ test "streamgraph: down arrow does not exceed STREAMGRAPH_LAYER_COUNT - 1" {
 test "streamgraph: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8964,6 +9198,7 @@ test "streamgraph: up arrow does not go below 0" {
 test "streamgraph: ESC closes streamgraph overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -8983,6 +9218,7 @@ test "streamgraph: ESC closes streamgraph overlay" {
 test "streamgraph: streamgraph_focused resets to 0 when toggled open again" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9009,6 +9245,7 @@ test "streamgraph: streamgraph_focused resets to 0 when toggled open again" {
 test "streamgraph: other overlays are unaffected when streamgraph is toggled" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9050,6 +9287,7 @@ test "streamgraph: classifyQueryType buckets query_history entries into distinct
 test "violin: 'j' key toggles violin_visible to true when focus != .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9065,6 +9303,7 @@ test "violin: 'j' key toggles violin_visible to true when focus != .input" {
 test "violin: 'j' key does not toggle when focus == .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9080,6 +9319,7 @@ test "violin: 'j' key does not toggle when focus == .input" {
 test "violin: 'j' key closes violin plot (toggle off)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9097,6 +9337,7 @@ test "violin: 'j' key closes violin plot (toggle off)" {
 test "violin: 'j' key sets violin_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9113,6 +9354,7 @@ test "violin: 'j' key sets violin_focused to 0 on open" {
 test "violin: up arrow navigates violin_focused backward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9130,6 +9372,7 @@ test "violin: up arrow navigates violin_focused backward" {
 test "violin: down arrow navigates violin_focused forward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9147,6 +9390,7 @@ test "violin: down arrow navigates violin_focused forward" {
 test "violin: down arrow does not exceed VIOLIN_SERIES_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9164,6 +9408,7 @@ test "violin: down arrow does not exceed VIOLIN_SERIES_COUNT - 1" {
 test "violin: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9181,6 +9426,7 @@ test "violin: up arrow does not go below 0" {
 test "violin: ESC closes violin overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9199,6 +9445,7 @@ test "violin: ESC closes violin overlay" {
 test "violin: violin_focused resets to 0 when toggled open again" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9225,6 +9472,7 @@ test "violin: violin_focused resets to 0 when toggled open again" {
 test "violin: other overlays are unaffected when violin is toggled" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9251,6 +9499,7 @@ test "violin: other overlays are unaffected when violin is toggled" {
 test "sunburst: sunburst_visible starts false on fresh App" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9263,6 +9512,7 @@ test "sunburst: sunburst_visible starts false on fresh App" {
 test "sunburst: 'k' key toggles sunburst_visible to true when focus != .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9278,6 +9528,7 @@ test "sunburst: 'k' key toggles sunburst_visible to true when focus != .input" {
 test "sunburst: 'k' key does not toggle when focus == .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9293,6 +9544,7 @@ test "sunburst: 'k' key does not toggle when focus == .input" {
 test "sunburst: 'k' key closes sunburst overlay (toggle off)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9310,6 +9562,7 @@ test "sunburst: 'k' key closes sunburst overlay (toggle off)" {
 test "sunburst: 'k' key resets sunburst_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9326,6 +9579,7 @@ test "sunburst: 'k' key resets sunburst_focused to 0 on open" {
 test "sunburst: up arrow navigates sunburst_focused backward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9343,6 +9597,7 @@ test "sunburst: up arrow navigates sunburst_focused backward" {
 test "sunburst: down arrow navigates sunburst_focused forward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9360,6 +9615,7 @@ test "sunburst: down arrow navigates sunburst_focused forward" {
 test "sunburst: down arrow does not exceed SUNBURST_NODE_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9377,6 +9633,7 @@ test "sunburst: down arrow does not exceed SUNBURST_NODE_COUNT - 1" {
 test "sunburst: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9394,6 +9651,7 @@ test "sunburst: up arrow does not go below 0" {
 test "sunburst: ESC closes sunburst overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9412,6 +9670,7 @@ test "sunburst: ESC closes sunburst overlay" {
 test "sunburst: sunburst_focused resets to 0 when toggled open again" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9438,6 +9697,7 @@ test "sunburst: sunburst_focused resets to 0 when toggled open again" {
 test "sunburst: other overlays are unaffected when sunburst is toggled" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9464,6 +9724,7 @@ test "sunburst: other overlays are unaffected when sunburst is toggled" {
 test "boxplot: boxplot_visible starts false on fresh App" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9476,6 +9737,7 @@ test "boxplot: boxplot_visible starts false on fresh App" {
 test "boxplot: 'o' key toggles boxplot_visible to true when focus != .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9491,6 +9753,7 @@ test "boxplot: 'o' key toggles boxplot_visible to true when focus != .input" {
 test "boxplot: 'o' key does not toggle when focus == .input" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9506,6 +9769,7 @@ test "boxplot: 'o' key does not toggle when focus == .input" {
 test "boxplot: 'o' key closes boxplot overlay (toggle off)" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9523,6 +9787,7 @@ test "boxplot: 'o' key closes boxplot overlay (toggle off)" {
 test "boxplot: 'o' key resets boxplot_focused to 0 on open" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9539,6 +9804,7 @@ test "boxplot: 'o' key resets boxplot_focused to 0 on open" {
 test "boxplot: up arrow navigates boxplot_focused backward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9556,6 +9822,7 @@ test "boxplot: up arrow navigates boxplot_focused backward" {
 test "boxplot: down arrow navigates boxplot_focused forward" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9573,6 +9840,7 @@ test "boxplot: down arrow navigates boxplot_focused forward" {
 test "boxplot: down arrow does not exceed BOXPLOT_SERIES_COUNT - 1" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9590,6 +9858,7 @@ test "boxplot: down arrow does not exceed BOXPLOT_SERIES_COUNT - 1" {
 test "boxplot: up arrow does not go below 0" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9607,6 +9876,7 @@ test "boxplot: up arrow does not go below 0" {
 test "boxplot: ESC closes boxplot overlay" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9625,6 +9895,7 @@ test "boxplot: ESC closes boxplot overlay" {
 test "boxplot: boxplot_focused resets to 0 when toggled open again" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",
@@ -9651,6 +9922,7 @@ test "boxplot: boxplot_focused resets to 0 when toggled open again" {
 test "boxplot: other overlays are unaffected when boxplot is toggled" {
     const allocator = std.testing.allocator;
     var app = App{
+        .io = std.testing.io,
         .allocator = allocator,
         .db = undefined,
         .db_path = "test.db",

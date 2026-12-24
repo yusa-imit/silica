@@ -321,8 +321,8 @@ pub const TokenType = enum {
     invalid,
 
     pub fn isKeyword(self: TokenType) bool {
-        return @intFromEnum(self) >= @intFromEnum(TokenType.kw_create) and
-            @intFromEnum(self) <= @intFromEnum(TokenType.kw_false);
+        return @backingInt(self) >= @backingInt(TokenType.kw_create) and
+            @backingInt(self) <= @backingInt(TokenType.kw_false);
     }
 };
 
@@ -572,7 +572,7 @@ pub const Tokenizer = struct {
 
     /// Collect all tokens into a slice (caller owns memory)
     pub fn tokenize(self: *Tokenizer, allocator: std.mem.Allocator) ![]Token {
-        var tokens: std.ArrayListUnmanaged(Token) = .{};
+        var tokens: std.ArrayListUnmanaged(Token) = .empty;
         errdefer tokens.deinit(allocator);
 
         while (true) {

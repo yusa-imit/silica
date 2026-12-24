@@ -280,13 +280,13 @@ test "BufferPool basic fetch and unpin" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_basic.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a page and write some data through pager
@@ -321,13 +321,13 @@ test "BufferPool cache hit increments stats" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_hits.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -362,13 +362,13 @@ test "BufferPool dirty page flush" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_dirty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -403,13 +403,13 @@ test "BufferPool LRU eviction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_eviction.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 5 pages
@@ -461,13 +461,13 @@ test "BufferPool pinned pages not evicted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_pin.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 4 pages
@@ -506,13 +506,13 @@ test "BufferPool multiple pin/unpin" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_multipin.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -547,13 +547,13 @@ test "BufferPool fetchNewPage" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_newpage.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
@@ -587,13 +587,13 @@ test "BufferPool flushAll writes all dirty pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_flushall.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
@@ -628,13 +628,13 @@ test "BufferPool eviction flushes dirty pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_evict_dirty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Pool of size 2
@@ -678,13 +678,13 @@ test "BufferPool pool size 1" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_size1.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 3 pages on disk
@@ -735,13 +735,13 @@ test "BufferPool LRU order with 5 pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_lru5.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 5 pages on disk
@@ -793,13 +793,13 @@ test "BufferPool dirty flag cycles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_dirty_cycles.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -840,13 +840,13 @@ test "BufferPool re-fetch after eviction preserves data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_refetch.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 3 pages
@@ -892,13 +892,13 @@ test "BufferPool stress rapid pin unpin" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_stress_pin.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create one page
@@ -937,13 +937,13 @@ test "BufferPool large page ids" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_large_ids.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate 10 pages (will have page IDs 2-11)
@@ -989,21 +989,21 @@ test "BufferPool setWal routes dirty flushes through WAL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_wal_route.db", .{dir_path});
-    defer std.fs.cwd().deleteFile("test_bp_wal_route.db-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "test_bp_wal_route.db-wal") catch {};
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
     defer pool.deinit();
 
     // Attach a WAL
-    var wal = try Wal.init(allocator, path, pager.page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
     pool.setWal(&wal);
 
@@ -1036,14 +1036,14 @@ test "BufferPool WAL fetch reads from WAL before disk" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_wal_fetch.db", .{dir_path});
-    defer std.fs.cwd().deleteFile("test_bp_wal_fetch.db-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "test_bp_wal_fetch.db-wal") catch {};
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Write a page to disk with "DISK_VERSION"
@@ -1058,7 +1058,7 @@ test "BufferPool WAL fetch reads from WAL before disk" {
     try pager.writePage(pid, raw);
 
     // Write a different version to WAL
-    var wal = try Wal.init(allocator, path, pager.page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
 
     var wal_page: [4096]u8 = undefined;
@@ -1086,17 +1086,17 @@ test "BufferPool flushAll with WAL routes all dirty pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_wal_flushall.db", .{dir_path});
-    defer std.fs.cwd().deleteFile("test_bp_wal_flushall.db-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "test_bp_wal_flushall.db-wal") catch {};
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    var wal = try Wal.init(allocator, path, pager.page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
@@ -1130,17 +1130,17 @@ test "BufferPool eviction with WAL flushes dirty to WAL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_wal_evict.db", .{dir_path});
-    defer std.fs.cwd().deleteFile("test_bp_wal_evict.db-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "test_bp_wal_evict.db-wal") catch {};
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    var wal = try Wal.init(allocator, path, pager.page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
 
     // Pool with capacity 2
@@ -1188,13 +1188,13 @@ test "BufferPool all pinned returns BufferPoolFull" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_all_pinned.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Pool with capacity 2
@@ -1225,13 +1225,13 @@ test "BufferPool cache hit avoids disk read" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_cache_hit.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
@@ -1264,16 +1264,16 @@ test "BufferPool WAL eviction then commit preserves data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_wal_commit_ckpt.db", .{dir_path});
-    defer std.fs.cwd().deleteFile("test_bp_wal_commit_ckpt.db-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, "test_bp_wal_commit_ckpt.db-wal") catch {};
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
 
-    var wal = try Wal.init(allocator, path, pager.page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
 
     // Pool with capacity 2
@@ -1331,13 +1331,13 @@ test "BufferPool multiple pin of same page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_multi_pin.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 5);
@@ -1374,13 +1374,13 @@ test "BufferPool sequential operations with page reuse" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_page_reuse.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 10 pages
@@ -1422,13 +1422,13 @@ test "BufferPool with zuda LRU: evicts oldest unpinned page on capacity overflow
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_lru_basic.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 4 pages on disk with distinct data
@@ -1477,13 +1477,13 @@ test "BufferPool with zuda LRU: moves accessed page to MRU end" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_lru_mru.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 4 pages
@@ -1529,13 +1529,13 @@ test "BufferPool with zuda LRU: pinned pages never evicted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_pin_protect.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 4 pages
@@ -1581,7 +1581,7 @@ test "BufferPool with zuda LRU: multiple pin count prevents eviction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1591,7 +1591,7 @@ test "BufferPool with zuda LRU: multiple pin count prevents eviction" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 3 pages
@@ -1646,13 +1646,13 @@ test "BufferPool with zuda LRU: dirty page flushed before eviction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_dirty_flush.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 3 pages
@@ -1703,13 +1703,13 @@ test "BufferPool with zuda LRU: page reuse after eviction and re-fetch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_page_reuse.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 3 pages with unique data
@@ -1760,13 +1760,13 @@ test "BufferPool with zuda LRU: unpin already unpinned page is idempotent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_double_unpin.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -1803,13 +1803,13 @@ test "BufferPool with zuda LRU: eviction from empty pool returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_empty_pool.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const pid = try pager.allocPage();
@@ -1835,13 +1835,13 @@ test "BufferPool with zuda LRU: capacity full with all pinned pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bp_zuda_all_pinned.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Create 5 pages

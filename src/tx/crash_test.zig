@@ -17,7 +17,7 @@ const wal_mod = @import("../tx/wal.zig");
 const testing = std.testing;
 
 fn openTestDb(allocator: std.mem.Allocator, path: []const u8) !Database {
-    return Database.open(allocator, path, .{ .page_size = 4096, .wal_mode = true });
+    return Database.open(std.testing.io, allocator, path, .{ .page_size = 4096, .wal_mode = true });
 }
 
 fn execSql(db: *Database, sql: []const u8) !void {
@@ -29,7 +29,7 @@ fn materializeRows(
     allocator: std.mem.Allocator,
     result: *engine_mod.QueryResult,
 ) !std.ArrayList(Row) {
-    var rows: std.ArrayList(Row) = .{};
+    var rows: std.ArrayList(Row) = .empty;
     errdefer {
         for (rows.items) |*row| row.deinit();
         rows.deinit(allocator);
@@ -64,7 +64,7 @@ test "crash: commit before WAL flush" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash1.db" });
     defer allocator.free(db_path);
@@ -87,9 +87,14 @@ test "crash: commit before WAL flush" {
         var db = try openTestDb(allocator, db_path);
         try execSql(&db, "INSERT INTO t VALUES (2)"); // auto-commit: WAL gets commit frame
         // Crash simulation: truncate WAL to just the header (WAL write didn't persist)
-        const wal_file = try std.fs.cwd().openFile(wal_path, .{ .mode = .write_only });
-        try wal_file.setEndPos(wal_mod.WAL_HEADER_SIZE); // simulate failed fsync/write
-        wal_file.close();
+        const wal_file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .write_only },
+        );
+        // simulate failed fsync/write
+        try wal_file.setLength(std.testing.io, wal_mod.WAL_HEADER_SIZE);
+        wal_file.close(std.testing.io);
         simulateCrash(&db);
     }
 
@@ -123,7 +128,7 @@ test "crash: during checkpoint" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash2.db" });
     defer allocator.free(db_path);
@@ -167,7 +172,7 @@ test "crash: torn page during write" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash4.db" });
     defer allocator.free(db_path);
@@ -189,14 +194,17 @@ test "crash: torn page during write" {
     // power failure occurred while writing a new (uncommitted) frame header.
     // Recovery stops at the first salt mismatch, leaving TX1 committed.
     {
-        const wal_file = try std.fs.cwd().openFile(wal_path, .{ .mode = .read_write });
-        defer wal_file.close();
-        const end_pos = try wal_file.getEndPos();
-        try wal_file.seekTo(end_pos);
+        const wal_file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .read_write },
+        );
+        defer wal_file.close(std.testing.io);
+        const end_pos = try wal_file.length(std.testing.io);
         // Write a frame header full of 0xFF — wrong salts → recovery stops here
         var partial_frame: [wal_mod.WAL_FRAME_HEADER_SIZE]u8 = undefined;
         @memset(&partial_frame, 0xFF);
-        try wal_file.writeAll(&partial_frame);
+        try wal_file.writePositionalAll(std.testing.io, &partial_frame, end_pos);
     }
 
     // Recovery: corrupt/partial frame detected (salt mismatch), stops before it.
@@ -230,7 +238,7 @@ test "crash: multiple transactions, partial commits" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash5.db" });
     defer allocator.free(db_path);
@@ -289,7 +297,7 @@ test "crash: during index update" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash_idx.db" });
     defer allocator.free(db_path);
@@ -358,7 +366,7 @@ test "crash: during recovery (double crash)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{
         dir_path,

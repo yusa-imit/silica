@@ -623,13 +623,13 @@ test "hash index init creates valid structure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_init.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -648,14 +648,14 @@ test "hash index insert single key-value pair" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_insert_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -679,13 +679,13 @@ test "hash index get inserted value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_get_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -708,13 +708,13 @@ test "hash index get non-existent key returns null" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_get_missing.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -735,13 +735,13 @@ test "hash index insert multiple keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_insert_multi.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -779,13 +779,13 @@ test "hash index reject duplicate key on insert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_dup.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -805,13 +805,13 @@ test "hash index delete key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_delete.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -834,14 +834,14 @@ test "hash index delete non-existent key fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_delete_missing.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -860,13 +860,13 @@ test "hash index collision handling with same hash bucket" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_collision.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -916,13 +916,13 @@ test "hash index insert and retrieve large value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_large_value.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -952,14 +952,14 @@ test "hash index insert and delete multiple keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_insert_delete_multi.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1008,13 +1008,13 @@ test "hash index empty get returns null" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_empty_get.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1034,13 +1034,13 @@ test "hash index binary key and value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_binary.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1066,13 +1066,13 @@ test "hash index value with embedded nulls" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_null_bytes.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1096,13 +1096,13 @@ test "hash index many inserts with page overflow" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_many_inserts.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1141,13 +1141,13 @@ test "hash index delete and reinsert same key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_reinsert.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1172,14 +1172,14 @@ test "hash index get after delete adjacent keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_delete_adjacent.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1226,13 +1226,13 @@ test "hash index empty key insert and get" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_empty_key.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1256,13 +1256,13 @@ test "hash index empty value insert and get" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_empty_value.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1286,13 +1286,13 @@ test "hash index no memory leaks on insert and get" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_memory_leaks.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1322,13 +1322,13 @@ test "hash index update value by delete and reinsert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_update.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1353,14 +1353,14 @@ test "hash index special characters in keys and values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_special_chars.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1402,14 +1402,14 @@ test "hash index value larger than page size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_overflow_value.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1439,14 +1439,14 @@ test "hash index single key with multiple colliding keys nearby" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_collision_chain.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1478,14 +1478,14 @@ test "hash index ValueTooLarge error on insert exceeding 100-page limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_hash_value_too_large.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1517,13 +1517,13 @@ test "HashIndex: PageFull error when bucket page at capacity" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_hash_page_full.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -1566,13 +1566,13 @@ test "pageHasKey: finds stored keys, rejects absent and truncated pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/page_has_key.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
     const page_id = try pager.allocPage();

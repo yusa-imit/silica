@@ -7,7 +7,7 @@ License:        MIT
 URL:            https://github.com/yusa-imit/silica
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  zig >= 0.15.0
+BuildRequires:  zig >= 0.17.1
 Requires:       glibc
 
 %description

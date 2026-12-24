@@ -2,6 +2,7 @@
 //! (REPL), with dispatch to the TUI browser and the server mode.
 
 const std = @import("std");
+const Io = std.Io;
 const sailor = @import("sailor");
 const silica = @import("silica");
 
@@ -54,7 +55,7 @@ const CliFlags = [_]sailor.arg.FlagDef{
 // ── Server Mode ──────────────────────────
 
 fn runServer(
-    allocator: std.mem.Allocator,
+    init: std.process.Init,
     stdout: anytype,
     stderr: anytype,
     db_path: []const u8,
@@ -78,11 +79,12 @@ fn runServer(
     };
 
     // Create server
-    var server = server_mod.Server.init(allocator, .{
+    var server = server_mod.Server.init(init.io, init.gpa, .{
         .host = host,
         .port = port,
         .max_connections = max_connections,
         .database_path = db_path,
+        .environ_map = init.environ_map,
     }) catch {
         printError(stderr, "Failed to initialize server");
         stderr.flush() catch {};
@@ -105,21 +107,19 @@ fn runServer(
     };
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     var stderr_buf: [4096]u8 = undefined;
     var stdout_buf: [4096]u8 = undefined;
-    var stderr_writer = std.fs.File.stderr().writer(&stderr_buf);
-    var stdout_writer = std.fs.File.stdout().writer(&stdout_buf);
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stderr = &stderr_writer.interface;
     const stdout = &stdout_writer.interface;
 
     // Skip argv[0] (program name)
-    const all_args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, all_args);
+    const all_args = try init.minimal.args.toSlice(init.arena.allocator());
     const args = if (all_args.len > 0) all_args[1..] else all_args[0..0];
 
     var arg_parser = sailor.arg.Parser(&CliFlags).init(allocator);
@@ -166,7 +166,7 @@ pub fn main() !void {
             std.process.exit(1);
         }
         const db_path = arg_parser.positional.items[1];
-        return runServer(allocator, stdout, stderr, db_path, &arg_parser);
+        return runServer(init, stdout, stderr, db_path, &arg_parser);
     }
 
     var db_path = first_arg;
@@ -174,7 +174,7 @@ pub fn main() !void {
     var mode = initialMode(&arg_parser, stderr);
 
     // Open database
-    var db = Database.open(allocator, db_path, .{}) catch {
+    var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch {
         printError(stderr, "Failed to open database.");
         stderr.flush() catch {};
         std.process.exit(1);
@@ -183,7 +183,7 @@ pub fn main() !void {
 
     // Launch TUI mode if --tui flag is set
     if (arg_parser.getBool("tui", false)) {
-        tui_mod.run(allocator, &db, db_path) catch {
+        tui_mod.run(io, allocator, &db, db_path) catch {
             printError(stderr, "TUI initialization failed.");
             stderr.flush() catch {};
             std.process.exit(1);
@@ -198,12 +198,11 @@ pub fn main() !void {
     stdout.flush() catch {};
 
     // Simple stdin-based REPL loop
-    // NOTE: sailor.repl has Zig 0.15 compat bugs (https://github.com/yusa-imit/sailor/issues/1)
-    const stdin = std.fs.File.stdin();
+    const stdin = Io.File.stdin();
     var stdin_buf: [8192]u8 = undefined;
-    var reader = stdin.reader(&stdin_buf);
+    var reader = stdin.reader(io, &stdin_buf);
 
-    var input_buf = std.ArrayListUnmanaged(u8){};
+    var input_buf = std.ArrayListUnmanaged(u8).empty;
     defer input_buf.deinit(allocator);
 
     var is_continuation = false;
@@ -219,18 +218,18 @@ pub fn main() !void {
     var continue_prompt: []const u8 = "   ...> "; // Default continuation prompt
 
     // Output redirection state
-    var output_file: ?std.fs.File = null;
-    defer if (output_file) |f| f.close();
+    var output_file: ?Io.File = null;
+    defer if (output_file) |f| f.close(io);
     var output_file_buf: [4096]u8 = undefined;
 
     // One-time output redirection state (.once command)
-    var once_file: ?std.fs.File = null;
-    defer if (once_file) |f| f.close();
+    var once_file: ?Io.File = null;
+    defer if (once_file) |f| f.close(io);
     var once_file_buf: [4096]u8 = undefined;
 
     // Query logging state
-    var log_file: ?std.fs.File = null;
-    defer if (log_file) |f| f.close();
+    var log_file: ?Io.File = null;
+    defer if (log_file) |f| f.close(io);
 
     while (true) {
         const prompt = if (is_continuation) continue_prompt else main_prompt;
@@ -255,6 +254,7 @@ pub fn main() !void {
         // Handle dot-commands (only on first line, not continuation)
         if (!is_continuation and trimmed[0] == '.') {
             const result = handleDotCommand(
+                io,
                 allocator,
                 &db,
                 db_path,
@@ -282,7 +282,7 @@ pub fn main() !void {
                 .quit => break,
                 .reopen => |new_path| {
                     defer allocator.free(new_path);
-                    reopenDatabase(allocator, &db, &db_path, new_path, stdout, stderr);
+                    reopenDatabase(init, &db, &db_path, new_path, stdout, stderr);
                 },
                 .ok => {},
             }
@@ -296,7 +296,7 @@ pub fn main() !void {
         input_buf.appendSlice(allocator, trimmed) catch continue;
 
         // Check if statement is complete (ends with ';')
-        const accumulated = std.mem.trimRight(u8, input_buf.items, " \t\r\n");
+        const accumulated = std.mem.trimEnd(u8, input_buf.items, " \t\r\n");
         if (accumulated.len == 0) continue;
 
         if (accumulated[accumulated.len - 1] != ';') {
@@ -313,6 +313,7 @@ pub fn main() !void {
             .output_buf = &output_file_buf,
         };
         execRouted(
+            io,
             allocator,
             &db,
             input_buf.items,
@@ -352,7 +353,7 @@ fn initialMode(arg_parser: anytype, stderr: anytype) OutputMode {
 
 /// Replace the open database with `new_path`; on failure reopen `db_path.*`.
 fn reopenDatabase(
-    allocator: std.mem.Allocator,
+    init: std.process.Init,
     db: *Database,
     db_path: *[]const u8,
     new_path: []const u8,
@@ -361,14 +362,15 @@ fn reopenDatabase(
 ) void {
     std.debug.assert(new_path.len > 0);
     std.debug.assert(db_path.len > 0);
+    const options: silica.engine.OpenOptions = .{ .environ_map = init.environ_map };
     // Close current database
     db.close();
     // Try to open new database
-    db.* = Database.open(allocator, new_path, .{}) catch {
+    db.* = Database.open(init.io, init.gpa, new_path, options) catch {
         printError(stderr, "Failed to open database. Reopening original database.");
         stderr.flush() catch {};
         // Reopen original database on failure
-        db.* = Database.open(allocator, db_path.*, .{}) catch {
+        db.* = Database.open(init.io, init.gpa, db_path.*, options) catch {
             printError(stderr, "Failed to reopen original database. Exiting.");
             stderr.flush() catch {};
             std.process.exit(1);
@@ -383,14 +385,15 @@ fn reopenDatabase(
 
 /// Output redirection targets for one SQL execution.
 const ExecRoute = struct {
-    once_file: *?std.fs.File,
+    once_file: *?Io.File,
     once_buf: []u8,
-    output_file: ?std.fs.File,
+    output_file: ?Io.File,
     output_buf: []u8,
 };
 
 /// Execute SQL, sending output to the .once file, the .output file, or stdout.
 fn execRouted(
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     sql: []const u8,
@@ -401,7 +404,7 @@ fn execRouted(
     csv_separator: []const u8,
     null_display: []const u8,
     last_rows_affected: *u64,
-    log_file: ?std.fs.File,
+    log_file: ?Io.File,
     show_eqp: bool,
     route: ExecRoute,
     stdout: anytype,
@@ -409,11 +412,12 @@ fn execRouted(
 ) void {
     std.debug.assert(sql.len > 0);
     std.debug.assert(route.once_buf.len > 0);
-    const target: ?std.fs.File = route.once_file.* orelse route.output_file;
+    const target: ?Io.File = route.once_file.* orelse route.output_file;
     const buf = if (route.once_file.* != null) route.once_buf else route.output_buf;
-    var file_writer = if (target) |f| f.writer(buf) else undefined;
+    var file_writer = if (target) |f| f.writer(io, buf) else undefined;
     const out = if (target != null) &file_writer.interface else stdout;
     _ = execAndDisplay(
+        io,
         allocator,
         db,
         sql,
@@ -432,7 +436,7 @@ fn execRouted(
     out.flush() catch {};
     // Close and reset once_file after use
     if (route.once_file.*) |f| {
-        f.close();
+        f.close(io);
         route.once_file.* = null;
     }
 }
@@ -442,6 +446,7 @@ fn execRouted(
 /// Execute SQL via the Database engine and display results.
 /// Returns true on success, false on error.
 fn execAndDisplay(
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     sql: []const u8,
@@ -452,7 +457,7 @@ fn execAndDisplay(
     csv_separator: []const u8,
     null_display: []const u8,
     last_rows_affected: *u64,
-    log_file: ?std.fs.File,
+    log_file: ?Io.File,
     show_eqp: bool,
     stdout: anytype,
     stderr: anytype,
@@ -462,27 +467,10 @@ fn execAndDisplay(
     const sql_to_execute = explainPrefixed(&explain_buf, sql, show_eqp);
 
     // Start timer for query execution (if enabled)
-    var timer = if (show_timer or show_stats) std.time.Timer.start() catch {
-        // If timer fails, continue without timing
-        return execAndDisplayWithoutTiming(
-            allocator,
-            db,
-            sql_to_execute,
-            mode,
-            show_stats,
-            show_headers,
-            csv_separator,
-            null_display,
-            last_rows_affected,
-            log_file,
-            show_eqp,
-            stdout,
-            stderr,
-        );
-    } else null;
+    const start = Io.Clock.awake.now(io);
 
     // Log query if logging is enabled
-    if (log_file) |f| logQuery(f, sql);
+    if (log_file) |f| logQuery(io, f, sql);
 
     var result = db.exec(sql_to_execute) catch |err| {
         printError(stderr, execErrorMessage(err));
@@ -504,8 +492,9 @@ fn execAndDisplay(
         stderr,
     );
 
-    if (timer) |*t| {
-        printTimings(stdout, t.read(), show_timer, show_stats, result.rows_affected);
+    if (show_timer or show_stats) {
+        const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
+        printTimings(stdout, elapsed_ns, show_timer, show_stats, result.rows_affected);
     }
 
     return true;
@@ -572,58 +561,10 @@ fn explainPrefixed(buf: *[16384]u8, sql: []const u8, show_eqp: bool) []const u8 
     return sql;
 }
 
-/// Fallback for when timer is unavailable (executes without timing).
-/// Returns true on success, false on error.
-fn execAndDisplayWithoutTiming(
-    allocator: std.mem.Allocator,
-    db: *Database,
-    sql: []const u8,
-    mode: OutputMode,
-    show_stats: bool,
-    show_headers: bool,
-    csv_separator: []const u8,
-    null_display: []const u8,
-    last_rows_affected: *u64,
-    log_file: ?std.fs.File,
-    show_eqp: bool,
-    stdout: anytype,
-    stderr: anytype,
-) bool {
-    _ = show_stats; // Stats require timer, so ignored in this path
-
-    var explain_buf: [16384]u8 = undefined;
-    const sql_to_execute = explainPrefixed(&explain_buf, sql, show_eqp);
-
-    // Log query if logging is enabled
-    if (log_file) |f| logQuery(f, sql);
-
-    var result = db.exec(sql_to_execute) catch |err| {
-        printError(stderr, execErrorMessage(err));
-        return false;
-    };
-    defer result.close(allocator);
-
-    // Save rows_affected for .changes command
-    last_rows_affected.* = result.rows_affected;
-
-    displayResult(
-        allocator,
-        &result,
-        mode,
-        show_headers,
-        csv_separator,
-        null_display,
-        stdout,
-        stderr,
-    );
-
-    return true;
-}
-
-fn logQuery(f: std.fs.File, sql: []const u8) void {
-    const timestamp = std.time.timestamp();
+fn logQuery(io: Io, f: Io.File, sql: []const u8) void {
+    const timestamp = Io.Clock.real.now(io).toSeconds();
     var log_buf: [256]u8 = undefined;
-    var log_writer = f.writer(&log_buf);
+    var log_writer = f.writer(io, &log_buf);
     log_writer.interface.print("[{d}] {s}\n", .{ timestamp, sql }) catch {};
     log_writer.interface.flush() catch {};
 }
@@ -655,7 +596,7 @@ fn displayRows(
     _ = stderr;
 
     // Collect all rows (we need them all for table mode column widths)
-    var all_rows = std.ArrayListUnmanaged(Row){};
+    var all_rows = std.ArrayListUnmanaged(Row).empty;
     defer {
         for (all_rows.items) |*row| row.deinit();
         all_rows.deinit(allocator);
@@ -797,7 +738,7 @@ fn formatTable(
         defer table.deinit();
 
         // Convert all rows to string slices
-        var str_rows = std.ArrayListUnmanaged([]const []const u8){};
+        var str_rows = std.ArrayListUnmanaged([]const []const u8).empty;
         defer {
             for (str_rows.items) |row| {
                 for (row) |cell| allocator.free(cell);
@@ -882,7 +823,7 @@ fn formatCsv(
 
 fn writeCsvField(writer: anytype, field: []const u8) !void {
     // Quote field if it contains separator, quotes, or newlines
-    const needs_quoting = std.mem.indexOfAny(u8, field, ",\"\n\r") != null;
+    const needs_quoting = std.mem.findAny(u8, field, ",\"\n\r") != null;
 
     if (needs_quoting) {
         try writer.writeByte('"');
@@ -946,7 +887,10 @@ fn formatJsonl(
 fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.Allocator) void {
     switch (val) {
         .integer => |v| obj.addNumber(key, v) catch {},
-        .real => |v| obj.addNumber(key, v) catch {},
+        .real => |v| obj.addNumber(key, v) catch |err| {
+            // JSON has no NaN or infinity; without this the key would be missing.
+            if (err == error.NonFiniteNumber) obj.addNull(key) catch {};
+        },
         .text => |v| obj.addString(key, v) catch {},
         .boolean => |v| obj.addBool(key, v) catch {},
         .null_value => obj.addNull(key) catch {},
@@ -1851,6 +1795,7 @@ fn dumpDatabase(
 
 /// Read and execute SQL statements from a file
 fn readAndExecuteFile(
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     filename: []const u8,
@@ -1862,19 +1807,18 @@ fn readAndExecuteFile(
     null_display: []const u8,
     last_rows_affected: *u64,
     bail_on_error: bool,
-    log_file: ?std.fs.File,
+    log_file: ?Io.File,
     show_eqp: bool,
     stdout: anytype,
     stderr: anytype,
 ) void {
-    const content = readScriptFile(allocator, filename, stderr) orelse return;
+    const content = readScriptFile(io, allocator, filename, stderr) orelse return;
     defer allocator.free(content);
 
     // Split content into statements by lines first to handle comments
-    var statement_buf = std.ArrayListUnmanaged(u8){};
+    var statement_buf = std.ArrayListUnmanaged(u8).empty;
     defer statement_buf.deinit(allocator);
     var statement_count: usize = 0;
-
     var line_iter = std.mem.splitScalar(u8, content, '\n');
     while (line_iter.next()) |line| {
         // Skip empty and comment-only lines
@@ -1889,6 +1833,7 @@ fn readAndExecuteFile(
             if (statement.len > 0) {
                 statement_count += 1;
                 const success = execAndDisplay(
+                    io,
                     allocator,
                     db,
                     statement,
@@ -1956,10 +1901,15 @@ fn scriptLine(line: []const u8) ?[]const u8 {
 }
 
 /// Open and read a script file; prints an error and returns null on failure.
-fn readScriptFile(allocator: std.mem.Allocator, filename: []const u8, stderr: anytype) ?[]u8 {
+fn readScriptFile(
+    io: Io,
+    allocator: std.mem.Allocator,
+    filename: []const u8,
+    stderr: anytype,
+) ?[]u8 {
     std.debug.assert(filename.len > 0);
     // Open file
-    const file = std.fs.cwd().openFile(filename, .{}) catch |err| {
+    const file = Io.Dir.cwd().openFile(io, filename, .{}) catch |err| {
         const msg = switch (err) {
             error.FileNotFound => "File not found.",
             error.AccessDenied => "Access denied.",
@@ -1969,14 +1919,18 @@ fn readScriptFile(allocator: std.mem.Allocator, filename: []const u8, stderr: an
         printError(stderr, msg);
         return null;
     };
-    defer file.close();
+    defer file.close(io);
 
     // Read file contents
     const max_size = 100 * 1024 * 1024; // 100 MB limit
-    const content = file.readToEndAlloc(allocator, max_size) catch |err| {
+    var file_reader = file.reader(io, &.{});
+    const content = file_reader.interface.allocRemaining(
+        allocator,
+        .limited(max_size),
+    ) catch |err| {
         const msg = switch (err) {
             error.OutOfMemory => "Out of memory.",
-            error.FileTooBig => "File too large (max 100 MB).",
+            error.StreamTooLong => "File too large (max 100 MB).",
             else => "Failed to read file.",
         };
         printError(stderr, msg);
@@ -2095,6 +2049,7 @@ fn printInsertValue(stdout: anytype, value: anytype) void {
 
 /// Create a backup copy of the database file
 fn backupDatabase(
+    io: Io,
     source_path: []const u8,
     dest_path: []const u8,
     stdout: anytype,
@@ -2107,7 +2062,7 @@ fn backupDatabase(
     }
 
     // Check if destination already exists
-    std.fs.cwd().access(dest_path, .{}) catch |err| switch (err) {
+    Io.Dir.cwd().access(io, dest_path, .{}) catch |err| switch (err) {
         error.FileNotFound => {}, // OK, file doesn't exist
         else => {
             printError(stderr, "Cannot access destination path");
@@ -2116,7 +2071,7 @@ fn backupDatabase(
     };
 
     // If we reach here and access() succeeded, the file exists
-    if (std.fs.cwd().access(dest_path, .{})) |_| {
+    if (Io.Dir.cwd().access(io, dest_path, .{})) |_| {
         printError(
             stderr,
             "Destination file already exists. Remove it first or choose a different name",
@@ -2125,7 +2080,7 @@ fn backupDatabase(
     } else |_| {}
 
     // Copy the database file
-    std.fs.cwd().copyFile(source_path, std.fs.cwd(), dest_path, .{}) catch |err| {
+    Io.Dir.cwd().copyFile(source_path, Io.Dir.cwd(), dest_path, io, .{}) catch |err| {
         const msg = switch (err) {
             error.FileNotFound => "Source database file not found",
             error.AccessDenied => "Access denied. Check file permissions",
@@ -2145,6 +2100,7 @@ fn backupDatabase(
 
 /// Save database to a file (works with both file-based and :memory: databases)
 fn saveDatabase(
+    io: Io,
     allocator: std.mem.Allocator,
     source_db: *Database,
     source_path: []const u8,
@@ -2153,23 +2109,21 @@ fn saveDatabase(
     stderr: anytype,
 ) void {
     // Check if destination already exists
-    if (std.fs.cwd().access(dest_path, .{})) |_| {
+    if (Io.Dir.cwd().access(io, dest_path, .{})) |_| {
         printError(
             stderr,
             "Destination file already exists. Remove it first or choose a different name",
         );
         return;
     } else |_| {}
-
     // If source is a regular file (not :memory:), just use backup (file copy)
     if (!std.mem.eql(u8, source_path, ":memory:")) {
-        backupDatabase(source_path, dest_path, stdout, stderr);
+        backupDatabase(io, source_path, dest_path, stdout, stderr);
         return;
     }
 
-    // For :memory: databases, we need to dump and restore
-    // Create a new database at the destination
-    var dest_db = Database.open(allocator, dest_path, .{}) catch |err| {
+    // For :memory: databases, dump and restore into a new database at the destination
+    var dest_db = Database.open(io, allocator, dest_path, .{}) catch |err| {
         const msg = switch (err) {
             error.OutOfMemory => "Out of memory",
             error.AccessDenied => "Access denied. Check file permissions",
@@ -2228,7 +2182,7 @@ fn saveDatabase(
         defer table_info.deinit(source_db.allocator);
 
         // Build CREATE TABLE statement
-        var create_sql: std.ArrayList(u8) = .{};
+        var create_sql: std.ArrayList(u8) = .empty;
         defer create_sql.deinit(allocator);
 
         if (!buildCreateTableSql(allocator, &create_sql, table_name, table_info)) {
@@ -2281,50 +2235,51 @@ fn saveDatabase(
                     }
 
                     // Build INSERT statement
-                    var insert_sql: std.ArrayList(u8) = .{};
+                    var insert_sql: std.ArrayList(u8) = .empty;
                     defer insert_sql.deinit(allocator);
 
-                    insert_sql.writer(allocator).print(
+                    insert_sql.print(
+                        allocator,
                         "INSERT INTO {s} VALUES (",
                         .{table_name},
                     ) catch continue;
 
                     for (row.values, 0..) |value, j| {
                         switch (value) {
-                            .null_value => insert_sql.writer(allocator).writeAll("NULL") catch {},
-                            .integer => |v| insert_sql.writer(allocator).print("{}", .{v}) catch {},
-                            .real => |v| insert_sql.writer(allocator).print("{d}", .{v}) catch {},
+                            .null_value => insert_sql.appendSlice(allocator, "NULL") catch {},
+                            .integer => |v| insert_sql.print(allocator, "{}", .{v}) catch {},
+                            .real => |v| insert_sql.print(allocator, "{d}", .{v}) catch {},
                             .text => |v| {
-                                insert_sql.writer(allocator).writeAll("'") catch {};
+                                insert_sql.appendSlice(allocator, "'") catch {};
                                 for (v) |ch| {
                                     if (ch == '\'') {
-                                        insert_sql.writer(allocator).writeAll("''") catch {};
+                                        insert_sql.appendSlice(allocator, "''") catch {};
                                     } else {
-                                        insert_sql.writer(allocator).writeByte(ch) catch {};
+                                        insert_sql.append(allocator, ch) catch {};
                                     }
                                 }
-                                insert_sql.writer(allocator).writeAll("'") catch {};
+                                insert_sql.appendSlice(allocator, "'") catch {};
                             },
                             .blob => |v| {
-                                insert_sql.writer(allocator).writeAll("X'") catch {};
+                                insert_sql.appendSlice(allocator, "X'") catch {};
                                 for (v) |byte| {
-                                    insert_sql.writer(allocator).print("{X:0>2}", .{byte}) catch {};
+                                    insert_sql.print(allocator, "{X:0>2}", .{byte}) catch {};
                                 }
-                                insert_sql.writer(allocator).writeAll("'") catch {};
+                                insert_sql.appendSlice(allocator, "'") catch {};
                             },
                             .boolean => |v| {
                                 const bool_str = if (v) "TRUE" else "FALSE";
-                                insert_sql.writer(allocator).writeAll(bool_str) catch {};
+                                insert_sql.appendSlice(allocator, bool_str) catch {};
                             },
-                            else => insert_sql.writer(allocator).writeAll("NULL") catch {},
+                            else => insert_sql.appendSlice(allocator, "NULL") catch {},
                         }
 
                         if (j < row.values.len - 1) {
-                            insert_sql.writer(allocator).writeAll(", ") catch {};
+                            insert_sql.appendSlice(allocator, ", ") catch {};
                         }
                     }
 
-                    insert_sql.writer(allocator).writeAll(");") catch {};
+                    insert_sql.appendSlice(allocator, ");") catch {};
 
                     // Execute INSERT in destination
                     _ = dest_db.exec(insert_sql.items) catch |err| {
@@ -2344,14 +2299,14 @@ fn saveDatabase(
             // Skip auto-generated indexes (PRIMARY KEY, UNIQUE)
             if (idx.index_name.len == 0) continue;
 
-            var create_index_sql: std.ArrayList(u8) = .{};
+            var create_index_sql: std.ArrayList(u8) = .empty;
             defer create_index_sql.deinit(allocator);
 
-            create_index_sql.writer(allocator).writeAll("CREATE ") catch continue;
+            create_index_sql.appendSlice(allocator, "CREATE ") catch continue;
             if (idx.is_unique) {
-                create_index_sql.writer(allocator).writeAll("UNIQUE ") catch continue;
+                create_index_sql.appendSlice(allocator, "UNIQUE ") catch continue;
             }
-            create_index_sql.writer(allocator).print("INDEX {s} ON {s} ({s});", .{
+            create_index_sql.print(allocator, "INDEX {s} ON {s} ({s});", .{
                 idx.index_name,
                 table_name,
                 idx.column_name,
@@ -2387,14 +2342,14 @@ fn buildCreateTableSql(
 ) bool {
     std.debug.assert(table_name.len > 0);
     std.debug.assert(create_sql.items.len == 0);
-    create_sql.writer(allocator).print("CREATE TABLE {s} (\n", .{table_name}) catch return false;
+    create_sql.print(allocator, "CREATE TABLE {s} (\n", .{table_name}) catch return false;
 
     // Check if there are table-level constraints
     const has_table_constraints = table_info.table_constraints.len > 0;
     appendCreateColumns(allocator, create_sql, table_info, has_table_constraints);
     appendCreateConstraints(allocator, create_sql, table_info.table_constraints);
 
-    create_sql.writer(allocator).writeAll("\n);") catch {};
+    create_sql.appendSlice(allocator, "\n);") catch {};
     return true;
 }
 
@@ -2407,33 +2362,33 @@ fn appendCreateColumns(
 ) void {
     std.debug.assert(create_sql.items.len > 0);
     for (table_info.columns, 0..) |col, i| {
-        create_sql.writer(allocator).writeAll("  ") catch {};
-        create_sql.writer(allocator).writeAll(col.name) catch {};
-        create_sql.writer(allocator).writeAll(" ") catch {};
+        create_sql.appendSlice(allocator, "  ") catch {};
+        create_sql.appendSlice(allocator, col.name) catch {};
+        create_sql.appendSlice(allocator, " ") catch {};
 
         // Column type (untyped defaults to INTEGER)
         const type_name = columnTypeName(col.column_type);
         const type_sql = if (type_name.len == 0) "INTEGER" else type_name;
-        create_sql.writer(allocator).writeAll(type_sql) catch {};
+        create_sql.appendSlice(allocator, type_sql) catch {};
 
         // Add column constraints (only if not part of table-level constraint)
         if (col.flags.primary_key and !has_table_constraints) {
-            create_sql.writer(allocator).writeAll(" PRIMARY KEY") catch {};
+            create_sql.appendSlice(allocator, " PRIMARY KEY") catch {};
         }
         if (col.flags.not_null) {
-            create_sql.writer(allocator).writeAll(" NOT NULL") catch {};
+            create_sql.appendSlice(allocator, " NOT NULL") catch {};
         }
         if (col.flags.unique and !col.flags.primary_key) {
-            create_sql.writer(allocator).writeAll(" UNIQUE") catch {};
+            create_sql.appendSlice(allocator, " UNIQUE") catch {};
         }
         if (col.flags.autoincrement) {
-            create_sql.writer(allocator).writeAll(" AUTOINCREMENT") catch {};
+            create_sql.appendSlice(allocator, " AUTOINCREMENT") catch {};
         }
 
         // Comma for all but last column (unless there are table constraints)
         const is_last_column = (i == table_info.columns.len - 1);
         if (!is_last_column or has_table_constraints) {
-            create_sql.writer(allocator).writeAll(",\n") catch {};
+            create_sql.appendSlice(allocator, ",\n") catch {};
         }
     }
 }
@@ -2446,7 +2401,7 @@ fn appendCreateConstraints(
 ) void {
     std.debug.assert(create_sql.items.len > 0);
     for (table_constraints, 0..) |constraint, j| {
-        create_sql.writer(allocator).writeAll("  ") catch {};
+        create_sql.appendSlice(allocator, "  ") catch {};
         const cols = switch (constraint) {
             .primary_key => |cols| cols,
             .unique => |cols| cols,
@@ -2455,21 +2410,22 @@ fn appendCreateConstraints(
             .primary_key => "PRIMARY KEY (",
             .unique => "UNIQUE (",
         };
-        create_sql.writer(allocator).writeAll(open) catch {};
+        create_sql.appendSlice(allocator, open) catch {};
         for (cols, 0..) |col_name, k| {
-            create_sql.writer(allocator).writeAll(col_name) catch {};
+            create_sql.appendSlice(allocator, col_name) catch {};
             if (k < cols.len - 1) {
-                create_sql.writer(allocator).writeAll(", ") catch {};
+                create_sql.appendSlice(allocator, ", ") catch {};
             }
         }
-        create_sql.writer(allocator).writeAll(")") catch {};
+        create_sql.appendSlice(allocator, ")") catch {};
         if (j < table_constraints.len - 1) {
-            create_sql.writer(allocator).writeAll(",\n") catch {};
+            create_sql.appendSlice(allocator, ",\n") catch {};
         }
     }
 }
 
 fn importCsvFile(
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     csv_path: []const u8,
@@ -2478,9 +2434,9 @@ fn importCsvFile(
     stdout: anytype,
     stderr: anytype,
 ) void {
-    // Read CSV file (max 100 MB)
-    const max_size = 100 * 1024 * 1024;
-    const csv_content = std.fs.cwd().readFileAlloc(allocator, csv_path, max_size) catch |err| {
+    // Read CSV file (max 100 MB; the limit itself is already an error)
+    const limit: Io.Limit = .limited(100 * 1024 * 1024 + 1);
+    const csv_content = Io.Dir.cwd().readFileAlloc(io, csv_path, allocator, limit) catch |err| {
         printError(stderr, csvReadErrorMessage(err));
         return;
     };
@@ -2497,7 +2453,7 @@ fn importCsvFile(
         if (trimmed.len == 0) continue;
 
         // Parse CSV fields (simple split by separator)
-        var values: std.ArrayList([]const u8) = .{};
+        var values: std.ArrayList([]const u8) = .empty;
         defer values.deinit(allocator);
 
         var field_iter = std.mem.splitSequence(u8, trimmed, csv_separator);
@@ -2511,7 +2467,7 @@ fn importCsvFile(
         // Build INSERT statement
         if (values.items.len == 0) continue;
 
-        var sql_buf: std.ArrayList(u8) = .{};
+        var sql_buf: std.ArrayList(u8) = .empty;
         defer sql_buf.deinit(allocator);
 
         buildCsvInsert(allocator, &sql_buf, table_name, values.items) catch {
@@ -2542,7 +2498,7 @@ fn csvReadErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.FileNotFound => "CSV file not found",
         error.AccessDenied => "Access denied. Check file permissions",
-        error.FileTooBig => "CSV file too large (max 100 MB)",
+        error.FileTooBig, error.StreamTooLong => "CSV file too large (max 100 MB)",
         else => "Failed to read CSV file",
     };
 }
@@ -2566,12 +2522,12 @@ fn buildCsvInsert(
 ) error{OutOfMemory}!void {
     std.debug.assert(values.len > 0);
     std.debug.assert(sql_buf.items.len == 0);
-    try sql_buf.writer(allocator).print("INSERT INTO {s} VALUES (", .{table_name});
+    try sql_buf.print(allocator, "INSERT INTO {s} VALUES (", .{table_name});
     for (values, 0..) |value, i| {
-        if (i > 0) sql_buf.writer(allocator).writeAll(", ") catch {};
+        if (i > 0) sql_buf.appendSlice(allocator, ", ") catch {};
         appendQuotedSqlText(allocator, sql_buf, value);
     }
-    sql_buf.writer(allocator).writeAll(");") catch {};
+    sql_buf.appendSlice(allocator, ");") catch {};
 }
 
 /// Trim blanks and one pair of surrounding double quotes from a CSV field.
@@ -2593,16 +2549,16 @@ fn appendQuotedSqlText(
     value: []const u8,
 ) void {
     std.debug.assert(value.len <= std.math.maxInt(u32));
-    sql_buf.writer(allocator).writeByte('\'') catch {};
+    sql_buf.append(allocator, '\'') catch {};
     var j: usize = 0;
     while (j < value.len) : (j += 1) {
         if (value[j] == '\'') {
-            sql_buf.writer(allocator).writeAll("''") catch {};
+            sql_buf.appendSlice(allocator, "''") catch {};
         } else {
-            sql_buf.writer(allocator).writeByte(value[j]) catch {};
+            sql_buf.append(allocator, value[j]) catch {};
         }
     }
-    sql_buf.writer(allocator).writeByte('\'') catch {};
+    sql_buf.append(allocator, '\'') catch {};
 }
 
 const DotCommandResult = union(enum) {
@@ -2612,6 +2568,7 @@ const DotCommandResult = union(enum) {
 };
 
 fn handleDotCommand(
+    io: Io,
     allocator: std.mem.Allocator,
     db: *Database,
     db_path: []const u8,
@@ -2621,11 +2578,11 @@ fn handleDotCommand(
     show_headers: *bool,
     csv_separator: *[]const u8,
     null_display: *[]const u8,
-    output_file: *?std.fs.File,
-    once_file: *?std.fs.File,
+    output_file: *?Io.File,
+    once_file: *?Io.File,
     last_rows_affected: *u64,
     bail_on_error: *bool,
-    log_file: *?std.fs.File,
+    log_file: *?Io.File,
     show_stats: *bool,
     show_eqp: *bool,
     main_prompt: *[]const u8,
@@ -2648,7 +2605,7 @@ fn handleDotCommand(
     } else if (std.mem.eql(u8, cmd, ".help")) {
         printHelp(stdout);
     } else if (std.mem.startsWith(u8, cmd, ".headers")) {
-        const rest = std.mem.trimLeft(u8, cmd[8..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[8..], " \t");
         if (rest.len == 0) {
             // Show current headers setting
             const setting = if (show_headers.*) "on" else "off";
@@ -2663,7 +2620,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .headers on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".timer")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         if (rest.len == 0) {
             // Show current timer setting
             const setting = if (show_timer.*) "on" else "off";
@@ -2678,7 +2635,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .timer on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".stats")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         if (rest.len == 0) {
             // Show current stats setting
             const setting = if (show_stats.*) "on" else "off";
@@ -2693,7 +2650,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .stats on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".bail")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current bail setting
             const setting = if (bail_on_error.*) "on" else "off";
@@ -2708,7 +2665,7 @@ fn handleDotCommand(
             printError(stderr, "Usage: .bail on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".eqp")) {
-        const rest = std.mem.trimLeft(u8, cmd[4..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[4..], " \t");
         if (rest.len == 0) {
             // Show current eqp setting
             const setting = if (show_eqp.*) "on" else "off";
@@ -2723,11 +2680,11 @@ fn handleDotCommand(
             printError(stderr, "Usage: .eqp on|off");
         }
     } else if (std.mem.startsWith(u8, cmd, ".output")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             // Reset output to stdout
             if (output_file.*) |f| {
-                f.close();
+                f.close(io);
                 output_file.* = null;
                 stdout.writeAll("Output reset to stdout\n") catch {};
             } else {
@@ -2735,36 +2692,36 @@ fn handleDotCommand(
             }
         } else {
             // Open file for writing (create or truncate)
-            const file = std.fs.cwd().createFile(rest, .{}) catch {
+            const file = Io.Dir.cwd().createFile(io, rest, .{}) catch {
                 printError(stderr, "Failed to open output file");
                 return .ok;
             };
             // Close existing output file if any
             if (output_file.*) |f| {
-                f.close();
+                f.close(io);
             }
             output_file.* = file;
             stdout.print("Output redirected to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".once")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .once FILENAME");
         } else {
             // Open file for writing (create or truncate)
-            const file = std.fs.cwd().createFile(rest, .{}) catch {
+            const file = Io.Dir.cwd().createFile(io, rest, .{}) catch {
                 printError(stderr, "Failed to open output file");
                 return .ok;
             };
             // Close existing once_file if any (shouldn't happen, but be safe)
             if (once_file.*) |f| {
-                f.close();
+                f.close(io);
             }
             once_file.* = file;
             stdout.print("Next output will be written to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".log")) {
-        const rest = std.mem.trimLeft(u8, cmd[4..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[4..], " \t");
         if (rest.len == 0) {
             // Show current log status
             if (log_file.* != null) {
@@ -2775,33 +2732,28 @@ fn handleDotCommand(
         } else if (std.mem.eql(u8, rest, "off")) {
             // Turn logging off
             if (log_file.*) |f| {
-                f.close();
+                f.close(io);
                 log_file.* = null;
                 stdout.writeAll("Logging disabled\n") catch {};
             } else {
                 stdout.writeAll("Logging is already off\n") catch {};
             }
         } else {
-            // Open log file for appending (create if doesn't exist)
-            const file = std.fs.cwd().createFile(rest, .{ .truncate = false }) catch {
+            // Open log file, keeping what it holds (create if doesn't exist).
+            // logQuery writes at offset 0 whatever the file position is, so there is no seek.
+            const file = Io.Dir.cwd().createFile(io, rest, .{ .truncate = false }) catch {
                 printError(stderr, "Failed to open log file");
-                return .ok;
-            };
-            // Seek to end for append mode
-            file.seekFromEnd(0) catch {
-                file.close();
-                printError(stderr, "Failed to seek to end of log file");
                 return .ok;
             };
             // Close existing log file if any
             if (log_file.*) |f| {
-                f.close();
+                f.close(io);
             }
             log_file.* = file;
             stdout.print("Logging to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".mode")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current mode
             const mode_name = @tagName(mode.*);
@@ -2815,7 +2767,7 @@ fn handleDotCommand(
             }
         }
     } else if (std.mem.startsWith(u8, cmd, ".separator")) {
-        const rest = std.mem.trimLeft(u8, cmd[10..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[10..], " \t");
         if (rest.len == 0) {
             // Show current separator
             stdout.print("Separator: \"{s}\"\n", .{csv_separator.*}) catch {};
@@ -2831,31 +2783,31 @@ fn handleDotCommand(
     } else if (std.mem.eql(u8, cmd, ".tables")) {
         listTables(allocator, db, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".indexes")) {
-        const rest = std.mem.trimLeft(u8, cmd[8..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[8..], " \t");
         const table_name = if (rest.len > 0) rest else null;
         showIndexes(allocator, db, table_name, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".schema")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         const table_name = if (rest.len > 0) rest else null;
         showSchema(allocator, db, table_name, stdout, stderr);
     } else if (std.mem.eql(u8, cmd, ".dump")) {
         dumpDatabase(allocator, db, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".backup")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .backup FILENAME");
         } else {
-            backupDatabase(db_path, rest, stdout, stderr);
+            backupDatabase(io, db_path, rest, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".save")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .save FILENAME");
         } else {
-            saveDatabase(allocator, db, db_path, rest, stdout, stderr);
+            saveDatabase(io, allocator, db, db_path, rest, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".import")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .import FILE TABLE");
         } else {
@@ -2877,14 +2829,15 @@ fn handleDotCommand(
                 printError(stderr, "Usage: .import FILE TABLE");
                 return .ok;
             };
-            importCsvFile(allocator, db, csv_file, table_name, csv_separator.*, stdout, stderr);
+            importCsvFile(io, allocator, db, csv_file, table_name, csv_separator.*, stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".read")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .read FILENAME");
         } else {
             readAndExecuteFile(
+                io,
                 allocator,
                 db,
                 rest,
@@ -2903,10 +2856,10 @@ fn handleDotCommand(
             );
         }
     } else if (std.mem.startsWith(u8, cmd, ".cd")) {
-        const rest = std.mem.trimLeft(u8, cmd[3..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[3..], " \t");
         if (rest.len == 0) {
             // Show current directory
-            const cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch {
+            const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch {
                 printError(stderr, "Failed to get current directory");
                 return .ok;
             };
@@ -2914,19 +2867,14 @@ fn handleDotCommand(
             stdout.print("Current directory: {s}\n", .{cwd}) catch {};
         } else {
             // Change directory
-            const path_z = allocator.dupeZ(u8, rest) catch {
-                printError(stderr, "Out of memory");
-                return .ok;
-            };
-            defer allocator.free(path_z);
-            std.posix.chdir(path_z) catch {
+            std.process.setCurrentPath(io, rest) catch {
                 printError(stderr, "Failed to change directory");
                 return .ok;
             };
             stdout.print("Changed directory to: {s}\n", .{rest}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".open")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             // Show current database path
             stdout.print("Current database: {s}\n", .{db_path}) catch {};
@@ -2940,7 +2888,7 @@ fn handleDotCommand(
             return .{ .reopen = new_path };
         }
     } else if (std.mem.startsWith(u8, cmd, ".nullvalue")) {
-        const rest = std.mem.trimLeft(u8, cmd[10..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[10..], " \t");
         if (rest.len == 0) {
             // Show current null display string
             stdout.print("Nullvalue: \"{s}\"\n", .{null_display.*}) catch {};
@@ -2950,11 +2898,11 @@ fn handleDotCommand(
             stdout.print("Nullvalue set to: \"{s}\"\n", .{null_display.*}) catch {};
         }
     } else if (std.mem.startsWith(u8, cmd, ".echo")) {
-        const rest = std.mem.trimLeft(u8, cmd[5..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         // Print the literal text argument (useful in scripts for progress messages)
         stdout.print("{s}\n", .{rest}) catch {};
     } else if (std.mem.startsWith(u8, cmd, ".print")) {
-        const rest = std.mem.trimLeft(u8, cmd[6..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[6..], " \t");
         // Alias for .echo (SQLite compatibility)
         stdout.print("{s}\n", .{rest}) catch {};
     } else if (std.mem.eql(u8, cmd, ".changes")) {
@@ -2999,7 +2947,7 @@ fn handleDotCommand(
         stdout.writeAll("      prompt: ") catch {};
         stdout.print("\"{s}\" \"{s}\"\n", .{ main_prompt.*, continue_prompt.* }) catch {};
     } else if (std.mem.startsWith(u8, cmd, ".prompt")) {
-        const rest = std.mem.trimLeft(u8, cmd[7..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
             // Show current prompts
             stdout.print("Main: \"{s}\"\n", .{main_prompt.*}) catch {};
@@ -3023,7 +2971,7 @@ fn handleDotCommand(
     } else if (std.mem.startsWith(u8, cmd, ".system") or std.mem.startsWith(u8, cmd, ".shell")) {
         // .shell is SQLite-compatible alias for .system
         const offset: usize = if (std.mem.startsWith(u8, cmd, ".system")) 7 else 6;
-        const rest = std.mem.trimLeft(u8, cmd[offset..], " \t");
+        const rest = std.mem.trimStart(u8, cmd[offset..], " \t");
         if (rest.len == 0) {
             const usage = if (offset == 7)
                 "Usage: .system CMD ARGS..."
@@ -3031,7 +2979,7 @@ fn handleDotCommand(
                 "Usage: .shell CMD ARGS...";
             printError(stderr, usage);
         } else {
-            runShellCommand(allocator, rest, stdout, stderr);
+            runShellCommand(io, allocator, rest, stdout, stderr);
         }
     } else {
         printError(stderr, "Unknown command. Type .help for usage hints.");
@@ -3097,6 +3045,7 @@ fn printHelp(stdout: anytype) void {
 
 /// Run `command` through `/bin/sh -c` and forward its output and exit status.
 fn runShellCommand(
+    io: Io,
     allocator: std.mem.Allocator,
     command: []const u8,
     stdout: anytype,
@@ -3104,39 +3053,35 @@ fn runShellCommand(
 ) void {
     std.debug.assert(command.len > 0);
     std.debug.assert(command.len <= std.math.maxInt(u32));
-    // Execute shell command and capture output
-    var child = std.process.Child.init(&[_][]const u8{
-        "/bin/sh",
-        "-c",
-        command,
-    }, allocator);
-
-    child.stdout_behavior = .Pipe;
-    child.stderr_behavior = .Pipe;
-
-    child.spawn() catch {
+    // Execute shell command and capture output. The shell shares the terminal's stdin.
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", command },
+        .stdin = .inherit,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch {
         printError(stderr, "Failed to execute command");
         return;
     };
 
     // Read stdout
-    const child_stdout = child.stdout.?.readToEndAlloc(allocator, 1024 * 1024) catch {
-        _ = child.wait() catch {};
+    const child_stdout = readPipe(io, allocator, child.stdout.?) catch {
+        _ = child.wait(io) catch {};
         printError(stderr, "Failed to read command output");
         return;
     };
     defer allocator.free(child_stdout);
 
     // Read stderr
-    const child_stderr = child.stderr.?.readToEndAlloc(allocator, 1024 * 1024) catch {
-        _ = child.wait() catch {};
+    const child_stderr = readPipe(io, allocator, child.stderr.?) catch {
+        _ = child.wait(io) catch {};
         printError(stderr, "Failed to read command errors");
         return;
     };
     defer allocator.free(child_stderr);
 
     // Wait for child to complete
-    const term = child.wait() catch {
+    const term = child.wait(io) catch {
         printError(stderr, "Failed to wait for command");
         return;
     };
@@ -3153,21 +3098,27 @@ fn runShellCommand(
 
     // Show non-zero exit code
     switch (term) {
-        .Exited => |code| {
+        .exited => |code| {
             if (code != 0) {
                 stderr.print("Command exited with code {d}\n", .{code}) catch {};
             }
         },
-        .Signal => |sig| {
-            stderr.print("Command terminated by signal {d}\n", .{sig}) catch {};
+        .signal => |sig| {
+            stderr.print("Command terminated by signal {d}\n", .{@backingInt(sig)}) catch {};
         },
         else => {},
     }
 }
 
+/// Read a child's output pipe to its end; more than 1 MiB is an error.
+fn readPipe(io: Io, allocator: std.mem.Allocator, pipe: Io.File) ![]u8 {
+    var pipe_reader = pipe.readerStreaming(io, &.{});
+    return pipe_reader.interface.allocRemaining(allocator, .limited(1024 * 1024));
+}
+
 // ── Utility Functions ────────────────────────
 
-fn sqlHighlighter(buf: []const u8, writer: std.io.AnyWriter) anyerror!void {
+fn sqlHighlighter(buf: []const u8, writer: *Io.Writer) anyerror!void {
     var tok = silica.tokenizer.Tokenizer.init(buf);
     var last_end: usize = 0;
 
@@ -3209,7 +3160,7 @@ fn sqlHighlighter(buf: []const u8, writer: std.io.AnyWriter) anyerror!void {
 const Validation = enum { complete, incomplete };
 
 fn sqlValidator(buf: []const u8) Validation {
-    const trimmed = std.mem.trimRight(u8, buf, " \t\r\n");
+    const trimmed = std.mem.trimEnd(u8, buf, " \t\r\n");
     if (trimmed.len == 0) return .complete;
     if (trimmed[trimmed.len - 1] == ';') return .complete;
     if (trimmed[0] == '.') return .complete;
@@ -3217,7 +3168,7 @@ fn sqlValidator(buf: []const u8) Validation {
 }
 
 fn sqlCompleter(buf: []const u8, allocator: std.mem.Allocator) anyerror![]const []const u8 {
-    const trimmed = std.mem.trimRight(u8, buf, " \t");
+    const trimmed = std.mem.trimEnd(u8, buf, " \t");
     if (trimmed.len == 0) return &.{};
 
     var word_start = trimmed.len;
@@ -3226,7 +3177,7 @@ fn sqlCompleter(buf: []const u8, allocator: std.mem.Allocator) anyerror![]const 
     const prefix = trimmed[word_start..];
     if (prefix.len == 0) return &.{};
 
-    var results = std.ArrayListUnmanaged([]const u8){};
+    var results = std.ArrayListUnmanaged([]const u8).empty;
 
     for (sql_keywords) |kw| {
         if (kw.len >= prefix.len and std.ascii.startsWithIgnoreCase(kw, prefix)) {
@@ -3241,9 +3192,11 @@ fn isWordChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-fn buildHistoryPath(allocator: std.mem.Allocator) ?[]const u8 {
-    const home = std.process.getEnvVarOwned(allocator, "HOME") catch return null;
-    defer allocator.free(home);
+fn buildHistoryPath(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) ?[]const u8 {
+    const home = environ_map.get("HOME") orelse return null;
     return std.fmt.allocPrint(allocator, "{s}/.silica_history", .{home}) catch null;
 }
 
@@ -3329,22 +3282,20 @@ test {
 
 test "printUsage does not error" {
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     printUsage(&w);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Usage: silica") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "<database>") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Usage: silica") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<database>") != null);
 }
 
 test "printError formats error message" {
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     printError(&w, "something went wrong");
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "error") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "something went wrong") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "error") != null);
+    try std.testing.expect(std.mem.find(u8, output, "something went wrong") != null);
 }
 
 test "version string is set" {
@@ -3373,18 +3324,18 @@ test "sqlValidator empty input is complete" {
 
 test "sqlHighlighter does not error on valid SQL" {
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try sqlHighlighter("SELECT * FROM users WHERE id = 1;", fbs.writer().any());
-    const output = fbs.getWritten();
+    var w: std.Io.Writer = .fixed(&buf);
+    try sqlHighlighter("SELECT * FROM users WHERE id = 1;", &w);
+    const output = w.buffered();
     try std.testing.expect(output.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, output, "users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "users") != null);
 }
 
 test "sqlHighlighter empty input" {
     var buf: [64]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    try sqlHighlighter("", fbs.writer().any());
-    try std.testing.expectEqual(@as(usize, 0), fbs.getWritten().len);
+    var w: std.Io.Writer = .fixed(&buf);
+    try sqlHighlighter("", &w);
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
 }
 
 test "sqlCompleter matches keywords" {
@@ -3415,30 +3366,29 @@ test "sqlCompleter empty input" {
 test "handleDotCommand help" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3461,13 +3411,13 @@ test "handleDotCommand help" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".help") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".quit") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".mode") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".databases") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".dbinfo") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".read") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".help") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".quit") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".mode") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".databases") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".dbinfo") != null);
+    try std.testing.expect(std.mem.find(u8, output, ".read") != null);
 }
 
 test "handleDotCommand databases" {
@@ -3475,36 +3425,35 @@ test "handleDotCommand databases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_databases.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3527,45 +3476,44 @@ test "handleDotCommand databases" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output contains SQLite-compatible format
-    try std.testing.expect(std.mem.indexOf(u8, output, "seq") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "file") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "main") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
+    try std.testing.expect(std.mem.find(u8, output, "seq") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "file") != null);
+    try std.testing.expect(std.mem.find(u8, output, "0") != null);
+    try std.testing.expect(std.mem.find(u8, output, "main") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
 }
 
 test "handleDotCommand databases - memory database" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3588,11 +3536,11 @@ test "handleDotCommand databases - memory database" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output shows :memory: database
-    try std.testing.expect(std.mem.indexOf(u8, output, ":memory:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "main") != null);
+    try std.testing.expect(std.mem.find(u8, output, ":memory:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "main") != null);
 }
 
 test "handleDotCommand dbinfo" {
@@ -3600,36 +3548,35 @@ test "handleDotCommand dbinfo" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_dbinfo.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3652,48 +3599,47 @@ test "handleDotCommand dbinfo" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output contains database statistics
-    try std.testing.expect(std.mem.indexOf(u8, output, "database page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "number of pages") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "file size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "freelist count") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "schema version") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "database path") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "4096") != null); // Default page size
+    try std.testing.expect(std.mem.find(u8, output, "database page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "number of pages") != null);
+    try std.testing.expect(std.mem.find(u8, output, "page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "file size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "freelist count") != null);
+    try std.testing.expect(std.mem.find(u8, output, "schema version") != null);
+    try std.testing.expect(std.mem.find(u8, output, "database path") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
+    try std.testing.expect(std.mem.find(u8, output, "4096") != null); // Default page size
 }
 
 test "handleDotCommand dbinfo - memory database" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3716,41 +3662,40 @@ test "handleDotCommand dbinfo - memory database" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output shows database info for :memory:
-    try std.testing.expect(std.mem.indexOf(u8, output, ":memory:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "database page size") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "4096") != null);
+    try std.testing.expect(std.mem.find(u8, output, ":memory:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "database page size") != null);
+    try std.testing.expect(std.mem.find(u8, output, "4096") != null);
 }
 
 test "handleDotCommand quit" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3773,37 +3718,36 @@ test "handleDotCommand quit" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.quit, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bye!") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Bye!") != null);
 }
 
 test "handleDotCommand clear" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3826,38 +3770,37 @@ test "handleDotCommand clear" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify ANSI clear screen escape sequence
-    try std.testing.expect(std.mem.indexOf(u8, output, "\x1b[2J\x1b[H") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\x1b[2J\x1b[H") != null);
 }
 
 test "handleDotCommand unknown" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3880,37 +3823,36 @@ test "handleDotCommand unknown" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Unknown command") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "Unknown command") != null);
 }
 
 test "handleDotCommand mode set" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3933,37 +3875,36 @@ test "handleDotCommand mode set" {
         &ew,
     );
     try std.testing.expectEqual(OutputMode.csv, mode);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "csv") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "csv") != null);
 }
 
 test "handleDotCommand mode show" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .json;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -3985,37 +3926,36 @@ test "handleDotCommand mode show" {
         &w,
         &ew,
     );
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "json") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "json") != null);
 }
 
 test "handleDotCommand mode invalid" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4038,41 +3978,40 @@ test "handleDotCommand mode invalid" {
         &ew,
     );
     try std.testing.expectEqual(OutputMode.table, mode); // unchanged
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Invalid mode") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "Invalid mode") != null);
 }
 
 test "handleDotCommand tables" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create a test table
     _ = db.exec("CREATE TABLE users (id INTEGER, name TEXT);") catch return error.SkipZigTest;
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4095,14 +4034,14 @@ test "handleDotCommand tables" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "users") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "users") != null);
 }
 
 test "handleDotCommand schema - all tables" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create test tables
@@ -4114,27 +4053,26 @@ test "handleDotCommand schema - all tables" {
     ) catch return error.SkipZigTest;
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4157,22 +4095,22 @@ test "handleDotCommand schema - all tables" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify both tables appear
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE posts") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE posts") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
 
     // Verify column types and constraints
-    try std.testing.expect(std.mem.indexOf(u8, output, "id INTEGER PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name TEXT NOT NULL") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE (title)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id INTEGER PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name TEXT NOT NULL") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE (title)") != null);
 }
 
 test "handleDotCommand schema - specific table" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create test tables
@@ -4182,27 +4120,26 @@ test "handleDotCommand schema - specific table" {
     _ = db.exec("CREATE TABLE posts (id INTEGER, content TEXT);") catch return error.SkipZigTest;
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4225,22 +4162,22 @@ test "handleDotCommand schema - specific table" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify only users table appears
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "posts") == null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "posts") == null);
 
     // Verify constraints
-    try std.testing.expect(std.mem.indexOf(u8, output, "PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "AUTOINCREMENT") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE") != null);
+    try std.testing.expect(std.mem.find(u8, output, "PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "AUTOINCREMENT") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE") != null);
 }
 
 test "handleDotCommand schema - with composite primary key" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table with composite primary key
@@ -4250,27 +4187,26 @@ test "handleDotCommand schema - with composite primary key" {
     ) catch return error.SkipZigTest;
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4293,40 +4229,39 @@ test "handleDotCommand schema - with composite primary key" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify composite primary key
-    try std.testing.expect(std.mem.indexOf(u8, output, "PRIMARY KEY (user_id, role_id)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "PRIMARY KEY (user_id, role_id)") != null);
 }
 
 test "handleDotCommand schema - table not found" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4349,8 +4284,8 @@ test "handleDotCommand schema - table not found" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Table not found") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "Table not found") != null);
 }
 
 test "handleDotCommand schema - no tables" {
@@ -4358,36 +4293,35 @@ test "handleDotCommand schema - no tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_schema_no_tables.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4410,8 +4344,8 @@ test "handleDotCommand schema - no tables" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand indexes - named index" {
@@ -4419,12 +4353,12 @@ test "handleDotCommand indexes - named index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_indexes_named.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table and index
@@ -4432,27 +4366,26 @@ test "handleDotCommand indexes - named index" {
     _ = db.exec("CREATE INDEX idx_email ON users(email);") catch return error.SkipZigTest;
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4475,9 +4408,9 @@ test "handleDotCommand indexes - named index" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_email") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "email") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "idx_email") != null);
+    try std.testing.expect(std.mem.find(u8, output, "email") != null);
 }
 
 test "handleDotCommand indexes - all tables" {
@@ -4485,12 +4418,12 @@ test "handleDotCommand indexes - all tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_indexes_all.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create tables with indexes
@@ -4502,27 +4435,26 @@ test "handleDotCommand indexes - all tables" {
     _ = db.exec("CREATE UNIQUE INDEX idx_title ON posts(title);") catch return error.SkipZigTest;
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4545,11 +4477,11 @@ test "handleDotCommand indexes - all tables" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify both indexes appear
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "idx_title") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNIQUE") != null);
+    try std.testing.expect(std.mem.find(u8, output, "idx_name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "idx_title") != null);
+    try std.testing.expect(std.mem.find(u8, output, "UNIQUE") != null);
 }
 
 test "handleDotCommand indexes - no indexes" {
@@ -4557,39 +4489,38 @@ test "handleDotCommand indexes - no indexes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_indexes_none.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table without indexes
     _ = db.exec("CREATE TABLE plain (id INTEGER, data TEXT);") catch return error.SkipZigTest;
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4612,8 +4543,8 @@ test "handleDotCommand indexes - no indexes" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No indexes found") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "No indexes found") != null);
 }
 
 test "handleDotCommand indexes - table not found" {
@@ -4621,36 +4552,35 @@ test "handleDotCommand indexes - table not found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_indexes_notfound.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4673,8 +4603,8 @@ test "handleDotCommand indexes - table not found" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Table not found") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "Table not found") != null);
 }
 
 test "handleDotCommand indexes - no tables" {
@@ -4682,36 +4612,35 @@ test "handleDotCommand indexes - no tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_indexes_no_tables.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4734,8 +4663,8 @@ test "handleDotCommand indexes - no tables" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand dump - basic table" {
@@ -4743,12 +4672,12 @@ test "handleDotCommand dump - basic table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_dump_basic.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table and insert data
@@ -4763,27 +4692,26 @@ test "handleDotCommand dump - basic table" {
 
     // Run .dump
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4806,24 +4734,24 @@ test "handleDotCommand dump - basic table" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output contains expected SQL
-    try std.testing.expect(std.mem.indexOf(u8, output, "BEGIN TRANSACTION") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE users") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "id INTEGER PRIMARY KEY") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name TEXT NOT NULL") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, "BEGIN TRANSACTION") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE users") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id INTEGER PRIMARY KEY") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name TEXT NOT NULL") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO users VALUES (1, 'Alice')",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO users VALUES (2, 'Bob')",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "COMMIT") != null);
+    try std.testing.expect(std.mem.find(u8, output, "COMMIT") != null);
 }
 
 test "handleDotCommand dump - empty database" {
@@ -4831,36 +4759,35 @@ test "handleDotCommand dump - empty database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_dump_empty.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4883,8 +4810,8 @@ test "handleDotCommand dump - empty database" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "No tables found") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "No tables found") != null);
 }
 
 test "handleDotCommand dump - with indexes" {
@@ -4892,12 +4819,12 @@ test "handleDotCommand dump - with indexes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_dump_indexes.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table with index
@@ -4913,27 +4840,26 @@ test "handleDotCommand dump - with indexes" {
     defer result3.close(allocator);
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
 
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -4956,12 +4882,12 @@ test "handleDotCommand dump - with indexes" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify CREATE TABLE and CREATE INDEX statements
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE products") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "CREATE INDEX idx_sku ON products") != null);
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE products") != null);
+    try std.testing.expect(std.mem.find(u8, output, "CREATE INDEX idx_sku ON products") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "INSERT INTO products VALUES (1, 'ABC123')",
@@ -4970,35 +4896,34 @@ test "handleDotCommand dump - with indexes" {
 
 test "processSQL parses valid SQL" {
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     processSQL(std.testing.allocator, "SELECT 1;", &w, &ew);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Parsed: SELECT") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Parsed: SELECT") != null);
 }
 
 test "processSQL reports parse errors" {
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [1024]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     processSQL(std.testing.allocator, "INVALID SYNTAX;", &w, &ew);
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "error") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "error") != null);
 }
 
 test "buildHistoryPath returns path" {
     const allocator = std.testing.allocator;
-    const path = buildHistoryPath(allocator);
-    if (path) |p| {
-        defer allocator.free(p);
-        try std.testing.expect(std.mem.endsWith(u8, p, ".silica_history"));
-    }
+    var environ_map: std.process.Environ.Map = .init(allocator);
+    defer environ_map.deinit();
+    try std.testing.expectEqual(null, buildHistoryPath(allocator, &environ_map));
+
+    try environ_map.put("HOME", "/home/user");
+    const path = buildHistoryPath(allocator, &environ_map).?;
+    defer allocator.free(path);
+    try std.testing.expectEqualStrings("/home/user/.silica_history", path);
 }
 
 test "isWordChar" {
@@ -5013,43 +4938,38 @@ test "isWordChar" {
 test "printStmtInfo formats statement types" {
     {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        var w = fbs.writer();
+        var w: std.Io.Writer = .fixed(&buf);
         printStmtInfo(&w, .{ .select = .{ .columns = &.{.all_columns} } });
-        const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "SELECT") != null);
+        const output = w.buffered();
+        try std.testing.expect(std.mem.find(u8, output, "SELECT") != null);
     }
     {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        var w = fbs.writer();
+        var w: std.Io.Writer = .fixed(&buf);
         printStmtInfo(&w, .{ .insert = .{ .table = "users" } });
-        const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "INSERT INTO users") != null);
+        const output = w.buffered();
+        try std.testing.expect(std.mem.find(u8, output, "INSERT INTO users") != null);
     }
     {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        var w = fbs.writer();
+        var w: std.Io.Writer = .fixed(&buf);
         printStmtInfo(&w, .{ .create_table = .{ .name = "test" } });
-        const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "CREATE TABLE test") != null);
+        const output = w.buffered();
+        try std.testing.expect(std.mem.find(u8, output, "CREATE TABLE test") != null);
     }
     {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        var w = fbs.writer();
+        var w: std.Io.Writer = .fixed(&buf);
         printStmtInfo(&w, .{ .drop_table = .{ .name = "test" } });
-        const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "DROP TABLE test") != null);
+        const output = w.buffered();
+        try std.testing.expect(std.mem.find(u8, output, "DROP TABLE test") != null);
     }
     {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        var w = fbs.writer();
+        var w: std.Io.Writer = .fixed(&buf);
         printStmtInfo(&w, .{ .transaction = .{ .begin = .{} } });
-        const output = fbs.getWritten();
-        try std.testing.expect(std.mem.indexOf(u8, output, "BEGIN") != null);
+        const output = w.buffered();
+        try std.testing.expect(std.mem.find(u8, output, "BEGIN") != null);
     }
 }
 
@@ -5129,20 +5049,19 @@ test "formatTable renders bordered table" {
     rows[1] = .{ .columns = cols2, .values = vals2, .allocator = allocator };
 
     var out_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
     formatTable(allocator, headers, &rows, true, "NULL", &w);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     try std.testing.expect(output.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Alice") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bob") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Bob") != null);
     // Should have table borders
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "│",
-    ) != null or std.mem.indexOf(u8, output, "|") != null);
+    ) != null or std.mem.find(u8, output, "|") != null);
 }
 
 test "formatCsv renders CSV output" {
@@ -5162,13 +5081,12 @@ test "formatCsv renders CSV output" {
     rows[0] = .{ .columns = cols, .values = vals, .allocator = allocator };
 
     var out_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
     formatCsv(headers, &rows, allocator, true, ",", "NULL", &w);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "id,name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "1,Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id,name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "1,Alice") != null);
 }
 
 test "formatJson renders JSON array" {
@@ -5188,14 +5106,34 @@ test "formatJson renders JSON array" {
     rows[0] = .{ .columns = cols, .values = vals, .allocator = allocator };
 
     var out_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
     formatJson(headers, &rows, allocator, &w);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"id\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"name\":\"Alice\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "[") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"id\":1") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"name\":\"Alice\"") != null);
+}
+
+test "JSON output writes NaN and infinity as null and keeps the key" {
+    const allocator = std.testing.allocator;
+    const headers = &[_][]const u8{ "a", "b", "c" };
+    var vals = [_]Value{
+        .{ .real = std.math.nan(f64) },
+        .{ .real = -std.math.inf(f64) },
+        .{ .real = 1.5 },
+    };
+    var rows = [_]Row{.{ .columns = headers, .values = &vals, .allocator = allocator }};
+
+    var out_buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    formatJson(headers, &rows, allocator, &w);
+    formatJsonl(headers, &rows, allocator, &w);
+    try std.testing.expectEqualStrings(
+        \\[{"a":null,"b":null,"c":1.5}]
+        \\{"a":null,"b":null,"c":1.5}
+        \\
+    , w.buffered());
 }
 
 test "formatJsonl renders JSONL output" {
@@ -5221,13 +5159,12 @@ test "formatJsonl renders JSONL output" {
     rows[1] = .{ .columns = cols2, .values = vals2, .allocator = allocator };
 
     var out_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
     formatJsonl(headers, &rows, allocator, &w);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"val\":null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"val\":true") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"val\":null") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"val\":true") != null);
 }
 
 test "formatPlain renders key-value pairs" {
@@ -5247,13 +5184,12 @@ test "formatPlain renders key-value pairs" {
     rows[0] = .{ .columns = cols, .values = vals, .allocator = allocator };
 
     var out_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
     formatPlain(headers, &rows, allocator, true, "NULL", &w);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "id = 42") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "name = World") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id = 42") != null);
+    try std.testing.expect(std.mem.find(u8, output, "name = World") != null);
 }
 
 test "handleDotCommand .read executes SQL from file" {
@@ -5263,18 +5199,18 @@ test "handleDotCommand .read executes SQL from file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_read_command.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create a SQL file with multiple statements
     const sql_file = "test_script.sql";
-    defer std.fs.cwd().deleteFile(sql_file) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, sql_file) catch {};
 
     const sql_content =
         \\CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
@@ -5282,33 +5218,32 @@ test "handleDotCommand .read executes SQL from file" {
         \\INSERT INTO users (id, name) VALUES (2, 'Bob');
     ;
 
-    const file = try std.fs.cwd().createFile(sql_file, .{});
-    defer file.close();
-    try file.writeAll(sql_content);
+    const file = try std.Io.Dir.cwd().createFile(std.testing.io, sql_file, .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, sql_content);
 
     // Execute .read command
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5332,8 +5267,8 @@ test "handleDotCommand .read executes SQL from file" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 3 statement(s)") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Executed 3 statement(s)") != null);
 
     // Verify data was inserted
     var query_result = db.exec("SELECT COUNT(*) FROM users;") catch unreachable;
@@ -5358,37 +5293,36 @@ test "handleDotCommand .read handles file not found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_read_not_found.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5412,8 +5346,8 @@ test "handleDotCommand .read handles file not found" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "File not found") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "File not found") != null);
 }
 
 test "handleDotCommand .read skips SQL comments" {
@@ -5422,17 +5356,17 @@ test "handleDotCommand .read skips SQL comments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_read_comments.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     const sql_file = "test_comments.sql";
-    defer std.fs.cwd().deleteFile(sql_file) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, sql_file) catch {};
 
     const sql_content =
         \\-- This is a comment
@@ -5441,32 +5375,31 @@ test "handleDotCommand .read skips SQL comments" {
         \\INSERT INTO test VALUES (1);
     ;
 
-    const file = try std.fs.cwd().createFile(sql_file, .{});
-    defer file.close();
-    try file.writeAll(sql_content);
+    const file = try std.Io.Dir.cwd().createFile(std.testing.io, sql_file, .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, sql_content);
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5490,9 +5423,9 @@ test "handleDotCommand .read skips SQL comments" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Should execute 2 statements (CREATE TABLE + INSERT), not 4 (skipped comments)
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 2 statement(s)") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Executed 2 statement(s)") != null);
 }
 
 test "handleDotCommand .read requires filename" {
@@ -5501,37 +5434,36 @@ test "handleDotCommand .read requires filename" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_read_no_arg.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5555,8 +5487,8 @@ test "handleDotCommand .read requires filename" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .read FILENAME") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .read FILENAME") != null);
 }
 
 test "handleDotCommand .output to file" {
@@ -5565,41 +5497,40 @@ test "handleDotCommand .output to file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_output_file.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const output_path = "test_output_results.txt";
-    defer std.fs.cwd().deleteFile(output_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, output_path) catch {};
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5624,15 +5555,15 @@ test "handleDotCommand .output to file" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(output_file != null);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Output redirected to: test_output_results.txt",
     ) != null);
 
     // Clean up the file handle
-    if (output_file) |f| f.close();
+    if (output_file) |f| f.close(std.testing.io);
 }
 
 test "handleDotCommand .output reset to stdout" {
@@ -5641,32 +5572,30 @@ test "handleDotCommand .output reset to stdout" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_output_reset.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -5674,9 +5603,10 @@ test "handleDotCommand .output reset to stdout" {
 
     // First redirect to file
     const temp_path = "test_output_temp.txt";
-    defer std.fs.cwd().deleteFile(temp_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, temp_path) catch {};
 
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5700,12 +5630,12 @@ test "handleDotCommand .output reset to stdout" {
     );
     try std.testing.expect(output_file != null);
 
-    // Reset fbs for next command
-    fbs = std.io.fixedBufferStream(&out_buf);
-    w = fbs.writer();
+    // Reset the writer for next command
+    w = .fixed(&out_buf);
 
     // Then reset to stdout
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5730,8 +5660,8 @@ test "handleDotCommand .output reset to stdout" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(output_file == null);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Output reset to stdout") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Output reset to stdout") != null);
 }
 
 test "handleDotCommand .output already stdout" {
@@ -5740,38 +5670,37 @@ test "handleDotCommand .output already stdout" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_output_already_stdout.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5796,8 +5725,8 @@ test "handleDotCommand .output already stdout" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(output_file == null);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Output is already stdout") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Output is already stdout") != null);
 }
 
 test "handleDotCommand .output file creation error" {
@@ -5806,32 +5735,30 @@ test "handleDotCommand .output file creation error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_output_error.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -5839,6 +5766,7 @@ test "handleDotCommand .output file creation error" {
 
     // Try to open a file in a non-existent directory
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5863,38 +5791,37 @@ test "handleDotCommand .output file creation error" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(output_file == null); // Should remain null on error
 
-    const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Failed to open output file") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Failed to open output file") != null);
 }
 
 test "handleDotCommand .output in help text" {
     const allocator = std.testing.allocator;
 
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5917,8 +5844,8 @@ test "handleDotCommand .output in help text" {
         &ew,
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".output") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".output") != null);
 }
 
 test "handleDotCommand .timer on" {
@@ -5927,38 +5854,37 @@ test "handleDotCommand .timer on" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_timer_on.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false; // Start disabled
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -5983,8 +5909,8 @@ test "handleDotCommand .timer on" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(true, show_timer); // Should be enabled now
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer enabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Timer enabled") != null);
 }
 
 test "handleDotCommand .timer off" {
@@ -5993,38 +5919,37 @@ test "handleDotCommand .timer off" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_timer_off.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true; // Start enabled
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6049,8 +5974,8 @@ test "handleDotCommand .timer off" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(false, show_timer); // Should be disabled now
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer disabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Timer disabled") != null);
 }
 
 test "handleDotCommand .timer shows current setting" {
@@ -6059,38 +5984,37 @@ test "handleDotCommand .timer shows current setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_timer_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6114,8 +6038,8 @@ test "handleDotCommand .timer shows current setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Timer: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Timer: on") != null);
 }
 
 test "handleDotCommand .timer invalid argument" {
@@ -6124,38 +6048,37 @@ test "handleDotCommand .timer invalid argument" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_timer_invalid.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6180,8 +6103,8 @@ test "handleDotCommand .timer invalid argument" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(true, show_timer); // Should remain unchanged
 
-    const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .timer on|off") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .timer on|off") != null);
 }
 
 test "handleDotCommand .help includes .timer" {
@@ -6190,37 +6113,36 @@ test "handleDotCommand .help includes .timer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_timer.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6244,8 +6166,8 @@ test "handleDotCommand .help includes .timer" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".timer") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".timer") != null);
 }
 
 test "handleDotCommand .headers on" {
@@ -6254,38 +6176,37 @@ test "handleDotCommand .headers on" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_headers_on.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = false; // Start disabled
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6310,8 +6231,8 @@ test "handleDotCommand .headers on" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(true, show_headers); // Should be enabled now
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers enabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Headers enabled") != null);
 }
 
 test "handleDotCommand .headers off" {
@@ -6320,38 +6241,37 @@ test "handleDotCommand .headers off" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_headers_off.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true; // Start enabled
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6376,8 +6296,8 @@ test "handleDotCommand .headers off" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(false, show_headers); // Should be disabled now
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers disabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Headers disabled") != null);
 }
 
 test "handleDotCommand .headers shows current setting" {
@@ -6386,38 +6306,37 @@ test "handleDotCommand .headers shows current setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_headers_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6441,8 +6360,8 @@ test "handleDotCommand .headers shows current setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Headers: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Headers: on") != null);
 }
 
 test "handleDotCommand .headers invalid argument" {
@@ -6451,38 +6370,37 @@ test "handleDotCommand .headers invalid argument" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_headers_invalid.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6507,8 +6425,8 @@ test "handleDotCommand .headers invalid argument" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqual(true, show_headers); // Should remain unchanged
 
-    const error_output = ebs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .headers on|off") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .headers on|off") != null);
 }
 
 test "handleDotCommand .help includes .headers" {
@@ -6517,37 +6435,36 @@ test "handleDotCommand .help includes .headers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_headers.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6571,8 +6488,8 @@ test "handleDotCommand .help includes .headers" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".headers") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".headers") != null);
 }
 
 test "handleDotCommand .separator set custom separator" {
@@ -6581,38 +6498,37 @@ test "handleDotCommand .separator set custom separator" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_separator_custom.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.csv;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6637,8 +6553,8 @@ test "handleDotCommand .separator set custom separator" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqualStrings("|", csv_separator);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "|") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "|") != null);
 }
 
 test "handleDotCommand .separator show current separator" {
@@ -6647,38 +6563,37 @@ test "handleDotCommand .separator show current separator" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_separator_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.csv;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6702,8 +6617,8 @@ test "handleDotCommand .separator show current separator" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "\",\"") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "\",\"") != null);
 }
 
 test "handleDotCommand .separator pipe then query with CSV output" {
@@ -6712,13 +6627,13 @@ test "handleDotCommand .separator pipe then query with CSV output" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_separator_csv_output.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table and insert data
@@ -6727,21 +6642,19 @@ test "handleDotCommand .separator pipe then query with CSV output" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.csv;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -6749,6 +6662,7 @@ test "handleDotCommand .separator pipe then query with CSV output" {
 
     // Set separator to pipe
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6773,8 +6687,9 @@ test "handleDotCommand .separator pipe then query with CSV output" {
     try std.testing.expectEqualStrings("|", csv_separator);
 
     // Execute query with CSV output
-    fbs.reset();
+    w.end = 0;
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "SELECT * FROM users;",
@@ -6791,10 +6706,10 @@ test "handleDotCommand .separator pipe then query with CSV output" {
         &ew,
     );
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify output uses pipe separator
-    try std.testing.expect(std.mem.indexOf(u8, output, "id|name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "1|Alice") != null);
+    try std.testing.expect(std.mem.find(u8, output, "id|name") != null);
+    try std.testing.expect(std.mem.find(u8, output, "1|Alice") != null);
 }
 
 test "handleDotCommand .help includes .separator" {
@@ -6803,38 +6718,37 @@ test "handleDotCommand .help includes .separator" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_separator.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6858,8 +6772,8 @@ test "handleDotCommand .help includes .separator" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".separator") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".separator") != null);
 }
 
 test "handleDotCommand .nullvalue set custom string" {
@@ -6868,38 +6782,37 @@ test "handleDotCommand .nullvalue set custom string" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_nullvalue_set.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6924,9 +6837,9 @@ test "handleDotCommand .nullvalue set custom string" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expectEqualStrings("<empty>", null_display);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Nullvalue set to:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "<empty>") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Nullvalue set to:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<empty>") != null);
 }
 
 test "handleDotCommand .nullvalue show current string" {
@@ -6935,38 +6848,37 @@ test "handleDotCommand .nullvalue show current string" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_nullvalue_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -6990,9 +6902,9 @@ test "handleDotCommand .nullvalue show current string" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Nullvalue:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "NULL") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Nullvalue:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "NULL") != null);
 }
 
 test "handleDotCommand .nullvalue with NULL values in query" {
@@ -7001,13 +6913,13 @@ test "handleDotCommand .nullvalue with NULL values in query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_nullvalue_query.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table with NULL values
@@ -7016,21 +6928,19 @@ test "handleDotCommand .nullvalue with NULL values in query" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -7038,6 +6948,7 @@ test "handleDotCommand .nullvalue with NULL values in query" {
 
     // Set custom null display
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7062,8 +6973,9 @@ test "handleDotCommand .nullvalue with NULL values in query" {
     try std.testing.expectEqualStrings("<empty>", null_display);
 
     // Execute query with NULL values
-    fbs.reset();
+    w.end = 0;
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "SELECT * FROM test;",
@@ -7080,9 +6992,9 @@ test "handleDotCommand .nullvalue with NULL values in query" {
         &ew,
     );
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify that NULL is displayed as "<empty>"
-    try std.testing.expect(std.mem.indexOf(u8, output, "<empty>") != null);
+    try std.testing.expect(std.mem.find(u8, output, "<empty>") != null);
 }
 
 test "handleDotCommand .help includes .nullvalue" {
@@ -7091,38 +7003,37 @@ test "handleDotCommand .help includes .nullvalue" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_nullvalue.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7146,8 +7057,8 @@ test "handleDotCommand .help includes .nullvalue" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".nullvalue") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".nullvalue") != null);
 }
 
 test "handleDotCommand .echo prints literal text" {
@@ -7156,38 +7067,37 @@ test "handleDotCommand .echo prints literal text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_echo.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [1024]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7211,8 +7121,8 @@ test "handleDotCommand .echo prints literal text" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Hello, World!") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Hello, World!") != null);
 }
 
 test "handleDotCommand .echo with no text" {
@@ -7221,38 +7131,37 @@ test "handleDotCommand .echo with no text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_echo_empty.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [1024]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7276,7 +7185,7 @@ test "handleDotCommand .echo with no text" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Should just print a newline
     try std.testing.expectEqualStrings("\n", output);
 }
@@ -7287,38 +7196,37 @@ test "handleDotCommand .help includes .echo" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_echo.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7342,8 +7250,8 @@ test "handleDotCommand .help includes .echo" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".echo") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".echo") != null);
 }
 
 test "handleDotCommand .help includes .clear" {
@@ -7352,38 +7260,37 @@ test "handleDotCommand .help includes .clear" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_clear.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7407,8 +7314,8 @@ test "handleDotCommand .help includes .clear" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".clear") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".clear") != null);
 }
 
 test "handleDotCommand .print prints literal text" {
@@ -7417,38 +7324,37 @@ test "handleDotCommand .print prints literal text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_print.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [1024]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7472,8 +7378,8 @@ test "handleDotCommand .print prints literal text" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "SQLite-style output") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "SQLite-style output") != null);
 }
 
 test "handleDotCommand .print with no text" {
@@ -7482,38 +7388,37 @@ test "handleDotCommand .print with no text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_print_empty.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [1024]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7537,7 +7442,7 @@ test "handleDotCommand .print with no text" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Should just print a newline
     try std.testing.expectEqualStrings("\n", output);
 }
@@ -7548,38 +7453,37 @@ test "handleDotCommand .help includes .print" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_print.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7603,8 +7507,8 @@ test "handleDotCommand .help includes .print" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".print") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".print") != null);
 }
 
 test "handleDotCommand .show displays all settings" {
@@ -7613,38 +7517,37 @@ test "handleDotCommand .show displays all settings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [2048]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.csv;
     var show_timer = false;
     var show_headers = false;
     var csv_separator: []const u8 = "|";
     var null_display: []const u8 = "<empty>";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7668,14 +7571,14 @@ test "handleDotCommand .show displays all settings" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify all settings are displayed
-    try std.testing.expect(std.mem.indexOf(u8, output, "mode: csv") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "headers: off") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "timer: off") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "separator: \"|\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "nullvalue: \"<empty>\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "output: stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "mode: csv") != null);
+    try std.testing.expect(std.mem.find(u8, output, "headers: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "timer: off") != null);
+    try std.testing.expect(std.mem.find(u8, output, "separator: \"|\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "nullvalue: \"<empty>\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "output: stdout") != null);
 }
 
 test "handleDotCommand .show with defaults" {
@@ -7684,21 +7587,19 @@ test "handleDotCommand .show with defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_defaults.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [2048]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     // Default settings
     var mode = OutputMode.table;
@@ -7706,17 +7607,18 @@ test "handleDotCommand .show with defaults" {
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7740,14 +7642,14 @@ test "handleDotCommand .show with defaults" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     // Verify default settings
-    try std.testing.expect(std.mem.indexOf(u8, output, "mode: table") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "headers: on") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "timer: on") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "separator: \",\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "nullvalue: \"NULL\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "output: stdout") != null);
+    try std.testing.expect(std.mem.find(u8, output, "mode: table") != null);
+    try std.testing.expect(std.mem.find(u8, output, "headers: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "timer: on") != null);
+    try std.testing.expect(std.mem.find(u8, output, "separator: \",\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "nullvalue: \"NULL\"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "output: stdout") != null);
 }
 
 test "handleDotCommand .help includes .show" {
@@ -7756,38 +7658,37 @@ test "handleDotCommand .help includes .show" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_show.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     var out_buf: [8192]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7811,8 +7712,8 @@ test "handleDotCommand .help includes .show" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".show") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".show") != null);
 }
 
 test "handleDotCommand .backup creates backup file" {
@@ -7821,7 +7722,7 @@ test "handleDotCommand .backup creates backup file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -7834,7 +7735,7 @@ test "handleDotCommand .backup creates backup file" {
         .{dir_path},
     );
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create a table with data to verify backup integrity
@@ -7846,21 +7747,19 @@ test "handleDotCommand .backup creates backup file" {
     ) catch return error.SkipZigTest;
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -7869,6 +7768,7 @@ test "handleDotCommand .backup creates backup file" {
     var cmd_buf: [600]u8 = undefined;
     const cmd = try std.fmt.bufPrint(&cmd_buf, ".backup {s}", .{backup_path});
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7892,21 +7792,23 @@ test "handleDotCommand .backup creates backup file" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
+    const output = w.buffered();
     var expect_buf: [600]u8 = undefined;
     const expect_msg = try std.fmt.bufPrint(
         &expect_buf,
         "Database backed up to: {s}",
         .{backup_path},
     );
-    try std.testing.expect(std.mem.indexOf(u8, output, expect_msg) != null);
+    try std.testing.expect(std.mem.find(u8, output, expect_msg) != null);
 
     // Verify backup file exists
-    const backup_file = std.fs.cwd().openFile(backup_path, .{}) catch return error.SkipZigTest;
-    backup_file.close();
+    const backup_file = std.Io.Dir.cwd().openFile(std.testing.io, backup_path, .{}) catch
+        return error.SkipZigTest;
+    backup_file.close(std.testing.io);
 
     // Verify backup can be opened and contains the data
-    var backup_db = Database.open(allocator, backup_path, .{}) catch return error.SkipZigTest;
+    var backup_db = Database.open(std.testing.io, allocator, backup_path, .{}) catch
+        return error.SkipZigTest;
     defer backup_db.close();
 
     var count_result = backup_db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -7923,37 +7825,36 @@ test "handleDotCommand .backup requires filename" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_backup_noarg.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -7977,8 +7878,8 @@ test "handleDotCommand .backup requires filename" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .backup FILENAME") != null);
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .backup FILENAME") != null);
 }
 
 test "handleDotCommand .backup prevents same file backup" {
@@ -7987,31 +7888,29 @@ test "handleDotCommand .backup prevents same file backup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_backup_same.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8020,6 +7919,7 @@ test "handleDotCommand .backup prevents same file backup" {
     var cmd_buf: [600]u8 = undefined;
     const cmd = try std.fmt.bufPrint(&cmd_buf, ".backup {s}", .{path});
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8043,8 +7943,8 @@ test "handleDotCommand .backup prevents same file backup" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         err_output,
         "Cannot backup to the same file",
@@ -8057,7 +7957,7 @@ test "handleDotCommand .backup handles existing file error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -8070,29 +7970,28 @@ test "handleDotCommand .backup handles existing file error" {
         .{dir_path},
     );
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create destination file first
-    const dest_file = std.fs.cwd().createFile(backup_path, .{}) catch return error.SkipZigTest;
-    dest_file.close();
+    const dest_file = std.Io.Dir.cwd().createFile(std.testing.io, backup_path, .{}) catch
+        return error.SkipZigTest;
+    dest_file.close(std.testing.io);
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [512]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8101,6 +8000,7 @@ test "handleDotCommand .backup handles existing file error" {
     var cmd_buf: [600]u8 = undefined;
     const cmd = try std.fmt.bufPrint(&cmd_buf, ".backup {s}", .{backup_path});
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8124,39 +8024,38 @@ test "handleDotCommand .backup handles existing file error" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
+    const err_output = ew.buffered();
     // Error message should indicate file already exists
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "already exists") != null);
+    try std.testing.expect(std.mem.find(u8, err_output, "already exists") != null);
 }
 
 test "handleDotCommand .help includes .backup" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8180,9 +8079,9 @@ test "handleDotCommand .help includes .backup" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".backup") != null);
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".backup") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Create a backup copy of the database file",
@@ -8192,7 +8091,7 @@ test "handleDotCommand .help includes .backup" {
 test "handleDotCommand .save creates file from :memory: database" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table and insert data
@@ -8208,28 +8107,26 @@ test "handleDotCommand .save creates file from :memory: database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var save_path_buf: [512]u8 = undefined;
     const save_path = try std.fmt.bufPrint(&save_path_buf, "{s}/test_save_memory.db", .{dir_path});
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8243,6 +8140,7 @@ test "handleDotCommand .save creates file from :memory: database" {
     ) catch return error.SkipZigTest;
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8266,11 +8164,12 @@ test "handleDotCommand .save creates file from :memory: database" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Database saved to") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Database saved to") != null);
 
     // Verify the saved file exists and contains correct data
-    var saved_db = Database.open(allocator, save_path, .{}) catch return error.SkipZigTest;
+    var saved_db = Database.open(std.testing.io, allocator, save_path, .{}) catch
+        return error.SkipZigTest;
     defer saved_db.close();
 
     var verify_result = saved_db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -8288,31 +8187,30 @@ test "handleDotCommand .save creates file from :memory: database" {
 test "handleDotCommand .save requires filename" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8336,46 +8234,44 @@ test "handleDotCommand .save requires filename" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .save FILENAME") != null);
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .save FILENAME") != null);
 }
 
 test "handleDotCommand .save prevents overwriting existing file" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var save_path_buf: [512]u8 = undefined;
     const save_path = try std.fmt.bufPrint(&save_path_buf, "{s}/test_save_exists.db", .{dir_path});
     // Create a dummy file
-    std.fs.cwd().writeFile(.{
+    std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = save_path,
         .data = "dummy",
     }) catch return error.SkipZigTest;
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8389,6 +8285,7 @@ test "handleDotCommand .save prevents overwriting existing file" {
     ) catch return error.SkipZigTest;
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8412,8 +8309,8 @@ test "handleDotCommand .save prevents overwriting existing file" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "already exists") != null);
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, err_output, "already exists") != null);
 }
 
 test "handleDotCommand .save works with file-based databases (uses backup)" {
@@ -8422,7 +8319,7 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var source_path_buf: [512]u8 = undefined;
@@ -8431,7 +8328,8 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
         "{s}/test_save_source.db",
         .{dir_path},
     );
-    var db = Database.open(allocator, source_path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, source_path, .{}) catch
+        return error.SkipZigTest;
     defer db.close();
 
     // Create table and insert data
@@ -8448,21 +8346,19 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
     const save_path = try std.fmt.bufPrint(&save_path_buf, "{s}/test_save_dest.db", .{dir_path});
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8476,6 +8372,7 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
     ) catch return error.SkipZigTest;
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         source_path,
@@ -8500,42 +8397,41 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     // Verify file was saved (should use backup mechanism)
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "backed up to",
-    ) != null or std.mem.indexOf(u8, output, "saved to") != null);
+    ) != null or std.mem.find(u8, output, "saved to") != null);
 }
 
 test "handleDotCommand .help includes .save" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8559,9 +8455,9 @@ test "handleDotCommand .help includes .save" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".save") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Save database to file") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".save") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Save database to file") != null);
 }
 
 test "handleDotCommand .import imports CSV data" {
@@ -8569,12 +8465,12 @@ test "handleDotCommand .import imports CSV data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_import.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table
@@ -8587,34 +8483,33 @@ test "handleDotCommand .import imports CSV data" {
     const csv_path = "test_import.csv";
     const csv_content = "1,Alice,alice@example.com\n2,Bob,bob@example.com\n" ++
         "3,Charlie,charlie@example.com\n";
-    std.fs.cwd().writeFile(.{
+    std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = csv_path,
         .data = csv_content,
     }) catch return error.SkipZigTest;
-    defer std.fs.cwd().deleteFile(csv_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, csv_path) catch {};
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8638,8 +8533,8 @@ test "handleDotCommand .import imports CSV data" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Imported 3 rows") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Imported 3 rows") != null);
 
     // Verify data was imported
     var verify_result = db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -8659,12 +8554,12 @@ test "handleDotCommand .import with custom separator" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_import_pipe.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create table
@@ -8676,34 +8571,33 @@ test "handleDotCommand .import with custom separator" {
     // Create pipe-separated CSV file
     const csv_path = "test_import_pipe.csv";
     const csv_content = "1|Apple|1.99\n2|Banana|0.99\n";
-    std.fs.cwd().writeFile(.{
+    std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = csv_path,
         .data = csv_content,
     }) catch return error.SkipZigTest;
-    defer std.fs.cwd().deleteFile(csv_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, csv_path) catch {};
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = "|"; // Use pipe separator
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8727,38 +8621,37 @@ test "handleDotCommand .import with custom separator" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Imported 2 rows") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Imported 2 rows") != null);
 }
 
 test "handleDotCommand .import missing arguments" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8782,38 +8675,37 @@ test "handleDotCommand .import missing arguments" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "Usage: .import FILE TABLE") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "Usage: .import FILE TABLE") != null);
 }
 
 test "handleDotCommand .import file not found" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8837,38 +8729,37 @@ test "handleDotCommand .import file not found" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const eoutput = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, eoutput, "CSV file not found") != null);
+    const eoutput = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, eoutput, "CSV file not found") != null);
 }
 
 test "handleDotCommand .help includes .import" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8892,9 +8783,9 @@ test "handleDotCommand .help includes .import" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".import") != null);
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".import") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Import CSV data from file into table",
@@ -8906,13 +8797,13 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_changes_insert.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table and insert rows
@@ -8920,21 +8811,19 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -8942,6 +8831,7 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
 
     // Execute INSERT and track rows_affected
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "INSERT INTO test (id) VALUES (1), (2), (3);",
@@ -8959,8 +8849,9 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
     );
 
     // Now check .changes
-    fbs.reset();
+    w.end = 0;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -8984,8 +8875,8 @@ test "handleDotCommand .changes shows rows affected by INSERT" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "3") != null); // 3 rows inserted
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "3") != null); // 3 rows inserted
 }
 
 test "handleDotCommand .changes shows rows affected by UPDATE" {
@@ -8993,13 +8884,13 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_changes_update.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table and insert rows
@@ -9008,21 +8899,19 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -9030,6 +8919,7 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
 
     // Execute UPDATE and track rows_affected
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "UPDATE test SET value = 99 WHERE id <= 2;",
@@ -9047,8 +8937,9 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
     );
 
     // Now check .changes
-    fbs.reset();
+    w.end = 0;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9072,8 +8963,8 @@ test "handleDotCommand .changes shows rows affected by UPDATE" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "2") != null); // 2 rows updated
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "2") != null); // 2 rows updated
 }
 
 test "handleDotCommand .changes shows rows affected by DELETE" {
@@ -9081,13 +8972,13 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_changes_delete.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table and insert rows
@@ -9096,21 +8987,19 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -9118,6 +9007,7 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
 
     // Execute DELETE and track rows_affected
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "DELETE FROM test WHERE id > 1;",
@@ -9135,8 +9025,9 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
     );
 
     // Now check .changes
-    fbs.reset();
+    w.end = 0;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9160,8 +9051,8 @@ test "handleDotCommand .changes shows rows affected by DELETE" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "3") != null); // 3 rows deleted
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "3") != null); // 3 rows deleted
 }
 
 test "handleDotCommand .changes shows 0 for SELECT" {
@@ -9169,13 +9060,13 @@ test "handleDotCommand .changes shows 0 for SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_changes_select.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch unreachable;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch unreachable;
     defer db.close();
 
     // Create table and insert rows
@@ -9184,21 +9075,19 @@ test "handleDotCommand .changes shows 0 for SELECT" {
 
     var out_buf: [4096]u8 = undefined;
     var err_buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&out_buf);
-    var ebs = std.io.fixedBufferStream(&err_buf);
-    var w = fbs.writer();
-    var ew = ebs.writer();
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var ew: std.Io.Writer = .fixed(&err_buf);
 
     var mode = OutputMode.table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -9206,6 +9095,7 @@ test "handleDotCommand .changes shows 0 for SELECT" {
 
     // Execute SELECT (doesn't affect rows)
     _ = execAndDisplay(
+        std.testing.io,
         allocator,
         &db,
         "SELECT * FROM test;",
@@ -9223,8 +9113,9 @@ test "handleDotCommand .changes shows 0 for SELECT" {
     );
 
     // Now check .changes
-    fbs.reset();
+    w.end = 0;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9248,38 +9139,37 @@ test "handleDotCommand .changes shows 0 for SELECT" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "0") != null); // SELECT doesn't change rows
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "0") != null); // SELECT doesn't change rows
 }
 
 test "handleDotCommand .help includes .changes" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9303,9 +9193,9 @@ test "handleDotCommand .help includes .changes" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".changes") != null);
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".changes") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Show number of rows changed by last DML statement",
@@ -9315,31 +9205,30 @@ test "handleDotCommand .help includes .changes" {
 test "handleDotCommand .bail on" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9364,38 +9253,37 @@ test "handleDotCommand .bail on" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(bail_on_error == true);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail on error enabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Bail on error enabled") != null);
 }
 
 test "handleDotCommand .bail off" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = true; // Start with true
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9420,38 +9308,37 @@ test "handleDotCommand .bail off" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(bail_on_error == false);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail on error disabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Bail on error disabled") != null);
 }
 
 test "handleDotCommand .bail - show setting" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9475,38 +9362,37 @@ test "handleDotCommand .bail - show setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Bail: off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Bail: off") != null);
 }
 
 test "handleDotCommand .bail invalid argument" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9530,38 +9416,37 @@ test "handleDotCommand .bail invalid argument" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .bail on|off") != null);
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .bail on|off") != null);
 }
 
 test "handleDotCommand .show includes bail" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9585,38 +9470,37 @@ test "handleDotCommand .show includes bail" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "bail: off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "bail: off") != null);
 }
 
 test "handleDotCommand .help includes .bail" {
     const allocator = std.testing.allocator;
     const path = ":memory:";
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9640,9 +9524,9 @@ test "handleDotCommand .help includes .bail" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".bail") != null);
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".bail") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Stop script execution on first error",
@@ -9654,33 +9538,36 @@ test "readAndExecuteFile with bail_on_error off - continues on error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bail_off.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create a test SQL file with one valid statement and one error
     const filename = "test_bail_off.sql";
-    const file = std.fs.cwd().createFile(filename, .{}) catch return error.SkipZigTest;
-    defer std.fs.cwd().deleteFile(filename) catch {};
-    file.writeAll("CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch return error.SkipZigTest;
+    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch
+        return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, filename) catch {};
+    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch
+        return error.SkipZigTest;
     // This will fail
-    file.writeAll("INSERT INTO nonexistent VALUES (1);\n") catch return error.SkipZigTest;
-    file.writeAll("INSERT INTO test VALUES (1);\n") catch return error.SkipZigTest;
-    file.close();
+    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.close(std.testing.io);
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [512]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var last_rows_affected: u64 = 0;
 
     readAndExecuteFile(
+        std.testing.io,
         allocator,
         &db,
         filename,
@@ -9699,8 +9586,8 @@ test "readAndExecuteFile with bail_on_error off - continues on error" {
     );
 
     // With bail_on_error=false, all 3 statements should execute (one fails, two succeed)
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Executed 3 statement(s)") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Executed 3 statement(s)") != null);
 
     // Verify that the third statement executed successfully
     var result = db.exec("SELECT COUNT(*) FROM test;") catch return error.SkipZigTest;
@@ -9716,33 +9603,36 @@ test "readAndExecuteFile with bail_on_error on - stops on error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bail_on.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create a test SQL file with one valid statement and one error
     const filename = "test_bail_on.sql";
-    const file = std.fs.cwd().createFile(filename, .{}) catch return error.SkipZigTest;
-    defer std.fs.cwd().deleteFile(filename) catch {};
-    file.writeAll("CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch return error.SkipZigTest;
+    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch
+        return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, filename) catch {};
+    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch
+        return error.SkipZigTest;
     // This will fail
-    file.writeAll("INSERT INTO nonexistent VALUES (1);\n") catch return error.SkipZigTest;
-    file.writeAll("INSERT INTO test VALUES (1);\n") catch return error.SkipZigTest;
-    file.close();
+    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.close(std.testing.io);
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [512]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var last_rows_affected: u64 = 0;
 
     readAndExecuteFile(
+        std.testing.io,
         allocator,
         &db,
         filename,
@@ -9761,8 +9651,8 @@ test "readAndExecuteFile with bail_on_error on - stops on error" {
     );
 
     // With bail_on_error=true, execution should stop after the error
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         err_output,
         "Script execution stopped due to bail on error setting",
@@ -9783,41 +9673,40 @@ test "handleDotCommand .log FILENAME - enable logging" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_log_enable.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     const log_path = "test_query.log";
-    defer std.fs.cwd().deleteFile(log_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, log_path) catch {};
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
-    defer if (log_file) |f| f.close();
+    defer if (log_file) |f| f.close(std.testing.io);
 
     const cmd = ".log test_query.log";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9842,8 +9731,8 @@ test "handleDotCommand .log FILENAME - enable logging" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(log_file != null);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Logging to: test_query.log") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Logging to: test_query.log") != null);
 }
 
 test "handleDotCommand .log off - disable logging" {
@@ -9851,36 +9740,35 @@ test "handleDotCommand .log off - disable logging" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_log_off.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9905,8 +9793,8 @@ test "handleDotCommand .log off - disable logging" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(log_file == null);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Logging is already off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Logging is already off") != null);
 }
 
 test "handleDotCommand .log - show current status (off)" {
@@ -9914,36 +9802,35 @@ test "handleDotCommand .log - show current status (off)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_log_status.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -9967,8 +9854,8 @@ test "handleDotCommand .log - show current status (off)" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log: off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "log: off") != null);
 }
 
 test "handleDotCommand .log - show current status (on)" {
@@ -9976,41 +9863,40 @@ test "handleDotCommand .log - show current status (on)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_log_status_on.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     const log_path = "test_status_on.log";
-    defer std.fs.cwd().deleteFile(log_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, log_path) catch {};
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
-    defer if (log_file) |f| f.close();
+    defer if (log_file) |f| f.close(std.testing.io);
 
     // Enable logging first
     _ = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10035,8 +9921,9 @@ test "handleDotCommand .log - show current status (on)" {
     try std.testing.expect(log_file != null);
 
     // Check status
-    fbs.reset();
+    w.end = 0;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10060,8 +9947,8 @@ test "handleDotCommand .log - show current status (on)" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "log: on") != null);
 }
 
 test "handleDotCommand .show - includes log setting" {
@@ -10069,36 +9956,35 @@ test "handleDotCommand .show - includes log setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_log.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10122,9 +10008,9 @@ test "handleDotCommand .show - includes log setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "log:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "log:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "off") != null);
 }
 
 test "handleDotCommand .help - includes .log" {
@@ -10132,36 +10018,35 @@ test "handleDotCommand .help - includes .log" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_log.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10185,8 +10070,8 @@ test "handleDotCommand .help - includes .log" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".log") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".log") != null);
 }
 
 test "handleDotCommand .cd - show current directory" {
@@ -10194,36 +10079,35 @@ test "handleDotCommand .cd - show current directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cd_show.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10247,8 +10131,8 @@ test "handleDotCommand .cd - show current directory" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Current directory:") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Current directory:") != null);
 }
 
 test "handleDotCommand .cd DIRECTORY - change directory" {
@@ -10256,41 +10140,40 @@ test "handleDotCommand .cd DIRECTORY - change directory" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cd_change.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     // Create a temp directory for testing
     const temp_dir = "test_cd_temp_dir";
-    std.fs.cwd().makeDir(temp_dir) catch |err| {
+    std.Io.Dir.cwd().createDir(std.testing.io, temp_dir, .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return error.SkipZigTest;
     };
-    defer std.fs.cwd().deleteDir(temp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteDir(std.testing.io, temp_dir) catch {};
 
     // Get current directory to restore later
-    const original_cwd = std.fs.cwd().realpathAlloc(allocator, ".") catch return error.SkipZigTest;
+    const original_cwd = std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, ".", allocator) catch
+        return error.SkipZigTest;
     defer allocator.free(original_cwd);
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -10298,6 +10181,7 @@ test "handleDotCommand .cd DIRECTORY - change directory" {
 
     const cmd = ".cd " ++ temp_dir;
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10321,13 +10205,11 @@ test "handleDotCommand .cd DIRECTORY - change directory" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Changed directory to:") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Changed directory to:") != null);
 
     // Restore original directory
-    const original_cwd_z = allocator.dupeZ(u8, original_cwd) catch return error.SkipZigTest;
-    defer allocator.free(original_cwd_z);
-    std.posix.chdir(original_cwd_z) catch {};
+    std.process.setCurrentPath(std.testing.io, original_cwd) catch {};
 }
 
 test "handleDotCommand .open - show current database" {
@@ -10335,36 +10217,35 @@ test "handleDotCommand .open - show current database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_open_show.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10388,9 +10269,9 @@ test "handleDotCommand .open - show current database" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Current database:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, path) != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Current database:") != null);
+    try std.testing.expect(std.mem.find(u8, output, path) != null);
 }
 
 test "handleDotCommand .open FILENAME - return reopen result" {
@@ -10399,30 +10280,28 @@ test "handleDotCommand .open FILENAME - return reopen result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_open_original.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -10434,6 +10313,7 @@ test "handleDotCommand .open FILENAME - return reopen result" {
     var cmd_buf: [600]u8 = undefined;
     const cmd = try std.fmt.bufPrint(&cmd_buf, ".open {s}", .{new_db_path});
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10474,36 +10354,35 @@ test "handleDotCommand .help includes .open" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_open.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10527,8 +10406,8 @@ test "handleDotCommand .help includes .open" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".open") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".open") != null);
 }
 
 test "handleDotCommand .help includes .cd" {
@@ -10536,36 +10415,35 @@ test "handleDotCommand .help includes .cd" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_cd.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10589,8 +10467,8 @@ test "handleDotCommand .help includes .cd" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".cd") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".cd") != null);
 }
 
 test "handleDotCommand .version shows version info" {
@@ -10598,36 +10476,35 @@ test "handleDotCommand .version shows version info" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_version.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10651,12 +10528,12 @@ test "handleDotCommand .version shows version info" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Silica") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Zig") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Dependencies:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "sailor v2.0.0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "zuda v2.0.1") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Silica") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Zig") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Dependencies:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "sailor v2.0.0") != null);
+    try std.testing.expect(std.mem.find(u8, output, "zuda v2.0.1") != null);
 }
 
 test "handleDotCommand .help includes .version" {
@@ -10664,36 +10541,35 @@ test "handleDotCommand .help includes .version" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_version.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10717,8 +10593,8 @@ test "handleDotCommand .help includes .version" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".version") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".version") != null);
 }
 
 test "handleDotCommand .stats on - enable stats" {
@@ -10726,36 +10602,35 @@ test "handleDotCommand .stats on - enable stats" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_stats_on.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10780,8 +10655,8 @@ test "handleDotCommand .stats on - enable stats" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(show_stats == true);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats enabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Stats enabled") != null);
 }
 
 test "handleDotCommand .stats off - disable stats" {
@@ -10789,36 +10664,35 @@ test "handleDotCommand .stats off - disable stats" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_stats_off.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = true;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10843,8 +10717,8 @@ test "handleDotCommand .stats off - disable stats" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(show_stats == false);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats disabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Stats disabled") != null);
 }
 
 test "handleDotCommand .stats - show current stats setting" {
@@ -10852,36 +10726,35 @@ test "handleDotCommand .stats - show current stats setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_stats_show.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10905,8 +10778,8 @@ test "handleDotCommand .stats - show current stats setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Stats: off") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Stats: off") != null);
 }
 
 test "handleDotCommand .show - includes stats setting" {
@@ -10914,36 +10787,35 @@ test "handleDotCommand .show - includes stats setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_stats.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = true;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -10967,8 +10839,8 @@ test "handleDotCommand .show - includes stats setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "stats: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "stats: on") != null);
 }
 
 test "handleDotCommand .help - includes .stats command" {
@@ -10976,36 +10848,35 @@ test "handleDotCommand .help - includes .stats command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_stats.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11029,9 +10900,9 @@ test "handleDotCommand .help - includes .stats command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".stats") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Show execution statistics") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".stats") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Show execution statistics") != null);
 }
 
 test "handleDotCommand .eqp on - enable automatic explain" {
@@ -11039,36 +10910,35 @@ test "handleDotCommand .eqp on - enable automatic explain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eqp_on.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11093,8 +10963,8 @@ test "handleDotCommand .eqp on - enable automatic explain" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(show_eqp == true);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP enabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "EQP enabled") != null);
 }
 
 test "handleDotCommand .eqp off - disable automatic explain" {
@@ -11102,36 +10972,35 @@ test "handleDotCommand .eqp off - disable automatic explain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eqp_off.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = true;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11156,8 +11025,8 @@ test "handleDotCommand .eqp off - disable automatic explain" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
     try std.testing.expect(show_eqp == false);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP disabled") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "EQP disabled") != null);
 }
 
 test "handleDotCommand .eqp - show current eqp setting" {
@@ -11165,36 +11034,35 @@ test "handleDotCommand .eqp - show current eqp setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eqp_show.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = true;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11218,8 +11086,8 @@ test "handleDotCommand .eqp - show current eqp setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "EQP: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "EQP: on") != null);
 }
 
 test "handleDotCommand .show - includes eqp setting" {
@@ -11227,36 +11095,35 @@ test "handleDotCommand .show - includes eqp setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_eqp.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = true;
     var show_eqp = true;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11280,8 +11147,8 @@ test "handleDotCommand .show - includes eqp setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "eqp: on") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "eqp: on") != null);
 }
 
 test "handleDotCommand .prompt MAIN CONTINUE - set custom prompts" {
@@ -11289,36 +11156,35 @@ test "handleDotCommand .prompt MAIN CONTINUE - set custom prompts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_prompt_set.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11344,8 +11210,8 @@ test "handleDotCommand .prompt MAIN CONTINUE - set custom prompts" {
     try std.testing.expectEqualStrings("db>", main_prompt);
     try std.testing.expectEqualStrings("...", continue_prompt);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Prompts updated") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Prompts updated") != null);
 }
 
 test "handleDotCommand .prompt - show current prompts" {
@@ -11353,36 +11219,35 @@ test "handleDotCommand .prompt - show current prompts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_prompt_show.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "custom> ";
     var continue_prompt: []const u8 = ">>>";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11406,9 +11271,9 @@ test "handleDotCommand .prompt - show current prompts" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Main: \"custom> \"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Continue: \">>>\"") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Main: \"custom> \"") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Continue: \">>>\"") != null);
 }
 
 test "handleDotCommand .prompt - error on missing argument" {
@@ -11416,36 +11281,35 @@ test "handleDotCommand .prompt - error on missing argument" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_prompt_error.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11469,8 +11333,8 @@ test "handleDotCommand .prompt - error on missing argument" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         error_output,
         "Usage: .prompt MAIN CONTINUE",
@@ -11482,36 +11346,35 @@ test "handleDotCommand .show - includes prompt setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_prompt.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = true;
     var show_eqp = true;
     var main_prompt: []const u8 = "my_db> ";
     var continue_prompt: []const u8 = "...";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11535,8 +11398,8 @@ test "handleDotCommand .show - includes prompt setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "prompt: \"my_db> \" \"...\"") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "prompt: \"my_db> \" \"...\"") != null);
 }
 
 test "handleDotCommand .help - includes .prompt command" {
@@ -11544,36 +11407,35 @@ test "handleDotCommand .help - includes .prompt command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_prompt.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11597,8 +11459,8 @@ test "handleDotCommand .help - includes .prompt command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".prompt") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".prompt") != null);
 }
 
 test "handleDotCommand .help - includes .eqp command" {
@@ -11606,36 +11468,35 @@ test "handleDotCommand .help - includes .eqp command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_eqp.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11659,9 +11520,9 @@ test "handleDotCommand .help - includes .eqp command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".eqp") != null);
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".eqp") != null);
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Automatically EXPLAIN query plans",
@@ -11674,7 +11535,7 @@ test "handleDotCommand .once - write next query to file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -11682,10 +11543,10 @@ test "handleDotCommand .once - write next query to file" {
     const once_path = "test_once_output.txt";
 
     // Clean up any existing files
-    std.fs.cwd().deleteFile(once_path) catch {};
-    defer std.fs.cwd().deleteFile(once_path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, once_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, once_path) catch {};
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     _ = db.exec(
@@ -11696,21 +11557,19 @@ test "handleDotCommand .once - write next query to file" {
     ) catch return error.SkipZigTest;
 
     var buf: [512]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .csv;
     var show_timer = false;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
@@ -11719,6 +11578,7 @@ test "handleDotCommand .once - write next query to file" {
     // Set .once to redirect next query
     const cmd = ".once test_once_output.txt";
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11742,8 +11602,8 @@ test "handleDotCommand .once - write next query to file" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(
         u8,
         output,
         "Next output will be written to: test_once_output.txt",
@@ -11754,7 +11614,7 @@ test "handleDotCommand .once - write next query to file" {
 
     // Simulate query execution with once_file
     var once_file_buf: [4096]u8 = undefined;
-    var once_writer = once_file.?.writer(&once_file_buf);
+    var once_writer = once_file.?.writer(std.testing.io, &once_file_buf);
     const once_out = &once_writer.interface;
 
     var query_result = db.exec("SELECT * FROM users ORDER BY id;") catch return error.SkipZigTest;
@@ -11774,20 +11634,21 @@ test "handleDotCommand .once - write next query to file" {
     once_out.flush() catch {};
 
     // Close once_file (simulating what the REPL does)
-    once_file.?.close();
+    once_file.?.close(std.testing.io);
     once_file = null;
 
     // Verify file was created and contains expected content
-    const file_content = std.fs.cwd().readFileAlloc(
-        allocator,
+    const file_content = std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
         once_path,
-        1024,
+        allocator,
+        .limited(1024),
     ) catch return error.SkipZigTest;
     defer allocator.free(file_content);
 
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "id,name") != null);
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "1,Alice") != null);
-    try std.testing.expect(std.mem.indexOf(u8, file_content, "2,Bob") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "id,name") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "1,Alice") != null);
+    try std.testing.expect(std.mem.find(u8, file_content, "2,Bob") != null);
 }
 
 test "handleDotCommand .once - requires filename" {
@@ -11795,37 +11656,36 @@ test "handleDotCommand .once - requires filename" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_once_noarg.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [128]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11849,8 +11709,8 @@ test "handleDotCommand .once - requires filename" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const err_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, err_output, "Usage: .once FILENAME") != null);
+    const err_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, err_output, "Usage: .once FILENAME") != null);
 }
 
 test "handleDotCommand .show - includes once setting" {
@@ -11858,37 +11718,36 @@ test "handleDotCommand .show - includes once setting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_show_once.db", .{dir_path});
 
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11912,9 +11771,9 @@ test "handleDotCommand .show - includes once setting" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "once:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "off") != null); // Default is off
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "once:") != null);
+    try std.testing.expect(std.mem.find(u8, output, "off") != null); // Default is off
 }
 
 test "handleDotCommand .help - includes .once command" {
@@ -11922,36 +11781,35 @@ test "handleDotCommand .help - includes .once command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_once.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -11975,9 +11833,9 @@ test "handleDotCommand .help - includes .once command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".once") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Write next query output to file") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".once") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Write next query output to file") != null);
 }
 
 test "handleDotCommand .system - executes shell command" {
@@ -11985,36 +11843,35 @@ test "handleDotCommand .system - executes shell command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_system_cmd.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12038,8 +11895,8 @@ test "handleDotCommand .system - executes shell command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "Hello") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "Hello") != null);
 }
 
 test "handleDotCommand .system - missing command shows error" {
@@ -12047,36 +11904,35 @@ test "handleDotCommand .system - missing command shows error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_system_missing.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12100,8 +11956,8 @@ test "handleDotCommand .system - missing command shows error" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .system CMD ARGS...") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .system CMD ARGS...") != null);
 }
 
 test "handleDotCommand .help - includes .system command" {
@@ -12109,36 +11965,35 @@ test "handleDotCommand .help - includes .system command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_system.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12162,8 +12017,8 @@ test "handleDotCommand .help - includes .system command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".system") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".system") != null);
 }
 
 test "handleDotCommand .shell - executes shell command (SQLite alias)" {
@@ -12171,36 +12026,35 @@ test "handleDotCommand .shell - executes shell command (SQLite alias)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_shell_cmd.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12224,8 +12078,8 @@ test "handleDotCommand .shell - executes shell command (SQLite alias)" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, "World") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, "World") != null);
 }
 
 test "handleDotCommand .shell - missing command shows error" {
@@ -12233,36 +12087,35 @@ test "handleDotCommand .shell - missing command shows error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_shell_missing.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [256]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12286,8 +12139,8 @@ test "handleDotCommand .shell - missing command shows error" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const error_output = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, error_output, "Usage: .shell CMD ARGS...") != null);
+    const error_output = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, error_output, "Usage: .shell CMD ARGS...") != null);
 }
 
 test "handleDotCommand .help - includes .shell command" {
@@ -12295,36 +12148,35 @@ test "handleDotCommand .help - includes .shell command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_help_shell.db", .{dir_path});
-    var db = Database.open(allocator, path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, path, .{}) catch return error.SkipZigTest;
     defer db.close();
 
     var buf: [8192]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
-    var ew = efbs.writer();
+    var ew: std.Io.Writer = .fixed(&ebuf);
     var mode: OutputMode = .table;
     var show_timer = true;
     var show_headers = true;
     var csv_separator: []const u8 = ",";
     var null_display: []const u8 = "NULL";
-    var output_file: ?std.fs.File = null;
-    var once_file: ?std.fs.File = null;
+    var output_file: ?std.Io.File = null;
+    var once_file: ?std.Io.File = null;
     var last_rows_affected: u64 = 0;
     var bail_on_error = false;
-    var log_file: ?std.fs.File = null;
+    var log_file: ?std.Io.File = null;
     var show_stats = false;
     var show_eqp = false;
     var main_prompt: []const u8 = "silica> ";
     var continue_prompt: []const u8 = "   ...> ";
 
     const result = handleDotCommand(
+        std.testing.io,
         allocator,
         &db,
         path,
@@ -12348,20 +12200,20 @@ test "handleDotCommand .help - includes .shell command" {
     );
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
-    const output = fbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, output, ".shell") != null);
+    const output = w.buffered();
+    try std.testing.expect(std.mem.find(u8, output, ".shell") != null);
 }
 
 test "reportScriptEnd - complete script prints count only" {
     var buf: [128]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [128]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
+    var ew: std.Io.Writer = .fixed(&ebuf);
 
-    reportScriptEnd(fbs.writer(), efbs.writer(), " \t\r\n", 2, "a.sql");
+    reportScriptEnd(&w, &ew, " \t\r\n", 2, "a.sql");
 
-    try std.testing.expectEqualStrings("Executed 2 statement(s) from a.sql\n", fbs.getWritten());
-    try std.testing.expectEqual(@as(usize, 0), efbs.getWritten().len);
+    try std.testing.expectEqualStrings("Executed 2 statement(s) from a.sql\n", w.buffered());
+    try std.testing.expectEqual(@as(usize, 0), ew.buffered().len);
 }
 
 test "csvReadErrorMessage - maps known errors and falls back" {
@@ -12400,7 +12252,7 @@ test "csvInsertErrorMessage - maps known errors and falls back" {
 
 test "buildCsvInsert - quotes values and doubles embedded quotes" {
     const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .{};
+    var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(gpa);
 
     const values = [_][]const u8{ "1", "it's", "" };
@@ -12410,7 +12262,7 @@ test "buildCsvInsert - quotes values and doubles embedded quotes" {
 
 test "buildCsvInsert - single value has no separator" {
     const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .{};
+    var sql_buf: std.ArrayList(u8) = .empty;
     defer sql_buf.deinit(gpa);
 
     const values = [_][]const u8{"x"};
@@ -12420,15 +12272,15 @@ test "buildCsvInsert - single value has no separator" {
 
 test "reportScriptEnd - unterminated statement warns" {
     var buf: [128]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
+    var w: std.Io.Writer = .fixed(&buf);
     var ebuf: [256]u8 = undefined;
-    var efbs = std.io.fixedBufferStream(&ebuf);
+    var ew: std.Io.Writer = .fixed(&ebuf);
 
-    reportScriptEnd(fbs.writer(), efbs.writer(), "SELECT 1", 0, "b.sql");
+    reportScriptEnd(&w, &ew, "SELECT 1", 0, "b.sql");
 
-    try std.testing.expectEqualStrings("Executed 0 statement(s) from b.sql\n", fbs.getWritten());
-    const warning = efbs.getWritten();
-    try std.testing.expect(std.mem.indexOf(u8, warning, "Unterminated statement") != null);
+    try std.testing.expectEqualStrings("Executed 0 statement(s) from b.sql\n", w.buffered());
+    const warning = ew.buffered();
+    try std.testing.expect(std.mem.find(u8, warning, "Unterminated statement") != null);
 }
 
 // Import wire_fuzz tests

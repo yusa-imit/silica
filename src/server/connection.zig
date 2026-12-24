@@ -243,7 +243,7 @@ pub const Connection = struct {
         try self.prepared_statements.put(self.allocator, stmt_name_copy, stmt);
 
         // Send ParseComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.parse_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.parse_complete));
         try writer.writeInt(i32, 4, .big); // length (just the length field itself)
     }
 
@@ -302,7 +302,7 @@ pub const Connection = struct {
         try self.portals.put(self.allocator, portal_name_copy, portal);
 
         // Send BindComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.bind_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.bind_complete));
         try writer.writeInt(i32, 4, .big);
     }
 
@@ -427,7 +427,7 @@ pub const Connection = struct {
         }
 
         // Send CloseComplete
-        try writer.writeByte(@intFromEnum(wire.BackendMessageType.close_complete));
+        try writer.writeByte(@backingInt(wire.BackendMessageType.close_complete));
         try writer.writeInt(i32, 4, .big);
     }
 
@@ -665,30 +665,29 @@ pub const Connection = struct {
 
     /// Convert Value to text representation
     fn valueToText(self: *Connection, value: Value) ![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8){};
-        errdefer buf.deinit(self.allocator);
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer buf.deinit();
 
-        const writer = buf.writer(self.allocator);
+        const writer = &buf.writer;
 
         switch (value) {
             .null_value => return try self.allocator.dupe(u8, "NULL"),
-            .integer => |i| try std.fmt.format(writer, "{d}", .{i}),
-            .real => |r| try std.fmt.format(writer, "{d}", .{r}),
+            .integer => |i| try writer.print("{d}", .{i}),
+            .real => |r| try writer.print("{d}", .{r}),
             .text => |t| return try self.allocator.dupe(u8, t),
             .blob => |b| {
                 // Return hex-encoded blob
                 for (b) |byte| {
-                    try std.fmt.format(writer, "{x:0>2}", .{byte});
+                    try writer.print("{x:0>2}", .{byte});
                 }
             },
-            .boolean => |b| try std.fmt.format(writer, "{}", .{b}),
-            .date => |d| try std.fmt.format(writer, "{d}", .{d}),
-            .time => |t| try std.fmt.format(writer, "{d}", .{t}),
-            .timestamp => |ts| try std.fmt.format(writer, "{d}", .{ts}),
+            .boolean => |b| try writer.print("{}", .{b}),
+            .date => |d| try writer.print("{d}", .{d}),
+            .time => |t| try writer.print("{d}", .{t}),
+            .timestamp => |ts| try writer.print("{d}", .{ts}),
             .interval => |iv| {
                 // Format: "P<months>M<days>DT<seconds>S" or simplified
-                try std.fmt.format(
-                    writer,
+                try writer.print(
                     "{d} months {d} days {d} micros",
                     .{ iv.months, iv.days, iv.micros },
                 );
@@ -701,16 +700,15 @@ pub const Connection = struct {
                 const fractional_part = @mod(abs_val, std.math.pow(i128, 10, @intCast(scale)));
 
                 if (n.value < 0) try writer.writeByte('-');
-                try std.fmt.format(writer, "{d}", .{integer_part});
+                try writer.print("{d}", .{integer_part});
                 if (scale > 0) {
                     try writer.writeByte('.');
-                    try std.fmt.format(writer, "{d:0>[1]}", .{ fractional_part, scale });
+                    try writer.print("{d:0>[1]}", .{ fractional_part, scale });
                 }
             },
             .uuid => |u| {
                 // Format: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                try std.fmt.format(
-                    writer,
+                try writer.print(
                     "{x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-" ++
                         "{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}",
                     .{
@@ -733,7 +731,7 @@ pub const Connection = struct {
             },
         }
 
-        return try buf.toOwnedSlice(self.allocator);
+        return try buf.toOwnedSlice();
     }
 
     /// Get command tag for CommandComplete message
@@ -793,13 +791,13 @@ test "Connection init/deinit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_connection.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "testuser", "testdb");
@@ -817,13 +815,13 @@ test "valueToText - integer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_int.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -842,13 +840,13 @@ test "valueToText - text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_text.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -867,13 +865,13 @@ test "valueToText - null" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_null.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -892,13 +890,13 @@ test "getSQLState - error mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -914,13 +912,13 @@ test "getCommandTag - OK" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_cmdtag.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -939,13 +937,13 @@ test "handleParse - store prepared statement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -959,13 +957,13 @@ test "handleParse - store prepared statement" {
         .param_types = &param_types,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleParse(parse_msg, buf.writer(allocator));
+    try conn.handleParse(parse_msg, &buf.writer);
 
     // Verify ParseComplete was sent
-    try std.testing.expectEqual(@as(u8, '1'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, '1'), buf.written()[0]);
 
     // Verify statement was stored
     const stmt = conn.prepared_statements.get("stmt1").?;
@@ -980,13 +978,13 @@ test "handleBind - create portal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_bind.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1000,9 +998,9 @@ test "handleBind - create portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Now bind it
     const param_values = [_][]const u8{"42"};
@@ -1016,13 +1014,13 @@ test "handleBind - create portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
 
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Verify BindComplete was sent
-    try std.testing.expectEqual(@as(u8, '2'), bind_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, '2'), bind_buf.written()[0]);
 
     // Verify portal was stored
     const portal = conn.portals.get("portal1").?;
@@ -1037,13 +1035,13 @@ test "handleClose - statement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_close_stmt.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1057,20 +1055,20 @@ test "handleClose - statement" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Verify statement exists
     try std.testing.expect(conn.prepared_statements.contains("stmt1"));
 
     // Close the statement
-    var close_buf = std.ArrayListUnmanaged(u8){};
-    defer close_buf.deinit(allocator);
-    try conn.handleClose('S', "stmt1", close_buf.writer(allocator));
+    var close_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer close_buf.deinit();
+    try conn.handleClose('S', "stmt1", &close_buf.writer);
 
     // Verify CloseComplete was sent
-    try std.testing.expectEqual(@as(u8, '3'), close_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, '3'), close_buf.written()[0]);
 
     // Verify statement was removed
     try std.testing.expect(!conn.prepared_statements.contains("stmt1"));
@@ -1082,25 +1080,25 @@ test "handleSync - send ReadyForQuery" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_sync.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleSync(buf.writer(allocator));
+    try conn.handleSync(&buf.writer);
 
     // Verify ReadyForQuery was sent
-    try std.testing.expectEqual(@as(u8, 'Z'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'Z'), buf.written()[0]);
 }
 
 test "valueToText - real" {
@@ -1109,13 +1107,13 @@ test "valueToText - real" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_real.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1134,13 +1132,13 @@ test "valueToText - boolean true" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_bool_true.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1159,13 +1157,13 @@ test "valueToText - boolean false" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_bool_false.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1184,13 +1182,13 @@ test "valueToText - blob hex encoding" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_blob.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1210,13 +1208,13 @@ test "valueToText - uuid formatting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_uuid.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1253,13 +1251,13 @@ test "valueToText - json passthrough" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_json.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1278,13 +1276,13 @@ test "handleParse - replace existing statement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse_replace.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1298,9 +1296,9 @@ test "handleParse - replace existing statement" {
         .param_types = &param_types1,
     };
 
-    var buf1 = std.ArrayListUnmanaged(u8){};
-    defer buf1.deinit(allocator);
-    try conn.handleParse(parse_msg1, buf1.writer(allocator));
+    var buf1: std.Io.Writer.Allocating = .init(allocator);
+    defer buf1.deinit();
+    try conn.handleParse(parse_msg1, &buf1.writer);
 
     // Replace with second statement
     const param_types2 = [_]i32{ 23, 25 };
@@ -1310,9 +1308,9 @@ test "handleParse - replace existing statement" {
         .param_types = &param_types2,
     };
 
-    var buf2 = std.ArrayListUnmanaged(u8){};
-    defer buf2.deinit(allocator);
-    try conn.handleParse(parse_msg2, buf2.writer(allocator));
+    var buf2: std.Io.Writer.Allocating = .init(allocator);
+    defer buf2.deinit();
+    try conn.handleParse(parse_msg2, &buf2.writer);
 
     // Verify new statement replaced old one
     const stmt = conn.prepared_statements.get("stmt1").?;
@@ -1326,13 +1324,13 @@ test "handleParse - unnamed statement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse_unnamed.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1346,9 +1344,9 @@ test "handleParse - unnamed statement" {
         .param_types = &param_types,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
-    try conn.handleParse(parse_msg, buf.writer(allocator));
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    try conn.handleParse(parse_msg, &buf.writer);
 
     // Verify unnamed statement was stored with empty key
     const stmt = conn.prepared_statements.get("").?;
@@ -1361,13 +1359,13 @@ test "handleBind - parameter count mismatch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_bind_mismatch.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1381,9 +1379,9 @@ test "handleBind - parameter count mismatch" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Try to bind with only 1 parameter
     const param_values = [_][]const u8{"42"};
@@ -1397,13 +1395,13 @@ test "handleBind - parameter count mismatch" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
 
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Verify ErrorResponse was sent (message type 'E')
-    try std.testing.expectEqual(@as(u8, 'E'), bind_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'E'), bind_buf.written()[0]);
 }
 
 test "handleBind - statement not found" {
@@ -1412,13 +1410,13 @@ test "handleBind - statement not found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_bind_notfound.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1436,13 +1434,13 @@ test "handleBind - statement not found" {
         .result_formats = &result_formats,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleBind(bind_msg, buf.writer(allocator));
+    try conn.handleBind(bind_msg, &buf.writer);
 
     // Verify ErrorResponse was sent
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
 }
 
 test "handleBind - unnamed portal" {
@@ -1451,13 +1449,13 @@ test "handleBind - unnamed portal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_bind_unnamed.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1471,9 +1469,9 @@ test "handleBind - unnamed portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Bind with unnamed portal (empty name)
     const param_values = [_][]const u8{};
@@ -1487,10 +1485,10 @@ test "handleBind - unnamed portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
 
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Verify unnamed portal was created
     const portal = conn.portals.get("").?;
@@ -1503,13 +1501,13 @@ test "handleClose - portal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_close_portal.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1523,9 +1521,9 @@ test "handleClose - portal" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     const param_values = [_][]const u8{};
     const result_formats = [_]i16{};
@@ -1538,20 +1536,20 @@ test "handleClose - portal" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Verify portal exists
     try std.testing.expect(conn.portals.contains("portal1"));
 
     // Close the portal
-    var close_buf = std.ArrayListUnmanaged(u8){};
-    defer close_buf.deinit(allocator);
-    try conn.handleClose('P', "portal1", close_buf.writer(allocator));
+    var close_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer close_buf.deinit();
+    try conn.handleClose('P', "portal1", &close_buf.writer);
 
     // Verify CloseComplete was sent
-    try std.testing.expectEqual(@as(u8, '3'), close_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, '3'), close_buf.written()[0]);
 
     // Verify portal was removed
     try std.testing.expect(!conn.portals.contains("portal1"));
@@ -1563,25 +1561,25 @@ test "handleClose - nonexistent statement (no error)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_close_noexist.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
     // Close non-existent statement (should succeed silently)
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
-    try conn.handleClose('S', "nonexistent", buf.writer(allocator));
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    try conn.handleClose('S', "nonexistent", &buf.writer);
 
     // Verify CloseComplete was sent
-    try std.testing.expectEqual(@as(u8, '3'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, '3'), buf.written()[0]);
 }
 
 test "getSQLState - various errors" {
@@ -1590,13 +1588,13 @@ test "getSQLState - various errors" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate_all.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1718,13 +1716,13 @@ test "valueToText - very long text (>1MB)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_long.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1749,13 +1747,13 @@ test "valueToText - empty text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_empty.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1774,13 +1772,13 @@ test "valueToText - text with null bytes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_nullbytes.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1800,13 +1798,13 @@ test "valueToText - integer min/max values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_minmax.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1831,13 +1829,13 @@ test "valueToText - real edge values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_real_edge.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1868,13 +1866,13 @@ test "valueToText - blob empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_blob_empty.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1895,13 +1893,13 @@ test "valueToText - blob with all byte values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_blob_all.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1927,14 +1925,14 @@ test "getSQLState - comprehensive error mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate_comprehensive.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1954,13 +1952,13 @@ test "handleParse - very long statement name (255 chars)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse_long.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -1977,10 +1975,10 @@ test "handleParse - very long statement name (255 chars)" {
         .param_types = &[_]i32{},
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleParse(parse_msg, buf.writer(allocator));
+    try conn.handleParse(parse_msg, &buf.writer);
 
     // Verify it was stored
     try std.testing.expect(conn.prepared_statements.contains(long_name));
@@ -1992,13 +1990,13 @@ test "handleParse - statement name with special characters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse_special.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2011,10 +2009,10 @@ test "handleParse - statement name with special characters" {
         .param_types = &[_]i32{},
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleParse(parse_msg, buf.writer(allocator));
+    try conn.handleParse(parse_msg, &buf.writer);
 
     try std.testing.expect(conn.prepared_statements.contains(special_name));
 }
@@ -2025,13 +2023,13 @@ test "handleBind - very long portal name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_bind_long.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2045,9 +2043,9 @@ test "handleBind - very long portal name" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Create 255-character portal name
     const long_portal = try allocator.alloc(u8, 255);
@@ -2065,9 +2063,9 @@ test "handleBind - very long portal name" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     try std.testing.expect(conn.portals.contains(long_portal));
 }
@@ -2078,13 +2076,13 @@ test "handleClose - close same statement twice (idempotent)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_close_twice.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2097,18 +2095,18 @@ test "handleClose - close same statement twice (idempotent)" {
         .param_types = &[_]i32{},
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Close it twice - should not error
-    var close_buf1 = std.ArrayListUnmanaged(u8){};
-    defer close_buf1.deinit(allocator);
-    try conn.handleClose('S', "stmt", close_buf1.writer(allocator));
+    var close_buf1: std.Io.Writer.Allocating = .init(allocator);
+    defer close_buf1.deinit();
+    try conn.handleClose('S', "stmt", &close_buf1.writer);
 
-    var close_buf2 = std.ArrayListUnmanaged(u8){};
-    defer close_buf2.deinit(allocator);
-    try conn.handleClose('S', "stmt", close_buf2.writer(allocator)); // Second close should be no-op
+    var close_buf2: std.Io.Writer.Allocating = .init(allocator);
+    defer close_buf2.deinit();
+    try conn.handleClose('S', "stmt", &close_buf2.writer); // Second close should be no-op
 
     try std.testing.expect(!conn.prepared_statements.contains("stmt"));
 }
@@ -2153,13 +2151,13 @@ test "handleParse - many statements stress" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_parse_many.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2177,9 +2175,9 @@ test "handleParse - many statements stress" {
             .param_types = &[_]i32{},
         };
 
-        var buf = std.ArrayListUnmanaged(u8){};
-        defer buf.deinit(allocator);
-        try conn.handleParse(parse_msg, buf.writer(allocator));
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
+        try conn.handleParse(parse_msg, &buf.writer);
     }
 
     try std.testing.expectEqual(@as(usize, 100), conn.prepared_statements.count());
@@ -2191,13 +2189,13 @@ test "valueToText - all Value type variants coverage" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_value_variants.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2254,13 +2252,13 @@ test "handleExecute - max_rows limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_execute_maxrows.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     // Create test table with multiple rows
@@ -2282,9 +2280,9 @@ test "handleExecute - max_rows limit" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Bind portal
     const param_values = [_][]const u8{};
@@ -2298,19 +2296,19 @@ test "handleExecute - max_rows limit" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Test 1: Execute with max_rows = 0 (all rows)
     {
-        var exec_buf = std.ArrayListUnmanaged(u8){};
-        defer exec_buf.deinit(allocator);
-        try conn.handleExecute("portal1", 0, exec_buf.writer(allocator));
+        var exec_buf: std.Io.Writer.Allocating = .init(allocator);
+        defer exec_buf.deinit();
+        try conn.handleExecute("portal1", 0, &exec_buf.writer);
 
         // Count DataRow messages (message type 'D')
         var row_count: usize = 0;
-        for (exec_buf.items) |byte| {
+        for (exec_buf.written()) |byte| {
             if (byte == 'D') row_count += 1;
         }
         try std.testing.expectEqual(@as(usize, 5), row_count);
@@ -2318,13 +2316,13 @@ test "handleExecute - max_rows limit" {
 
     // Test 2: Execute with max_rows = 2
     {
-        var exec_buf2 = std.ArrayListUnmanaged(u8){};
-        defer exec_buf2.deinit(allocator);
-        try conn.handleExecute("portal1", 2, exec_buf2.writer(allocator));
+        var exec_buf2: std.Io.Writer.Allocating = .init(allocator);
+        defer exec_buf2.deinit();
+        try conn.handleExecute("portal1", 2, &exec_buf2.writer);
 
         // Count DataRow messages
         var row_count: usize = 0;
-        for (exec_buf2.items) |byte| {
+        for (exec_buf2.written()) |byte| {
             if (byte == 'D') row_count += 1;
         }
         try std.testing.expectEqual(@as(usize, 2), row_count);
@@ -2332,13 +2330,13 @@ test "handleExecute - max_rows limit" {
 
     // Test 3: Execute with max_rows = 10 (more than available)
     {
-        var exec_buf3 = std.ArrayListUnmanaged(u8){};
-        defer exec_buf3.deinit(allocator);
-        try conn.handleExecute("portal1", 10, exec_buf3.writer(allocator));
+        var exec_buf3: std.Io.Writer.Allocating = .init(allocator);
+        defer exec_buf3.deinit();
+        try conn.handleExecute("portal1", 10, &exec_buf3.writer);
 
         // Count DataRow messages - should return all 5 rows
         var row_count: usize = 0;
-        for (exec_buf3.items) |byte| {
+        for (exec_buf3.written()) |byte| {
             if (byte == 'D') row_count += 1;
         }
         try std.testing.expectEqual(@as(usize, 5), row_count);
@@ -2346,13 +2344,13 @@ test "handleExecute - max_rows limit" {
 
     // Test 4: Execute with max_rows = 1
     {
-        var exec_buf4 = std.ArrayListUnmanaged(u8){};
-        defer exec_buf4.deinit(allocator);
-        try conn.handleExecute("portal1", 1, exec_buf4.writer(allocator));
+        var exec_buf4: std.Io.Writer.Allocating = .init(allocator);
+        defer exec_buf4.deinit();
+        try conn.handleExecute("portal1", 1, &exec_buf4.writer);
 
         // Count DataRow messages
         var row_count: usize = 0;
-        for (exec_buf4.items) |byte| {
+        for (exec_buf4.written()) |byte| {
             if (byte == 'D') row_count += 1;
         }
         try std.testing.expectEqual(@as(usize, 1), row_count);
@@ -2365,13 +2363,13 @@ test "handleExecute - max_rows with negative value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_execute_negative.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     // Create test table
@@ -2390,9 +2388,9 @@ test "handleExecute - max_rows with negative value" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     const param_values = [_][]const u8{};
     const result_formats = [_]i16{};
@@ -2405,18 +2403,18 @@ test "handleExecute - max_rows with negative value" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Execute with negative max_rows (should return all rows)
-    var exec_buf = std.ArrayListUnmanaged(u8){};
-    defer exec_buf.deinit(allocator);
-    try conn.handleExecute("portal1", -1, exec_buf.writer(allocator));
+    var exec_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer exec_buf.deinit();
+    try conn.handleExecute("portal1", -1, &exec_buf.writer);
 
     // Count DataRow messages - should return all 2 rows
     var row_count: usize = 0;
-    for (exec_buf.items) |byte| {
+    for (exec_buf.written()) |byte| {
         if (byte == 'D') row_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), row_count);
@@ -2428,13 +2426,13 @@ test "handleExecute - with parameter binding" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_execute_params.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     // Create test table
@@ -2454,9 +2452,9 @@ test "handleExecute - with parameter binding" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Bind portal with parameter values
     const param_values = [_][]const u8{ "bob", "100" };
@@ -2470,18 +2468,18 @@ test "handleExecute - with parameter binding" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Execute with parameters
-    var exec_buf = std.ArrayListUnmanaged(u8){};
-    defer exec_buf.deinit(allocator);
-    try conn.handleExecute("portal1", 0, exec_buf.writer(allocator));
+    var exec_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer exec_buf.deinit();
+    try conn.handleExecute("portal1", 0, &exec_buf.writer);
 
     // Should return 1 row (bob with value 200, which is > 100)
     var row_count: usize = 0;
-    for (exec_buf.items) |byte| {
+    for (exec_buf.written()) |byte| {
         if (byte == 'D') row_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), row_count);
@@ -2495,13 +2493,13 @@ test "typeOidForValue - integer type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_integer.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2518,13 +2516,13 @@ test "typeOidForValue - text type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_text.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2541,13 +2539,13 @@ test "typeOidForValue - boolean type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_boolean.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2564,13 +2562,13 @@ test "typeOidForValue - real type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_real.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2587,13 +2585,13 @@ test "typeOidForValue - date type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_date.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2610,13 +2608,13 @@ test "typeOidForValue - timestamp type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_timestamp.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2633,13 +2631,13 @@ test "typeOidForValue - numeric type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_numeric.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2656,13 +2654,13 @@ test "typeOidForValue - uuid type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_uuid.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2683,13 +2681,13 @@ test "typeOidForValue - null type mapping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_oid_null.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2706,13 +2704,13 @@ test "typeSizeForValue - integer type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_integer.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2729,13 +2727,13 @@ test "typeSizeForValue - boolean type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_boolean.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2752,13 +2750,13 @@ test "typeSizeForValue - text type size (variable length)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_text.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2775,13 +2773,13 @@ test "typeSizeForValue - real type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_real.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2798,13 +2796,13 @@ test "typeSizeForValue - date type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_date.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2821,13 +2819,13 @@ test "typeSizeForValue - uuid type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_uuid.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2848,13 +2846,13 @@ test "typeSizeForValue - null type size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_type_size_null.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2871,13 +2869,13 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_row_desc_mixed.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2892,17 +2890,17 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     values[1] = Value{ .text = "test" };
     values[2] = Value{ .boolean = true };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
     // Call sendRowDescription with the row values
-    try conn.sendRowDescription(buf.writer(allocator), &column_names, values);
+    try conn.sendRowDescription(&buf.writer, &column_names, values);
 
     // Verify message type is 'T' (RowDescription)
-    try std.testing.expectEqual(@as(u8, 'T'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'T'), buf.written()[0]);
 
     // Parse field count from bytes 5-7 (after length)
-    const field_count = std.mem.readInt(i16, buf.items[5..7], .big);
+    const field_count = std.mem.readInt(i16, buf.written()[5..7], .big);
     try std.testing.expectEqual(@as(i16, 3), field_count);
 
     // Extract and verify OIDs from the wire format
@@ -2920,7 +2918,7 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     // Skip column_attr_number (2 bytes)
     offset += 2;
     // Read type_oid for first column (should be 20 for integer)
-    const first_oid = std.mem.readInt(i32, buf.items[offset..][0..4], .big);
+    const first_oid = std.mem.readInt(i32, buf.written()[offset..][0..4], .big);
     try std.testing.expectEqual(@as(i32, 20), first_oid); // INT8 OID
 
     offset += 4; // Skip type_oid
@@ -2936,7 +2934,7 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     // Skip column_attr_number (2 bytes)
     offset += 2;
     // Read type_oid for second column (should be 25 for text)
-    const second_oid = std.mem.readInt(i32, buf.items[offset..][0..4], .big);
+    const second_oid = std.mem.readInt(i32, buf.written()[offset..][0..4], .big);
     try std.testing.expectEqual(@as(i32, 25), second_oid); // TEXT OID
 
     offset += 4; // Skip type_oid
@@ -2952,7 +2950,7 @@ test "sendRowDescription with mixed types produces correct OIDs" {
     // Skip column_attr_number (2 bytes)
     offset += 2;
     // Read type_oid for third column (should be 16 for boolean)
-    const third_oid = std.mem.readInt(i32, buf.items[offset..][0..4], .big);
+    const third_oid = std.mem.readInt(i32, buf.written()[offset..][0..4], .big);
     try std.testing.expectEqual(@as(i32, 16), third_oid); // BOOL OID
 }
 
@@ -2962,13 +2960,13 @@ test "sendRowDescription with NULL values defaults to TEXT OID" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_row_desc_null.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -2982,16 +2980,16 @@ test "sendRowDescription with NULL values defaults to TEXT OID" {
     values[0] = Value.null_value;
     values[1] = Value.null_value;
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.sendRowDescription(buf.writer(allocator), &column_names, values);
+    try conn.sendRowDescription(&buf.writer, &column_names, values);
 
     // Verify message type
-    try std.testing.expectEqual(@as(u8, 'T'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'T'), buf.written()[0]);
 
     // Parse field count
-    const field_count = std.mem.readInt(i16, buf.items[5..7], .big);
+    const field_count = std.mem.readInt(i16, buf.written()[5..7], .big);
     try std.testing.expectEqual(@as(i16, 2), field_count);
 
     // Parse OID for first column (should default to 25 for NULL)
@@ -2999,7 +2997,7 @@ test "sendRowDescription with NULL values defaults to TEXT OID" {
     offset += "col1".len + 1; // Skip field name
     offset += 4; // Skip table_oid
     offset += 2; // Skip column_attr_number
-    const first_oid = std.mem.readInt(i32, buf.items[offset..][0..4], .big);
+    const first_oid = std.mem.readInt(i32, buf.written()[offset..][0..4], .big);
     try std.testing.expectEqual(@as(i32, 25), first_oid); // TEXT OID for NULL
 
     offset += 4; // Skip type_oid
@@ -3011,7 +3009,7 @@ test "sendRowDescription with NULL values defaults to TEXT OID" {
     offset += "col2".len + 1; // Skip field name
     offset += 4; // Skip table_oid
     offset += 2; // Skip column_attr_number
-    const second_oid = std.mem.readInt(i32, buf.items[offset..][0..4], .big);
+    const second_oid = std.mem.readInt(i32, buf.written()[offset..][0..4], .big);
     try std.testing.expectEqual(@as(i32, 25), second_oid); // TEXT OID for NULL
 }
 
@@ -3023,27 +3021,27 @@ test "handleDescribe - unknown statement (returns error)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_unknown_stmt.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
     // Try to describe non-existent statement
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleDescribe('S', "nonexistent", buf.writer(allocator));
+    try conn.handleDescribe('S', "nonexistent", &buf.writer);
 
     // Should send ErrorResponse (message type 'E')
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
 }
 
 test "handleDescribe - unknown portal (returns error)" {
@@ -3052,27 +3050,27 @@ test "handleDescribe - unknown portal (returns error)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_unknown_portal.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
     // Try to describe non-existent portal
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleDescribe('P', "nonexistent", buf.writer(allocator));
+    try conn.handleDescribe('P', "nonexistent", &buf.writer);
 
     // Should send ErrorResponse
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
 }
 
 test "handleDescribe - statement with parameters" {
@@ -3081,14 +3079,14 @@ test "handleDescribe - statement with parameters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_stmt_params.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3102,23 +3100,23 @@ test "handleDescribe - statement with parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('S', "stmt1", describe_buf.writer(allocator));
+    try conn.handleDescribe('S', "stmt1", &describe_buf.writer);
 
     // Should start with ParameterDescription ('t')
-    try std.testing.expectEqual(@as(u8, 't'), describe_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 't'), describe_buf.written()[0]);
 
     // Verify parameter count is 2
-    const param_len = std.mem.readInt(i32, describe_buf.items[1..5], .big);
+    const param_len = std.mem.readInt(i32, describe_buf.written()[1..5], .big);
     try std.testing.expect(param_len > 0);
-    const param_count = std.mem.readInt(i16, describe_buf.items[5..7], .big);
+    const param_count = std.mem.readInt(i16, describe_buf.written()[5..7], .big);
     try std.testing.expectEqual(@as(i16, 2), param_count);
 }
 
@@ -3128,14 +3126,14 @@ test "handleDescribe - statement with zero parameters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_stmt_no_params.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3149,21 +3147,21 @@ test "handleDescribe - statement with zero parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('S', "stmt1", describe_buf.writer(allocator));
+    try conn.handleDescribe('S', "stmt1", &describe_buf.writer);
 
     // Should still send ParameterDescription (with count 0)
-    try std.testing.expectEqual(@as(u8, 't'), describe_buf.items[0]);
-    const param_len = std.mem.readInt(i32, describe_buf.items[1..5], .big);
+    try std.testing.expectEqual(@as(u8, 't'), describe_buf.written()[0]);
+    const param_len = std.mem.readInt(i32, describe_buf.written()[1..5], .big);
     try std.testing.expect(param_len >= 6); // At least length + count
-    const param_count = std.mem.readInt(i16, describe_buf.items[5..7], .big);
+    const param_count = std.mem.readInt(i16, describe_buf.written()[5..7], .big);
     try std.testing.expectEqual(@as(i16, 0), param_count);
 }
 
@@ -3173,14 +3171,14 @@ test "handleDescribe - portal with bound parameters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_portal_bound.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3194,9 +3192,9 @@ test "handleDescribe - portal with bound parameters" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Bind to create portal
     const param_values = [_][]const u8{"42"};
@@ -3210,20 +3208,20 @@ test "handleDescribe - portal with bound parameters" {
         .result_formats = &result_formats,
     };
 
-    var bind_buf = std.ArrayListUnmanaged(u8){};
-    defer bind_buf.deinit(allocator);
-    try conn.handleBind(bind_msg, bind_buf.writer(allocator));
+    var bind_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer bind_buf.deinit();
+    try conn.handleBind(bind_msg, &bind_buf.writer);
 
     // Describe the portal
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('P', "portal1", describe_buf.writer(allocator));
+    try conn.handleDescribe('P', "portal1", &describe_buf.writer);
 
     // Portal Describe should NOT send ParameterDescription
     // It should go straight to RowDescription or NoData
     // Check that first message is NOT 't' (ParameterDescription)
-    try std.testing.expect(describe_buf.items[0] != 't');
+    try std.testing.expect(describe_buf.written()[0] != 't');
 }
 
 test "handleDescribe - INSERT without RETURNING returns NoData" {
@@ -3232,14 +3230,14 @@ test "handleDescribe - INSERT without RETURNING returns NoData" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_insert_nodata.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3253,30 +3251,30 @@ test "handleDescribe - INSERT without RETURNING returns NoData" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('S', "insert_stmt", describe_buf.writer(allocator));
+    try conn.handleDescribe('S', "insert_stmt", &describe_buf.writer);
 
     // Should contain ParameterDescription
-    try std.testing.expectEqual(@as(u8, 't'), describe_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 't'), describe_buf.written()[0]);
 
     // After ParameterDescription, should see NoData ('n')
     // Find NoData in the buffer (it should follow ParameterDescription)
     const param_desc_len_offset = 1;
     const param_desc_len =
-        std.mem.readInt(i32, describe_buf.items[param_desc_len_offset..][0..4], .big);
+        std.mem.readInt(i32, describe_buf.written()[param_desc_len_offset..][0..4], .big);
     // Message layout is [type_byte(1)][length(4 incl. itself)][payload]; the length
     // field already counts itself, so the next message starts right after it.
     const no_data_offset: usize = 1 + @as(usize, @intCast(param_desc_len));
 
-    if (no_data_offset < describe_buf.items.len) {
-        try std.testing.expectEqual(@as(u8, 'n'), describe_buf.items[no_data_offset]);
+    if (no_data_offset < describe_buf.written().len) {
+        try std.testing.expectEqual(@as(u8, 'n'), describe_buf.written()[no_data_offset]);
     }
 }
 
@@ -3286,14 +3284,14 @@ test "handleDescribe - SELECT with columns returns RowDescription" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_select_rowdesc.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3307,23 +3305,23 @@ test "handleDescribe - SELECT with columns returns RowDescription" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('S', "select_stmt", describe_buf.writer(allocator));
+    try conn.handleDescribe('S', "select_stmt", &describe_buf.writer);
 
     // Should start with ParameterDescription
-    try std.testing.expectEqual(@as(u8, 't'), describe_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 't'), describe_buf.written()[0]);
 
     // After ParameterDescription, should find RowDescription ('T')
     // Calculate offset: 1 (type) + 4 (length) + 2 (count) + 0 (no params) = 7
-    try std.testing.expect(describe_buf.items.len > 7);
-    try std.testing.expectEqual(@as(u8, 'T'), describe_buf.items[7]);
+    try std.testing.expect(describe_buf.written().len > 7);
+    try std.testing.expectEqual(@as(u8, 'T'), describe_buf.written()[7]);
 }
 
 test "handleDescribe - SELECT with zero rows still sends RowDescription" {
@@ -3332,14 +3330,14 @@ test "handleDescribe - SELECT with zero rows still sends RowDescription" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_empty_select.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3353,26 +3351,26 @@ test "handleDescribe - SELECT with zero rows still sends RowDescription" {
         .param_types = &param_types,
     };
 
-    var parse_buf = std.ArrayListUnmanaged(u8){};
-    defer parse_buf.deinit(allocator);
-    try conn.handleParse(parse_msg, parse_buf.writer(allocator));
+    var parse_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer parse_buf.deinit();
+    try conn.handleParse(parse_msg, &parse_buf.writer);
 
     // Describe the statement
-    var describe_buf = std.ArrayListUnmanaged(u8){};
-    defer describe_buf.deinit(allocator);
+    var describe_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer describe_buf.deinit();
 
-    try conn.handleDescribe('S', "empty_select", describe_buf.writer(allocator));
+    try conn.handleDescribe('S', "empty_select", &describe_buf.writer);
 
     // CRITICAL: Even though query returns 0 rows, Describe must return RowDescription,
     // NOT NoData. This is because Describe is static (determined from query shape),
     // not dynamic (from actual result).
-    try std.testing.expectEqual(@as(u8, 't'), describe_buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 't'), describe_buf.written()[0]);
 
     // Should have RowDescription, not NoData
-    try std.testing.expect(describe_buf.items.len > 7);
+    try std.testing.expect(describe_buf.written().len > 7);
     // Look for RowDescription (should be after ParameterDescription)
     var found_row_desc = false;
-    for (describe_buf.items[7..]) |byte| {
+    for (describe_buf.written()[7..]) |byte| {
         if (byte == 'T') {
             found_row_desc = true;
             break;
@@ -3387,14 +3385,14 @@ test "handleBind - error sets awaiting_sync true and does not send ReadyForQuery
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_bind_error_awaiting_sync.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3411,14 +3409,14 @@ test "handleBind - error sets awaiting_sync true and does not send ReadyForQuery
         .result_formats = &result_formats,
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleBind(bind_msg, buf.writer(allocator));
+    try conn.handleBind(bind_msg, &buf.writer);
 
     try std.testing.expect(conn.awaiting_sync);
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.written(), 'Z'));
 }
 
 test "handleExecute - error sets awaiting_sync true and does not send ReadyForQuery" {
@@ -3427,27 +3425,27 @@ test "handleExecute - error sets awaiting_sync true and does not send ReadyForQu
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_execute_error_awaiting_sync.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleExecute("nonexistent_portal", 0, buf.writer(allocator));
+    try conn.handleExecute("nonexistent_portal", 0, &buf.writer);
 
     try std.testing.expect(conn.awaiting_sync);
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.written(), 'Z'));
 }
 
 test "handleDescribe - error sets awaiting_sync true and does not send ReadyForQuery" {
@@ -3456,27 +3454,27 @@ test "handleDescribe - error sets awaiting_sync true and does not send ReadyForQ
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_describe_error_awaiting_sync.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
     defer conn.deinit();
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleDescribe('S', "nonexistent_stmt", buf.writer(allocator));
+    try conn.handleDescribe('S', "nonexistent_stmt", &buf.writer);
 
     try std.testing.expect(conn.awaiting_sync);
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(u8, buf.items, 'Z'));
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, buf.written(), 'Z'));
 }
 
 test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
@@ -3485,14 +3483,14 @@ test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_sync_reset_awaiting_sync.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3500,13 +3498,13 @@ test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
 
     conn.awaiting_sync = true;
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleSync(buf.writer(allocator));
+    try conn.handleSync(&buf.writer);
 
     try std.testing.expect(!conn.awaiting_sync);
-    try std.testing.expectEqual(@as(u8, 'Z'), buf.items[0]);
+    try std.testing.expectEqual(@as(u8, 'Z'), buf.written()[0]);
 }
 
 test "handleSimpleQuery - error does not set awaiting_sync and sends ReadyForQuery" {
@@ -3515,13 +3513,13 @@ test "handleSimpleQuery - error does not set awaiting_sync and sends ReadyForQue
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_simple_query_error.db", .{dir_path});
 
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     var conn = try Connection.init(allocator, &db, "user", "db");
@@ -3531,12 +3529,12 @@ test "handleSimpleQuery - error does not set awaiting_sync and sends ReadyForQue
         .query = "SELECT * FROM nonexistent_table_xyz",
     };
 
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
-    try conn.handleSimpleQuery(query_msg, buf.writer(allocator));
+    try conn.handleSimpleQuery(query_msg, &buf.writer);
 
     try std.testing.expect(!conn.awaiting_sync);
-    try std.testing.expectEqual(@as(u8, 'E'), buf.items[0]);
-    try std.testing.expect(std.mem.indexOfScalar(u8, buf.items, 'Z') != null);
+    try std.testing.expectEqual(@as(u8, 'E'), buf.written()[0]);
+    try std.testing.expect(std.mem.findScalar(u8, buf.written(), 'Z') != null);
 }

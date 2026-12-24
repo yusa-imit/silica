@@ -4,6 +4,7 @@
 //! Runs on replica servers to maintain synchronized copy.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const LSN = protocol.LSN;
@@ -25,7 +26,7 @@ pub const Error = error{
     ProtocolError,
     /// Apply failed
     ApplyFailed,
-} || Allocator.Error || std.fs.File.WriteError || std.fs.File.ReadError;
+} || Allocator.Error || std.Io.File.Writer.Error || std.Io.File.Reader.Error;
 
 /// Pack Lsn into u64: (checkpoint_seq << 32) | frame_index
 pub fn packLsn(lsn: Lsn) LSN {
@@ -53,6 +54,8 @@ pub const Config = struct {
 
 /// WAL Receiver state
 pub const WalReceiver = struct {
+    /// Used for file and wall-clock operations. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Configuration
@@ -68,33 +71,34 @@ pub const WalReceiver = struct {
     /// Connection established flag
     connected: bool,
     /// WAL file for writing received data
-    wal_file: ?std.fs.File,
+    wal_file: ?std.Io.File,
     /// Apply buffer
     apply_buffer: std.ArrayList(u8),
     /// Optional TCP stream for transport (phase 2+)
-    stream: ?std.net.Stream = null,
+    stream: ?Io.net.Stream = null,
     /// Optional local WAL for phase 4+ real frame application
     local_wal: ?*wal_mod.Wal = null,
     /// Optional local Pager for phase 4+ real frame application
     local_pager: ?*page_mod.Pager = null,
 
-    pub fn init(allocator: Allocator, config: Config) !WalReceiver {
+    pub fn init(io: Io, allocator: Allocator, config: Config) !WalReceiver {
         return .{
+            .io = io,
             .allocator = allocator,
             .config = config,
             .write_lsn = .{ .checkpoint_seq = 0, .frame_index = 0 },
             .flush_lsn = .{ .checkpoint_seq = 0, .frame_index = 0 },
             .apply_lsn = .{ .checkpoint_seq = 0, .frame_index = 0 },
-            .last_status_update = std.time.microTimestamp(),
+            .last_status_update = Io.Clock.real.now(io).toMicroseconds(),
             .connected = false,
             .wal_file = null,
-            .apply_buffer = std.ArrayList(u8){},
+            .apply_buffer = std.ArrayList(u8).empty,
         };
     }
 
     pub fn deinit(self: *WalReceiver) void {
         if (self.wal_file) |*file| {
-            file.close();
+            file.close(self.io);
         }
         self.apply_buffer.deinit(self.allocator);
     }
@@ -189,7 +193,7 @@ pub const WalReceiver = struct {
 
     /// Create standby status update message
     pub fn createStatusUpdate(self: *WalReceiver, reply_requested: bool) FrontendMessage {
-        self.last_status_update = std.time.microTimestamp();
+        self.last_status_update = Io.Clock.real.now(self.io).toMicroseconds();
         return .{
             .standby_status = .{
                 .write_lsn = packLsn(self.write_lsn),
@@ -203,7 +207,7 @@ pub const WalReceiver = struct {
 
     /// Check if status update should be sent
     pub fn shouldSendStatus(self: *WalReceiver) bool {
-        const now = std.time.microTimestamp();
+        const now = Io.Clock.real.now(self.io).toMicroseconds();
         const elapsed_us = now - self.last_status_update;
         const threshold_us = @as(i64, @intCast(self.config.status_interval_ms)) * 1000;
         return elapsed_us >= threshold_us;
@@ -279,7 +283,7 @@ test "WalReceiver init and deinit" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     const expected_lsn = Lsn{ .checkpoint_seq = 0, .frame_index = 0 };
@@ -297,7 +301,7 @@ test "WalReceiver connect" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(1000);
@@ -317,7 +321,7 @@ test "WalReceiver disconnect" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(0);
@@ -334,7 +338,7 @@ test "WalReceiver process WAL data" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(1000);
@@ -356,7 +360,7 @@ test "WalReceiver process WAL data with LSN mismatch" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(1000);
@@ -375,7 +379,7 @@ test "WalReceiver process keepalive" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     const reply_needed = try receiver.processKeepalive(5000, true);
@@ -393,7 +397,7 @@ test "WalReceiver create status update" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     receiver.write_lsn = unpackLsn(1000);
@@ -417,14 +421,14 @@ test "WalReceiver should send status" {
         .status_interval_ms = 100,
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     // Initially should not send
     try std.testing.expectEqual(false, receiver.shouldSendStatus());
 
     // Wait for interval
-    std.Thread.sleep(110 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(110 * std.time.ns_per_ms), .awake);
 
     // Now should send
     try std.testing.expectEqual(true, receiver.shouldSendStatus());
@@ -472,7 +476,7 @@ test "WalReceiver get replication lag" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     receiver.apply_lsn = unpackLsn(1000);
@@ -493,7 +497,7 @@ test "WalReceiver continuous WAL application" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(0);
@@ -519,7 +523,7 @@ test "WalReceiver — very large replication lag" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     receiver.apply_lsn = unpackLsn(1000);
@@ -538,7 +542,7 @@ test "WalReceiver — empty primary conninfo" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try std.testing.expectEqualStrings("", receiver.config.primary_conninfo);
@@ -552,7 +556,7 @@ test "WalReceiver — multiple disconnect calls" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(0);
@@ -574,7 +578,7 @@ test "WalReceiver — process WAL data with zero-length data" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(0);
@@ -608,7 +612,7 @@ test "WalReceiver — zero status interval" {
         .status_interval_ms = 0,
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     // With zero interval, should always return true
@@ -623,7 +627,7 @@ test "WalReceiver — keepalive with reply not requested" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     const reply_requested = receiver.processKeepalive(5000, false);
@@ -638,7 +642,7 @@ test "WalReceiver — process WAL data updates all LSN fields" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     try receiver.connect(0);
@@ -661,7 +665,7 @@ test "Phase 4: receiver applies real WAL frames to local Wal and Pager" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var src_path_buf: [512]u8 = undefined;
@@ -679,7 +683,7 @@ test "Phase 4: receiver applies real WAL frames to local Wal and Pager" {
     );
 
     // Source side: create Wal, write pages, commit
-    var src_wal = try wal_mod.Wal.init(allocator, src_path, 4096);
+    var src_wal = try wal_mod.Wal.init(std.testing.io, allocator, src_path, 4096);
     defer src_wal.deinit();
 
     var page_data1: [4096]u8 = undefined;
@@ -704,10 +708,15 @@ test "Phase 4: receiver applies real WAL frames to local Wal and Pager" {
     try std.testing.expect(read_result.bytes_read > 0);
 
     // Destination side: create Pager and Wal
-    var dst_pager = try page_mod.Pager.init(allocator, dst_path, .{ .page_size = 4096 });
+    var dst_pager = try page_mod.Pager.init(
+        std.testing.io,
+        allocator,
+        dst_path,
+        .{ .page_size = 4096 },
+    );
     defer dst_pager.deinit();
 
-    var dst_wal = try wal_mod.Wal.init(allocator, dst_path, 4096);
+    var dst_wal = try wal_mod.Wal.init(std.testing.io, allocator, dst_path, 4096);
     defer dst_wal.deinit();
 
     // Create receiver with local_wal and local_pager set
@@ -716,7 +725,7 @@ test "Phase 4: receiver applies real WAL frames to local Wal and Pager" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     receiver.local_wal = &dst_wal;
@@ -746,7 +755,7 @@ test "Phase 4: receiver with non-commit frame does not checkpoint yet" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var src_path_buf: [512]u8 = undefined;
@@ -764,7 +773,7 @@ test "Phase 4: receiver with non-commit frame does not checkpoint yet" {
     );
 
     // Source side: write 2 frames and commit
-    var src_wal = try wal_mod.Wal.init(allocator, src_path, 4096);
+    var src_wal = try wal_mod.Wal.init(std.testing.io, allocator, src_path, 4096);
     defer src_wal.deinit();
 
     var page_data1: [4096]u8 = undefined;
@@ -790,10 +799,15 @@ test "Phase 4: receiver with non-commit frame does not checkpoint yet" {
     const first_frame = frame_buf[0..frame_size];
 
     // Destination side
-    var dst_pager = try page_mod.Pager.init(allocator, dst_path, .{ .page_size = 4096 });
+    var dst_pager = try page_mod.Pager.init(
+        std.testing.io,
+        allocator,
+        dst_path,
+        .{ .page_size = 4096 },
+    );
     defer dst_pager.deinit();
 
-    var dst_wal = try wal_mod.Wal.init(allocator, dst_path, 4096);
+    var dst_wal = try wal_mod.Wal.init(std.testing.io, allocator, dst_path, 4096);
     defer dst_wal.deinit();
 
     const config = Config{
@@ -801,7 +815,7 @@ test "Phase 4: receiver with non-commit frame does not checkpoint yet" {
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     receiver.local_wal = &dst_wal;
@@ -830,7 +844,7 @@ test "Phase 4: regression guard — receiver with null local_wal/local_pager unc
         .slot_name = "test-slot",
     };
 
-    var receiver = try WalReceiver.init(allocator, config);
+    var receiver = try WalReceiver.init(std.testing.io, allocator, config);
     defer receiver.deinit();
 
     // Explicitly verify local_wal and local_pager are null (regression guard)

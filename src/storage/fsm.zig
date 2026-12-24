@@ -547,13 +547,13 @@ test "disk persistence roundtrip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_persist.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(std.testing.allocator, test_path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, test_path, .{});
     defer pager.deinit();
 
     // Create and populate an FSM
@@ -589,14 +589,19 @@ test "disk persistence with many entries spanning multiple pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_multi_page.db", .{dir_path});
 
     // Use small page size to force multiple FSM pages
-    var pager = try page_mod.Pager.init(std.testing.allocator, test_path, .{ .page_size = 512 });
+    var pager = try page_mod.Pager.init(
+        std.testing.io,
+        std.testing.allocator,
+        test_path,
+        .{ .page_size = 512 },
+    );
     defer pager.deinit();
 
     var fsm = FreeSpaceMap.init(std.testing.allocator, pager.page_size);
@@ -629,13 +634,13 @@ test "loadFromDisk with invalid head returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_invalid.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(std.testing.allocator, test_path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, test_path, .{});
     defer pager.deinit();
 
     var fsm = FreeSpaceMap.init(std.testing.allocator, pager.page_size);
@@ -654,13 +659,13 @@ test "empty FSM saveToDisk returns 0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_empty.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(std.testing.allocator, test_path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, test_path, .{});
     defer pager.deinit();
 
     var fsm = FreeSpaceMap.init(std.testing.allocator, pager.page_size);
@@ -761,13 +766,13 @@ test "FSM saveToDisk with invalid pager" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_save_error.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(std.testing.allocator, path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, path, .{});
     pager.deinit(); // Close the file
 
     // Attempting to save should fail
@@ -781,13 +786,13 @@ test "FSM loadFromDisk with corrupted data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_load_corrupt.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(allocator, path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a page and write garbage
@@ -814,13 +819,13 @@ test "FSM loadFromDisk with page beyond file bounds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_load_bounds.db", .{dir_path});
 
-    var pager = try page_mod.Pager.init(std.testing.allocator, path, .{});
+    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, path, .{});
     defer pager.deinit();
 
     // Page beyond bounds → no-op (graceful handling of corrupt metadata)

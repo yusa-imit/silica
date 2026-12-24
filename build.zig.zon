@@ -2,15 +2,15 @@
     .name = .silica,
     .fingerprint = 0xeac51a4ea05a9705,
     .version = "1.0.1",
-    .minimum_zig_version = "0.15.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sailor = .{
-            .url = "https://github.com/yusa-imit/sailor/archive/refs/tags/v2.99.0.tar.gz",
-            .hash = "sailor-2.99.0-53_z3BPpTgDiJ1aYF1D69C5jxmawDagyM3ztJkVKf9hH",
+            .url = "https://github.com/yusa-imit/sailor/archive/refs/tags/v4.0.0.tar.gz",
+            .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .zuda = .{
-            .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v2.3.0.tar.gz",
-            .hash = "zuda-2.3.0-ih6_-KK64gCLmirCAaYSCL_kL_qq0Kb0_Mgglv-nOPb4",
+            .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
+            .hash = "zuda-3.0.0-ih6_-IH_7gA5ftCT_qUbUANpGG2cwK_KBx2S-FXg4Hao",
         },
     },
     .paths = .{

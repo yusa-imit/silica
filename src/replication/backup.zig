@@ -4,6 +4,7 @@
 //! Creates consistent snapshots of database files at specific LSN positions.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const LSN = protocol.LSN;
@@ -22,7 +23,7 @@ pub const Error = error{
     InvalidManifest,
     /// Backup cancelled by user
     BackupCancelled,
-} || Allocator.Error || std.fs.File.WriteError || std.fs.File.ReadError;
+} || Allocator.Error || std.Io.File.Writer.Error || std.Io.File.Reader.Error;
 
 /// BaseBackup configuration options
 pub const Config = struct {
@@ -84,6 +85,8 @@ pub const BackupInfo = struct {
 
 /// BaseBackup coordinator state
 pub const BaseBackupCoordinator = struct {
+    /// Used for file, lock and wall-clock operations. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Configuration options
@@ -93,11 +96,12 @@ pub const BaseBackupCoordinator = struct {
     /// Current backup info
     current_backup: ?BackupInfo = null,
     /// Lock for concurrent access
-    backup_lock: std.Thread.Mutex = .{},
+    backup_lock: Io.Mutex = .init,
 
     /// Initialize BaseBackupCoordinator
-    pub fn init(allocator: Allocator, config: Config) !BaseBackupCoordinator {
+    pub fn init(io: Io, allocator: Allocator, config: Config) !BaseBackupCoordinator {
         return .{
+            .io = io,
             .allocator = allocator,
             .config = config,
         };
@@ -116,16 +120,17 @@ pub const BaseBackupCoordinator = struct {
         target_dir: []const u8,
         start_lsn: LSN,
     ) !BackupInfo {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
 
         if (self.backup_in_progress) {
             return Error.BackupInProgress;
         }
 
         // Verify target directory is accessible
-        _ = std.fs.cwd().openDir(target_dir, .{}) catch {
-            return Error.InvalidBackupDirectory;
+        _ = std.Io.Dir.cwd().openDir(self.io, target_dir, .{}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return Error.InvalidBackupDirectory,
         };
 
         // Check available space (minimal check)
@@ -140,11 +145,11 @@ pub const BaseBackupCoordinator = struct {
         const backup_id = try std.fmt.allocPrint(
             self.allocator,
             "backup_{d}",
-            .{std.time.microTimestamp()},
+            .{Io.Clock.real.now(self.io).toMicroseconds()},
         );
 
         // Create backup manifest
-        var files = std.ArrayList(ManifestFile){};
+        var files = std.ArrayList(ManifestFile).empty;
         defer files.deinit(self.allocator);
 
         // In production: enumerate actual database files
@@ -153,7 +158,7 @@ pub const BaseBackupCoordinator = struct {
         const backup_info = BackupInfo{
             .start_lsn = start_lsn,
             .end_lsn = start_lsn,
-            .backup_time = std.time.microTimestamp(),
+            .backup_time = Io.Clock.real.now(self.io).toMicroseconds(),
             .backup_id = backup_id,
             .total_size = 0,
             .file_count = 0,
@@ -167,8 +172,8 @@ pub const BaseBackupCoordinator = struct {
 
     /// Complete the current backup
     pub fn completeBackup(self: *BaseBackupCoordinator, end_lsn: LSN) !void {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
 
         if (self.current_backup) |*backup| {
             backup.end_lsn = end_lsn;
@@ -178,8 +183,8 @@ pub const BaseBackupCoordinator = struct {
 
     /// Cancel the current backup
     pub fn cancelBackup(self: *BaseBackupCoordinator) !void {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
 
         if (self.current_backup) |*backup| {
             backup.deinit();
@@ -190,8 +195,8 @@ pub const BaseBackupCoordinator = struct {
 
     /// Get current backup information
     pub fn getBackupInfo(self: *BaseBackupCoordinator) ?BackupInfo {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
         return self.current_backup;
     }
 
@@ -202,8 +207,8 @@ pub const BaseBackupCoordinator = struct {
         size: u64,
         _: ?u32,
     ) !void {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
 
         if (self.current_backup == null) {
             return Error.BackupCancelled;
@@ -227,8 +232,8 @@ pub const BaseBackupCoordinator = struct {
 
     /// Get backup progress as percentage (0-100)
     pub fn getBackupProgress(self: *BaseBackupCoordinator) u8 {
-        self.backup_lock.lock();
-        defer self.backup_lock.unlock();
+        self.backup_lock.lockUncancelable(self.io);
+        defer self.backup_lock.unlock(self.io);
 
         if (self.current_backup == null) {
             return 0;
@@ -246,7 +251,7 @@ pub const BaseBackupCoordinator = struct {
 
 test "BaseBackupCoordinator init/deinit" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
     try std.testing.expectEqual(false, coordinator.backup_in_progress);
@@ -255,11 +260,11 @@ test "BaseBackupCoordinator init/deinit" {
 
 test "BaseBackupCoordinator startBackup creates backup with LSN" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_123");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_123") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_123");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_123") catch {};
 
     const backup = try coordinator.startBackup("/tmp/test_backup_123", 1000);
     try std.testing.expectEqual(@as(LSN, 1000), backup.start_lsn);
@@ -271,11 +276,11 @@ test "BaseBackupCoordinator startBackup creates backup with LSN" {
 
 test "BaseBackupCoordinator backup in progress prevents concurrent backup" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_124");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_124") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_124");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_124") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_124", 1000);
 
@@ -286,7 +291,7 @@ test "BaseBackupCoordinator backup in progress prevents concurrent backup" {
 
 test "BaseBackupCoordinator invalid backup directory" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
     const result = coordinator.startBackup("/nonexistent/path/for/backup", 1000);
@@ -295,11 +300,11 @@ test "BaseBackupCoordinator invalid backup directory" {
 
 test "BaseBackupCoordinator completeBackup updates end LSN" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_125");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_125") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_125");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_125") catch {};
 
     const backup = try coordinator.startBackup("/tmp/test_backup_125", 1000);
     try std.testing.expectEqual(@as(LSN, 1000), backup.end_lsn);
@@ -315,11 +320,11 @@ test "BaseBackupCoordinator completeBackup updates end LSN" {
 
 test "BaseBackupCoordinator cancelBackup clears state" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_126");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_126") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_126");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_126") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_126", 1000);
     try std.testing.expectEqual(true, coordinator.backup_in_progress);
@@ -331,13 +336,13 @@ test "BaseBackupCoordinator cancelBackup clears state" {
 
 test "BaseBackupCoordinator getBackupInfo returns current backup" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
     try std.testing.expectEqual(@as(?BackupInfo, null), coordinator.getBackupInfo());
 
-    try std.fs.cwd().makePath("/tmp/test_backup_127");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_127") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_127");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_127") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_127", 2000);
 
@@ -351,7 +356,7 @@ test "BaseBackupCoordinator getBackupInfo returns current backup" {
 
 test "BaseBackupCoordinator backup with configuration options" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{
         .compression_enabled = true,
         .checksum_validation = true,
         .verify_backup = true,
@@ -359,8 +364,8 @@ test "BaseBackupCoordinator backup with configuration options" {
     });
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_128");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_128") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_128");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_128") catch {};
 
     const backup = try coordinator.startBackup("/tmp/test_backup_128", 3000);
     try std.testing.expectEqual(@as(LSN, 3000), backup.start_lsn);
@@ -370,11 +375,11 @@ test "BaseBackupCoordinator backup with configuration options" {
 
 test "BaseBackupCoordinator backup identifier is unique" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_129");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_129") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_129");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_129") catch {};
 
     const backup1 = try coordinator.startBackup("/tmp/test_backup_129", 1000);
     const id1 = try allocator.dupe(u8, backup1.backup_id);
@@ -383,10 +388,11 @@ test "BaseBackupCoordinator backup identifier is unique" {
     try coordinator.completeBackup(2000);
     try coordinator.cancelBackup();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_130");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_130") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_130");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_130") catch {};
 
-    std.Thread.sleep(1 * std.time.ns_per_ms); // Ensure timestamp difference
+    // Ensure timestamp difference
+    try std.testing.io.sleep(.fromNanoseconds(1 * std.time.ns_per_ms), .awake);
 
     const backup2 = try coordinator.startBackup("/tmp/test_backup_130", 3000);
     const id2 = backup2.backup_id;
@@ -397,11 +403,11 @@ test "BaseBackupCoordinator backup identifier is unique" {
 
 test "BaseBackupCoordinator addFileToBackup tracks file count and size" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_131");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_131") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_131");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_131") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_131", 1000);
 
@@ -418,13 +424,13 @@ test "BaseBackupCoordinator addFileToBackup tracks file count and size" {
 
 test "BaseBackupCoordinator addFileToBackup respects max_backup_size" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{
         .max_backup_size = 5000,
     });
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_132");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_132") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_132");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_132") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_132", 1000);
 
@@ -438,11 +444,11 @@ test "BaseBackupCoordinator addFileToBackup respects max_backup_size" {
 
 test "BaseBackupCoordinator addFileToBackup fails if backup cancelled" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_133");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_133") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_133");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_133") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_133", 1000);
     try coordinator.cancelBackup();
@@ -453,13 +459,13 @@ test "BaseBackupCoordinator addFileToBackup fails if backup cancelled" {
 
 test "BaseBackupCoordinator getBackupProgress tracks backup state" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
     try std.testing.expectEqual(@as(u8, 0), coordinator.getBackupProgress());
 
-    try std.fs.cwd().makePath("/tmp/test_backup_134");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_134") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_134");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_134") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_134", 1000);
     try std.testing.expectEqual(@as(u8, 50), coordinator.getBackupProgress());
@@ -470,15 +476,15 @@ test "BaseBackupCoordinator getBackupProgress tracks backup state" {
 
 test "BaseBackupCoordinator backup timestamp set correctly" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_135");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_135") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_135");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_135") catch {};
 
-    const before = std.time.microTimestamp();
+    const before = Io.Clock.real.now(std.testing.io).toMicroseconds();
     _ = try coordinator.startBackup("/tmp/test_backup_135", 1000);
-    const after = std.time.microTimestamp();
+    const after = Io.Clock.real.now(std.testing.io).toMicroseconds();
 
     if (coordinator.getBackupInfo()) |info| {
         try std.testing.expect(info.backup_time >= before);
@@ -492,11 +498,11 @@ test "BaseBackupCoordinator backup timestamp set correctly" {
 
 test "BaseBackupCoordinator empty database backup" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_136");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_136") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_136");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_136") catch {};
 
     const backup = try coordinator.startBackup("/tmp/test_backup_136", 0);
     try std.testing.expectEqual(@as(u32, 0), backup.file_count);
@@ -508,11 +514,11 @@ test "BaseBackupCoordinator empty database backup" {
 
 test "BaseBackupCoordinator very large LSN values" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_137");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_137") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_137");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_137") catch {};
 
     const large_lsn: LSN = std.math.maxInt(u64) - 1000;
     const backup = try coordinator.startBackup("/tmp/test_backup_137", large_lsn);
@@ -524,11 +530,11 @@ test "BaseBackupCoordinator very large LSN values" {
 
 test "BaseBackupCoordinator sequential backups" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_138");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_138") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_138");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_138") catch {};
 
     // First backup
     _ = try coordinator.startBackup("/tmp/test_backup_138", 1000);
@@ -540,8 +546,8 @@ test "BaseBackupCoordinator sequential backups" {
     try std.testing.expectEqual(false, coordinator.backup_in_progress);
 
     // Second backup should succeed
-    try std.fs.cwd().makePath("/tmp/test_backup_139");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_139") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_139");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_139") catch {};
 
     const backup2 = try coordinator.startBackup("/tmp/test_backup_139", 10000);
     try std.testing.expectEqual(@as(LSN, 10000), backup2.start_lsn);
@@ -549,11 +555,11 @@ test "BaseBackupCoordinator sequential backups" {
 
 test "BaseBackupCoordinator backup info contains valid backup_id" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_140");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_140") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_140");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_140") catch {};
 
     const backup = try coordinator.startBackup("/tmp/test_backup_140", 1000);
     try std.testing.expect(backup.backup_id.len > 0);
@@ -569,7 +575,7 @@ test "BaseBackupCoordinator config parameters persist" {
         .max_backup_size = 999_999,
     };
 
-    var coordinator = try BaseBackupCoordinator.init(allocator, config);
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, config);
     defer coordinator.deinit();
 
     try std.testing.expectEqual(true, coordinator.config.compression_enabled);
@@ -580,11 +586,11 @@ test "BaseBackupCoordinator config parameters persist" {
 
 test "BaseBackupCoordinator multiple file additions with checksums" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_141");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_141") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_141");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_141") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_141", 1000);
 
@@ -604,11 +610,11 @@ test "BaseBackupCoordinator multiple file additions with checksums" {
 
 test "BaseBackupCoordinator LSN continuity check" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_142");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_142") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_142");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_142") catch {};
 
     const start_lsn: LSN = 5000;
     const backup = try coordinator.startBackup("/tmp/test_backup_142", start_lsn);
@@ -631,13 +637,13 @@ test "BaseBackupCoordinator LSN continuity check" {
 
 test "BaseBackupCoordinator handles zero max_backup_size (unlimited)" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{
         .max_backup_size = 0, // Unlimited
     });
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_143");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_143") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_143");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_143") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_143", 1000);
 
@@ -656,11 +662,11 @@ test "BaseBackupCoordinator handles zero max_backup_size (unlimited)" {
 
 test "BaseBackupCoordinator: concurrent startBackup attempts stress" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_1");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_1") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_1");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_1") catch {};
 
     const ThreadContext = struct {
         coord: *BaseBackupCoordinator,
@@ -710,11 +716,11 @@ test "BaseBackupCoordinator: concurrent startBackup attempts stress" {
 
 test "BaseBackupCoordinator: concurrent getBackupInfo reads stress" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_2");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_2") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_2");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_2") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_stress_2", 5000);
 
@@ -724,7 +730,7 @@ test "BaseBackupCoordinator: concurrent getBackupInfo reads stress" {
             while (i < 50) : (i += 1) {
                 _ = coord.getBackupInfo();
                 _ = coord.getBackupProgress();
-                std.Thread.sleep(100); // 100ns
+                std.testing.io.sleep(.fromNanoseconds(100), .awake) catch {}; // 100ns
             }
         }
     }.run;
@@ -745,13 +751,13 @@ test "BaseBackupCoordinator: concurrent getBackupInfo reads stress" {
 
 test "BaseBackupCoordinator: concurrent addFileToBackup operations stress" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{
         .max_backup_size = 0, // Unlimited for stress test
     });
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_3");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_3") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_3");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_3") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_stress_3", 7000);
 
@@ -788,11 +794,11 @@ test "BaseBackupCoordinator: concurrent addFileToBackup operations stress" {
 
 test "BaseBackupCoordinator: sequential backup lifecycle stress" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_4");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_4") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_4");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_4") catch {};
 
     // Run 50 sequential backup lifecycles
     var i: usize = 0;
@@ -817,13 +823,13 @@ test "BaseBackupCoordinator: sequential backup lifecycle stress" {
 
 test "BaseBackupCoordinator: memory cleanup with many file additions" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{
         .max_backup_size = 0,
     });
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_5");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_5") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_5");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_5") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_stress_5", 3000);
 
@@ -846,11 +852,11 @@ test "BaseBackupCoordinator: memory cleanup with many file additions" {
 
 test "BaseBackupCoordinator: backup state transitions under load" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_6");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_6") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_6");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_6") catch {};
 
     // Rapidly cycle through start → complete → start → cancel
     var i: usize = 0;
@@ -878,11 +884,11 @@ test "BaseBackupCoordinator: backup state transitions under load" {
 
 test "BaseBackupCoordinator: concurrent getBackupProgress during file additions" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_7");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_7") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_7");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_7") catch {};
 
     _ = try coordinator.startBackup("/tmp/test_backup_stress_7", 8000);
 
@@ -912,7 +918,7 @@ test "BaseBackupCoordinator: concurrent getBackupProgress during file additions"
         const filename = try std.fmt.allocPrint(allocator, "concurrent_{d}.dat", .{i});
         defer allocator.free(filename);
         try coordinator.addFileToBackup(filename, 128, null);
-        std.Thread.sleep(1000); // 1us
+        try std.testing.io.sleep(.fromNanoseconds(1000), .awake); // 1us
     }
 
     stop_flag.store(true, .release);
@@ -930,11 +936,11 @@ test "BaseBackupCoordinator: config preservation across operations" {
         .verify_backup = false,
         .max_backup_size = 5_000_000,
     };
-    var coordinator = try BaseBackupCoordinator.init(allocator, config);
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, config);
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_8");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_8") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_8");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_8") catch {};
 
     // Run multiple backup cycles
     var i: usize = 0;
@@ -955,11 +961,11 @@ test "BaseBackupCoordinator: config preservation across operations" {
 
 test "BaseBackupCoordinator: backup_id uniqueness under rapid creation" {
     const allocator = std.testing.allocator;
-    var coordinator = try BaseBackupCoordinator.init(allocator, .{});
+    var coordinator = try BaseBackupCoordinator.init(std.testing.io, allocator, .{});
     defer coordinator.deinit();
 
-    try std.fs.cwd().makePath("/tmp/test_backup_stress_9");
-    defer std.fs.cwd().deleteTree("/tmp/test_backup_stress_9") catch {};
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_stress_9");
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_stress_9") catch {};
 
     var ids = std.StringHashMap(void).init(allocator);
     defer {

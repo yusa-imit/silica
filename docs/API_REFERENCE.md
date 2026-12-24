@@ -45,6 +45,7 @@ Opens or creates a database file.
 
 ```zig
 pub fn open(
+    io: std.Io,
     allocator: std.mem.Allocator,
     path: []const u8,
     options: OpenOptions,
@@ -52,6 +53,9 @@ pub fn open(
 ```
 
 **Parameters:**
+- `io`: The `std.Io` used for files, clocks, locks and randomness; kept until `close()`, so it must
+  outlive the database. A program gets one from `main(init: std.process.Init)` as `init.io`; silica
+  never creates its own
 - `allocator`: Memory allocator for database operations
 - `path`: Database file path (use `":memory:"` for in-memory database)
 - `options`: Configuration options
@@ -63,10 +67,16 @@ pub const OpenOptions = struct {
     cache_size: u32 = 2000,          // Buffer pool size (pages)
     wal_enabled: bool = true,        // Enable write-ahead log
     isolation_level: IsolationLevel = .read_committed,
+    // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 ```
 
 **Returns:** `Database` instance
+
+**Cancelation:** calls on a `Database` do not return `error.Canceled`. When the calling task is
+canceled, the running statement, commit or checkpoint finishes first and the request is seen at the
+task's next cancelation point.
 
 **Errors:**
 - `error.FileNotFound` — Database file doesn't exist and creation failed
@@ -76,7 +86,7 @@ pub const OpenOptions = struct {
 
 **Example:**
 ```zig
-var db = try Database.open(allocator, "myapp.db", .{
+var db = try Database.open(io, allocator, "myapp.db", .{
     .page_size = 8192,
     .cache_size = 5000,
     .isolation_level = .repeatable_read,
@@ -604,7 +614,7 @@ while (attempt < max_retries) : (attempt += 1) {
     db.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 1", .{}) catch |err| {
         try db.rollback();
         if (err == error.SerializationFailure and attempt < max_retries - 1) {
-            std.time.sleep(100 * std.time.ns_per_ms);  // Backoff
+            try io.sleep(.fromMilliseconds(100), .awake);  // Backoff
             continue;
         }
         return err;

@@ -21,7 +21,7 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ### Prerequisites
 
-- Zig 0.15.x (stable)
+- Zig 0.17.1 or later 0.17.x (stable)
 - Git
 - Basic knowledge of database internals (helpful but not required)
 
@@ -349,7 +349,7 @@ Returns rows in insertion order: Alice, Bob, Charlie
 
 **Environment**
 - OS: macOS 14.2
-- Zig: 0.15.0
+- Zig: 0.17.1
 - Silica: v1.0.0
 ```
 

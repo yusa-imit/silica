@@ -10,7 +10,9 @@
 //!   Page 2..N: Data, index, overflow, and freelist pages
 
 const std = @import("std");
+const Io = std.Io;
 const checksum = @import("../util/checksum.zig");
+const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
 
 // ── Constants ──────────────────────────
 
@@ -61,7 +63,7 @@ pub const PageHeader = struct {
 
     pub fn serialize(self: PageHeader, buf: []u8) void {
         std.debug.assert(buf.len >= PAGE_HEADER_SIZE);
-        buf[0] = @intFromEnum(self.page_type);
+        buf[0] = @backingInt(self.page_type);
         buf[1] = self.flags;
         std.mem.writeInt(u16, buf[2..4], self.cell_count, .little);
         std.mem.writeInt(u32, buf[4..8], self.page_id, .little);
@@ -72,9 +74,8 @@ pub const PageHeader = struct {
     pub fn deserialize(buf: []const u8) !PageHeader {
         std.debug.assert(buf.len >= PAGE_HEADER_SIZE);
         const page_type_raw = buf[0];
-        const page_type = std.meta.intToEnum(PageType, page_type_raw) catch {
+        const page_type = std.enums.fromInt(PageType, page_type_raw) orelse
             return error.InvalidPageType;
-        };
         return .{
             .page_type = page_type,
             .flags = buf[1],
@@ -99,7 +100,7 @@ pub const DatabaseHeader = struct {
     freelist_head: u32 = 0, // 0 = no free pages
     schema_version: u32 = 0,
     wal_mode: u8 = 0,
-    reserved: [31]u8 = [_]u8{0} ** 31,
+    reserved: [31]u8 = @splat(0),
 
     pub fn serialize(self: DatabaseHeader, buf: []u8) void {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);
@@ -143,11 +144,13 @@ pub const DatabaseHeader = struct {
 
 /// Backing store for pager — either file-based or in-memory.
 pub const Backing = union(enum) {
-    file: std.fs.File,
+    file: Io.File,
     memory: std.ArrayList(u8),
 };
 
 pub const Pager = struct {
+    /// Used for every file operation. Must outlive the pager.
+    io: Io,
     backing: Backing,
     page_size: u32,
     page_count: u32,
@@ -161,25 +164,33 @@ pub const Pager = struct {
 
     /// Open or create a database file. If the file is empty, initialize it.
     /// Special case: path == ":memory:" creates an in-memory database.
-    pub fn init(allocator: std.mem.Allocator, path: []const u8, opts: InitOptions) !Pager {
+    pub fn init(
+        io: Io,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        opts: InitOptions,
+    ) !Pager {
+        const guard: Uncancelable = .begin(io);
+        defer guard.end();
         if (!isValidPageSize(opts.page_size)) return error.InvalidPageSize;
 
         // Check if this is an in-memory database
         if (std.mem.eql(u8, path, ":memory:")) {
-            return try initMemory(allocator, opts);
+            return try initMemory(io, allocator, opts);
         }
 
-        const file = try std.fs.cwd().createFile(path, .{
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{
             .read = true,
             .truncate = false,
         });
-        errdefer file.close();
+        errdefer file.close(io);
 
-        const stat = try file.stat();
+        const stat = try file.stat(io);
 
         if (stat.size == 0) {
             // New database — write header page
             var self = Pager{
+                .io = io,
                 .backing = .{ .file = file },
                 .page_size = opts.page_size,
                 .page_count = 2, // page 0 (header) + page 1 (schema root)
@@ -196,12 +207,13 @@ pub const Pager = struct {
         if (stat.size < DB_HEADER_SIZE) return error.CorruptDatabase;
 
         var header_buf: [DB_HEADER_SIZE]u8 = undefined;
-        const bytes_read = try file.preadAll(&header_buf, 0);
+        const bytes_read = try file.readPositionalAll(io, &header_buf, 0);
         if (bytes_read < DB_HEADER_SIZE) return error.CorruptDatabase;
 
         const db_header = try DatabaseHeader.deserialize(&header_buf);
 
         return Pager{
+            .io = io,
             .backing = .{ .file = file },
             .page_size = db_header.page_size,
             .page_count = db_header.page_count,
@@ -212,12 +224,13 @@ pub const Pager = struct {
     }
 
     /// Initialize an in-memory database.
-    fn initMemory(allocator: std.mem.Allocator, opts: InitOptions) !Pager {
+    fn initMemory(io: Io, allocator: std.mem.Allocator, opts: InitOptions) !Pager {
         var data = try std.ArrayList(u8).initCapacity(allocator, opts.page_size * 2);
         try data.resize(allocator, opts.page_size * 2);
         @memset(data.items, 0);
 
         var self = Pager{
+            .io = io,
             .backing = .{ .memory = data },
             .page_size = opts.page_size,
             .page_count = 2,
@@ -233,7 +246,7 @@ pub const Pager = struct {
 
     pub fn deinit(self: *Pager) void {
         switch (self.backing) {
-            .file => |f| f.close(),
+            .file => |f| f.close(self.io),
             .memory => |*m| m.deinit(self.allocator),
         }
     }
@@ -250,6 +263,8 @@ pub const Pager = struct {
     /// Read a page from disk into the provided buffer.
     /// Verifies the checksum before returning.
     pub fn readPage(self: *Pager, page_id: u32, buf: []u8) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (page_id >= self.page_count) return error.PageOutOfBounds;
         if (buf.len < self.page_size) return error.BufferTooSmall;
 
@@ -257,7 +272,7 @@ pub const Pager = struct {
 
         switch (self.backing) {
             .file => |f| {
-                const bytes_read = try f.preadAll(buf[0..self.page_size], offset);
+                const bytes_read = try f.readPositionalAll(self.io, buf[0..self.page_size], offset);
                 if (bytes_read < self.page_size) return error.IncompleteRead;
             },
             .memory => |*m| {
@@ -281,6 +296,8 @@ pub const Pager = struct {
 
     /// Write a page to disk. Computes and stores the checksum.
     pub fn writePage(self: *Pager, page_id: u32, buf: []u8) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (page_id >= self.page_count) return error.PageOutOfBounds;
         if (buf.len < self.page_size) return error.BufferTooSmall;
 
@@ -296,7 +313,7 @@ pub const Pager = struct {
         const offset: u64 = @as(u64, page_id) * @as(u64, self.page_size);
 
         switch (self.backing) {
-            .file => |f| try f.pwriteAll(buf[0..self.page_size], offset),
+            .file => |f| try f.writePositionalAll(self.io, buf[0..self.page_size], offset),
             .memory => |*m| {
                 const start = @as(usize, @intCast(offset));
                 const end = start + self.page_size;
@@ -313,6 +330,8 @@ pub const Pager = struct {
     /// Allocate a new page, reusing a freelist page if available.
     /// Returns the page ID of the newly allocated page.
     pub fn allocPage(self: *Pager) !u32 {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (self.freelist_head != 0) {
             // Reuse a page from the freelist
             const page_id = self.freelist_head;
@@ -339,7 +358,7 @@ pub const Pager = struct {
         const offset: u64 = @as(u64, page_id) * @as(u64, self.page_size);
 
         switch (self.backing) {
-            .file => |f| try f.pwriteAll(buf[0..self.page_size], offset),
+            .file => |f| try f.writePositionalAll(self.io, buf[0..self.page_size], offset),
             .memory => |*m| {
                 const start = @as(usize, @intCast(offset));
                 const end = start + self.page_size;
@@ -357,6 +376,8 @@ pub const Pager = struct {
 
     /// Free a page and add it to the freelist.
     pub fn freePage(self: *Pager, page_id: u32) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (page_id == HEADER_PAGE_ID or page_id == SCHEMA_ROOT_PAGE_ID) {
             return error.CannotFreeReservedPage;
         }
@@ -390,21 +411,27 @@ pub const Pager = struct {
     // ── Internal helpers ───────────────────────
 
     pub fn flushHeader(self: *Pager) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         try self.writeHeaderPage();
     }
 
     /// Synchronize the pager's backing store to disk (no-op for memory backing).
     pub fn sync(self: *Pager) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         switch (self.backing) {
-            .file => |f| try f.sync(),
+            .file => |f| try f.sync(self.io),
             .memory => {}, // No-op for in-memory backing
         }
     }
 
     /// Get the end position (size) of the backing store.
     pub fn getEndPos(self: *Pager) !u64 {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         switch (self.backing) {
-            .file => |f| return f.getEndPos(),
+            .file => |f| return f.length(self.io),
             .memory => |*m| return @as(u64, m.items.len),
         }
     }
@@ -423,7 +450,7 @@ pub const Pager = struct {
         db_header.serialize(buf[0..DB_HEADER_SIZE]);
 
         switch (self.backing) {
-            .file => |f| try f.pwriteAll(buf[0..self.page_size], 0),
+            .file => |f| try f.writePositionalAll(self.io, buf[0..self.page_size], 0),
             .memory => |*m| {
                 if (self.page_size > m.items.len) {
                     const old_len = m.items.len;
@@ -541,14 +568,14 @@ test "Pager create new database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_create.db", .{dir_path});
 
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         try std.testing.expectEqual(@as(u32, 4096), pager.page_size);
@@ -558,7 +585,7 @@ test "Pager create new database" {
 
     // Reopen and verify
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         try std.testing.expectEqual(@as(u32, 4096), pager.page_size);
@@ -571,21 +598,21 @@ test "Pager create with custom page size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_custom_size.db", .{dir_path});
 
     {
-        var pager = try Pager.init(allocator, path, .{ .page_size = 8192 });
+        var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 8192 });
         defer pager.deinit();
         try std.testing.expectEqual(@as(u32, 8192), pager.page_size);
     }
 
     // Reopen — page size read from header, opts.page_size ignored
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
         try std.testing.expectEqual(@as(u32, 8192), pager.page_size);
     }
@@ -596,13 +623,13 @@ test "Pager reject invalid page size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_invalid.db", .{dir_path});
 
-    const result = Pager.init(allocator, path, .{ .page_size = 1000 });
+    const result = Pager.init(std.testing.io, allocator, path, .{ .page_size = 1000 });
     try std.testing.expectError(error.InvalidPageSize, result);
 }
 
@@ -611,13 +638,13 @@ test "Pager allocPage extends file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_alloc.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     try std.testing.expectEqual(@as(u32, 2), pager.page_count);
@@ -636,13 +663,13 @@ test "Pager write and read page with checksum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_rw.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const page_id = try pager.allocPage();
@@ -679,13 +706,13 @@ test "Pager detects checksum corruption" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_corrupt.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const page_id = try pager.allocPage();
@@ -703,7 +730,7 @@ test "Pager detects checksum corruption" {
     // Corrupt a byte in the content area directly on disk
     const offset: u64 = @as(u64, page_id) * @as(u64, pager.page_size) + PAGE_HEADER_SIZE + 10;
     switch (pager.backing) {
-        .file => |f| try f.pwriteAll(&[_]u8{0xFF}, offset),
+        .file => |f| try f.writePositionalAll(std.testing.io, &[_]u8{0xFF}, offset),
         .memory => |*m| {
             const start = @as(usize, @intCast(offset));
             if (start < m.items.len) {
@@ -723,13 +750,13 @@ test "Pager freelist: free and reuse pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_freelist.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate 3 pages
@@ -765,13 +792,13 @@ test "Pager cannot free reserved pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_reserved.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     try std.testing.expectError(error.CannotFreeReservedPage, pager.freePage(HEADER_PAGE_ID));
@@ -783,13 +810,13 @@ test "Pager readPage out of bounds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_oob.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const buf = try pager.allocPageBuf();
@@ -802,7 +829,7 @@ test "Pager persistence across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -813,7 +840,7 @@ test "Pager persistence across reopen" {
     // Create, write, close
     var page_id: u32 = undefined;
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         page_id = try pager.allocPage();
@@ -833,7 +860,7 @@ test "Pager persistence across reopen" {
 
     // Reopen and verify
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         try std.testing.expectEqual(@as(u32, 3), pager.page_count);
@@ -851,7 +878,7 @@ test "Pager freelist persists across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -859,7 +886,7 @@ test "Pager freelist persists across reopen" {
 
     // Create pages, free one, close
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         _ = try pager.allocPage(); // id 2
@@ -870,7 +897,7 @@ test "Pager freelist persists across reopen" {
 
     // Reopen — freelist head should be restored
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         try std.testing.expectEqual(@as(u32, 2), pager.freelist_head);
@@ -886,13 +913,13 @@ test "Pager with 512 byte page size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_512.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     try std.testing.expectEqual(@as(u32, 512), pager.page_size);
@@ -920,7 +947,7 @@ test "Pager freelist chain with 10 pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -928,7 +955,7 @@ test "Pager freelist chain with 10 pages" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate 10 pages (ids 2-11)
@@ -960,13 +987,13 @@ test "Pager max page size 65536" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_max_page_size.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 65536 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 65536 });
     defer pager.deinit();
 
     try std.testing.expectEqual(@as(u32, 65536), pager.page_size);
@@ -1002,7 +1029,7 @@ test "Pager min page size 512 data integrity" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1010,7 +1037,7 @@ test "Pager min page size 512 data integrity" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     try std.testing.expectEqual(@as(u32, 512), pager.page_size);
@@ -1049,13 +1076,13 @@ test "Pager multiple sequential allocations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pager_sequential_alloc.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate 20 pages in sequence
@@ -1073,7 +1100,7 @@ test "Pager write and reopen preserves multiple pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1084,7 +1111,7 @@ test "Pager write and reopen preserves multiple pages" {
 
     // Create pager, allocate 5 pages, write different data to each
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         for (&page_ids, test_patterns) |*id, pattern| {
@@ -1106,7 +1133,7 @@ test "Pager write and reopen preserves multiple pages" {
 
     // Reopen and verify all 5 pages
     {
-        var pager = try Pager.init(allocator, path, .{});
+        var pager = try Pager.init(std.testing.io, allocator, path, .{});
         defer pager.deinit();
 
         for (page_ids, test_patterns) |id, pattern| {
@@ -1128,7 +1155,7 @@ test "Pager checksum over all-zero content" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1136,7 +1163,7 @@ test "Pager checksum over all-zero content" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const page_id = try pager.allocPage();
@@ -1170,7 +1197,7 @@ test "Pager freePage then allocPage reuses before extending" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1178,7 +1205,7 @@ test "Pager freePage then allocPage reuses before extending" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate 3 pages (ids 2, 3, 4)

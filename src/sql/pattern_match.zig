@@ -78,7 +78,7 @@ pub fn findMatch(
     defer arena.deinit();
     const arena_allocator = arena.allocator();
 
-    var bindings = std.ArrayListUnmanaged([]const u8){};
+    var bindings = std.ArrayListUnmanaged([]const u8).empty;
 
     if (try tryMatchNode(
         pattern,
@@ -295,7 +295,7 @@ fn tryMatchConcatQuantified(
 
     // Try endpoints in order (greedy first), and for each, try to match the rest of the concat
     for (endpoints) |endpoint| {
-        var bindings_temp = std.ArrayListUnmanaged([]const u8){};
+        var bindings_temp = std.ArrayListUnmanaged([]const u8).empty;
         for (endpoint.bindings_snapshot) |b| {
             try bindings_temp.append(allocator, b);
         }
@@ -385,7 +385,7 @@ fn getAllQuantifierEndpoints(
     const max_one_repetition = quantifier == .zero_or_one;
 
     // Collect all endpoints by greedily matching and recording state at each step
-    var endpoints = std.ArrayListUnmanaged(QuantifierEndpoint){};
+    var endpoints = std.ArrayListUnmanaged(QuantifierEndpoint).empty;
     defer endpoints.deinit(allocator);
 
     // Record the initial state (zero repetitions)
@@ -443,7 +443,7 @@ fn filterEndpointsByMinCount(
     min_count: usize,
 ) std.mem.Allocator.Error![]QuantifierEndpoint {
     // Filter: keep only endpoints that satisfy the minimum count
-    var result = std.ArrayListUnmanaged(QuantifierEndpoint){};
+    var result = std.ArrayListUnmanaged(QuantifierEndpoint).empty;
     var i = endpoints.len;
     while (i > 0) {
         i -= 1;
@@ -556,7 +556,7 @@ const TestContext = struct {
 
 test "pattern_match: simple concatenation A B C" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -605,7 +605,7 @@ test "pattern_match: simple concatenation A B C" {
 
 test "pattern_match: concatenation failure when middle row does not allow its variable" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -639,7 +639,7 @@ test "pattern_match: concatenation failure when middle row does not allow its va
 
 test "pattern_match: alternation picks first successful branch" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -684,7 +684,7 @@ test "pattern_match: alternation picks first successful branch" {
 
 test "pattern_match: alternation tries second branch when first fails" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -729,7 +729,7 @@ test "pattern_match: alternation tries second branch when first fails" {
 
 test "pattern_match: greedy quantifier B+ backtracks to allow C to match" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -782,7 +782,7 @@ test "pattern_match: greedy quantifier B+ backtracks to allow C to match" {
 
 test "pattern_match: quantifier ? matches one occurrence when available" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -829,7 +829,7 @@ test "pattern_match: quantifier ? matches one occurrence when available" {
 
 test "pattern_match: quantifier ? matches zero occurrences when variable unavailable" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -875,7 +875,7 @@ test "pattern_match: quantifier ? matches zero occurrences when variable unavail
 
 test "pattern_match: nested group with quantifier (B C)+" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -939,7 +939,7 @@ test "pattern_match: nested group with quantifier (B C)+" {
 
 test "pattern_match: no match when first variable cannot be satisfied" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -971,7 +971,7 @@ test "pattern_match: no match when first variable cannot be satisfied" {
 
 test "pattern_match: start offset is respected (does not scan backwards)" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 
@@ -1008,7 +1008,7 @@ test "pattern_match: start offset is respected (does not scan backwards)" {
 
 test "pattern_match: memory is properly allocated and can be freed" {
     const allocator = std.testing.allocator;
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const gpa_allocator = gpa.allocator();
 

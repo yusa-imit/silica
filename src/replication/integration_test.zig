@@ -9,6 +9,7 @@
 //! 4. Standby status feedback loop works (replica's LSN reaches sender)
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const sender_mod = @import("sender.zig");
@@ -26,10 +27,16 @@ const Pager = page_mod.Pager;
 const Wal = wal_mod.Wal;
 const Lsn = wal_mod.Lsn;
 
+/// Bounds each blocking read so that loop threads recheck their stop flag even if shutdown() does
+/// not unblock a concurrent recv() on the CI runner's kernel.
+const receive_timeout: Io.Timeout = .{
+    .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake },
+};
+
 /// Sender loop: reads WAL frames from sender.wal, packs into messages, sends over stream.
 pub fn runSenderLoop(
     sender: *WalSender,
-    stream: std.net.Stream,
+    stream: Io.net.Stream,
     allocator: Allocator,
     stop: *std.atomic.Value(bool),
 ) !void {
@@ -59,21 +66,21 @@ pub fn runSenderLoop(
                 .wal_data = .{
                     .wal_start = wal_start,
                     .wal_end = wal_end,
-                    .server_timestamp = std.time.microTimestamp(),
+                    .server_timestamp = std.Io.Clock.real.now(std.testing.io).toMicroseconds(),
                     .data = data_copy,
                 },
             };
 
-            try transport.sendBackendMessage(stream, allocator, msg);
+            try transport.sendBackendMessage(std.testing.io, stream, allocator, msg);
         } else {
             // No data available: check if we should send keepalive
             if (sender.shouldSendKeepalive()) {
                 const keepalive_msg = sender.createKeepaliveMessage(true);
-                try transport.sendBackendMessage(stream, allocator, keepalive_msg);
+                try transport.sendBackendMessage(std.testing.io, stream, allocator, keepalive_msg);
             }
 
             // Sleep briefly to avoid busy-waiting
-            std.Thread.sleep(10_000_000); // 10ms
+            try std.testing.io.sleep(.fromNanoseconds(10_000_000), .awake); // 10ms
         }
     }
 }
@@ -82,20 +89,25 @@ pub fn runSenderLoop(
 /// periodically sends standby_status updates.
 pub fn runReceiverLoop(
     receiver: *WalReceiver,
-    stream: std.net.Stream,
+    stream: Io.net.Stream,
     allocator: Allocator,
     stop: *std.atomic.Value(bool),
 ) !void {
     while (!stop.load(.acquire)) {
         // Try to receive a message from sender
-        const msg_result = transport.receiveBackendMessage(stream, allocator) catch |err| {
-            // Read timed out (SO_RCVTIMEO): no message yet, recheck stop flag.
-            if (err == error.WouldBlock) {
+        const msg_result = transport.receiveBackendMessage(
+            std.testing.io,
+            stream,
+            allocator,
+            receive_timeout,
+        ) catch |err| {
+            // Read timed out: no message yet, recheck stop flag.
+            if (err == error.Timeout) {
                 continue;
             }
             // Stream closed or error
             if (err == error.EndOfStream or err == error.ConnectionClosed or
-                err == error.NotOpenForReading)
+                err == error.SocketUnconnected)
             {
                 if (stop.load(.acquire)) {
                     return;
@@ -115,7 +127,7 @@ pub fn runReceiverLoop(
                 const reply_needed = try receiver.processKeepalive(ka.wal_end, ka.reply_requested);
                 if (reply_needed) {
                     const status = receiver.createStatusUpdate(false);
-                    try transport.sendFrontendMessage(stream, allocator, status);
+                    try transport.sendFrontendMessage(std.testing.io, stream, allocator, status);
                 }
             },
             else => {
@@ -128,7 +140,7 @@ pub fn runReceiverLoop(
         // Periodically send status updates
         if (receiver.shouldSendStatus()) {
             const status = receiver.createStatusUpdate(false);
-            try transport.sendFrontendMessage(stream, allocator, status);
+            try transport.sendFrontendMessage(std.testing.io, stream, allocator, status);
         }
     }
 }
@@ -137,20 +149,25 @@ pub fn runReceiverLoop(
 /// invokes sender.processStandbyStatus to update slot LSN positions.
 pub fn runSenderStatusReaderLoop(
     sender: *WalSender,
-    stream: std.net.Stream,
+    stream: Io.net.Stream,
     allocator: Allocator,
     stop: *std.atomic.Value(bool),
 ) !void {
     while (!stop.load(.acquire)) {
         // Try to receive a FrontendMessage from replica
-        const msg_result = transport.receiveFrontendMessage(stream, allocator) catch |err| {
-            // Read timed out (SO_RCVTIMEO): no message yet, recheck stop flag.
-            if (err == error.WouldBlock) {
+        const msg_result = transport.receiveFrontendMessage(
+            std.testing.io,
+            stream,
+            allocator,
+            receive_timeout,
+        ) catch |err| {
+            // Read timed out: no message yet, recheck stop flag.
+            if (err == error.Timeout) {
                 continue;
             }
             // Stream closed or error
             if (err == error.EndOfStream or err == error.ConnectionClosed or
-                err == error.NotOpenForReading)
+                err == error.SocketUnconnected)
             {
                 if (stop.load(.acquire)) {
                     return;
@@ -181,7 +198,7 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var primary_path_buf: [512]u8 = undefined;
@@ -199,33 +216,43 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
 
     // ── Setup: Create primary Wal + Pager ──
 
-    var primary_pager = try Pager.init(allocator, primary_path, .{ .page_size = 4096 });
+    var primary_pager = try Pager.init(
+        std.testing.io,
+        allocator,
+        primary_path,
+        .{ .page_size = 4096 },
+    );
     defer primary_pager.deinit();
 
-    var primary_wal = try Wal.init(allocator, primary_path, 4096);
+    var primary_wal = try Wal.init(std.testing.io, allocator, primary_path, 4096);
     defer primary_wal.deinit();
 
     // ── Setup: Create replica Wal + Pager ──
 
-    var replica_pager = try Pager.init(allocator, replica_path, .{ .page_size = 4096 });
+    var replica_pager = try Pager.init(
+        std.testing.io,
+        allocator,
+        replica_path,
+        .{ .page_size = 4096 },
+    );
     defer replica_pager.deinit();
 
-    var replica_wal = try Wal.init(allocator, replica_path, 4096);
+    var replica_wal = try Wal.init(std.testing.io, allocator, replica_path, 4096);
     defer replica_wal.deinit();
 
     // ── Setup: Create loopback TCP socket pair ──
 
     // Bind server on 127.0.0.1:0 (OS-assigned ephemeral port)
-    const server_addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    var server_socket = try server_addr.listen(.{
+    const server_addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server_socket = try server_addr.listen(std.testing.io, .{
         .reuse_address = true,
     });
-    defer server_socket.deinit();
+    defer server_socket.deinit(std.testing.io);
 
-    const server_port = server_socket.listen_address.in.getPort();
+    const server_port = server_socket.socket.address.getPort();
 
     // Spawn a thread that accepts one incoming connection
-    var accepted_stream: ?std.net.Stream = null;
+    var accepted_stream: ?Io.net.Stream = null;
     var accept_error: ?anyerror = null;
 
     const accept_thread = try std.Thread.spawn(.{}, acceptConnection, .{
@@ -234,10 +261,10 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
         &accept_error,
     });
 
-    // Connect to the server from the "client" side using tcpConnectToAddress
-    const server_addr_for_connect = try std.net.Address.parseIp("127.0.0.1", server_port);
-    const client_stream = try std.net.tcpConnectToAddress(server_addr_for_connect);
-    // Closed explicitly below (before thread join) to unblock in-flight reads;
+    // Connect to the server from the "client" side
+    const server_addr_for_connect = try Io.net.IpAddress.parse("127.0.0.1", server_port);
+    const client_stream = try server_addr_for_connect.connect(std.testing.io, .{ .mode = .stream });
+    // Closed explicitly below, after the threads that read it are joined;
     // no defer here to avoid a double-close panic.
 
     // Wait for accept to complete and get the server-side stream
@@ -245,7 +272,7 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     while (accepted_stream == null and accept_error == null and
         wait_count < 1000) : (wait_count += 1)
     {
-        std.Thread.sleep(1_000_000); // 1 ms
+        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake); // 1 ms
     }
     try std.testing.expect(accepted_stream != null);
     if (accept_error) |err| return err;
@@ -253,14 +280,8 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     accept_thread.join();
 
     var server_stream = accepted_stream.?;
-    // Closed explicitly below (before thread join) to unblock in-flight reads;
+    // Closed explicitly below, after the threads that read it are joined;
     // no defer here to avoid a double-close panic.
-
-    // Bound blocking reads on both ends so loop threads periodically recheck
-    // their stop flag even if shutdown() doesn't reliably unblock a
-    // concurrent blocking recv() on the CI runner's kernel.
-    try transport.setReceiveTimeout(server_stream, 200);
-    try transport.setReceiveTimeout(client_stream, 200);
 
     // ── Setup: Write 2+ transactions to primary WAL ──
 
@@ -278,7 +299,7 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     try primary_wal.commit(2); // commit frame with db_page_count=2
 
     // ── Gap: Simulate keepalive interval (no writes for a moment) ──
-    std.Thread.sleep(10_000_000); // 10 ms
+    try std.testing.io.sleep(.fromNanoseconds(10_000_000), .awake); // 10 ms
 
     // Transaction 2: Write frames to pages 102, 103
     var page_data3: [4096]u8 = undefined;
@@ -298,13 +319,14 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     const sender_config = sender_mod.Config{ .keepalive_interval_ms = 200 };
     const sender_slot_mgr = try allocator.create(slot.SlotManager);
     defer allocator.destroy(sender_slot_mgr);
-    sender_slot_mgr.* = slot.SlotManager.init(allocator);
+    sender_slot_mgr.* = slot.SlotManager.init(std.testing.io, allocator);
     defer sender_slot_mgr.deinit();
 
     // Create and activate the replication slot on the sender
     try sender_slot_mgr.createSlot("test-replica-slot", false);
 
     var sender = try WalSender.init(
+        std.testing.io,
         allocator,
         sender_slot_mgr,
         "test-system-id",
@@ -322,7 +344,7 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     // Note: phase 3's existing tests create wal_mutex; for simplicity in this test,
     // we reuse the primary_wal directly and don't need wal_mutex since threads coordinate
     // via stop flag
-    var wal_mutex = std.Thread.Mutex{};
+    var wal_mutex = std.Io.Mutex.init;
     sender.wal_mutex = &wal_mutex;
     sender.stream = server_stream;
 
@@ -334,7 +356,7 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
         .slot_name = "test-replica-slot",
         .status_interval_ms = 200,
     };
-    var receiver = try receiver_mod.WalReceiver.init(allocator, receiver_config);
+    var receiver = try receiver_mod.WalReceiver.init(std.testing.io, allocator, receiver_config);
     defer receiver.deinit();
 
     receiver.local_wal = &replica_wal;
@@ -375,10 +397,10 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     // ── Wait for replication to converge (with timeout) ──
 
     const timeout_ms = 5000;
-    const deadline = std.time.milliTimestamp() + timeout_ms;
+    const deadline = std.Io.Clock.real.now(std.testing.io).toMilliseconds() + timeout_ms;
     var converged = false;
 
-    while (std.time.milliTimestamp() < deadline) {
+    while (std.Io.Clock.real.now(std.testing.io).toMilliseconds() < deadline) {
         // commit() re-tags the last written frame as the commit frame rather
         // than appending a new one, so each 2-write transaction contributes
         // 2 committed frames: 4 total across both transactions.
@@ -386,13 +408,13 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
             converged = true;
             break;
         }
-        std.Thread.sleep(100_000_000); // 100 ms
+        try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake); // 100 ms
     }
 
     // ── Wait a bit more to allow status messages to flow ──
     // The receiver sends status updates every status_interval_ms (200ms).
     // Give time for at least 2-3 round-trips and for sender to receive & process.
-    std.Thread.sleep(1_500_000_000); // 1.5s
+    try std.testing.io.sleep(.fromNanoseconds(1_500_000_000), .awake); // 1.5s
 
     // ── Initiate clean shutdown ──
 
@@ -404,14 +426,17 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
     // by sender_thread (writer) and status_reader_thread (reader), and on
     // Linux, close() from a different thread does not wake a concurrent
     // blocking syscall on the same fd — only shutdown() is guaranteed to.
-    std.posix.shutdown(server_stream.handle, .both) catch {};
-    std.posix.shutdown(client_stream.handle, .both) catch {};
-    server_stream.close();
-    client_stream.close();
+    // The sockets are closed only once no thread can use them any more: std.Io
+    // treats a syscall on a closed descriptor as a programming error.
+    server_stream.shutdown(std.testing.io, .both) catch {};
+    client_stream.shutdown(std.testing.io, .both) catch {};
 
     sender_thread.join();
     receiver_thread.join();
     status_reader_thread.join();
+
+    server_stream.close(std.testing.io);
+    client_stream.close(std.testing.io);
 
     // ── Verify convergence ──
 
@@ -462,13 +487,13 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
 
 /// Helper thread function to accept one incoming connection.
 fn acceptConnection(
-    server: *std.net.Server,
-    accepted: *?std.net.Stream,
+    server: *Io.net.Server,
+    accepted: *?Io.net.Stream,
     err: *?anyerror,
 ) void {
-    const conn = server.accept() catch |e| {
+    const stream = server.accept(std.testing.io) catch |e| {
         err.* = e;
         return;
     };
-    accepted.* = conn.stream;
+    accepted.* = stream;
 }

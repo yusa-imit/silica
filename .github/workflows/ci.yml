@@ -16,29 +16,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  ZIG_VERSION: "0.15.2"
-
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Zig
-        uses: actions/cache@v4
-        with:
-          path: |
-            zig-x86_64-linux-${{ env.ZIG_VERSION }}
-          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}
-
-      - name: Install Zig
-        run: |
-          if [ ! -d "zig-x86_64-linux-${ZIG_VERSION}" ]; then
-            wget -q "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -O zig.tar.xz
-            tar xf zig.tar.xz
-          fi
-          echo "${PWD}/zig-x86_64-linux-${ZIG_VERSION}" >> $GITHUB_PATH
+      - name: Install Zig (version from build.zig.zon)
+        uses: mlugg/setup-zig@v2
 
       - name: Cache Zig Build
         uses: actions/cache@v4
@@ -76,20 +61,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Zig
-        uses: actions/cache@v4
+      - name: Install Zig (version from build.zig.zon)
+        uses: mlugg/setup-zig@v2
         with:
-          path: |
-            zig-x86_64-linux-${{ env.ZIG_VERSION }}
-          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}
-
-      - name: Install Zig
-        run: |
-          if [ ! -d "zig-x86_64-linux-${ZIG_VERSION}" ]; then
-            wget -q "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -O zig.tar.xz
-            tar xf zig.tar.xz
-          fi
-          echo "${PWD}/zig-x86_64-linux-${ZIG_VERSION}" >> $GITHUB_PATH
+          cache-key: ${{ matrix.target }}
 
       - name: Build for ${{ matrix.target }}
         run: zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe

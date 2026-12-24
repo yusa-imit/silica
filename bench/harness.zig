@@ -26,6 +26,7 @@ pub const BenchmarkResult = struct {
 
 /// Run a benchmark function multiple times and collect statistics
 pub fn runBenchmark(
+    io: std.Io,
     allocator: std.mem.Allocator,
     comptime name: []const u8,
     comptime iterations: usize,
@@ -44,10 +45,10 @@ pub fn runBenchmark(
     // Measured runs
     i = 0;
     while (i < iterations) : (i += 1) {
-        const start = std.time.nanoTimestamp();
+        const start = std.Io.Clock.awake.now(io);
         try bench_fn();
-        const end = std.time.nanoTimestamp();
-        timings[i] = @intCast(end - start);
+        const end = std.Io.Clock.awake.now(io);
+        timings[i] = @intCast(start.durationTo(end).toNanoseconds());
     }
 
     // Calculate statistics
@@ -94,17 +95,17 @@ pub const BenchmarkSuite = struct {
     pub fn init(allocator: std.mem.Allocator, name: []const u8) BenchmarkSuite {
         return .{
             .name = name,
-            .results = std.ArrayList(BenchmarkResult).fromOwnedSlice(&.{}),
+            .results = .empty,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *BenchmarkSuite) void {
-        self.results.deinit();
+        self.results.deinit(self.allocator);
     }
 
     pub fn add(self: *BenchmarkSuite, result: BenchmarkResult) !void {
-        try self.results.append(result);
+        try self.results.append(self.allocator, result);
     }
 
     pub fn print(self: BenchmarkSuite, writer: anytype) !void {
@@ -128,7 +129,7 @@ test "benchmark harness basic functionality" {
     var suite = BenchmarkSuite.init(allocator, "Test Suite");
     defer suite.deinit();
 
-    const result = try runBenchmark(allocator, "increment counter", 100, 10, struct {
+    const result = try runBenchmark(std.testing.io, allocator, "increment counter", 100, 10, struct {
         fn bench() !void {
             var cnt: usize = 0;
             cnt += 1;

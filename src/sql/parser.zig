@@ -39,7 +39,7 @@ pub const Parser = struct {
     /// all AST nodes are allocated in the arena.
     pub fn init(infra_alloc: Allocator, source: []const u8, arena: *ast.AstArena) Error!Parser {
         var tok = Tokenizer.init(source);
-        var token_list = std.ArrayListUnmanaged(Token){};
+        var token_list = std.ArrayListUnmanaged(Token).empty;
         while (true) {
             const t = tok.next();
             token_list.append(infra_alloc, t) catch return error.OutOfMemory;
@@ -52,7 +52,7 @@ pub const Parser = struct {
             .pos = 0,
             .arena = arena,
             .infra_alloc = infra_alloc,
-            .errors = .{},
+            .errors = .empty,
             .bind_param_index = 0,
             .uses_numbered_params = false,
         };
@@ -246,7 +246,7 @@ pub const Parser = struct {
             if (self.match(.kw_recursive)) {
                 recursive = true;
             }
-            var cte_list = std.ArrayListUnmanaged(ast.CteDefinition){};
+            var cte_list = std.ArrayListUnmanaged(ast.CteDefinition).empty;
             while (true) {
                 cte_list.append(a, try self.parseCteDefinition()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -295,7 +295,7 @@ pub const Parser = struct {
         // ORDER BY and LIMIT/OFFSET apply to the entire compound query
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
-            var items = std.ArrayListUnmanaged(ast.OrderByItem){};
+            var items = std.ArrayListUnmanaged(ast.OrderByItem).empty;
             while (true) {
                 const expr = try self.parseExpr(0);
                 var dir: ast.OrderDirection = .asc;
@@ -387,7 +387,7 @@ pub const Parser = struct {
         }
 
         // Parse FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE
-        var locking_clauses = std.ArrayListUnmanaged(ast.LockingClause){};
+        var locking_clauses = std.ArrayListUnmanaged(ast.LockingClause).empty;
         while (self.peek().type == .kw_for) {
             _ = self.advance(); // consume FOR
             const strength: ast.LockStrength = blk: {
@@ -407,7 +407,7 @@ pub const Parser = struct {
                 return error.ParseFailed;
             };
             // Optional OF table1, table2, ...
-            var tables = std.ArrayListUnmanaged([]const u8){};
+            var tables = std.ArrayListUnmanaged([]const u8).empty;
             if (self.match(.kw_of)) {
                 while (true) {
                     const tbl = try self.expectIdentifier();
@@ -448,7 +448,7 @@ pub const Parser = struct {
             // Check for DISTINCT ON (expr, ...)
             if (self.match(.kw_on)) {
                 _ = try self.expect(.left_paren);
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr){};
+                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 while (true) {
                     exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                     if (!self.match(.comma)) break;
@@ -468,7 +468,7 @@ pub const Parser = struct {
         if (self.match(.kw_from)) {
             stmt.from = try self.parseTableRef();
 
-            var joins = std.ArrayListUnmanaged(ast.JoinClause){};
+            var joins = std.ArrayListUnmanaged(ast.JoinClause).empty;
 
             // Handle comma-separated table references (implicit CROSS JOIN)
             while (self.match(.comma)) {
@@ -500,7 +500,7 @@ pub const Parser = struct {
             if (self.check(.kw_rollup)) {
                 _ = self.advance();
                 _ = try self.expect(.left_paren);
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr){};
+                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 while (true) {
                     exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                     if (!self.match(.comma)) break;
@@ -514,7 +514,7 @@ pub const Parser = struct {
             } else if (self.check(.kw_cube)) {
                 _ = self.advance();
                 _ = try self.expect(.left_paren);
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr){};
+                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 while (true) {
                     exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                     if (!self.match(.comma)) break;
@@ -528,9 +528,9 @@ pub const Parser = struct {
                 _ = self.advance();
                 _ = try self.expect(.kw_sets);
                 _ = try self.expect(.left_paren);
-                var grouping_sets = std.ArrayListUnmanaged([]const *const ast.Expr){};
+                var grouping_sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
                 while (true) {
-                    var set = std.ArrayListUnmanaged(*const ast.Expr){};
+                    var set = std.ArrayListUnmanaged(*const ast.Expr).empty;
                     // Each grouping set can be (expr, expr, ...), (), or just expr
                     if (self.check(.left_paren)) {
                         _ = self.advance();
@@ -561,7 +561,7 @@ pub const Parser = struct {
                 stmt.group_by_spec = spec;
             } else {
                 // Regular GROUP BY
-                var exprs = std.ArrayListUnmanaged(*const ast.Expr){};
+                var exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 while (true) {
                     exprs.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                     if (!self.match(.comma)) break;
@@ -576,14 +576,14 @@ pub const Parser = struct {
 
         // Parse optional WINDOW clause: WINDOW name AS (...), ...
         if (self.match(.kw_window)) {
-            var defs = std.ArrayListUnmanaged(ast.WindowDef){};
+            var defs = std.ArrayListUnmanaged(ast.WindowDef).empty;
             while (true) {
                 const win_name = try self.expectIdentifier();
                 _ = try self.expect(.kw_as);
                 _ = try self.expect(.left_paren);
 
                 // Parse PARTITION BY
-                var partition_by = std.ArrayListUnmanaged(*const ast.Expr){};
+                var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 if (self.match(.kw_partition)) {
                     _ = try self.expect(.kw_by);
                     while (true) {
@@ -596,7 +596,7 @@ pub const Parser = struct {
                 }
 
                 // Parse ORDER BY
-                var order_by = std.ArrayListUnmanaged(ast.OrderByItem){};
+                var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
                 if (self.match(.kw_order)) {
                     _ = try self.expect(.kw_by);
                     while (true) {
@@ -663,7 +663,7 @@ pub const Parser = struct {
 
         // Optional column aliases come before AS: name(col1, col2) AS (SELECT ...)
         // If next token is '(' it must be column aliases (AS hasn't appeared yet)
-        var col_names = std.ArrayListUnmanaged([]const u8){};
+        var col_names = std.ArrayListUnmanaged([]const u8).empty;
         if (self.check(.left_paren)) {
             _ = self.advance(); // (
             while (true) {
@@ -683,7 +683,7 @@ pub const Parser = struct {
         // Optional CYCLE clause: CYCLE col [, col ...] SET cycle_col TO val DEFAULT val
         var cycle: ?ast.CycleClause = null;
         if (self.match(.kw_cycle)) {
-            var cycle_cols = std.ArrayListUnmanaged([]const u8){};
+            var cycle_cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 cycle_cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -715,7 +715,7 @@ pub const Parser = struct {
 
     fn parseResultColumns(self: *Parser) Error![]const ast.ResultColumn {
         const a = self.alloc();
-        var cols = std.ArrayListUnmanaged(ast.ResultColumn){};
+        var cols = std.ArrayListUnmanaged(ast.ResultColumn).empty;
         while (true) {
             cols.append(a, try self.parseResultColumn()) catch return error.OutOfMemory;
             if (!self.match(.comma)) break;
@@ -757,12 +757,12 @@ pub const Parser = struct {
             if (self.check(.kw_values)) {
                 _ = self.advance(); // consume kw_values
                 const a = self.arena.allocator();
-                var rows = std.ArrayListUnmanaged([]const *const ast.Expr){};
+                var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
 
                 // Parse rows: (expr, expr), (expr, expr), ...
                 while (true) {
                     _ = try self.expect(.left_paren);
-                    var row_exprs = std.ArrayListUnmanaged(*const ast.Expr){};
+                    var row_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
                     if (!self.check(.right_paren)) {
                         while (true) {
                             const expr = try self.parseExpr(0);
@@ -786,7 +786,7 @@ pub const Parser = struct {
                 const alias = try self.expectIdentifier();
                 var column_names: []const []const u8 = &.{};
                 if (self.match(.left_paren)) {
-                    var cols = std.ArrayListUnmanaged([]const u8){};
+                    var cols = std.ArrayListUnmanaged([]const u8).empty;
                     while (true) {
                         const col = try self.expectIdentifier();
                         cols.append(a, col) catch return error.OutOfMemory;
@@ -842,7 +842,7 @@ pub const Parser = struct {
 
         // Check for function call: name(...)
         if (self.match(.left_paren)) {
-            var args = std.ArrayListUnmanaged(*const ast.Expr){};
+            var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
             const a = self.arena.allocator();
 
             if (!self.check(.right_paren)) {
@@ -877,7 +877,7 @@ pub const Parser = struct {
                 alias = try self.expectIdentifier();
                 // Parse optional column name list: (col1, col2, ...)
                 if (self.match(.left_paren)) {
-                    var cols = std.ArrayListUnmanaged([]const u8){};
+                    var cols = std.ArrayListUnmanaged([]const u8).empty;
                     while (true) {
                         const col_name = try self.expectIdentifier();
                         cols.append(a, col_name) catch return error.OutOfMemory;
@@ -987,7 +987,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
 
         // Parse PARTITION BY (optional)
-        var partition_by = std.ArrayListUnmanaged(*const ast.Expr){};
+        var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
         if (self.match(.kw_partition)) {
             _ = try self.expect(.kw_by);
             while (true) {
@@ -998,8 +998,8 @@ pub const Parser = struct {
 
         // Parse ORDER BY, MEASURES, ALL/ONE ROWS PER MATCH, AFTER MATCH SKIP in flexible order.
         // These clauses can appear in any order before PATTERN.
-        var order_by = std.ArrayListUnmanaged(ast.OrderByItem){};
-        var measures = std.ArrayListUnmanaged(ast.MeasureItem){};
+        var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
+        var measures = std.ArrayListUnmanaged(ast.MeasureItem).empty;
         var rows_per_match: ast.RowsPerMatch = .one_row;
         var after_match_skip: ast.AfterMatchSkip = .past_last_row;
 
@@ -1155,7 +1155,7 @@ pub const Parser = struct {
         _ = try self.expect(.right_paren);
 
         // Parse DEFINE (optional)
-        var define = std.ArrayListUnmanaged(ast.DefineItem){};
+        var define = std.ArrayListUnmanaged(ast.DefineItem).empty;
         if (self.peek().type == .identifier and
             std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "define"))
         {
@@ -1205,7 +1205,7 @@ pub const Parser = struct {
     /// Parse alternation (lowest precedence): A | B | C
     fn parsePatternAlternation(self: *Parser) Error!*const ast.PatternNode {
         const a = self.alloc();
-        var nodes = std.ArrayListUnmanaged(*const ast.PatternNode){};
+        var nodes = std.ArrayListUnmanaged(*const ast.PatternNode).empty;
 
         nodes.append(a, try self.parsePatternConcatenation()) catch return error.OutOfMemory;
 
@@ -1225,7 +1225,7 @@ pub const Parser = struct {
     /// Parse concatenation (middle precedence): A B C
     fn parsePatternConcatenation(self: *Parser) Error!*const ast.PatternNode {
         const a = self.alloc();
-        var nodes = std.ArrayListUnmanaged(*const ast.PatternNode){};
+        var nodes = std.ArrayListUnmanaged(*const ast.PatternNode).empty;
 
         // Keep parsing quantified nodes until we hit a closing paren or bitwise_or
         while (!self.check(.right_paren) and !self.check(.bitwise_or)) {
@@ -1350,7 +1350,7 @@ pub const Parser = struct {
 
         var columns: ?[]const []const u8 = null;
         if (self.match(.left_paren)) {
-            var cols = std.ArrayListUnmanaged([]const u8){};
+            var cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -1361,10 +1361,10 @@ pub const Parser = struct {
 
         _ = try self.expect(.kw_values);
 
-        var rows = std.ArrayListUnmanaged([]const *const ast.Expr){};
+        var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
         while (true) {
             _ = try self.expect(.left_paren);
-            var vals = std.ArrayListUnmanaged(*const ast.Expr){};
+            var vals = std.ArrayListUnmanaged(*const ast.Expr).empty;
             while (true) {
                 vals.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -1383,7 +1383,7 @@ pub const Parser = struct {
 
             var conflict_target: ?[]const []const u8 = null;
             if (self.match(.left_paren)) {
-                var target_cols = std.ArrayListUnmanaged([]const u8){};
+                var target_cols = std.ArrayListUnmanaged([]const u8).empty;
                 while (true) {
                     target_cols.append(
                         a,
@@ -1406,7 +1406,7 @@ pub const Parser = struct {
                 _ = try self.expect(.kw_update);
                 _ = try self.expect(.kw_set);
 
-                var assign_list = std.ArrayListUnmanaged(ast.Assignment){};
+                var assign_list = std.ArrayListUnmanaged(ast.Assignment).empty;
                 while (true) {
                     const col = try self.expectIdentifier();
                     _ = try self.expect(.equals);
@@ -1452,7 +1452,7 @@ pub const Parser = struct {
         const table = try self.expectIdentifier();
         _ = try self.expect(.kw_set);
 
-        var assignments = std.ArrayListUnmanaged(ast.Assignment){};
+        var assignments = std.ArrayListUnmanaged(ast.Assignment).empty;
         while (true) {
             const col = try self.expectIdentifier();
             _ = try self.expect(.equals);
@@ -1551,7 +1551,7 @@ pub const Parser = struct {
         const on_ptr = try self.parseExpr(0);
 
         // WHEN clauses
-        var when_clauses = std.ArrayListUnmanaged(ast.MergeWhenClause){};
+        var when_clauses = std.ArrayListUnmanaged(ast.MergeWhenClause).empty;
         while (self.match(.kw_when)) {
             var cond: ast.MergeMatchCondition = undefined;
             var extra_cond: ?*const ast.Expr = null;
@@ -1584,7 +1584,7 @@ pub const Parser = struct {
             // Action: UPDATE SET ... | DELETE | INSERT
             const action: ast.MergeAction = if (self.match(.kw_update)) blk: {
                 _ = try self.expect(.kw_set);
-                var assignments = std.ArrayListUnmanaged(ast.Assignment){};
+                var assignments = std.ArrayListUnmanaged(ast.Assignment).empty;
                 while (true) {
                     const col = try self.expectIdentifier();
                     _ = try self.expect(.equals);
@@ -1601,7 +1601,7 @@ pub const Parser = struct {
                 var columns: ?[]const []const u8 = null;
                 if (self.match(.left_paren)) {
                     // Check if this is column list or VALUES list
-                    var cols = std.ArrayListUnmanaged([]const u8){};
+                    var cols = std.ArrayListUnmanaged([]const u8).empty;
                     while (true) {
                         const col = try self.expectIdentifier();
                         try cols.append(a, col);
@@ -1612,7 +1612,7 @@ pub const Parser = struct {
                 }
                 _ = try self.expect(.kw_values);
                 _ = try self.expect(.left_paren);
-                var vals = std.ArrayListUnmanaged(*const ast.Expr){};
+                var vals = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 while (true) {
                     const ins_ptr = try self.parseExpr(0);
                     try vals.append(a, ins_ptr);
@@ -1749,8 +1749,8 @@ pub const Parser = struct {
         // Regular CREATE TABLE with column definitions
         _ = try self.expect(.left_paren);
 
-        var columns = std.ArrayListUnmanaged(ast.ColumnDef){};
-        var table_constraints = std.ArrayListUnmanaged(ast.TableConstraint){};
+        var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
+        var table_constraints = std.ArrayListUnmanaged(ast.TableConstraint).empty;
 
         while (!self.check(.right_paren) and !self.check(.eof)) {
             if (self.check(.kw_primary) or self.check(.kw_unique) or
@@ -1801,7 +1801,7 @@ pub const Parser = struct {
             data_type = self.parseDataType();
         }
 
-        var constraints = std.ArrayListUnmanaged(ast.ColumnConstraint){};
+        var constraints = std.ArrayListUnmanaged(ast.ColumnConstraint).empty;
         while (self.peekIsColumnConstraint()) {
             constraints.append(a, try self.parseColumnConstraint()) catch return error.OutOfMemory;
         }
@@ -2026,7 +2026,7 @@ pub const Parser = struct {
         if (self.match(.kw_primary)) {
             _ = try self.expect(.kw_key);
             _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8){};
+            var cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -2039,7 +2039,7 @@ pub const Parser = struct {
 
         if (self.match(.kw_unique)) {
             _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8){};
+            var cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -2062,7 +2062,7 @@ pub const Parser = struct {
         if (self.match(.kw_foreign)) {
             _ = try self.expect(.kw_key);
             _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8){};
+            var cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -2071,7 +2071,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_references);
             const ref_table = try self.expectIdentifier();
             _ = try self.expect(.left_paren);
-            var ref_cols = std.ArrayListUnmanaged([]const u8){};
+            var ref_cols = std.ArrayListUnmanaged([]const u8).empty;
             while (true) {
                 ref_cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
@@ -2127,7 +2127,7 @@ pub const Parser = struct {
         const table = try self.expectIdentifier();
         _ = try self.expect(.left_paren);
 
-        var cols = std.ArrayListUnmanaged(ast.OrderByItem){};
+        var cols = std.ArrayListUnmanaged(ast.OrderByItem).empty;
         while (true) {
             const expr = try self.parseExpr(0);
             var dir: ast.OrderDirection = .asc;
@@ -2142,7 +2142,7 @@ pub const Parser = struct {
         _ = try self.expect(.right_paren);
 
         // Parse optional INCLUDE clause
-        var included_cols = std.ArrayListUnmanaged([]const u8){};
+        var included_cols = std.ArrayListUnmanaged([]const u8).empty;
         if (self.match(.kw_include)) {
             _ = try self.expect(.left_paren);
 
@@ -2257,7 +2257,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_truncate);
         _ = self.match(.kw_table); // optional TABLE keyword
         const a = self.arena.allocator();
-        var names = std.ArrayListUnmanaged([]const u8){};
+        var names = std.ArrayListUnmanaged([]const u8).empty;
         try names.append(a, try self.expectIdentifier());
         while (self.match(.comma)) {
             try names.append(a, try self.expectIdentifier());
@@ -2464,7 +2464,7 @@ pub const Parser = struct {
         }
 
         // Parse privileges
-        var privileges = std.ArrayListUnmanaged(ast.Privilege){};
+        var privileges = std.ArrayListUnmanaged(ast.Privilege).empty;
         if (self.match(.kw_all)) {
             // GRANT ALL [PRIVILEGES]
             _ = self.match(.kw_privileges);
@@ -2537,7 +2537,7 @@ pub const Parser = struct {
         // TO member [, member ...]
         _ = try self.expect(.kw_to);
 
-        var members = std.ArrayListUnmanaged([]const u8){};
+        var members = std.ArrayListUnmanaged([]const u8).empty;
         while (true) {
             const member = try self.expectIdentifier();
             members.append(a, member) catch return error.OutOfMemory;
@@ -2575,7 +2575,7 @@ pub const Parser = struct {
         }
 
         // Parse privileges (same as GRANT)
-        var privileges = std.ArrayListUnmanaged(ast.Privilege){};
+        var privileges = std.ArrayListUnmanaged(ast.Privilege).empty;
         if (self.match(.kw_all)) {
             _ = self.match(.kw_privileges);
             privileges.append(a, .all) catch return error.OutOfMemory;
@@ -2641,7 +2641,7 @@ pub const Parser = struct {
         // FROM member [, member ...]
         _ = try self.expect(.kw_from);
 
-        var members = std.ArrayListUnmanaged([]const u8){};
+        var members = std.ArrayListUnmanaged([]const u8).empty;
         while (true) {
             const member = try self.expectIdentifier();
             members.append(a, member) catch return error.OutOfMemory;
@@ -2989,7 +2989,7 @@ pub const Parser = struct {
         const name = try self.expectIdentifier();
 
         // Optional column list: CREATE VIEW v (col1, col2) AS ...
-        var column_names = std.ArrayListUnmanaged([]const u8){};
+        var column_names = std.ArrayListUnmanaged([]const u8).empty;
         if (self.match(.left_paren)) {
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const col = try self.expectIdentifier();
@@ -3055,7 +3055,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_enum);
         _ = try self.expect(.left_paren);
 
-        var values = std.ArrayListUnmanaged([]const u8){};
+        var values = std.ArrayListUnmanaged([]const u8).empty;
 
         // Parse enum values (string literals)
         while (true) {
@@ -3133,7 +3133,7 @@ pub const Parser = struct {
 
         // Parse parameter list: (param1 type1, param2 type2, ...)
         _ = try self.expect(.left_paren);
-        var params = std.ArrayListUnmanaged(ast.FunctionParam){};
+        var params = std.ArrayListUnmanaged(ast.FunctionParam).empty;
         while (!self.check(.right_paren) and !self.check(.eof)) {
             const param_name = try self.expectIdentifier();
             const param_type = self.parseDataType() orelse {
@@ -3198,7 +3198,7 @@ pub const Parser = struct {
         // RETURNS TABLE(col1 type1, col2 type2, ...)
         if (self.match(.kw_table)) {
             _ = try self.expect(.left_paren);
-            var columns = std.ArrayListUnmanaged(ast.ColumnDef){};
+            var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const col_name = try self.expectIdentifier();
                 const col_type = self.parseDataType() orelse {
@@ -3237,7 +3237,7 @@ pub const Parser = struct {
         const name = try self.expectIdentifier();
 
         // Optional parameter type list for overload resolution: DROP FUNCTION foo(INTEGER, TEXT)
-        var param_types = std.ArrayListUnmanaged(ast.DataType){};
+        var param_types = std.ArrayListUnmanaged(ast.DataType).empty;
         if (self.match(.left_paren)) {
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const ptype = self.parseDataType() orelse {
@@ -3311,7 +3311,7 @@ pub const Parser = struct {
         };
 
         // Parse UPDATE OF column_list (optional, only for UPDATE events)
-        var update_columns = std.ArrayListUnmanaged([]const u8){};
+        var update_columns = std.ArrayListUnmanaged([]const u8).empty;
         if (event == .update and self.match(.kw_of)) {
             while (true) {
                 const col = try self.expectIdentifier();
@@ -3939,7 +3939,7 @@ pub const Parser = struct {
                 // (e1, e2, ...) → row_constructor; (e) → paren
                 if (self.match(.comma)) {
                     const a = self.alloc();
-                    var elems = std.ArrayListUnmanaged(*const ast.Expr){};
+                    var elems = std.ArrayListUnmanaged(*const ast.Expr).empty;
                     elems.append(a, inner) catch return error.OutOfMemory;
                     while (true) {
                         elems.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
@@ -3962,7 +3962,7 @@ pub const Parser = struct {
                 _ = self.advance();
                 _ = try self.expect(.left_paren);
                 const a = self.alloc();
-                var elems = std.ArrayListUnmanaged(*const ast.Expr){};
+                var elems = std.ArrayListUnmanaged(*const ast.Expr).empty;
                 if (!self.check(.right_paren)) {
                     while (true) {
                         elems.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
@@ -4058,9 +4058,9 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
 
         var distinct = false;
-        var args = std.ArrayListUnmanaged(*const ast.Expr){};
+        var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
 
-        var agg_order_by = std.ArrayListUnmanaged(ast.OrderByItem){};
+        var agg_order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
 
         if (self.match(.star)) {
             const star_expr = self.arena.create(
@@ -4125,7 +4125,7 @@ pub const Parser = struct {
             _ = try self.expect(.left_paren);
             _ = try self.expect(.kw_order);
             _ = try self.expect(.kw_by);
-            var order_by = std.ArrayListUnmanaged(ast.OrderByItem){};
+            var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
             while (true) {
                 const expr = try self.parseExpr(0);
                 const dir: ast.OrderDirection = if (self.match(.kw_desc)) .desc else blk: {
@@ -4197,7 +4197,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
 
         // Parse PARTITION BY
-        var partition_by = std.ArrayListUnmanaged(*const ast.Expr){};
+        var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
         if (self.match(.kw_partition)) {
             _ = try self.expect(.kw_by);
             while (true) {
@@ -4207,7 +4207,7 @@ pub const Parser = struct {
         }
 
         // Parse ORDER BY
-        var order_by = std.ArrayListUnmanaged(ast.OrderByItem){};
+        var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
             while (true) {
@@ -4353,7 +4353,7 @@ pub const Parser = struct {
             operand = try self.parseExpr(0);
         }
 
-        var when_clauses = std.ArrayListUnmanaged(ast.WhenClause){};
+        var when_clauses = std.ArrayListUnmanaged(ast.WhenClause).empty;
         while (self.match(.kw_when)) {
             const condition = try self.parseExpr(0);
             _ = try self.expect(.kw_then);
@@ -4383,7 +4383,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_bracket);
 
         const a = self.alloc();
-        var elements = std.ArrayListUnmanaged(*const ast.Expr){};
+        var elements = std.ArrayListUnmanaged(*const ast.Expr).empty;
         defer elements.deinit(a);
 
         if (!self.check(.right_bracket)) {
@@ -4530,7 +4530,7 @@ pub const Parser = struct {
             } }) catch return error.OutOfMemory;
         }
 
-        var list = std.ArrayListUnmanaged(*const ast.Expr){};
+        var list = std.ArrayListUnmanaged(*const ast.Expr).empty;
         if (!self.check(.right_paren)) {
             while (true) {
                 list.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;

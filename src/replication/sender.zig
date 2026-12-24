@@ -4,6 +4,7 @@
 //! Runs on the primary server and sends WAL data to connected replicas.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const slot = @import("slot.zig");
@@ -29,7 +30,7 @@ pub const Error = error{
     ConnectionClosed,
     /// Protocol error
     ProtocolError,
-} || Allocator.Error || std.fs.File.WriteError || std.fs.File.ReadError;
+} || Allocator.Error || std.Io.File.Writer.Error || std.Io.File.Reader.Error;
 
 /// WAL Sender configuration
 pub const Config = struct {
@@ -43,6 +44,8 @@ pub const Config = struct {
 
 /// WAL Sender state
 pub const WalSender = struct {
+    /// Used for file, lock and wall-clock operations. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Configuration
@@ -58,7 +61,7 @@ pub const WalSender = struct {
     /// Last keepalive timestamp
     last_keepalive: i64,
     /// WAL file handle (for reading WAL data)
-    wal_file: ?std.fs.File,
+    wal_file: ?std.Io.File,
     /// System identifier
     system_id: []const u8,
     /// Timeline ID
@@ -66,13 +69,14 @@ pub const WalSender = struct {
     /// Current WAL end position
     wal_end: LSN,
     /// Optional TCP stream for transport (phase 2+)
-    stream: ?std.net.Stream = null,
+    stream: ?Io.net.Stream = null,
     /// Optional real Wal for phase 3+ WAL streaming (null = stub mode)
     wal: ?*wal_mod.Wal = null,
     /// Optional mutex for thread-safe WAL access (phase 3+)
-    wal_mutex: ?*std.Thread.Mutex = null,
+    wal_mutex: ?*Io.Mutex = null,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         slot_manager: *slot.SlotManager,
         system_id: []const u8,
@@ -81,13 +85,14 @@ pub const WalSender = struct {
     ) !WalSender {
         const system_id_copy = try allocator.dupe(u8, system_id);
         return .{
+            .io = io,
             .allocator = allocator,
             .config = config,
             .slot_manager = slot_manager,
             .sync_coordinator = null,
             .slot_name = null,
             .current_lsn = 0,
-            .last_keepalive = std.time.microTimestamp(),
+            .last_keepalive = Io.Clock.real.now(io).toMicroseconds(),
             .wal_file = null,
             .system_id = system_id_copy,
             .timeline_id = timeline_id,
@@ -102,7 +107,7 @@ pub const WalSender = struct {
 
     pub fn deinit(self: *WalSender) void {
         if (self.wal_file) |*file| {
-            file.close();
+            file.close(self.io);
         }
         if (self.slot_name) |name| {
             self.allocator.free(name);
@@ -200,8 +205,8 @@ pub const WalSender = struct {
         // Real WAL streaming path (phase 3+)
         // Lock mutex if provided, otherwise proceed unlocked
         if (self.wal_mutex) |mutex| {
-            mutex.lock();
-            defer mutex.unlock();
+            mutex.lockUncancelable(self.io);
+            defer mutex.unlock(self.io);
         }
 
         return try self.readWalChunkLocked(buf);
@@ -258,7 +263,7 @@ pub const WalSender = struct {
             .wal_data = .{
                 .wal_start = wal_start,
                 .wal_end = wal_end,
-                .server_timestamp = std.time.microTimestamp(),
+                .server_timestamp = Io.Clock.real.now(self.io).toMicroseconds(),
                 .data = data_copy,
             },
         };
@@ -266,7 +271,7 @@ pub const WalSender = struct {
 
     /// Create KEEPALIVE message
     pub fn createKeepaliveMessage(self: *WalSender, reply_requested: bool) BackendMessage {
-        self.last_keepalive = std.time.microTimestamp();
+        self.last_keepalive = Io.Clock.real.now(self.io).toMicroseconds();
         return .{
             .keepalive = .{
                 .wal_end = self.wal_end,
@@ -301,7 +306,7 @@ pub const WalSender = struct {
 
     /// Check if keepalive should be sent
     pub fn shouldSendKeepalive(self: *WalSender) bool {
-        const now = std.time.microTimestamp();
+        const now = Io.Clock.real.now(self.io).toMicroseconds();
         const elapsed_us = now - self.last_keepalive;
         const threshold_us = @as(i64, @intCast(self.config.keepalive_interval_ms)) * 1000;
         return elapsed_us >= threshold_us;
@@ -315,10 +320,11 @@ pub const WalSender = struct {
 test "WalSender init and deinit" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     var sender = try WalSender.init(
+        std.testing.io,
         allocator,
         &slot_mgr,
         "test-system",
@@ -336,14 +342,14 @@ test "WalSender init and deinit" {
 test "WalSender start replication" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     // Create slot
     try slot_mgr.createSlot("test-slot", false);
     defer slot_mgr.dropSlot("test-slot") catch {};
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Start replication
@@ -362,13 +368,13 @@ test "WalSender start replication" {
 test "WalSender stop replication" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     try slot_mgr.createSlot("test-slot", false);
     defer slot_mgr.dropSlot("test-slot") catch {};
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     try sender.startReplication("test-slot", 0);
@@ -384,13 +390,13 @@ test "WalSender stop replication" {
 test "WalSender process standby status" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     try slot_mgr.createSlot("test-slot", false);
     defer slot_mgr.dropSlot("test-slot") catch {};
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     try sender.startReplication("test-slot", 0);
@@ -407,10 +413,10 @@ test "WalSender process standby status" {
 test "WalSender create WAL data message" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     sender.current_lsn = 1000;
@@ -430,10 +436,10 @@ test "WalSender create WAL data message" {
 test "WalSender create keepalive message" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     sender.wal_end = 5000;
@@ -447,10 +453,17 @@ test "WalSender create keepalive message" {
 test "WalSender create system info message" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "test-system-id", 42, .{});
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "test-system-id",
+        42,
+        .{},
+    );
     defer sender.deinit();
 
     sender.wal_end = 8192;
@@ -470,10 +483,10 @@ test "WalSender create system info message" {
 test "WalSender update WAL end" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     try std.testing.expectEqual(@as(LSN, 0), sender.wal_end);
@@ -488,10 +501,11 @@ test "WalSender update WAL end" {
 test "WalSender should send keepalive" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     var sender = try WalSender.init(
+        std.testing.io,
         allocator,
         &slot_mgr,
         "system",
@@ -504,7 +518,7 @@ test "WalSender should send keepalive" {
     try std.testing.expectEqual(false, sender.shouldSendKeepalive());
 
     // Wait for interval
-    std.Thread.sleep(110 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(110 * std.time.ns_per_ms), .awake);
 
     // Now should send
     try std.testing.expectEqual(true, sender.shouldSendKeepalive());
@@ -517,7 +531,7 @@ test "WalSender should send keepalive" {
 test "WalSender start replication with invalid LSN" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     try slot_mgr.createSlot("test-slot", false);
@@ -528,7 +542,7 @@ test "WalSender start replication with invalid LSN" {
     try slot_mgr.updateSlotLSN("test-slot", 1000, null);
     try slot_mgr.deactivateSlot("test-slot");
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Try to start from LSN before restart_lsn
@@ -539,10 +553,10 @@ test "WalSender start replication with invalid LSN" {
 test "WalSender read WAL chunk when no data" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     sender.current_lsn = 1000;
@@ -559,10 +573,10 @@ test "WalSender read WAL chunk when no data" {
 test "WalSender — very large LSN values" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Test with LSN near u64 max
@@ -581,7 +595,7 @@ test "WalSender — very large LSN values" {
 test "WalSender — very long system ID and database name" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     // 1024-byte system ID
@@ -589,7 +603,7 @@ test "WalSender — very long system ID and database name" {
     @memset(&long_system_id, 'x');
     const system_id_str = long_system_id[0..];
 
-    var sender = try WalSender.init(allocator, &slot_mgr, system_id_str, 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, system_id_str, 1, .{});
     defer sender.deinit();
 
     // 1024-byte database name
@@ -610,10 +624,11 @@ test "WalSender — very long system ID and database name" {
 test "WalSender — zero keepalive interval" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     var sender = try WalSender.init(
+        std.testing.io,
         allocator,
         &slot_mgr,
         "system",
@@ -629,10 +644,11 @@ test "WalSender — zero keepalive interval" {
 test "WalSender — multiple consecutive keepalive calls" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     var sender = try WalSender.init(
+        std.testing.io,
         allocator,
         &slot_mgr,
         "system",
@@ -642,7 +658,7 @@ test "WalSender — multiple consecutive keepalive calls" {
     defer sender.deinit();
 
     // Wait for interval
-    std.Thread.sleep(60 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(60 * std.time.ns_per_ms), .awake);
 
     // First call should trigger
     try std.testing.expectEqual(true, sender.shouldSendKeepalive());
@@ -658,10 +674,10 @@ test "WalSender — multiple consecutive keepalive calls" {
 test "WalSender — empty WAL data chunk" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Create message with empty data
@@ -676,10 +692,10 @@ test "WalSender — empty WAL data chunk" {
 test "WalSender — stop replication when not active" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Stop without starting (should be no-op)
@@ -690,13 +706,13 @@ test "WalSender — stop replication when not active" {
 test "WalSender — setSyncCoordinator" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
-    var coordinator = try sync.SyncCoordinator.init(allocator, .on, "replica1");
+    var coordinator = try sync.SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coordinator.deinit();
 
     sender.setSyncCoordinator(&coordinator);
@@ -706,13 +722,13 @@ test "WalSender — setSyncCoordinator" {
 test "WalSender — register/unregister standby with coordinator" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
-    var coordinator = try sync.SyncCoordinator.init(allocator, .on, "replica1");
+    var coordinator = try sync.SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coordinator.deinit();
     sender.setSyncCoordinator(&coordinator);
 
@@ -731,13 +747,13 @@ test "WalSender — register/unregister standby with coordinator" {
 test "WalSender — processStandbyStatus updates coordinator" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
-    var coordinator = try sync.SyncCoordinator.init(allocator, .on, "replica1");
+    var coordinator = try sync.SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coordinator.deinit();
     sender.setSyncCoordinator(&coordinator);
 
@@ -755,10 +771,10 @@ test "WalSender — processStandbyStatus updates coordinator" {
 test "WalSender — works without coordinator (backward compat)" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Create slot and start replication without coordinator
@@ -777,10 +793,10 @@ test "WalSender — works without coordinator (backward compat)" {
 test "WalSender — SlotNotFound error" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Try to start replication with non-existent slot
@@ -791,10 +807,10 @@ test "WalSender — SlotNotFound error" {
 test "WalSender — SlotAlreadyActive error" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     try slot_mgr.createSlot("test-slot", false);
@@ -811,10 +827,10 @@ test "WalSender — SlotAlreadyActive error" {
 test "WalSender — stopReplication when not active is no-op" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Stop without starting should be no-op (doesn't error)
@@ -825,10 +841,10 @@ test "WalSender — stopReplication when not active is no-op" {
 test "WalSender — processStandbyStatus when not active is no-op" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Process status without active replication should be no-op (doesn't error)
@@ -839,10 +855,10 @@ test "WalSender — processStandbyStatus when not active is no-op" {
 test "WalSender — LSN ordering validation" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     try slot_mgr.createSlot("test-slot", false);
@@ -873,14 +889,14 @@ test "Phase 6: regression — processStandbyStatus must update restart_lsn" {
 
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
     // Create and activate a slot
     try slot_mgr.createSlot("replica-slot", false);
     defer slot_mgr.dropSlot("replica-slot") catch {};
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Start replication
@@ -909,10 +925,10 @@ test "Phase 6: LSN pack/unpack cross-module compatibility" {
 
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Create a Lsn value with known checkpoint_seq and frame_index
@@ -938,10 +954,10 @@ test "Phase 6: LSN pack/unpack cross-module compatibility" {
 test "Phase 3: regression guard — readWalChunk with null wal unchanged behavior" {
     const allocator = std.testing.allocator;
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     // Explicitly verify wal is null (regression guard)
@@ -969,18 +985,25 @@ test "Phase 3: regression guard — readWalChunk with null wal unchanged behavio
 test "Phase 3: real single-threaded round-trip — write frames, read via readWalChunk" {
     const allocator = std.testing.allocator;
     const wal_path = "/tmp/test_sender_phase3_wal.db";
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
-    defer std.fs.cwd().deleteFile(wal_path ++ "-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path ++ "-wal") catch {};
 
     // Create a real Wal
-    var wal = try wal_mod.Wal.init(allocator, wal_path, 4096);
+    var wal = try wal_mod.Wal.init(std.testing.io, allocator, wal_path, 4096);
     defer wal.deinit();
 
     // Create a WalSender with wal pointer
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{ .max_chunk_size = 8192 });
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "system",
+        1,
+        .{ .max_chunk_size = 8192 },
+    );
     defer sender.deinit();
 
     // Wire in the real wal (phase 3: these fields will exist)
@@ -1040,10 +1063,10 @@ test "Phase 3: real single-threaded round-trip — write frames, read via readWa
 test "Phase 3: caught-up returns null" {
     const allocator = std.testing.allocator;
     const wal_path = "/tmp/test_sender_caughtup_wal.db";
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
-    defer std.fs.cwd().deleteFile(wal_path ++ "-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path ++ "-wal") catch {};
 
-    var wal = try wal_mod.Wal.init(allocator, wal_path, 4096);
+    var wal = try wal_mod.Wal.init(std.testing.io, allocator, wal_path, 4096);
     defer wal.deinit();
 
     // Write and commit 1 frame
@@ -1052,10 +1075,10 @@ test "Phase 3: caught-up returns null" {
     try wal.writeFrame(10, &page_data);
     try wal.commit(1);
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     sender.wal = &wal;
@@ -1078,17 +1101,17 @@ test "Phase 3: caught-up returns null" {
 test "Phase 3: checkpoint-recycled data maps to WalDataNotAvailable" {
     const allocator = std.testing.allocator;
     const wal_path = "/tmp/test_sender_checkpoint_wal.db";
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
-    defer std.fs.cwd().deleteFile(wal_path ++ "-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path ++ "-wal") catch {};
 
     // Initialize pager for checkpoint
     const pager = try allocator.create(page_mod.Pager);
     defer allocator.destroy(pager);
-    pager.* = try page_mod.Pager.init(allocator, wal_path, .{ .page_size = 4096 });
+    pager.* = try page_mod.Pager.init(std.testing.io, allocator, wal_path, .{ .page_size = 4096 });
     defer pager.deinit();
     pager.page_count = 21; // Must be >= page_id + 1 for page 20
 
-    var wal = try wal_mod.Wal.init(allocator, wal_path, 4096);
+    var wal = try wal_mod.Wal.init(std.testing.io, allocator, wal_path, 4096);
     defer wal.deinit();
 
     // Write frame in epoch 0
@@ -1107,10 +1130,10 @@ test "Phase 3: checkpoint-recycled data maps to WalDataNotAvailable" {
     // Now checkpoint_seq has incremented
     try std.testing.expect(wal.header.checkpoint_seq > 0);
 
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{});
+    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{});
     defer sender.deinit();
 
     sender.wal = &wal;
@@ -1130,20 +1153,27 @@ test "Phase 3: checkpoint-recycled data maps to WalDataNotAvailable" {
 test "Phase 3: concurrency — reader and writer threads with mutex" {
     const allocator = std.testing.allocator;
     const wal_path = "/tmp/test_sender_concurrent_wal.db";
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
-    defer std.fs.cwd().deleteFile(wal_path ++ "-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path ++ "-wal") catch {};
 
     // Create shared WAL and mutex
-    var wal = try wal_mod.Wal.init(allocator, wal_path, 4096);
+    var wal = try wal_mod.Wal.init(std.testing.io, allocator, wal_path, 4096);
     defer wal.deinit();
 
-    var wal_mutex = std.Thread.Mutex{};
+    var wal_mutex = Io.Mutex.init;
 
     // Create sender with WAL pointer and mutex
-    var slot_mgr = slot.SlotManager.init(allocator);
+    var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(allocator, &slot_mgr, "system", 1, .{ .max_chunk_size = 8192 });
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "system",
+        1,
+        .{ .max_chunk_size = 8192 },
+    );
     defer sender.deinit();
 
     sender.wal = &wal;
@@ -1156,34 +1186,35 @@ test "Phase 3: concurrency — reader and writer threads with mutex" {
 
     // Writer thread: writes 3 frames
     const writer_thread = try std.Thread.spawn(.{}, struct {
-        fn run(w: *wal_mod.Wal, m: *std.Thread.Mutex) !void {
+        fn run(w: *wal_mod.Wal, m: *Io.Mutex) !void {
             // Write frame 1
             {
-                m.lock();
-                defer m.unlock();
+                m.lockUncancelable(std.testing.io);
+                defer m.unlock(std.testing.io);
                 var page_data: [4096]u8 = undefined;
                 @memset(&page_data, 0x11);
                 try w.writeFrame(100, &page_data);
             }
 
-            std.Thread.sleep(10 * std.time.ns_per_ms); // Small delay between writes
+            // Small delay between writes
+            try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake);
 
             // Write frame 2 and commit
             {
-                m.lock();
-                defer m.unlock();
+                m.lockUncancelable(std.testing.io);
+                defer m.unlock(std.testing.io);
                 var page_data: [4096]u8 = undefined;
                 @memset(&page_data, 0x22);
                 try w.writeFrame(101, &page_data);
                 try w.commit(2);
             }
 
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+            try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake);
 
             // Write frame 3 and commit
             {
-                m.lock();
-                defer m.unlock();
+                m.lockUncancelable(std.testing.io);
+                defer m.unlock(std.testing.io);
                 var page_data: [4096]u8 = undefined;
                 @memset(&page_data, 0x33);
                 try w.writeFrame(102, &page_data);
@@ -1205,7 +1236,7 @@ test "Phase 3: concurrency — reader and writer threads with mutex" {
                 const chunk = try s.readWalChunk(buf);
                 if (chunk == null) {
                     // Caught up
-                    std.Thread.sleep(5 * std.time.ns_per_ms);
+                    try std.testing.io.sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake);
                     continue;
                 }
                 if (chunk.? > 0) {
@@ -1213,7 +1244,7 @@ test "Phase 3: concurrency — reader and writer threads with mutex" {
                     // Count complete frames
                     frames.* += @intCast(chunk.? / frame_size);
                 }
-                std.Thread.sleep(2 * std.time.ns_per_ms);
+                try std.testing.io.sleep(.fromNanoseconds(2 * std.time.ns_per_ms), .awake);
             }
         }
     }.run, .{ &sender, &bytes_read_total, &frames_read });

@@ -38,14 +38,14 @@ Complete tutorial for using Silica in embedded and server modes.
 
 ## Prerequisites
 
-- **Zig 0.15.x** or later ([download here](https://ziglang.org/download/))
+- **Zig 0.17.1** or later 0.17.x ([download here](https://ziglang.org/download/))
 - Basic knowledge of SQL
 - Terminal/command line familiarity
 
 **Verify Zig installation:**
 ```bash
 zig version
-# Expected: 0.15.0 or later
+# Expected: 0.17.1 or later 0.17.x
 ```
 
 ---
@@ -99,13 +99,11 @@ Create `hello.zig`:
 const std = @import("std");
 const silica = @import("silica");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     // Open in-memory database
-    var db = try silica.Database.open(allocator, ":memory:", .{});
+    var db = try silica.Database.open(init.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table

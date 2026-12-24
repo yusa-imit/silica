@@ -1,10 +1,11 @@
 //! Real TCP transport for replication protocol
 //!
 //! Handles reading and writing FrontendMessage/BackendMessage over
-//! std.net.Stream sockets, following the thread-per-connection pattern
+//! std.Io.net.Stream sockets, following the thread-per-connection pattern
 //! used in server.zig.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const sender_mod = @import("sender.zig");
@@ -20,62 +21,105 @@ pub const TransportError = error{
     BufferTooSmall,
     EndOfStream,
     ConnectionClosed,
-} || Allocator.Error || std.fs.File.ReadError || std.fs.File.WriteError ||
-    std.net.Stream.ReadError || std.net.Stream.WriteError;
+} || Allocator.Error || Io.File.Reader.Error || Io.File.Writer.Error ||
+    Io.net.Stream.Writer.Error || StreamReader.Error;
 
-/// Wrapper reader for std.net.Stream that provides readByte, readInt, readNoEof
+/// `Io.Reader` over a socket with a timeout on each socket read.
+///
+/// Deliberately unbuffered: a new one is made for every message, so bytes read past the end of the
+/// message would be lost. Fields are therefore read with `readSliceAll` straight into the caller's
+/// memory, never with `take*`, which needs a buffer.
 const StreamReader = struct {
-    stream: std.net.Stream,
-    buffer: [8]u8 = undefined,
+    io: Io,
+    stream: Io.net.Stream,
+    timeout: Io.Timeout,
+    interface: Io.Reader,
+    /// Cause of the last `error.ReadFailed`.
+    err: ?Error = null,
 
-    fn readByte(self: *StreamReader) !u8 {
-        var b: [1]u8 = undefined;
-        const n = try self.stream.read(&b);
-        if (n != 1) return TransportError.EndOfStream;
-        return b[0];
+    const Error = Io.net.Stream.Reader.Error || Io.OperateTimeoutError;
+
+    fn init(io: Io, stream: Io.net.Stream, timeout: Io.Timeout) StreamReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .timeout = timeout,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = &.{},
+                .seek = 0,
+                .end = 0,
+            },
+        };
     }
 
-    fn readInt(self: *StreamReader, comptime T: type, endian: std.builtin.Endian) !T {
-        const size = @sizeOf(T);
-        const n = try self.stream.read(self.buffer[0..size]);
-        if (n != size) return TransportError.EndOfStream;
-        return std.mem.readInt(T, self.buffer[0..size], endian);
+    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        var data: [1][]u8 = .{limit.slice(try w.writableSliceGreedy(1))};
+        const n = try readVec(r, &data);
+        w.advance(n);
+        return n;
     }
 
-    fn readNoEof(self: *StreamReader, buf: []u8) !void {
-        var offset: usize = 0;
-        while (offset < buf.len) {
-            const n = try self.stream.read(buf[offset..]);
-            if (n == 0) return TransportError.EndOfStream;
-            offset += n;
-        }
+    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const self: *StreamReader = @alignCast(@fieldParentPtr("interface", r));
+        std.debug.assert(r.buffer.len == 0);
+        const n = self.readSocket(data) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        return if (n == 0) error.EndOfStream else n;
+    }
+
+    fn readSocket(self: *StreamReader, data: [][]u8) Error!usize {
+        std.debug.assert(data.len > 0);
+        std.debug.assert(data[0].len > 0);
+        const operation: Io.Operation = .{ .net_read = .{
+            .socket_handle = self.stream.socket.handle,
+            .data = data,
+        } };
+        const result = try self.io.operateTimeout(operation, self.timeout);
+        return (try result.net_read).data_len;
     }
 };
+
+fn readByte(reader: *Io.Reader) Io.Reader.Error!u8 {
+    return readInt(reader, u8, .little);
+}
+
+fn readInt(
+    reader: *Io.Reader,
+    comptime T: type,
+    comptime endian: std.builtin.Endian,
+) Io.Reader.Error!T {
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    try reader.readSliceAll(&bytes);
+    return std.mem.readInt(T, &bytes, endian);
+}
 
 /// Parse a FrontendMessage from bytes using a reader
 /// Must deserialize the exact binary format that serializeFrontendMessage produces.
 /// First byte is the MessageTag; remaining bytes are variant-specific fields.
-pub fn parseFrontendMessage(allocator: Allocator, reader: anytype) !FrontendMessage {
+pub fn parseFrontendMessage(allocator: Allocator, reader: *Io.Reader) !FrontendMessage {
     // Read tag byte
-    const tag_byte = try reader.readByte();
-    const tag: MessageTag = @enumFromInt(tag_byte);
+    const tag_byte = try readByte(reader);
+    const tag: MessageTag = @fromBackingInt(@intCast(tag_byte));
 
     // Parse variant-specific fields based on tag
     return switch (tag) {
         .start_replication => {
-            const slot_name_len = try reader.readInt(u32, .little);
+            const slot_name_len = try readInt(reader, u32, .little);
             const slot_name = try allocator.alloc(u8, @intCast(slot_name_len));
             errdefer allocator.free(slot_name);
-            try reader.readNoEof(slot_name);
-            const start_lsn = try reader.readInt(u64, .little);
+            try reader.readSliceAll(slot_name);
+            const start_lsn = try readInt(reader, u64, .little);
             return .{ .start_replication = .{ .slot_name = slot_name, .start_lsn = start_lsn } };
         },
         .standby_status => {
-            const write_lsn = try reader.readInt(u64, .little);
-            const flush_lsn = try reader.readInt(u64, .little);
-            const apply_lsn = try reader.readInt(u64, .little);
-            const client_timestamp = try reader.readInt(i64, .little);
-            const reply_requested_byte = try reader.readByte();
+            const write_lsn = try readInt(reader, u64, .little);
+            const flush_lsn = try readInt(reader, u64, .little);
+            const apply_lsn = try readInt(reader, u64, .little);
+            const client_timestamp = try readInt(reader, i64, .little);
+            const reply_requested_byte = try readByte(reader);
             return .{
                 .standby_status = .{
                     .write_lsn = write_lsn,
@@ -87,11 +131,11 @@ pub fn parseFrontendMessage(allocator: Allocator, reader: anytype) !FrontendMess
             };
         },
         .create_slot => {
-            const slot_name_len = try reader.readInt(u32, .little);
+            const slot_name_len = try readInt(reader, u32, .little);
             const slot_name = try allocator.alloc(u8, @intCast(slot_name_len));
             errdefer allocator.free(slot_name);
-            try reader.readNoEof(slot_name);
-            const temporary_byte = try reader.readByte();
+            try reader.readSliceAll(slot_name);
+            const temporary_byte = try readByte(reader);
             return .{
                 .create_slot = .{
                     .slot_name = slot_name,
@@ -100,10 +144,10 @@ pub fn parseFrontendMessage(allocator: Allocator, reader: anytype) !FrontendMess
             };
         },
         .drop_slot => {
-            const slot_name_len = try reader.readInt(u32, .little);
+            const slot_name_len = try readInt(reader, u32, .little);
             const slot_name = try allocator.alloc(u8, @intCast(slot_name_len));
             errdefer allocator.free(slot_name);
-            try reader.readNoEof(slot_name);
+            try reader.readSliceAll(slot_name);
             return .{ .drop_slot = .{ .slot_name = slot_name } };
         },
         .identify_system => {
@@ -134,20 +178,20 @@ pub fn deinitFrontendMessage(allocator: Allocator, msg: *FrontendMessage) void {
 
 /// Read a little-endian u32 length followed by that many bytes into a fresh allocation.
 /// The caller owns the returned slice; nothing is leaked when the read fails part-way.
-fn readLengthPrefixedBytes(allocator: Allocator, reader: anytype) ![]u8 {
-    const len = try reader.readInt(u32, .little);
+fn readLengthPrefixedBytes(allocator: Allocator, reader: *Io.Reader) ![]u8 {
+    const len = try readInt(reader, u32, .little);
     const bytes = try allocator.alloc(u8, @intCast(len));
     errdefer allocator.free(bytes);
 
-    try reader.readNoEof(bytes);
+    try reader.readSliceAll(bytes);
     return bytes;
 }
 
 /// Parse a BackendMessage from bytes using a reader
-pub fn parseBackendMessage(allocator: Allocator, reader: anytype) !BackendMessage {
+pub fn parseBackendMessage(allocator: Allocator, reader: *Io.Reader) !BackendMessage {
     // Read tag byte
-    const tag_byte = try reader.readByte();
-    const tag: MessageTag = @enumFromInt(tag_byte);
+    const tag_byte = try readByte(reader);
+    const tag: MessageTag = @fromBackingInt(@intCast(tag_byte));
 
     // Parse variant-specific fields based on tag
     return switch (tag) {
@@ -155,9 +199,9 @@ pub fn parseBackendMessage(allocator: Allocator, reader: anytype) !BackendMessag
             return .{ .copyboth_response = {} };
         },
         .wal_data => {
-            const wal_start = try reader.readInt(u64, .little);
-            const wal_end = try reader.readInt(u64, .little);
-            const server_timestamp = try reader.readInt(i64, .little);
+            const wal_start = try readInt(reader, u64, .little);
+            const wal_end = try readInt(reader, u64, .little);
+            const server_timestamp = try readInt(reader, i64, .little);
             const data = try readLengthPrefixedBytes(allocator, reader);
             errdefer allocator.free(data);
             return .{
@@ -170,9 +214,9 @@ pub fn parseBackendMessage(allocator: Allocator, reader: anytype) !BackendMessag
             };
         },
         .keepalive => {
-            const wal_end = try reader.readInt(u64, .little);
-            const server_timestamp = try reader.readInt(i64, .little);
-            const reply_requested_byte = try reader.readByte();
+            const wal_end = try readInt(reader, u64, .little);
+            const server_timestamp = try readInt(reader, i64, .little);
+            const reply_requested_byte = try readByte(reader);
             return .{
                 .keepalive = .{
                     .wal_end = wal_end,
@@ -193,12 +237,12 @@ pub fn parseBackendMessage(allocator: Allocator, reader: anytype) !BackendMessag
 }
 
 /// Parse the body of a system_info message (the tag byte is already consumed).
-fn parseSystemInfo(allocator: Allocator, reader: anytype) !BackendMessage {
+fn parseSystemInfo(allocator: Allocator, reader: *Io.Reader) !BackendMessage {
     const system_id = try readLengthPrefixedBytes(allocator, reader);
     errdefer allocator.free(system_id);
 
-    const timeline_id = try reader.readInt(u32, .little);
-    const wal_position = try reader.readInt(u64, .little);
+    const timeline_id = try readInt(reader, u32, .little);
+    const wal_position = try readInt(reader, u64, .little);
     const database_name = try readLengthPrefixedBytes(allocator, reader);
     errdefer allocator.free(database_name);
 
@@ -213,15 +257,15 @@ fn parseSystemInfo(allocator: Allocator, reader: anytype) !BackendMessage {
 }
 
 /// Parse the body of a backup_data message (the tag byte is already consumed).
-fn parseBackupData(allocator: Allocator, reader: anytype) !BackendMessage {
+fn parseBackupData(allocator: Allocator, reader: *Io.Reader) !BackendMessage {
     const file_path = try readLengthPrefixedBytes(allocator, reader);
     errdefer allocator.free(file_path);
 
-    const file_size = try reader.readInt(u64, .little);
+    const file_size = try readInt(reader, u64, .little);
     const data = try readLengthPrefixedBytes(allocator, reader);
     errdefer allocator.free(data);
 
-    const is_last_chunk_byte = try reader.readByte();
+    const is_last_chunk_byte = try readByte(reader);
     return .{
         .backup_data = .{
             .file_path = file_path,
@@ -256,49 +300,63 @@ pub fn deinitBackendMessage(allocator: Allocator, msg: *BackendMessage) void {
 /// Send a FrontendMessage over a stream
 /// Serializes the message and writes it to the stream
 pub fn sendFrontendMessage(
-    stream: std.net.Stream,
+    io: Io,
+    stream: Io.net.Stream,
     allocator: Allocator,
     msg: FrontendMessage,
 ) !void {
     const bytes = try protocol.serializeFrontendMessage(allocator, msg);
     defer allocator.free(bytes);
-    try stream.writeAll(bytes);
+    try writeStream(io, stream, bytes);
 }
 
-/// Receive a FrontendMessage from a stream
-pub fn receiveFrontendMessage(stream: std.net.Stream, allocator: Allocator) !FrontendMessage {
-    var reader = StreamReader{ .stream = stream };
-    return parseFrontendMessage(allocator, &reader);
+/// Receive a FrontendMessage from a stream. `timeout` applies to every socket read, so a caller
+/// waiting for a message can recheck a stop flag on `error.Timeout`. A timeout in the middle of a
+/// message loses the part already read.
+pub fn receiveFrontendMessage(
+    io: Io,
+    stream: Io.net.Stream,
+    allocator: Allocator,
+    timeout: Io.Timeout,
+) !FrontendMessage {
+    var reader: StreamReader = .init(io, stream, timeout);
+    return parseFrontendMessage(allocator, &reader.interface) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => |e| return e,
+    };
 }
 
 /// Send a BackendMessage over a stream
-pub fn sendBackendMessage(stream: std.net.Stream, allocator: Allocator, msg: BackendMessage) !void {
+pub fn sendBackendMessage(
+    io: Io,
+    stream: Io.net.Stream,
+    allocator: Allocator,
+    msg: BackendMessage,
+) !void {
     const bytes = try protocol.serializeBackendMessage(allocator, msg);
     defer allocator.free(bytes);
-    try stream.writeAll(bytes);
+    try writeStream(io, stream, bytes);
 }
 
-/// Receive a BackendMessage from a stream
-pub fn receiveBackendMessage(stream: std.net.Stream, allocator: Allocator) !BackendMessage {
-    var reader = StreamReader{ .stream = stream };
-    return parseBackendMessage(allocator, &reader);
+/// Receive a BackendMessage from a stream. See `receiveFrontendMessage` for `timeout`.
+pub fn receiveBackendMessage(
+    io: Io,
+    stream: Io.net.Stream,
+    allocator: Allocator,
+    timeout: Io.Timeout,
+) !BackendMessage {
+    var reader: StreamReader = .init(io, stream, timeout);
+    return parseBackendMessage(allocator, &reader.interface) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => |e| return e,
+    };
 }
 
-/// Set a receive timeout on the stream's underlying socket so a blocking read
-/// periodically returns error.WouldBlock instead of blocking indefinitely.
-/// Loop threads use this to recheck a stop flag even when a peer-side
-/// shutdown() doesn't reliably unblock a concurrent blocking recv() (observed
-/// hanging a CI run for its full timeout with no other symptom).
-pub fn setReceiveTimeout(stream: std.net.Stream, timeout_ms: u32) !void {
-    var tv: std.posix.timeval = undefined;
-    tv.sec = @intCast(timeout_ms / 1000);
-    tv.usec = @intCast((timeout_ms % 1000) * 1000);
-    try std.posix.setsockopt(
-        stream.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        std.mem.asBytes(&tv),
-    );
+/// Write all of `bytes` to the socket before returning; nothing stays in a buffer.
+fn writeStream(io: Io, stream: Io.net.Stream, bytes: []const u8) Io.net.Stream.Writer.Error!void {
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll(bytes) catch return writer.err.?;
+    std.debug.assert(writer.interface.end == 0);
 }
 
 // ── Tests ────────────────────────────
@@ -320,8 +378,8 @@ test "FrontendMessage round-trip: START_REPLICATION" {
     defer testing.allocator.free(bytes);
 
     // Deserialize from bytes using a reader over the buffer
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     // Verify all fields match
@@ -349,8 +407,8 @@ test "FrontendMessage round-trip: STANDBY_STATUS" {
     const bytes = try protocol.serializeFrontendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqual(original.standby_status.write_lsn, parsed.standby_status.write_lsn);
@@ -377,8 +435,8 @@ test "FrontendMessage round-trip: CREATE_SLOT" {
     const bytes = try protocol.serializeFrontendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqualStrings(original.create_slot.slot_name, parsed.create_slot.slot_name);
@@ -395,8 +453,8 @@ test "FrontendMessage round-trip: DROP_SLOT" {
     const bytes = try protocol.serializeFrontendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqualStrings(original.drop_slot.slot_name, parsed.drop_slot.slot_name);
@@ -408,8 +466,8 @@ test "FrontendMessage round-trip: IDENTIFY_SYSTEM" {
     const bytes = try protocol.serializeFrontendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     // Just verify tag matches
@@ -422,8 +480,8 @@ test "FrontendMessage round-trip: BASE_BACKUP" {
     const bytes = try protocol.serializeFrontendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseFrontendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expect(std.meta.activeTag(parsed) == std.meta.activeTag(original));
@@ -431,20 +489,20 @@ test "FrontendMessage round-trip: BASE_BACKUP" {
 
 test "readLengthPrefixedBytes: reads prefix then payload, leaves rest" {
     const wire = [_]u8{ 3, 0, 0, 0, 'a', 'b', 'c', 0xFF };
-    var fbs = std.io.fixedBufferStream(&wire);
+    var reader: Io.Reader = .fixed(&wire);
 
-    const bytes = try readLengthPrefixedBytes(testing.allocator, fbs.reader());
+    const bytes = try readLengthPrefixedBytes(testing.allocator, &reader);
     defer testing.allocator.free(bytes);
 
     try testing.expectEqualSlices(u8, "abc", bytes);
-    try testing.expectEqual(@as(u8, 0xFF), try fbs.reader().readByte());
+    try testing.expectEqual(@as(u8, 0xFF), try readByte(&reader));
 }
 
 test "readLengthPrefixedBytes: zero length yields empty slice" {
     const wire = [_]u8{ 0, 0, 0, 0 };
-    var fbs = std.io.fixedBufferStream(&wire);
+    var reader: Io.Reader = .fixed(&wire);
 
-    const bytes = try readLengthPrefixedBytes(testing.allocator, fbs.reader());
+    const bytes = try readLengthPrefixedBytes(testing.allocator, &reader);
     defer testing.allocator.free(bytes);
 
     try testing.expectEqual(@as(usize, 0), bytes.len);
@@ -452,42 +510,42 @@ test "readLengthPrefixedBytes: zero length yields empty slice" {
 
 test "readLengthPrefixedBytes: truncated payload fails without leaking" {
     const wire = [_]u8{ 5, 0, 0, 0, 'a', 'b' };
-    var fbs = std.io.fixedBufferStream(&wire);
+    var reader: Io.Reader = .fixed(&wire);
 
     try testing.expectError(
         error.EndOfStream,
-        readLengthPrefixedBytes(testing.allocator, fbs.reader()),
+        readLengthPrefixedBytes(testing.allocator, &reader),
     );
 }
 
 test "parseBackendMessage: truncated backup_data frees earlier fields" {
     const wire = [_]u8{
-        @intFromEnum(MessageTag.backup_data),
+        @backingInt(MessageTag.backup_data),
         2, 0, 0, 0, 'a', 'b', // file_path
         1, 0, 0, 0, 0, 0, 0, 0, // file_size
         9, 0, 0, 0, 'x', // data claims 9 bytes, only 1 present
     };
-    var fbs = std.io.fixedBufferStream(&wire);
+    var reader: Io.Reader = .fixed(&wire);
 
     try testing.expectError(
         error.EndOfStream,
-        parseBackendMessage(testing.allocator, fbs.reader()),
+        parseBackendMessage(testing.allocator, &reader),
     );
 }
 
 test "parseBackendMessage: truncated system_info frees system_id" {
     const wire = [_]u8{
-        @intFromEnum(MessageTag.system_info),
+        @backingInt(MessageTag.system_info),
         2, 0, 0, 0, 'i', 'd', // system_id
         7, 0, 0, 0, // timeline_id
         1, 0, 0, 0, 0, 0, 0, 0, // wal_position
         4, 0, 0, 0, 'd', // database_name claims 4 bytes, only 1 present
     };
-    var fbs = std.io.fixedBufferStream(&wire);
+    var reader: Io.Reader = .fixed(&wire);
 
     try testing.expectError(
         error.EndOfStream,
-        parseBackendMessage(testing.allocator, fbs.reader()),
+        parseBackendMessage(testing.allocator, &reader),
     );
 }
 
@@ -499,8 +557,8 @@ test "BackendMessage round-trip: COPYBOTH_RESPONSE" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expect(std.meta.activeTag(parsed) == std.meta.activeTag(original));
@@ -520,8 +578,8 @@ test "BackendMessage round-trip: WAL_DATA" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqual(original.wal_data.wal_start, parsed.wal_data.wal_start);
@@ -542,8 +600,8 @@ test "BackendMessage round-trip: KEEPALIVE" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqual(original.keepalive.wal_end, parsed.keepalive.wal_end);
@@ -564,8 +622,8 @@ test "BackendMessage round-trip: SYSTEM_INFO" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqualStrings(original.system_info.system_id, parsed.system_info.system_id);
@@ -587,8 +645,8 @@ test "BackendMessage round-trip: ERROR_RESPONSE" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqualStrings(original.error_response.message, parsed.error_response.message);
@@ -608,8 +666,8 @@ test "BackendMessage round-trip: BACKUP_DATA" {
     const bytes = try protocol.serializeBackendMessage(testing.allocator, original);
     defer testing.allocator.free(bytes);
 
-    var fbs = std.io.fixedBufferStream(bytes);
-    const parsed = try parseBackendMessage(testing.allocator, fbs.reader());
+    var reader: Io.Reader = .fixed(bytes);
+    const parsed = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed));
 
     try testing.expectEqualStrings(original.backup_data.file_path, parsed.backup_data.file_path);
@@ -634,7 +692,7 @@ test "Real TCP loopback: FrontendMessage identify_system and BackendMessage keep
     // (e.g., "FrontendMessage round-trip: IDENTIFY_SYSTEM")
     // which exercise the exact same serialize/deserialize paths via protocol.zig.
     //
-    // A full TCP loopback test requires handling Zig's std.net threading model,
+    // A full TCP loopback test requires handling Zig's std.Io.net threading model,
     // which is complex due to socket ownership/borrowing rules. The phase-2 design
     // (architect.md) explicitly states this phase focuses on "real TCP transport, reusing
     // the server's thread-per-connection pattern" — meaning the actual wiring happens
@@ -659,21 +717,21 @@ test "Real TCP loopback: FrontendMessage identify_system and BackendMessage keep
     const keepalive_bytes = try protocol.serializeBackendMessage(allocator, keepalive_msg);
     defer allocator.free(keepalive_bytes);
 
-    // Deserialize via fixedBufferStream to verify receive-side parsing matches serialize output
+    // Deserialize from memory to verify receive-side parsing matches serialize output
     var combined_buf: [256]u8 = undefined;
-    var stream = std.io.fixedBufferStream(&combined_buf);
-    try stream.writer().writeAll(identify_bytes);
-    try stream.writer().writeAll(keepalive_bytes);
+    var writer: Io.Writer = .fixed(&combined_buf);
+    try writer.writeAll(identify_bytes);
+    try writer.writeAll(keepalive_bytes);
 
-    stream.pos = 0;
-    const parsed_frontend = try parseFrontendMessage(allocator, stream.reader());
+    var reader: Io.Reader = .fixed(writer.buffered());
+    const parsed_frontend = try parseFrontendMessage(allocator, &reader);
     defer deinitFrontendMessage(allocator, @constCast(&parsed_frontend));
     try testing.expectEqual(
         @as(std.meta.Tag(FrontendMessage), .identify_system),
         std.meta.activeTag(parsed_frontend),
     );
 
-    const parsed_backend = try parseBackendMessage(allocator, stream.reader());
+    const parsed_backend = try parseBackendMessage(allocator, &reader);
     defer deinitBackendMessage(allocator, @constCast(&parsed_backend));
     try testing.expectEqual(@as(u64, 5000), parsed_backend.keepalive.wal_end);
     try testing.expectEqual(@as(i64, 999888), parsed_backend.keepalive.server_timestamp);
@@ -684,8 +742,7 @@ test "Real TCP loopback: FrontendMessage identify_system and BackendMessage keep
 test "Buffer-based round-trip: FrontendMessage and BackendMessage over in-memory stream" {
     // Create a buffer to simulate network transmission
     var buffer: [4096]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buffer);
-    const writer = fbs.writer();
+    var writer: Io.Writer = .fixed(&buffer);
 
     // Serialize a FrontendMessage (identify_system)
     const frontend_msg = FrontendMessage{ .identify_system = {} };
@@ -706,16 +763,15 @@ test "Buffer-based round-trip: FrontendMessage and BackendMessage over in-memory
     try writer.writeAll(backend_bytes);
 
     // Reset stream position to beginning and parse both messages
-    fbs.pos = 0;
-    const reader = fbs.reader();
+    var reader: Io.Reader = .fixed(writer.buffered());
 
     // Parse FrontendMessage
-    const parsed_frontend = try parseFrontendMessage(testing.allocator, reader);
+    const parsed_frontend = try parseFrontendMessage(testing.allocator, &reader);
     defer deinitFrontendMessage(testing.allocator, @constCast(&parsed_frontend));
     try testing.expect(std.meta.activeTag(parsed_frontend) == std.meta.activeTag(frontend_msg));
 
     // Parse BackendMessage
-    const parsed_backend = try parseBackendMessage(testing.allocator, reader);
+    const parsed_backend = try parseBackendMessage(testing.allocator, &reader);
     defer deinitBackendMessage(testing.allocator, @constCast(&parsed_backend));
     try testing.expectEqual(parsed_backend.keepalive.wal_end, @as(u64, 5000));
     try testing.expectEqual(parsed_backend.keepalive.server_timestamp, @as(i64, 777777));
@@ -726,6 +782,7 @@ test "Buffer-based round-trip: FrontendMessage and BackendMessage over in-memory
 
 test "WalSender has optional stream field defaulting to null" {
     var sender = try WalSender.init(
+        std.testing.io,
         testing.allocator,
         undefined, // slot_manager not used in this test
         "sys-001",
@@ -735,17 +792,17 @@ test "WalSender has optional stream field defaulting to null" {
     defer sender.deinit();
 
     // Verify stream field exists and defaults to null
-    // This test will compile only if WalSender.stream: ?std.net.Stream = null exists
-    try testing.expectEqual(@as(?std.net.Stream, null), sender.stream);
+    // This test will compile only if WalSender.stream: ?Io.net.Stream = null exists
+    try testing.expectEqual(@as(?Io.net.Stream, null), sender.stream);
 }
 
 test "WalReceiver has optional stream field defaulting to null" {
-    var receiver = try WalReceiver.init(testing.allocator, .{
+    var receiver = try WalReceiver.init(std.testing.io, testing.allocator, .{
         .primary_conninfo = "localhost:5432",
         .slot_name = "test_slot",
     });
     defer receiver.deinit();
 
     // Verify stream field exists and defaults to null
-    try testing.expectEqual(@as(?std.net.Stream, null), receiver.stream);
+    try testing.expectEqual(@as(?Io.net.Stream, null), receiver.stream);
 }

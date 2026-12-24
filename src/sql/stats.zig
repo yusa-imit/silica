@@ -17,6 +17,7 @@
 //!     [lower_len: u16][lower_bytes...][upper_len: u16][upper_bytes...][count: u64]
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
@@ -29,8 +30,8 @@ pub const TableStats = struct {
     /// Unix timestamp (microseconds) of last ANALYZE.
     last_analyze_time: i64,
 
-    pub fn init(row_count: u64) TableStats {
-        const now = std.time.microTimestamp();
+    pub fn init(io: Io, row_count: u64) TableStats {
+        const now = Io.Clock.real.now(io).toMicroseconds();
         return .{
             .row_count = row_count,
             .last_analyze_time = now,
@@ -92,15 +93,17 @@ pub const ColumnStats = struct {
 // ── Serialization ─────────────────────────
 
 /// Serialize table statistics to bytes for catalog storage.
-pub fn serializeTableStats(allocator: Allocator, stats: TableStats) ![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
-    errdefer buf.deinit(allocator);
+pub fn serializeTableStats(allocator: Allocator, stats: TableStats) error{OutOfMemory}![]u8 {
+    var buf: Io.Writer.Allocating = .init(allocator);
+    errdefer buf.deinit();
+    // An Allocating writer can only fail for lack of memory.
+    writeTableStats(&buf.writer, stats) catch return error.OutOfMemory;
+    return buf.toOwnedSlice();
+}
 
-    const writer = buf.writer(allocator);
+fn writeTableStats(writer: *Io.Writer, stats: TableStats) Io.Writer.Error!void {
     try writer.writeInt(u64, stats.row_count, .little);
     try writer.writeInt(i64, stats.last_analyze_time, .little);
-
-    return try buf.toOwnedSlice(allocator);
 }
 
 /// Deserialize table statistics from catalog bytes.
@@ -119,12 +122,15 @@ pub fn deserializeTableStats(data: []const u8) !TableStats {
 }
 
 /// Serialize column statistics to bytes for catalog storage.
-pub fn serializeColumnStats(allocator: Allocator, stats: ColumnStats) ![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
-    errdefer buf.deinit(allocator);
+pub fn serializeColumnStats(allocator: Allocator, stats: ColumnStats) error{OutOfMemory}![]u8 {
+    var buf: Io.Writer.Allocating = .init(allocator);
+    errdefer buf.deinit();
+    // An Allocating writer can only fail for lack of memory.
+    writeColumnStats(&buf.writer, stats) catch return error.OutOfMemory;
+    return buf.toOwnedSlice();
+}
 
-    const writer = buf.writer(allocator);
-
+fn writeColumnStats(writer: *Io.Writer, stats: ColumnStats) Io.Writer.Error!void {
     // Basic stats
     try writer.writeInt(u64, stats.distinct_count, .little);
     try writer.writeAll(std.mem.asBytes(&stats.null_fraction));
@@ -148,8 +154,6 @@ pub fn serializeColumnStats(allocator: Allocator, stats: ColumnStats) ![]u8 {
         try writer.writeAll(bucket.upper);
         try writer.writeInt(u64, bucket.count, .little);
     }
-
-    return try buf.toOwnedSlice(allocator);
 }
 
 /// Deserialize column statistics from catalog bytes.
@@ -175,7 +179,7 @@ pub fn deserializeColumnStats(allocator: Allocator, data: []const u8) !ColumnSta
     const mcv_count = std.mem.readInt(u16, data[pos..][0..2], .little);
     pos += 2;
 
-    var mcvs = std.ArrayListUnmanaged(MostCommonValue){};
+    var mcvs = std.ArrayListUnmanaged(MostCommonValue).empty;
     errdefer {
         for (mcvs.items) |mcv| mcv.deinit(allocator);
         mcvs.deinit(allocator);
@@ -193,7 +197,7 @@ pub fn deserializeColumnStats(allocator: Allocator, data: []const u8) !ColumnSta
     const bucket_count = std.mem.readInt(u16, data[pos..][0..2], .little);
     pos += 2;
 
-    var buckets = std.ArrayListUnmanaged(HistogramBucket){};
+    var buckets = std.ArrayListUnmanaged(HistogramBucket).empty;
     errdefer {
         for (buckets.items) |bucket| bucket.deinit(allocator);
         buckets.deinit(allocator);
@@ -263,7 +267,7 @@ const testing = std.testing;
 test "TableStats init and serialize/deserialize" {
     const alloc = testing.allocator;
 
-    const stats = TableStats.init(1000);
+    const stats = TableStats.init(std.testing.io, 1000);
     try testing.expect(stats.row_count == 1000);
     try testing.expect(stats.last_analyze_time > 0);
 
@@ -417,7 +421,7 @@ test "ColumnStats with many MCVs" {
     const alloc = testing.allocator;
 
     // Create 10 MCVs to test serialization of larger arrays
-    var mcv_list = std.ArrayListUnmanaged(MostCommonValue){};
+    var mcv_list = std.ArrayListUnmanaged(MostCommonValue).empty;
     defer {
         for (mcv_list.items) |mcv| mcv.deinit(alloc);
         mcv_list.deinit(alloc);
@@ -457,7 +461,7 @@ test "ColumnStats with many histogram buckets" {
     const alloc = testing.allocator;
 
     // Create 20 histogram buckets
-    var bucket_list = std.ArrayListUnmanaged(HistogramBucket){};
+    var bucket_list = std.ArrayListUnmanaged(HistogramBucket).empty;
     defer {
         for (bucket_list.items) |bucket| bucket.deinit(alloc);
         bucket_list.deinit(alloc);
@@ -531,10 +535,10 @@ test "ColumnStats truncated histogram bucket data" {
     const alloc = testing.allocator;
 
     // Create a buffer with a truncated histogram bucket (missing upper bound)
-    var buf = std.ArrayListUnmanaged(u8){};
-    defer buf.deinit(alloc);
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
 
-    const writer = buf.writer(alloc);
+    const writer = &buf.writer;
     try writer.writeInt(u64, 100, .little); // distinct_count
     try writer.writeAll(&std.mem.toBytes(@as(f64, 0.1))); // null_fraction
     try writer.writeAll(&std.mem.toBytes(@as(f64, 8.0))); // avg_width
@@ -545,7 +549,7 @@ test "ColumnStats truncated histogram bucket data" {
     try writer.writeAll(&[_]u8{ 0x01, 0x00, 0x00, 0x00, 0x00 }); // lower data
     // Missing upper bound and count
 
-    const data = try buf.toOwnedSlice(alloc);
+    const data = try buf.toOwnedSlice();
     defer alloc.free(data);
 
     // deserializeColumnStats will allocate lower bound but fail on upper bound

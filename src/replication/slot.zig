@@ -4,6 +4,7 @@
 //! Slots prevent WAL recycling until all replicas have received the data.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const LSN = protocol.LSN;
@@ -22,23 +23,26 @@ pub const SlotError = error{
 
 /// Slot Manager — manages replication slot lifecycle and persistence
 pub const SlotManager = struct {
+    /// Used for `mutex` and the wall clock. Must outlive this object.
+    io: Io,
     allocator: Allocator,
     /// In-memory slot cache (slot_name -> ReplicationSlot)
     slots: std.StringHashMap(ReplicationSlot),
     /// Mutex for concurrent access
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
 
-    pub fn init(allocator: Allocator) SlotManager {
+    pub fn init(io: Io, allocator: Allocator) SlotManager {
         return .{
+            .io = io,
             .allocator = allocator,
             .slots = std.StringHashMap(ReplicationSlot).init(allocator),
-            .mutex = .{},
+            .mutex = .init,
         };
     }
 
     pub fn deinit(self: *SlotManager) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var it = self.slots.iterator();
         while (it.next()) |entry| {
@@ -54,8 +58,8 @@ pub const SlotManager = struct {
             return SlotError.InvalidSlotName;
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Check for duplicate
         if (self.slots.contains(name)) {
@@ -63,7 +67,7 @@ pub const SlotManager = struct {
         }
 
         // Create slot
-        const slot = ReplicationSlot.init(self.allocator, name, temporary) catch |err| {
+        const slot = ReplicationSlot.init(self.io, self.allocator, name, temporary) catch |err| {
             return if (err == error.OutOfMemory)
                 SlotError.OutOfMemory
             else
@@ -83,8 +87,8 @@ pub const SlotManager = struct {
 
     /// Get a replication slot by name
     pub fn getSlot(self: *SlotManager, name: []const u8) SlotError!ReplicationSlot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const slot = self.slots.get(name) orelse return SlotError.SlotNotFound;
         return slot;
@@ -92,8 +96,8 @@ pub const SlotManager = struct {
 
     /// Drop a replication slot
     pub fn dropSlot(self: *SlotManager, name: []const u8) SlotError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const kv = self.slots.fetchRemove(name) orelse return SlotError.SlotNotFound;
         var slot = kv.value;
@@ -112,18 +116,18 @@ pub const SlotManager = struct {
 
     /// Check if slot exists
     pub fn slotExists(self: *SlotManager, name: []const u8) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         return self.slots.contains(name);
     }
 
     /// List all slot names
     pub fn listSlots(self: *SlotManager, allocator: Allocator) ![][]const u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
-        var names = std.ArrayList([]const u8){};
+        var names = std.ArrayList([]const u8).empty;
         errdefer names.deinit(allocator);
 
         var it = self.slots.keyIterator();
@@ -138,8 +142,8 @@ pub const SlotManager = struct {
 
     /// Activate a slot (mark as in use)
     pub fn activateSlot(self: *SlotManager, name: []const u8) SlotError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const slot_ptr = self.slots.getPtr(name) orelse return SlotError.SlotNotFound;
 
@@ -148,13 +152,13 @@ pub const SlotManager = struct {
         }
 
         slot_ptr.state = .active;
-        slot_ptr.active_since = std.time.microTimestamp();
+        slot_ptr.active_since = Io.Clock.real.now(self.io).toMicroseconds();
     }
 
     /// Deactivate a slot (mark as inactive)
     pub fn deactivateSlot(self: *SlotManager, name: []const u8) SlotError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const slot_ptr = self.slots.getPtr(name) orelse return SlotError.SlotNotFound;
         slot_ptr.state = .inactive;
@@ -168,8 +172,8 @@ pub const SlotManager = struct {
         restart_lsn: ?LSN,
         confirmed_flush_lsn: ?LSN,
     ) SlotError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const slot_ptr = self.slots.getPtr(name) orelse return SlotError.SlotNotFound;
 
@@ -184,8 +188,8 @@ pub const SlotManager = struct {
     /// Get the minimum restart LSN across all slots
     /// Returns null if no slots exist
     pub fn getMinRestartLSN(self: *SlotManager) ?LSN {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var min_lsn: ?LSN = null;
         var it = self.slots.valueIterator();
@@ -203,10 +207,10 @@ pub const SlotManager = struct {
 
     /// Drop all temporary slots (called on connection close)
     pub fn dropTemporarySlots(self: *SlotManager) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
-        var to_remove = std.ArrayList([]const u8){};
+        var to_remove = std.ArrayList([]const u8).empty;
         defer to_remove.deinit(self.allocator);
 
         var it = self.slots.iterator();
@@ -230,7 +234,7 @@ pub const SlotManager = struct {
 
 test "SlotManager: create and get slot" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Create slot
@@ -246,7 +250,7 @@ test "SlotManager: create and get slot" {
 
 test "SlotManager: duplicate slot error" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -257,7 +261,7 @@ test "SlotManager: duplicate slot error" {
 
 test "SlotManager: drop slot" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -269,7 +273,7 @@ test "SlotManager: drop slot" {
 
 test "SlotManager: cannot drop active slot" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -285,7 +289,7 @@ test "SlotManager: cannot drop active slot" {
 
 test "SlotManager: slot activation" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -308,7 +312,7 @@ test "SlotManager: slot activation" {
 
 test "SlotManager: update LSN" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -334,7 +338,7 @@ test "SlotManager: update LSN" {
 
 test "SlotManager: get min restart LSN" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // No slots = null
@@ -356,7 +360,7 @@ test "SlotManager: get min restart LSN" {
 
 test "SlotManager: list slots" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -389,7 +393,7 @@ test "SlotManager: list slots" {
 
 test "SlotManager: drop temporary slots" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("permanent1", false);
@@ -410,7 +414,7 @@ test "SlotManager: drop temporary slots" {
 
 test "SlotManager: slot exists" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try std.testing.expect(!manager.slotExists("slot1"));
@@ -422,20 +426,20 @@ test "SlotManager: slot exists" {
 
 test "SlotManager: invalid slot name" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Empty name
     try std.testing.expectError(SlotError.InvalidSlotName, manager.createSlot("", false));
 
     // Name too long (> 255 chars)
-    const long_name = "a" ** 256;
+    const long_name = &@as([256]u8, @splat('a'));
     try std.testing.expectError(SlotError.InvalidSlotName, manager.createSlot(long_name, false));
 }
 
 test "SlotManager: slot not found errors" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try std.testing.expectError(SlotError.SlotNotFound, manager.getSlot("nonexistent"));
@@ -454,7 +458,7 @@ test "SlotManager: slot not found errors" {
 
 test "SlotManager: concurrent slot operations" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Create multiple slots
@@ -485,7 +489,7 @@ test "SlotManager: concurrent slot operations" {
 
 test "SlotManager: LSN overflow" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -501,7 +505,7 @@ test "SlotManager: LSN overflow" {
 
 test "SlotManager: empty slot list" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     const names = try manager.listSlots(allocator);
@@ -512,7 +516,7 @@ test "SlotManager: empty slot list" {
 
 test "SlotManager: drop all slots including temporary" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("perm1", false);
@@ -536,7 +540,7 @@ test "SlotManager: drop all slots including temporary" {
 
 test "SlotManager: special characters in slot name" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Valid special chars
@@ -551,7 +555,7 @@ test "SlotManager: special characters in slot name" {
 
 test "SlotManager: update only restart LSN" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -567,7 +571,7 @@ test "SlotManager: update only restart LSN" {
 
 test "SlotManager: update only confirmed flush LSN" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -583,7 +587,7 @@ test "SlotManager: update only confirmed flush LSN" {
 
 test "SlotManager: many slots" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     const num_slots = 100;
@@ -609,7 +613,7 @@ test "SlotManager: many slots" {
 
 test "SlotManager: activate already active slot" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -621,7 +625,7 @@ test "SlotManager: activate already active slot" {
 
 test "SlotManager: deactivate inactive slot" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     try manager.createSlot("slot1", false);
@@ -635,7 +639,7 @@ test "SlotManager: deactivate inactive slot" {
 
 test "SlotManager: mixed permanent and temporary slots with LSN updates" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Create mix of permanent and temporary slots
@@ -668,7 +672,7 @@ test "SlotManager: mixed permanent and temporary slots with LSN updates" {
 
 test "SlotManager: activate and update LSN for multiple slots in sequence" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     // Create 5 slots
@@ -719,7 +723,7 @@ test "SlotManager: activate and update LSN for multiple slots in sequence" {
 }
 
 test "SlotManager — memory cleanup when dropping all slots" {
-    var manager = SlotManager.init(std.testing.allocator);
+    var manager = SlotManager.init(std.testing.io, std.testing.allocator);
     defer manager.deinit();
 
     // Create 100 slots (mix of permanent and temporary)
@@ -775,7 +779,7 @@ test "SlotManager — memory cleanup when dropping all slots" {
 
 test "SlotManager: concurrent stress test with multiple threads" {
     const allocator = std.testing.allocator;
-    var manager = SlotManager.init(allocator);
+    var manager = SlotManager.init(std.testing.io, allocator);
     defer manager.deinit();
 
     const num_threads = 10;

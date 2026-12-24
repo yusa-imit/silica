@@ -71,7 +71,6 @@ fn fuzzTokenize(allocator: std.mem.Allocator, input: []const u8) !usize {
     var tokenizer = Tokenizer.init(input);
     const tokens = tokenizer.tokenize(allocator) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return 0, // Other errors are acceptable (syntax errors)
     };
     defer allocator.free(tokens);
     return tokens.len;
@@ -178,7 +177,7 @@ test "fuzz: string literals with random escape sequences" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         try buf.append(allocator, '\''); // Opening quote
@@ -249,7 +248,7 @@ test "fuzz: malformed number literals" {
 
     // Random combinations
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         // Generate a number-like string with random characters
@@ -281,7 +280,7 @@ test "fuzz: unicode identifiers" {
 
     // Mix ASCII identifiers with Unicode characters
     for (0..50) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         // Start with valid ASCII identifier
@@ -320,7 +319,7 @@ test "fuzz: mixed valid and invalid tokens" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const num_tokens = random.intRangeAtMost(usize, 5, 30);
@@ -370,7 +369,7 @@ test "fuzz: operator sequences" {
 
     // Test sequences of operator characters
     for (0..200) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const len = random.intRangeAtMost(usize, 1, 10);
@@ -420,7 +419,7 @@ test "fuzz: partial and misspelled keywords" {
 
     for (0..100) |_| {
         const base = base_keywords[random.intRangeLessThan(usize, 0, base_keywords.len)];
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         // Apply mutations
@@ -497,7 +496,7 @@ test "fuzz: deeply nested block comments" {
     const random = rng.random();
 
     for (0..50) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const depth = random.intRangeAtMost(usize, 1, 20);
@@ -530,7 +529,7 @@ test "fuzz: random SQL-like statements" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         // Generate a pseudo-SQL statement
@@ -580,7 +579,7 @@ test "fuzz: quoted identifier edge cases" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         try buf.append(allocator, '"'); // Opening quote
@@ -614,7 +613,7 @@ test "fuzz: blob literal edge cases" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         // X' or x'
@@ -663,7 +662,7 @@ test "fuzz: JSON operator sequences" {
     const json_op_chars = [_]u8{ '-', '>', '@', '?', '#', '|', '&' };
 
     for (0..200) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const len = random.intRangeAtMost(usize, 1, 5);
@@ -688,7 +687,7 @@ test "fuzz: large token stream (1000+ tokens)" {
     var rng = std.Random.DefaultPrng.init(0xDDDD_EEEE);
     const random = rng.random();
 
-    var buf: std.ArrayListUnmanaged(u8) = .{};
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(allocator);
 
     // Generate 1000 random tokens
@@ -725,7 +724,7 @@ test "fuzz: random comment patterns" {
     const random = rng.random();
 
     for (0..100) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const num_comments = random.intRangeAtMost(usize, 1, 10);
@@ -771,7 +770,7 @@ test "fuzz: combined stress test" {
 
     // Generate 50 complex inputs combining all edge cases
     for (0..50) |_| {
-        var buf: std.ArrayListUnmanaged(u8) = .{};
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
         const num_parts = random.intRangeAtMost(usize, 10, 50);

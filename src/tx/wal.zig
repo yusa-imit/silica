@@ -9,10 +9,12 @@
 //! trailing frames are discarded.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const checksum_mod = @import("../util/checksum.zig");
 const page_mod = @import("../storage/page.zig");
 const Pager = page_mod.Pager;
+const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
 
 // ── Constants ──────────────────────────
 
@@ -147,8 +149,10 @@ pub const Lsn = struct {
 // ── WAL Manager ──────────────────────────
 
 pub const Wal = struct {
+    /// Used for every file operation and the wall clock. Must outlive the WAL.
+    io: Io,
     allocator: Allocator,
-    file: ?std.fs.File,
+    file: ?Io.File,
     wal_path: []const u8,
     page_size: u32,
     header: WalHeader,
@@ -175,12 +179,13 @@ pub const Wal = struct {
 
     // ── Lifecycle ─────────────────────────
 
-    pub fn init(allocator: Allocator, db_path: []const u8, page_size: u32) !Wal {
+    pub fn init(io: Io, allocator: Allocator, db_path: []const u8, page_size: u32) !Wal {
         // Construct WAL path: db_path + "-wal"
         const wal_path = try std.fmt.allocPrint(allocator, "{s}-wal", .{db_path});
         errdefer allocator.free(wal_path);
 
         var wal = Wal{
+            .io = io,
             .allocator = allocator,
             .file = null,
             .wal_path = wal_path,
@@ -203,7 +208,8 @@ pub const Wal = struct {
         }
 
         // Try to open existing WAL file for recovery
-        const file = std.fs.cwd().openFile(
+        const file = std.Io.Dir.cwd().openFile(
+            io,
             wal_path,
             .{ .mode = .read_write },
         ) catch |err| switch (err) {
@@ -216,18 +222,20 @@ pub const Wal = struct {
         wal.file = file;
 
         // Attempt recovery
-        wal.recover() catch {
-            // Recovery failed — delete corrupt WAL and start fresh
-            file.close();
+        wal.recover() catch |err| {
+            file.close(io);
             wal.file = null;
-            std.fs.cwd().deleteFile(wal_path) catch {};
+            // Canceled says nothing about the WAL: deleting it would lose committed transactions.
+            if (err == error.Canceled) return error.Canceled;
+            // Recovery failed — delete corrupt WAL and start fresh
+            std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
         };
 
         return wal;
     }
 
     pub fn deinit(self: *Wal) void {
-        if (self.file) |f| f.close();
+        if (self.file) |f| f.close(self.io);
         self.allocator.free(self.wal_path);
         self.page_index.deinit();
         self.pending_index.deinit();
@@ -269,6 +277,8 @@ pub const Wal = struct {
 
     /// Write a page image as a new WAL frame. Not yet committed.
     pub fn writeFrame(self: *Wal, page_id: u32, page_data: []const u8) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         std.debug.assert(page_data.len == self.page_size);
 
         // Ensure WAL file is open
@@ -295,8 +305,8 @@ pub const Wal = struct {
         const offset = self.frameOffset(self.total_frame_count);
 
         // Write frame header + page data
-        try file.pwriteAll(&fh_buf, offset);
-        try file.pwriteAll(page_data, offset + WAL_FRAME_HEADER_SIZE);
+        try file.writePositionalAll(self.io, &fh_buf, offset);
+        try file.writePositionalAll(self.io, page_data, offset + WAL_FRAME_HEADER_SIZE);
 
         // Track in pending index
         try self.pending_index.put(page_id, self.total_frame_count);
@@ -307,6 +317,8 @@ pub const Wal = struct {
     /// Rewrites the last pending frame as a commit frame (with db_page_count set),
     /// fsyncs the WAL file, then promotes all pending frames to committed.
     pub fn commit(self: *Wal, db_page_count: u32) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (self.pending_index.count() == 0) return; // nothing to commit
 
         const file = self.file orelse return error.WalNotOpen;
@@ -318,7 +330,7 @@ pub const Wal = struct {
 
         // Read back the last frame header to get its page_id
         var fh_buf: [WAL_FRAME_HEADER_SIZE]u8 = undefined;
-        const bytes_read = try file.preadAll(&fh_buf, last_offset);
+        const bytes_read = try file.readPositionalAll(self.io, &fh_buf, last_offset);
         if (bytes_read < WAL_FRAME_HEADER_SIZE) return error.WalCorrupt;
 
         var fh = WalFrameHeader.deserialize(&fh_buf);
@@ -326,23 +338,27 @@ pub const Wal = struct {
         // Read page data for checksum recomputation
         const page_buf = try self.allocator.alloc(u8, self.page_size);
         defer self.allocator.free(page_buf);
-        const data_read = try file.preadAll(page_buf, last_offset + WAL_FRAME_HEADER_SIZE);
+        const data_read = try file.readPositionalAll(
+            self.io,
+            page_buf,
+            last_offset + WAL_FRAME_HEADER_SIZE,
+        );
         if (data_read < self.page_size) return error.WalCorrupt;
 
         // Rewrite as commit frame
         fh.db_page_count = db_page_count;
         fh.frame_checksum = computeFrameChecksum(fh.page_id, fh.salt_1, fh.salt_2, page_buf);
         fh.serialize(&fh_buf);
-        try file.pwriteAll(&fh_buf, last_offset);
+        try file.writePositionalAll(self.io, &fh_buf, last_offset);
 
         // Update WAL header frame count
         self.header.frame_count = self.total_frame_count;
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
         self.header.serialize(&hdr_buf);
-        try file.pwriteAll(&hdr_buf, 0);
+        try file.writePositionalAll(self.io, &hdr_buf, 0);
 
         // fsync
-        try file.sync();
+        try file.sync(self.io);
 
         // Promote pending → committed
         var it = self.pending_index.iterator();
@@ -355,12 +371,14 @@ pub const Wal = struct {
 
     /// Rollback the current transaction — discard all pending frames.
     pub fn rollback(self: *Wal) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (self.pending_index.count() == 0) return;
 
         // Truncate WAL back to committed length
         if (self.file) |file| {
             const committed_end = self.frameOffset(self.committed_frame_count);
-            try file.setEndPos(committed_end);
+            try file.setLength(self.io, committed_end);
         }
 
         self.pending_index.clearRetainingCapacity();
@@ -372,6 +390,8 @@ pub const Wal = struct {
     /// The frame is NOT recomputed or validated — assumes it came from readRawFrames().
     /// If the frame is a commit frame (db_page_count > 0), promotes all pending entries.
     pub fn appendRawFrame(self: *Wal, frame_bytes: []const u8) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         const frame_size = WAL_FRAME_HEADER_SIZE + self.page_size;
         std.debug.assert(frame_bytes.len == frame_size);
 
@@ -387,7 +407,7 @@ pub const Wal = struct {
 
         // Write the raw bytes verbatim at the current frame offset
         const offset = self.frameOffset(self.total_frame_count);
-        try file.pwriteAll(frame_bytes, offset);
+        try file.writePositionalAll(self.io, frame_bytes, offset);
 
         // Update pending index
         try self.pending_index.put(fh.page_id, self.total_frame_count);
@@ -399,10 +419,10 @@ pub const Wal = struct {
             self.header.frame_count = self.total_frame_count;
             var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
             self.header.serialize(&hdr_buf);
-            try file.pwriteAll(&hdr_buf, 0);
+            try file.writePositionalAll(self.io, &hdr_buf, 0);
 
             // fsync
-            try file.sync();
+            try file.sync(self.io);
 
             // Promote pending → committed
             var it = self.pending_index.iterator();
@@ -420,6 +440,8 @@ pub const Wal = struct {
     /// Checks pending (uncommitted) first, then committed.
     /// Returns true if found and read into buf.
     pub fn readPage(self: *Wal, page_id: u32, buf: []u8) !bool {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         const file = self.file orelse return false;
 
         // Check pending (same-transaction visibility)
@@ -492,7 +514,7 @@ pub const Wal = struct {
         while (i < frames_to_read) : (i += 1) {
             const offset = self.frameOffset(frame_idx);
             const dest = buf[bytes_read..][0..frame_size];
-            const n = try file.preadAll(dest, offset);
+            const n = try file.readPositionalAll(self.io, dest, offset);
             if (n < frame_size) break; // truncated on disk — stop, don't return a partial frame
             bytes_read += frame_size;
             frame_idx += 1;
@@ -510,6 +532,8 @@ pub const Wal = struct {
     /// If a retention callback is registered and reports a lagging replica, the flush happens
     /// but truncation is deferred until the replica catches up.
     pub fn checkpoint(self: *Wal, pager: *Pager) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         // page_index and committed_frame_count are always populated and cleared together
         // (commit(), appendRawFrame(), recover(), and the reclaim step below all keep them
         // in lockstep), so either one alone is a sufficient emptiness check.
@@ -536,7 +560,7 @@ pub const Wal = struct {
 
                 const fh_offset = self.frameOffset(frame_idx);
                 var fh_buf: [WAL_FRAME_HEADER_SIZE]u8 = undefined;
-                _ = try file.preadAll(&fh_buf, fh_offset);
+                _ = try file.readPositionalAll(self.io, &fh_buf, fh_offset);
                 const fh = WalFrameHeader.deserialize(&fh_buf);
                 if (fh.db_page_count > max_db_page_count) {
                     max_db_page_count = fh.db_page_count;
@@ -604,15 +628,17 @@ pub const Wal = struct {
             var new_header = self.header;
             new_header.checkpoint_seq += 1;
             new_header.frame_count = 0;
-            var rng = std.Random.DefaultPrng.init(@as(u64, @bitCast(std.time.milliTimestamp())));
+            var rng = std.Random.DefaultPrng.init(
+                @as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())),
+            );
             const random = rng.random();
             new_header.salt_1 = random.int(u32);
             new_header.salt_2 = random.int(u32);
 
             var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
             new_header.serialize(&hdr_buf);
-            try file.pwriteAll(&hdr_buf, 0);
-            try file.sync();
+            try file.writePositionalAll(self.io, &hdr_buf, 0);
+            try file.sync(self.io);
 
             self.header = new_header;
             self.page_index.clearRetainingCapacity();
@@ -623,7 +649,7 @@ pub const Wal = struct {
             // Best-effort: shrink the file now that the header durably declares frame_count
             // = 0. A failure here wastes disk space but cannot corrupt state — recovery only
             // trusts bytes up to header.frame_count frames past the header.
-            file.setEndPos(WAL_HEADER_SIZE) catch {};
+            file.setLength(self.io, WAL_HEADER_SIZE) catch {};
         }
     }
 
@@ -635,7 +661,7 @@ pub const Wal = struct {
 
         // Read WAL header
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
-        const hdr_read = try file.preadAll(&hdr_buf, 0);
+        const hdr_read = try file.readPositionalAll(self.io, &hdr_buf, 0);
         if (hdr_read < WAL_HEADER_SIZE) return error.WalCorrupt;
 
         self.header = try WalHeader.deserialize(&hdr_buf);
@@ -655,7 +681,7 @@ pub const Wal = struct {
             const offset = WAL_HEADER_SIZE + @as(u64, frame_idx) * frame_size;
 
             // Read frame header
-            const fh_read = try file.preadAll(&fh_buf, offset);
+            const fh_read = try file.readPositionalAll(self.io, &fh_buf, offset);
             if (fh_read < WAL_FRAME_HEADER_SIZE) break; // end of file
 
             const fh = WalFrameHeader.deserialize(&fh_buf);
@@ -664,7 +690,11 @@ pub const Wal = struct {
             if (fh.salt_1 != self.header.salt_1 or fh.salt_2 != self.header.salt_2) break;
 
             // Read page data
-            const data_read = try file.preadAll(page_buf, offset + WAL_FRAME_HEADER_SIZE);
+            const data_read = try file.readPositionalAll(
+                self.io,
+                page_buf,
+                offset + WAL_FRAME_HEADER_SIZE,
+            );
             if (data_read < self.page_size) break; // incomplete frame
 
             // Verify checksum
@@ -693,7 +723,7 @@ pub const Wal = struct {
         if (self.committed_frame_count < frame_idx) {
             const committed_end = WAL_HEADER_SIZE +
                 @as(u64, self.committed_frame_count) * frame_size;
-            try file.setEndPos(committed_end);
+            try file.setLength(self.io, committed_end);
         }
 
         // Update header frame_count
@@ -707,18 +737,20 @@ pub const Wal = struct {
         return WAL_HEADER_SIZE + @as(u64, frame_index) * frame_size;
     }
 
-    fn readFrameData(self: *const Wal, file: std.fs.File, frame_index: u32, buf: []u8) !void {
+    fn readFrameData(self: *const Wal, file: Io.File, frame_index: u32, buf: []u8) !void {
         const offset = self.frameOffset(frame_index) + WAL_FRAME_HEADER_SIZE;
-        const bytes_read = try file.preadAll(buf, offset);
+        const bytes_read = try file.readPositionalAll(self.io, buf, offset);
         if (bytes_read < self.page_size) return error.WalCorrupt;
     }
 
     fn createWalFile(self: *Wal) !void {
-        const file = try std.fs.cwd().createFile(self.wal_path, .{ .read = true });
+        const file = try std.Io.Dir.cwd().createFile(self.io, self.wal_path, .{ .read = true });
         self.file = file;
 
         // Generate random salts
-        var rng = std.Random.DefaultPrng.init(@as(u64, @bitCast(std.time.milliTimestamp())));
+        var rng = std.Random.DefaultPrng.init(
+            @as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())),
+        );
         const random = rng.random();
         self.header.salt_1 = random.int(u32);
         self.header.salt_2 = random.int(u32);
@@ -727,7 +759,7 @@ pub const Wal = struct {
 
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
         self.header.serialize(&hdr_buf);
-        try file.pwriteAll(&hdr_buf, 0);
+        try file.writePositionalAll(self.io, &hdr_buf, 0);
     }
 };
 
@@ -824,13 +856,13 @@ test "Wal init with no existing WAL file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_init.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 4096);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 4096);
     defer wal.deinit();
 
     try testing.expect(wal.file == null);
@@ -842,13 +874,13 @@ test "Wal write frame and commit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_write.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write a frame
@@ -873,13 +905,13 @@ test "Wal read page from committed index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_read.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit page 3
@@ -905,13 +937,13 @@ test "Wal same-transaction visibility via pending index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_pending.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write frame but don't commit
@@ -931,13 +963,13 @@ test "Wal rollback discards pending frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_rollback.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit a frame
@@ -968,13 +1000,13 @@ test "Wal multiple transactions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_multitx.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Transaction 1: write pages 1, 2
@@ -1009,7 +1041,7 @@ test "Wal checkpoint writes to main DB" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1019,12 +1051,12 @@ test "Wal checkpoint writes to main DB" {
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
     // Create a real database file with a pager
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
 
     // Allocate a page so pager has it
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write via WAL — use properly formatted page with PageHeader
@@ -1060,7 +1092,7 @@ test "Wal recovery replays committed frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1068,7 +1100,7 @@ test "Wal recovery replays committed frames" {
 
     // First session: write and commit
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         var page_data: [512]u8 = undefined;
         @memset(&page_data, 0);
         page_data[0] = 0x42;
@@ -1080,7 +1112,7 @@ test "Wal recovery replays committed frames" {
 
     // Second session: should recover committed frames
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u32, 1), wal.committed_frame_count);
@@ -1097,7 +1129,7 @@ test "Wal recovery discards uncommitted frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1105,7 +1137,7 @@ test "Wal recovery discards uncommitted frames" {
 
     // First session: commit tx1, then write tx2 without commit
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         var p1: [512]u8 = undefined;
         @memset(&p1, 0);
         p1[0] = 0x11;
@@ -1123,7 +1155,7 @@ test "Wal recovery discards uncommitted frames" {
 
     // Second session
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         defer wal.deinit();
 
         // Only tx1 should be recovered
@@ -1131,6 +1163,55 @@ test "Wal recovery discards uncommitted frames" {
         try testing.expect(wal.page_index.get(1) != null);
         try testing.expect(wal.page_index.get(2) == null);
     }
+}
+
+test "Wal init keeps the WAL file when its recovery is canceled" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_canceled.db", .{dir_path});
+
+    var data: [512]u8 = @splat(0x5A);
+    {
+        var wal = try Wal.init(io, testing.allocator, path, 512);
+        defer wal.deinit();
+        try wal.writeFrame(3, &data);
+        try wal.commit(4);
+    }
+
+    // The same Io, except that every positional read reports a cancelation.
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = struct {
+        fn read(
+            _: ?*anyopaque,
+            _: Io.File,
+            _: []const []u8,
+            _: u64,
+        ) Io.File.ReadPositionalError!usize {
+            return error.Canceled;
+        }
+    }.read;
+    const canceled_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const canceled = Wal.init(canceled_io, testing.allocator, path, 512);
+    try testing.expectError(error.Canceled, canceled);
+
+    var wal = try Wal.init(io, testing.allocator, path, 512);
+    defer wal.deinit();
+    var restored: [512]u8 = undefined;
+    try testing.expect(try wal.readPage(3, &restored));
+    try testing.expectEqualSlices(u8, &data, &restored);
+}
+
+test "Wal computeFrameChecksum is fixed by the file format" {
+    var data: [512]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @truncate(i * 7 + 3);
+    // CRC32C over page_id, 0, salt_1, salt_2 and the page. A build that computes another value
+    // drops every committed frame that an earlier build wrote.
+    const expected = 0x98c46fa4;
+    try testing.expectEqual(expected, computeFrameChecksum(7, 0x11223344, 0x55667788, &data));
 }
 
 test "Wal computeFrameChecksum sensitivity" {
@@ -1159,7 +1240,7 @@ test "Wal recovery stops at corrupt frame" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1167,7 +1248,7 @@ test "Wal recovery stops at corrupt frame" {
 
     // Session 1: commit tx1, then write corrupt trailing data
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         var p1: [512]u8 = undefined;
         @memset(&p1, 0);
         p1[0] = 0x42;
@@ -1179,14 +1260,14 @@ test "Wal recovery stops at corrupt frame" {
         const end_offset = wal.frameOffset(wal.total_frame_count);
         var garbage: [WAL_FRAME_HEADER_SIZE + 512]u8 = undefined;
         @memset(&garbage, 0xDE); // corrupt data — bad salt, bad checksum
-        try file.pwriteAll(&garbage, end_offset);
+        try file.writePositionalAll(std.testing.io, &garbage, end_offset);
 
         wal.deinit();
     }
 
     // Session 2: recovery should still find committed tx1
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u32, 1), wal.committed_frame_count);
@@ -1205,18 +1286,18 @@ test "Wal multiple checkpoint cycles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_multi_ckpt.db", .{dir_path});
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
 
     const pid1 = try pager.allocPage();
     const pid2 = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Cycle 1: write page, commit, checkpoint
@@ -1268,13 +1349,13 @@ test "Wal overwrite same page across multiple transactions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_overwrite.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write page 1 three times in separate transactions
@@ -1307,13 +1388,13 @@ test "Wal commit with no pending frames is no-op" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_empty_commit.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Commit without writing — should be a no-op
@@ -1327,13 +1408,13 @@ test "Wal rollback with no pending frames is no-op" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_empty_rollback.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Rollback without writing — should be a no-op
@@ -1345,7 +1426,7 @@ test "Wal recovery after clean checkpoint has no frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1353,10 +1434,10 @@ test "Wal recovery after clean checkpoint has no frames" {
 
     // Session 1: write, commit, checkpoint
     {
-        var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+        var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
         _ = try pager.allocPage();
 
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
 
         var page_data: [512]u8 = undefined;
         @memset(&page_data, 0);
@@ -1374,7 +1455,7 @@ test "Wal recovery after clean checkpoint has no frames" {
 
     // Session 2: recovery should find 0 committed frames (all checkpointed)
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u32, 0), wal.committed_frame_count);
@@ -1388,7 +1469,7 @@ test "Wal multi-page transaction atomicity" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1397,7 +1478,7 @@ test "Wal multi-page transaction atomicity" {
     // Session 1: write 5 pages in one transaction, commit, then
     // write 3 more in another transaction without commit (simulate crash)
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         var page_data: [512]u8 = undefined;
         @memset(&page_data, 0);
 
@@ -1421,7 +1502,7 @@ test "Wal multi-page transaction atomicity" {
 
     // Session 2: only committed pages should survive
     {
-        var wal = try Wal.init(testing.allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
         defer wal.deinit();
 
         try testing.expectEqual(@as(u32, 5), wal.committed_frame_count);
@@ -1450,13 +1531,13 @@ test "Wal pending overrides committed for same page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_pending_override.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1503,14 +1584,14 @@ test "Wal WalPageSizeMismatch detected during recovery" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_pagemismatch.db", .{dir_path});
 
     // Create WAL with page_size=512
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     var page_data: [512]u8 = undefined;
     @memset(&page_data, 0x42);
     try wal.writeFrame(1, &page_data);
@@ -1521,31 +1602,34 @@ test "Wal WalPageSizeMismatch detected during recovery" {
     var wal_path_buf: [512]u8 = undefined;
     const wal_path = try std.fmt.bufPrint(&wal_path_buf, "{s}-wal", .{path});
     {
-        const file = try std.fs.cwd().openFile(wal_path, .{ .mode = .read_write });
-        defer file.close();
+        const file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .read_write },
+        );
+        defer file.close(std.testing.io);
 
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
-        _ = try file.read(&hdr_buf);
+        _ = try file.readPositionalAll(std.testing.io, &hdr_buf, 0);
         // Change page_size from 512 to 4096
         std.mem.writeInt(u32, hdr_buf[8..12], 4096, .little);
         // Recompute checksum
         const cksum = checksum_mod.crc32c(hdr_buf[0..28]);
         std.mem.writeInt(u32, hdr_buf[28..32], cksum, .little);
-        try file.seekTo(0);
-        _ = try file.write(&hdr_buf);
+        try file.writePositionalAll(std.testing.io, &hdr_buf, 0);
     }
 
     // Opening with mismatched page_size triggers recovery, which detects error
     // and deletes the corrupt WAL, returning a fresh Wal instance.
     // We verify the WAL file was deleted by checking it doesn't exist after init.
-    var wal2 = try Wal.init(testing.allocator, path, 512);
+    var wal2 = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal2.deinit();
 
     // The corrupt WAL should have been deleted — verify file doesn't exist
     // by attempting to open and expecting FileNotFound
-    const open_result = std.fs.cwd().openFile(wal_path, .{});
+    const open_result = std.Io.Dir.cwd().openFile(std.testing.io, wal_path, .{});
     if (open_result) |f| {
-        f.close();
+        f.close(std.testing.io);
         try testing.expect(false); // File should not exist
     } else |err| {
         try testing.expectEqual(error.FileNotFound, err);
@@ -1556,7 +1640,7 @@ test "Wal WalCorrupt error on truncated header" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1566,21 +1650,21 @@ test "Wal WalCorrupt error on truncated header" {
     var wal_path_buf: [512]u8 = undefined;
     const wal_path = try std.fmt.bufPrint(&wal_path_buf, "{s}-wal", .{path});
     {
-        const file = try std.fs.cwd().createFile(wal_path, .{});
-        defer file.close();
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{});
+        defer file.close(std.testing.io);
         const partial_header = [_]u8{ 0x53, 0x4C, 0x43, 0x57, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00 };
-        try file.writeAll(&partial_header);
+        try file.writeStreamingAll(std.testing.io, &partial_header);
     }
 
     // Opening should trigger recovery, which detects truncated header (WalCorrupt)
     // and deletes the corrupt WAL
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Verify the corrupt WAL was deleted
-    const open_result = std.fs.cwd().openFile(wal_path, .{});
+    const open_result = std.Io.Dir.cwd().openFile(std.testing.io, wal_path, .{});
     if (open_result) |f| {
-        f.close();
+        f.close(std.testing.io);
         try testing.expect(false); // File should not exist
     } else |err| {
         try testing.expectEqual(error.FileNotFound, err);
@@ -1592,13 +1676,13 @@ test "Wal many frame writes in single commit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_many_frames.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     const page_size: usize = 512;
@@ -1663,13 +1747,13 @@ test "currentLsn reflects committed frontier, ignores pending frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_lsn_current.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1697,13 +1781,13 @@ test "lsnAtFrame returns LSN for given frame index in current epoch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_lsn_at_frame.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1735,14 +1819,14 @@ test "readRawFrames round-trip: read all committed frames with recognizable cont
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_roundtrip.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Create 3 frames with distinct marker bytes
@@ -1804,14 +1888,14 @@ test "readRawFrames never splits frame across multiple calls" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_no_split.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1843,14 +1927,14 @@ test "readRawFrames returns error.BufferTooSmall if buffer smaller than one fram
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_small_buf.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1870,14 +1954,14 @@ test "readRawFrames returns zero bytes when already caught up (no new data)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_caught_up.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1908,14 +1992,14 @@ test "readRawFrames excludes pending (uncommitted) frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_no_pending.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page_data: [512]u8 = undefined;
@@ -1942,7 +2026,7 @@ test "readRawFrames rejects LSN from earlier epoch after checkpoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1953,10 +2037,10 @@ test "readRawFrames rejects LSN from earlier epoch after checkpoint" {
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
     // Create pager and WAL
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit a frame in epoch 0
@@ -1992,13 +2076,13 @@ test "readRawFrames multi-call resumption: chain LSNs to stream all frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_read_raw_frames_resume.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write 2 frames and commit
@@ -2082,7 +2166,7 @@ test "Phase 4: appendRawFrame verbatim round-trip with commit promotion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_src_buf: [512]u8 = undefined;
@@ -2092,7 +2176,7 @@ test "Phase 4: appendRawFrame verbatim round-trip with commit promotion" {
     const path_dst = try std.fmt.bufPrint(&path_dst_buf, "{s}/test_wal_phase4_dst.db", .{dir_path});
 
     // Create source WAL and write 2 frames
-    var src_wal = try Wal.init(testing.allocator, path_src, 512);
+    var src_wal = try Wal.init(std.testing.io, testing.allocator, path_src, 512);
     defer src_wal.deinit();
 
     var page_data1: [512]u8 = undefined;
@@ -2115,7 +2199,7 @@ test "Phase 4: appendRawFrame verbatim round-trip with commit promotion" {
     try testing.expect(read_result.bytes_read > 0);
 
     // Destination WAL
-    var dst_wal = try Wal.init(testing.allocator, path_dst, 512);
+    var dst_wal = try Wal.init(std.testing.io, testing.allocator, path_dst, 512);
     defer dst_wal.deinit();
 
     // Extract first frame (non-commit) and second frame (commit)
@@ -2156,13 +2240,13 @@ test "Phase 4: appendRawFrame is purely additive — normal writeFrame/commit un
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_wal_phase4_regression.db", .{dir_path});
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit via normal writeFrame/commit (no appendRawFrame)
@@ -2277,7 +2361,7 @@ test "Phase 6: checkpoint with retention callback reporting behind LSN — flush
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2288,10 +2372,10 @@ test "Phase 6: checkpoint with retention callback reporting behind LSN — flush
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
     // Create pager and WAL
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit 2 frames
@@ -2342,7 +2426,7 @@ test "Phase 6: checkpoint with retention callback catching up — truncation now
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2352,10 +2436,10 @@ test "Phase 6: checkpoint with retention callback catching up — truncation now
     const PageHeader = page_mod.PageHeader;
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit 1 frame
@@ -2400,7 +2484,7 @@ test "Phase 6: multiple write/commit rounds with retention deferred, one catch-u
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2413,10 +2497,10 @@ test "Phase 6: multiple write/commit rounds with retention deferred, one catch-u
     const PageHeader = page_mod.PageHeader;
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Setup retention callback that always reports behind
@@ -2485,7 +2569,7 @@ test "Phase 6: regression proof — readRawFrames works on not-yet-truncated epo
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2495,10 +2579,10 @@ test "Phase 6: regression proof — readRawFrames works on not-yet-truncated epo
     const PageHeader = page_mod.PageHeader;
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write 3 frames with distinct markers
@@ -2561,7 +2645,7 @@ test "Phase 6: checkpoint with no retention callback registered behaves like tod
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2570,10 +2654,10 @@ test "Phase 6: checkpoint with no retention callback registered behaves like tod
     const PageHeader = page_mod.PageHeader;
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     // Write and commit
@@ -2601,7 +2685,7 @@ test "Phase 6: checkpoint with retention callback reporting nothing to retain (n
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -2611,10 +2695,10 @@ test "Phase 6: checkpoint with retention callback reporting nothing to retain (n
     const PageHeader = page_mod.PageHeader;
     const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 
-    var pager = try Pager.init(testing.allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, testing.allocator, path, .{ .page_size = 512 });
     const pid = try pager.allocPage();
 
-    var wal = try Wal.init(testing.allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, testing.allocator, path, 512);
     defer wal.deinit();
 
     var page: [512]u8 = undefined;

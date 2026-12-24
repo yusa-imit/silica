@@ -587,7 +587,7 @@ silica --tui app.db
 
 ### 10.3 Compatibility
 
-- Zig version: track latest stable (currently 0.15.x).
+- Zig version: track latest stable (currently 0.17.x).
 - OS support: Linux (primary), macOS, Windows. WASI as stretch goal.
 - No external C dependencies for the core engine.
 - PostgreSQL wire protocol v3 compatibility: standard psql, psycopg2, node-pg, pgx clients must connect and execute queries.

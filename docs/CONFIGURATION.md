@@ -15,7 +15,8 @@ Silica provides a PostgreSQL-compatible configuration system for runtime paramet
 Silica searches for `silica.conf` in the following locations (in order):
 
 1. `./silica.conf` — current directory
-2. `~/.config/silica/silica.conf` — user config directory
+2. `~/.config/silica/silica.conf` — user config directory (an embedding application must pass
+   `OpenOptions.environ_map`; without it this location is skipped)
 3. `/etc/silica/silica.conf` — system config directory
 
 The first file found is used. If no file is found, built-in defaults are used.

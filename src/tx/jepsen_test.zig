@@ -85,18 +85,18 @@ fn execSqlGetRows(
 
 /// Generate unique temporary database path for each test.
 fn getTempDbPath(allocator: std.mem.Allocator, test_name: []const u8) ![]const u8 {
-    const timestamp = std.time.timestamp();
+    const timestamp = std.Io.Clock.real.now(std.testing.io).toSeconds();
     return std.fmt.allocPrint(allocator, "/tmp/jepsen_test_{s}_{d}.db", .{ test_name, timestamp });
 }
 
 /// Clean up database and WAL files.
 fn cleanupDbFiles(allocator: std.mem.Allocator, db_path: []const u8) void {
-    std.fs.cwd().deleteFile(db_path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, db_path) catch {};
     const wal_path = std.fmt.allocPrint(allocator, "{s}-wal", .{db_path}) catch return;
     defer allocator.free(wal_path);
-    std.fs.cwd().deleteFile(wal_path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     // Cleanup shared TM registry to prevent memory leaks in tests
-    engine_mod.cleanupGlobalTmRegistry();
+    engine_mod.cleanupGlobalTmRegistry(std.testing.io);
 }
 
 /// Begin transaction with explicit isolation level.
@@ -137,7 +137,7 @@ const TransferTask = struct {
     seed: u64,
 
     fn run(self: *TransferTask) !void {
-        var db = try Database.open(self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
         defer db.close();
 
         var prng = std.Random.DefaultPrng.init(self.seed + self.thread_id);
@@ -155,7 +155,7 @@ const TransferTask = struct {
             var retry_count: usize = 0;
             while (retry_count < 5) : (retry_count += 1) {
                 beginTx(&db, self.isolation) catch {
-                    std.Thread.sleep(1_000_000); // 1ms backoff
+                    try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake); // 1ms backoff
                     continue;
                 };
 
@@ -174,7 +174,7 @@ const TransferTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -207,7 +207,7 @@ const TransferTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -220,7 +220,7 @@ const TransferTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -232,7 +232,7 @@ const TransferTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -276,7 +276,7 @@ fn bankTransferTest(isolation: IsolationLevel) !void {
 
     // Setup: Create accounts table with 10 accounts, $100 each
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE accounts (id INTEGER, balance INTEGER)");
@@ -315,7 +315,7 @@ fn bankTransferTest(isolation: IsolationLevel) !void {
     }
 
     // Verify: Total balance should still be $1000
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     const total = try execSqlGetInt(&db, "SELECT SUM(balance) FROM accounts");
@@ -338,7 +338,7 @@ const IncrementTask = struct {
     allocator: std.mem.Allocator,
 
     fn run(self: *IncrementTask) !void {
-        var db = try Database.open(self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
         defer db.close();
 
         var i: usize = 0;
@@ -346,7 +346,7 @@ const IncrementTask = struct {
             var retry_count: usize = 0;
             while (retry_count < 5) : (retry_count += 1) {
                 beginTx(&db, self.isolation) catch {
-                    std.Thread.sleep(1_000_000);
+                    try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                     continue;
                 };
 
@@ -361,14 +361,14 @@ const IncrementTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
                 };
 
                 // Small delay to increase concurrency window
-                std.Thread.sleep(100_000); // 100μs
+                try std.testing.io.sleep(.fromNanoseconds(100_000), .awake); // 100μs
 
                 // Write back incremented value
                 const new_value = current + 1;
@@ -386,7 +386,7 @@ const IncrementTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -398,7 +398,7 @@ const IncrementTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -440,7 +440,7 @@ fn lostUpdateTest(isolation: IsolationLevel, expect_prevented: bool) !void {
 
     // Setup: Create counter table
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE counter (id INTEGER, value INTEGER)");
@@ -471,7 +471,7 @@ fn lostUpdateTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     }
 
     // Verify: Counter should be 100 if lost updates are prevented
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     const final_value = try execSqlGetInt(&db, "SELECT value FROM counter WHERE id = 1");
@@ -503,13 +503,13 @@ const DoctorTask = struct {
     success: *bool,
 
     fn run(self: *DoctorTask) !void {
-        var db = try Database.open(self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
         defer db.close();
 
         var retry_count: usize = 0;
         while (retry_count < 5) : (retry_count += 1) {
             beginTx(&db, self.isolation) catch {
-                std.Thread.sleep(1_000_000);
+                try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                 continue;
             };
 
@@ -524,7 +524,7 @@ const DoctorTask = struct {
                     err == error.TransactionError or
                     err == error.ExecutionError)
                 {
-                    std.Thread.sleep(1_000_000);
+                    try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                     continue;
                 }
                 return err;
@@ -533,7 +533,7 @@ const DoctorTask = struct {
             // If more than one on-call, try to go off-call
             if (on_call_count > 1) {
                 // Small delay to increase concurrency window
-                std.Thread.sleep(100_000); // 100μs
+                try std.testing.io.sleep(.fromNanoseconds(100_000), .awake); // 100μs
 
                 const sql = try std.fmt.allocPrint(
                     self.allocator,
@@ -549,7 +549,7 @@ const DoctorTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -561,7 +561,7 @@ const DoctorTask = struct {
                         err == error.TransactionError or
                         err == error.ExecutionError)
                     {
-                        std.Thread.sleep(1_000_000);
+                        try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake);
                         continue;
                     }
                     return err;
@@ -604,7 +604,7 @@ fn writeSkewTest(isolation: IsolationLevel, expect_prevented: bool) !void {
 
     // Setup: Two doctors, both on-call
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE doctors (id INTEGER, name TEXT, on_call INTEGER)");
@@ -642,7 +642,7 @@ fn writeSkewTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     }
 
     // Verify: At least one doctor must still be on-call
-    var db = try Database.open(allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, .{});
     defer db.close();
 
     const on_call_count = try execSqlGetInt(&db, "SELECT COUNT(*) FROM doctors WHERE on_call = 1");
@@ -689,7 +689,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     defer cleanupDbFiles(allocator, db_path);
     // Setup: Create table with 5 rows
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE items (id INTEGER, value INTEGER)");
@@ -720,7 +720,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
         first_count_done: *std.atomic.Value(bool),
         writer_committed: *std.atomic.Value(bool),
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             try beginTx(&db, self.isolation);
@@ -748,7 +748,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
         writer_committed: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
             // Wait for reader to start transaction and complete first count
             while (!self.tx_started.load(.seq_cst)) {
@@ -852,7 +852,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
 
     // Setup: Create table with initial value
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -865,7 +865,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
         allocator: std.mem.Allocator,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             try beginTx(&db, .read_committed);
@@ -874,7 +874,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
             try execSql(&db, "UPDATE data SET value = 999 WHERE id = 1");
 
             // Hold transaction open
-            std.Thread.sleep(50_000_000); // 50ms
+            try std.testing.io.sleep(.fromNanoseconds(50_000_000), .awake); // 50ms
 
             try rollbackTx(&db); // Rollback the change
         }
@@ -888,11 +888,11 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
         read_value: *i64,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             // Wait for writer to start
-            std.Thread.sleep(20_000_000); // 20ms
+            try std.testing.io.sleep(.fromNanoseconds(20_000_000), .awake); // 20ms
 
             try beginTx(&db, self.isolation);
 
@@ -959,7 +959,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
 
     // Setup
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -979,7 +979,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
         reader_started: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             try beginTx(&db, self.isolation);
@@ -990,8 +990,8 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
             // First read
             self.value1.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
 
-            // Wait for writer to commit
-            std.Thread.sleep(100_000_000); // 100ms (increased for reliability)
+            // Wait 100ms for writer to commit (increased for reliability)
+            try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake);
 
             // Second read (should be different under READ COMMITTED, same under REPEATABLE READ)
             self.value2.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
@@ -1007,12 +1007,12 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
         reader_started: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             // Wait for reader to begin transaction and capture snapshot
             while (!self.reader_started.load(.acquire)) {
-                std.Thread.sleep(1_000_000); // 1ms poll interval
+                try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake); // 1ms poll interval
             }
 
             // Update and commit (reader's snapshot is already captured)
@@ -1078,7 +1078,7 @@ fn longForkTestDisabled() !void {
     defer cleanupDbFiles(allocator, db_path);
     // Setup: Create table with 10 rows
     {
-        var db = try Database.open(allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, .{});
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -1101,7 +1101,7 @@ fn longForkTestDisabled() !void {
         sum1: *i64,
         sum2: *i64,
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             try beginTx(&db, .repeatable_read);
@@ -1109,7 +1109,7 @@ fn longForkTestDisabled() !void {
             // First snapshot read
             self.sum1.* = try execSqlGetInt(&db, "SELECT SUM(value) FROM data");
             // Wait for concurrent writers
-            std.Thread.sleep(100_000_000); // 100ms
+            try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake); // 100ms
 
             // Second snapshot read (should see same data)
             self.sum2.* = try execSqlGetInt(&db, "SELECT SUM(value) FROM data");
@@ -1124,11 +1124,11 @@ fn longForkTestDisabled() !void {
         writer_id: usize,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
             // Wait for long reader to start
-            std.Thread.sleep(10_000_000); // 10ms
+            try std.testing.io.sleep(.fromNanoseconds(10_000_000), .awake); // 10ms
 
             // Update a random row
             const row_id = (self.writer_id % 10) + 1;
@@ -1206,15 +1206,15 @@ test "auto-commit: aborted INSERT is invisible" {
     const db_path = try std.fmt.bufPrint(
         &path_buf,
         "test_autocommit_abort_insert_{d}.db",
-        .{std.time.milliTimestamp()},
+        .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     );
-    const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(db_full_path);
 
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, .{});
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1254,9 +1254,9 @@ test "auto-commit: aborted UPDATE is invisible" {
     // t db_path = try std.fmt.bufPrint(
     // &path_buf,
     // "test_autocommit_abort_update_{d}.db",
-    // .{std.time.milliTimestamp()},
+    // .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     //
-    // const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    // const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     // defer allocator.free(db_full_path);
     //
     // var full_path_buf: [512]u8 = undefined;
@@ -1298,9 +1298,9 @@ test "auto-commit: aborted DELETE is invisible" {
     // t db_path = try std.fmt.bufPrint(
     // &path_buf,
     // "test_autocommit_abort_delete_{d}.db",
-    // .{std.time.milliTimestamp()},
+    // .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     //
-    // const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    // const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     // defer allocator.free(db_full_path);
     //
     // var full_path_buf: [512]u8 = undefined;
@@ -1341,15 +1341,15 @@ test "auto-commit: mixed committed and aborted rows" {
     const db_path = try std.fmt.bufPrint(
         &path_buf,
         "test_autocommit_mixed_{d}.db",
-        .{std.time.milliTimestamp()},
+        .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     );
-    const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(db_full_path);
 
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, .{});
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1412,15 +1412,15 @@ test "auto-commit: aggregate functions skip aborted rows" {
     const db_path = try std.fmt.bufPrint(
         &path_buf,
         "test_autocommit_aggregates_{d}.db",
-        .{std.time.milliTimestamp()},
+        .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     );
-    const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(db_full_path);
 
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, .{});
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1455,15 +1455,15 @@ test "auto-commit: JOIN does not see aborted rows" {
     const db_path = try std.fmt.bufPrint(
         &path_buf,
         "test_autocommit_join_{d}.db",
-        .{std.time.milliTimestamp()},
+        .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     );
-    const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(db_full_path);
 
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, .{});
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, name TEXT)");

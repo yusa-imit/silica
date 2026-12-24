@@ -7,7 +7,6 @@ const harness = @import("harness");
 ///
 /// TPC-H models a wholesale supplier decision support system with 8 tables
 /// and 22 complex analytical queries (joins, aggregates, sorting).
-
 const Allocator = std.mem.Allocator;
 const Database = silica.engine.Database;
 const Value = silica.engine.Value;
@@ -225,10 +224,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
     std.debug.print("Loading regions...\n", .{});
     const regions = [_][]const u8{ "AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST" };
     for (regions, 0..) |name, i| {
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO region VALUES ({d}, '{s}', 'Comment')",
-            .{ i, name }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO region VALUES ({d}, '{s}', 'Comment')", .{ i, name });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -238,10 +234,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
     var n_key: u32 = 0;
     while (n_key < 25) : (n_key += 1) {
         const r_key = n_key % 5;
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO nation VALUES ({d}, 'NATION_{d}', {d}, 'Comment')",
-            .{ n_key, n_key, r_key }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO nation VALUES ({d}, 'NATION_{d}', {d}, 'Comment')", .{ n_key, n_key, r_key });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -254,10 +247,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const s_nationkey = rng.range(0, 24);
         const s_acctbal = @as(f64, @floatFromInt(rng.range(0, 1000000))) / 100.0;
 
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO supplier VALUES ({d}, '{s}', 'Address', {d}, '123-456-7890', {d:.2}, 'Comment')",
-            .{ s_key, s_name, s_nationkey, s_acctbal }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO supplier VALUES ({d}, '{s}', 'Address', {d}, '123-456-7890', {d:.2}, 'Comment')", .{ s_key, s_name, s_nationkey, s_acctbal });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -270,10 +260,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const p_size = rng.range(1, 50);
         const p_retailprice = @as(f64, @floatFromInt(rng.range(100, 200000))) / 100.0;
 
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO part VALUES ({d}, '{s}', 'Manufacturer', 'Brand', 'Type', {d}, 'Container', {d:.2}, 'Comment')",
-            .{ p_key, p_name, p_size, p_retailprice }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO part VALUES ({d}, '{s}', 'Manufacturer', 'Brand', 'Type', {d}, 'Container', {d:.2}, 'Comment')", .{ p_key, p_name, p_size, p_retailprice });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -288,10 +275,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
             const ps_availqty = rng.range(1, 9999);
             const ps_supplycost = @as(f64, @floatFromInt(rng.range(100, 100000))) / 100.0;
 
-            const sql = try std.fmt.bufPrint(&buf,
-                "INSERT INTO partsupp VALUES ({d}, {d}, {d}, {d:.2}, 'Comment')",
-                .{ p_key, ps_suppkey, ps_availqty, ps_supplycost }
-            );
+            const sql = try std.fmt.bufPrint(&buf, "INSERT INTO partsupp VALUES ({d}, {d}, {d}, {d:.2}, 'Comment')", .{ p_key, ps_suppkey, ps_availqty, ps_supplycost });
             var result = try db.exec(sql);
             result.close(allocator);
         }
@@ -308,10 +292,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const segments = [_][]const u8{ "AUTOMOBILE", "BUILDING", "FURNITURE", "MACHINERY", "HOUSEHOLD" };
         const c_mktsegment = segments[rng.range(0, 4)];
 
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO customer VALUES ({d}, '{s}', 'Address', {d}, '123-456-7890', {d:.2}, '{s}', 'Comment')",
-            .{ c_key, c_name, c_nationkey, c_acctbal, c_mktsegment }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO customer VALUES ({d}, '{s}', 'Address', {d}, '123-456-7890', {d:.2}, '{s}', 'Comment')", .{ c_key, c_name, c_nationkey, c_acctbal, c_mktsegment });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -328,10 +309,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
         const priorities = [_][]const u8{ "1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW" };
         const o_orderpriority = priorities[rng.range(0, 4)];
 
-        const sql = try std.fmt.bufPrint(&buf,
-            "INSERT INTO orders VALUES ({d}, {d}, '{s}', {d:.2}, '{s}', '{s}', 'Clerk#000000001', 0, 'Comment')",
-            .{ o_key, o_custkey, o_orderstatus, o_totalprice, o_orderdate, o_orderpriority }
-        );
+        const sql = try std.fmt.bufPrint(&buf, "INSERT INTO orders VALUES ({d}, {d}, '{s}', {d:.2}, '{s}', '{s}', 'Clerk#000000001', 0, 'Comment')", .{ o_key, o_custkey, o_orderstatus, o_totalprice, o_orderdate, o_orderpriority });
         var result = try db.exec(sql);
         result.close(allocator);
     }
@@ -354,10 +332,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
             const l_linestatus = flags[rng.range(0, 1)];
             const l_shipdate = rng.date(&buf);
 
-            const sql = try std.fmt.bufPrint(&buf,
-                "INSERT INTO lineitem VALUES ({d}, {d}, {d}, {d}, {d:.0}, {d:.2}, {d:.2}, {d:.2}, '{s}', '{s}', '{s}', '{s}', '{s}', 'DELIVER IN PERSON', 'TRUCK', 'Comment')",
-                .{ o_key, l_partkey, l_suppkey, l_num, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_shipdate, l_shipdate }
-            );
+            const sql = try std.fmt.bufPrint(&buf, "INSERT INTO lineitem VALUES ({d}, {d}, {d}, {d}, {d:.0}, {d:.2}, {d:.2}, {d:.2}, '{s}', '{s}', '{s}', '{s}', '{s}', 'DELIVER IN PERSON', 'TRUCK', 'Comment')", .{ o_key, l_partkey, l_suppkey, l_num, l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate, l_shipdate, l_shipdate });
             var result = try db.exec(sql);
             result.close(allocator);
         }
@@ -367,7 +342,7 @@ pub fn loadData(db: *Database, allocator: Allocator, config: Config) !void {
 }
 
 /// TPC-H Query 1 — Pricing Summary Report
-pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query1(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT
         \\  l_returnflag,
@@ -383,7 +358,7 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\ORDER BY l_returnflag, l_linestatus
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -396,9 +371,9 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q1: Pricing Summary Report",
         .iterations = 1,
@@ -412,7 +387,7 @@ pub fn query1(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// TPC-H Query 3 — Shipping Priority Query
-pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query3(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT
         \\  l_orderkey,
@@ -430,7 +405,7 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\LIMIT 10
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -442,9 +417,9 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q3: Shipping Priority",
         .iterations = 1,
@@ -458,7 +433,7 @@ pub fn query3(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// TPC-H Query 6 — Forecasting Revenue Change Query
-pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
+pub fn query6(io: std.Io, db: *Database, allocator: Allocator) !harness.BenchmarkResult {
     const sql =
         \\SELECT SUM(l_extendedprice * l_discount) as revenue
         \\FROM lineitem
@@ -469,7 +444,7 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
         \\  AND l_quantity < 24
     ;
 
-    const start = std.time.nanoTimestamp();
+    const start = std.Io.Clock.awake.now(io);
     var result = try db.exec(sql);
     defer result.close(allocator);
 
@@ -481,9 +456,9 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
             count += 1;
         }
     }
-    const end = std.time.nanoTimestamp();
+    const end = std.Io.Clock.awake.now(io);
 
-    const elapsed_ns: u64 = @intCast(end - start);
+    const elapsed_ns: u64 = @intCast(start.durationTo(end).toNanoseconds());
     return harness.BenchmarkResult{
         .name = "TPC-H Q6: Forecasting Revenue Change",
         .iterations = 1,
@@ -497,20 +472,20 @@ pub fn query6(db: *Database, allocator: Allocator) !harness.BenchmarkResult {
 }
 
 /// Run TPC-H benchmark
-pub fn runBenchmark(allocator: Allocator, config: Config) !void {
+pub fn runBenchmark(io: std.Io, allocator: Allocator, config: Config) !void {
     std.debug.print("=== TPC-H Benchmark ===\n", .{});
     std.debug.print("Configuration: SF={d} (lightweight mode)\n", .{config.scale_factor});
 
     // Clean up old test database
-    std.fs.cwd().deleteFile("tpch_bench.db") catch {};
-    std.fs.cwd().deleteFile("tpch_bench.db-wal") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpch_bench.db") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpch_bench.db-wal") catch {};
 
     // Create database and schema
-    var db = try Database.open(allocator, "tpch_bench.db", .{ .wal_mode = true });
+    var db = try Database.open(io, allocator, "tpch_bench.db", .{ .wal_mode = true });
     defer {
         db.close();
-        std.fs.cwd().deleteFile("tpch_bench.db") catch {};
-        std.fs.cwd().deleteFile("tpch_bench.db-wal") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpch_bench.db") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpch_bench.db-wal") catch {};
     }
 
     std.debug.print("\nCreating TPC-H schema...\n", .{});
@@ -522,19 +497,19 @@ pub fn runBenchmark(allocator: Allocator, config: Config) !void {
     // Run queries
     std.debug.print("\n=== Running Queries ===\n", .{});
 
-    const q1_result = try query1(&db, allocator);
+    const q1_result = try query1(io, &db, allocator);
     std.debug.print("Q1: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q1_result.mean_ns)) / 1_000_000.0,
         q1_result.ops_per_sec,
     });
 
-    const q3_result = try query3(&db, allocator);
+    const q3_result = try query3(io, &db, allocator);
     std.debug.print("Q3: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q3_result.mean_ns)) / 1_000_000.0,
         q3_result.ops_per_sec,
     });
 
-    const q6_result = try query6(&db, allocator);
+    const q6_result = try query6(io, &db, allocator);
     std.debug.print("Q6: {d:.2} ms ({d:.0} ops/sec)\n", .{
         @as(f64, @floatFromInt(q6_result.mean_ns)) / 1_000_000.0,
         q6_result.ops_per_sec,
@@ -543,10 +518,9 @@ pub fn runBenchmark(allocator: Allocator, config: Config) !void {
     std.debug.print("\nTPC-H benchmark complete!\n", .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const allocator = init.gpa;
 
     // Lightweight configuration for quick testing
     const config = Config{
@@ -558,5 +532,5 @@ pub fn main() !void {
         .lineitems_per_order = 4,
     };
 
-    try runBenchmark(allocator, config);
+    try runBenchmark(io, allocator, config);
 }

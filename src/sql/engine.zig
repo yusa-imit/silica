@@ -24,6 +24,7 @@ const ENABLE_TESTS = true;
 const ENABLE_PREPARED_STMT_TESTS = true;
 
 const std = @import("std");
+const Io = std.Io;
 const log = std.log.scoped(.engine);
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -42,6 +43,7 @@ const hash_index_mod = @import("../storage/hash_index.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
 const buffer_pool_mod = @import("../storage/buffer_pool.zig");
 const page_mod = @import("../storage/page.zig");
+const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const Parser = parser_mod.Parser;
@@ -120,8 +122,8 @@ const evalExpr = executor_mod.evalExpr;
 /// This ensures multiple Database connections to the same file share a single TM,
 /// which is required for proper MVCC isolation across connections.
 const SharedTmRegistry = struct {
-    mutex: std.Thread.Mutex = .{},
-    map: std.StringHashMapUnmanaged(SharedTmEntry) = .{},
+    mutex: Io.Mutex = .init,
+    map: std.StringHashMapUnmanaged(SharedTmEntry) = .empty,
     gpa: Allocator,
 
     const SharedTmEntry = struct {
@@ -143,9 +145,9 @@ const SharedTmRegistry = struct {
         self.map.deinit(self.gpa);
     }
 
-    fn acquire(self: *SharedTmRegistry, path: []const u8) !*TransactionManager {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn acquire(self: *SharedTmRegistry, io: Io, path: []const u8) !*TransactionManager {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const gop = try self.map.getOrPut(self.gpa, path);
         if (!gop.found_existing) {
@@ -170,9 +172,9 @@ const SharedTmRegistry = struct {
         }
     }
 
-    fn release(self: *SharedTmRegistry, path: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn release(self: *SharedTmRegistry, io: Io, path: []const u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         const entry = self.map.getPtr(path) orelse return;
         entry.refcount -= 1;
@@ -187,12 +189,13 @@ const SharedTmRegistry = struct {
 
 var global_tm_registry: SharedTmRegistry = undefined;
 var registry_initialized: bool = false;
-var registry_mutex: std.Thread.Mutex = .{};
+/// Every critical section below is short and does no I/O, so both locks are taken uncancelably.
+var registry_mutex: Io.Mutex = .init;
 
 /// Cleanup the global TM registry (for tests).
-pub fn cleanupGlobalTmRegistry() void {
-    registry_mutex.lock();
-    defer registry_mutex.unlock();
+pub fn cleanupGlobalTmRegistry(io: Io) void {
+    registry_mutex.lockUncancelable(io);
+    defer registry_mutex.unlock(io);
     if (registry_initialized) {
         global_tm_registry.deinit();
         registry_initialized = false;
@@ -246,7 +249,7 @@ fn resolveViewPlanColumns(
             // Get the scan columns for type info
             const scan_cols = extractPlanColumns(proj.input);
 
-            var cols = std.ArrayListUnmanaged(ColumnRef){};
+            var cols = std.ArrayListUnmanaged(ColumnRef).empty;
             for (proj.columns) |pc| {
                 // Use alias if provided, else resolve column_ref name
                 const name = pc.alias orelse switch (pc.expr.*) {
@@ -394,7 +397,7 @@ fn intervalIndexKey(allocator: Allocator, iv: Value.Interval) ![]u8 {
 /// Array index key: element count, then each element key behind a u32 length prefix.
 fn arrayIndexKey(allocator: Allocator, arr: []const Value) error{OutOfMemory}![]u8 {
     var total_size: usize = 4; // u32 element count
-    var elem_keys = std.ArrayListUnmanaged([]u8){};
+    var elem_keys = std.ArrayListUnmanaged([]u8).empty;
     defer {
         for (elem_keys.items) |k| allocator.free(k);
         elem_keys.deinit(allocator);
@@ -637,6 +640,9 @@ pub const OpenOptions = struct {
     wal_mode: bool = false,
     auto_vacuum: vacuum_mod.AutoVacuumConfig = .{},
     standby_mode: StandbyMode = .disabled,
+    /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
+    /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const EngineError = error{
@@ -689,9 +695,9 @@ pub const TransactionContext = struct {
     /// For READ COMMITTED: null (fresh snapshot per statement).
     snapshot: ?Snapshot = null,
     /// Stack of named savepoints (most recent last).
-    savepoints: std.ArrayListUnmanaged(Savepoint) = .{},
+    savepoints: std.ArrayListUnmanaged(Savepoint) = .empty,
     /// Physical undo log for issue #125 fix (SAVEPOINT rollback).
-    undo_log: std.ArrayListUnmanaged(UndoRecord) = .{},
+    undo_log: std.ArrayListUnmanaged(UndoRecord) = .empty,
     /// Allocator for savepoint stack and undo log.
     allocator: ?Allocator = null,
 
@@ -770,8 +776,8 @@ pub const PreparedStatement = struct {
 
     /// Execute the prepared statement with currently bound parameters.
     pub fn execute(self: *PreparedStatement) !QueryResult {
-        self.db.exec_mutex.lock();
-        defer self.db.exec_mutex.unlock();
+        self.db.exec_mutex.lockUncancelable(self.db.io);
+        defer self.db.exec_mutex.unlock(self.db.io);
         // Validate all parameters are bound
         for (self.bound_flags, 0..) |bound, i| {
             if (!bound) {
@@ -838,11 +844,11 @@ const OperatorChain = struct {
     window: ?*WindowOp = null,
     match_recognize: ?*executor_mod.MatchRecognizeOp = null,
     /// Operator chains for set operation sub-queries (need cleanup).
-    set_op_chains: std.ArrayListUnmanaged(*OperatorChain) = .{},
+    set_op_chains: std.ArrayListUnmanaged(*OperatorChain) = .empty,
     /// Materialized CTE results: name → MaterializedOp*.
     cte_materialized: ?std.StringHashMapUnmanaged(*MaterializedOp) = null,
     /// Operator chains for CTE sub-queries (need cleanup).
-    cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .{},
+    cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .empty,
     // For joins, we may need a second scan
     scan2: ?*ScanOp = null,
     /// Per-statement RC snapshot that needs cleanup (owned by this chain).
@@ -860,19 +866,19 @@ const OperatorChain = struct {
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
-    bitmap_index_scans: std.ArrayListUnmanaged(*executor_mod.BitmapIndexScanOp) = .{},
+    bitmap_index_scans: std.ArrayListUnmanaged(*executor_mod.BitmapIndexScanOp) = .empty,
     /// Bitmap AND combinators — a list (not a single optional) because `buildJoin`
     /// shares one `OperatorChain` across both join sides, and each side can
     /// independently trigger a bitmap-AND plan (e.g. two joined FROM-clause
     /// subqueries, each with its own indexed-AND predicate).
-    bitmap_and_ops: std.ArrayListUnmanaged(*executor_mod.BitmapAndOp) = .{},
+    bitmap_and_ops: std.ArrayListUnmanaged(*executor_mod.BitmapAndOp) = .empty,
     /// Bitmap OR combinators — list for the same reason as `bitmap_and_ops`.
-    bitmap_or_ops: std.ArrayListUnmanaged(*executor_mod.BitmapOrOp) = .{},
+    bitmap_or_ops: std.ArrayListUnmanaged(*executor_mod.BitmapOrOp) = .empty,
     /// Bitmap heap scan root operators — list for the same reason as `bitmap_and_ops`.
-    bitmap_heap_scans: std.ArrayListUnmanaged(*executor_mod.BitmapHeapScanOp) = .{},
+    bitmap_heap_scans: std.ArrayListUnmanaged(*executor_mod.BitmapHeapScanOp) = .empty,
     /// Allocated slices for BitmapAndOp/BitmapOrOp inputs (owned by OperatorChain) —
     /// list for the same reason as `bitmap_and_ops`.
-    bitmap_inputs_slices: std.ArrayListUnmanaged([]executor_mod.BitmapPlan) = .{},
+    bitmap_inputs_slices: std.ArrayListUnmanaged([]executor_mod.BitmapPlan) = .empty,
 
     fn freeScanColNames(allocator: Allocator, s: *ScanOp) void {
         for (s.col_names) |name| allocator.free(@constCast(name));
@@ -1219,7 +1225,12 @@ const LateralJoinOp = struct {
 };
 
 /// The main database handle. Connects all engine layers.
+///
+/// Canceling the calling task takes effect between calls, never inside one: a statement, a commit
+/// or a checkpoint runs to its end (see `util/uncancelable.zig`).
 pub const Database = struct {
+    /// Used for all file, clock, lock and randomness operations. Must outlive the database.
+    io: Io,
     allocator: Allocator,
     pager: *Pager,
     pool: *BufferPool,
@@ -1252,26 +1263,34 @@ pub const Database = struct {
     /// pool/catalog/schema_arena/tm.next_xid are not independently thread-safe,
     /// so every entry point that touches them takes this lock. Not reentrant —
     /// internal recursive calls (triggers, COPY) must use the *Unlocked variants.
-    exec_mutex: std.Thread.Mutex = .{},
+    /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
+    exec_mutex: Io.Mutex = .init,
 
     /// Open or create a database file.
-    pub fn open(allocator: Allocator, path: []const u8, opts: OpenOptions) !Database {
+    pub fn open(
+        io: Io,
+        allocator: Allocator,
+        path: []const u8,
+        opts: OpenOptions,
+    ) !Database {
+        const guard: Uncancelable = .begin(io);
+        defer guard.end();
         // Initialize shared TM registry if not already done.
         // IMPORTANT: Use page_allocator for the registry instead of the passed-in allocator
         // to avoid conflicts with per-test testing.allocators. The registry persists
         // across multiple Database.open/close cycles (required for MVCC transaction ID
         // monotonicity), but testing.allocator expects all allocations to be freed
         // when a test ends. Using page_allocator avoids this mismatch.
-        registry_mutex.lock();
+        registry_mutex.lockUncancelable(io);
         if (!registry_initialized) {
             global_tm_registry = SharedTmRegistry.init(std.heap.page_allocator);
             registry_initialized = true;
         }
-        registry_mutex.unlock();
+        registry_mutex.unlock(io);
 
         const pager = try allocator.create(Pager);
         errdefer allocator.destroy(pager);
-        pager.* = try Pager.init(allocator, path, .{ .page_size = opts.page_size });
+        pager.* = try Pager.init(io, allocator, path, .{ .page_size = opts.page_size });
         errdefer pager.deinit();
 
         const is_new = pager.page_count <= 1;
@@ -1286,7 +1305,7 @@ pub const Database = struct {
         if (opts.wal_mode) {
             const w = try allocator.create(Wal);
             errdefer allocator.destroy(w);
-            w.* = try Wal.init(allocator, path, pager.page_size);
+            w.* = try Wal.init(io, allocator, path, pager.page_size);
             pool.setWal(w);
             wal_ptr = w;
         }
@@ -1295,8 +1314,8 @@ pub const Database = struct {
         _ = &cat;
 
         // Acquire shared TM for this database file path
-        const tm = try global_tm_registry.acquire(path);
-        errdefer global_tm_registry.release(path);
+        const tm = try global_tm_registry.acquire(io, path);
+        errdefer global_tm_registry.release(io, path);
 
         // Own a copy of the path for later release
         const path_copy = try allocator.dupe(u8, path);
@@ -1347,14 +1366,14 @@ pub const Database = struct {
         // Load configuration from silica.conf if present
         // Search standard locations: ./silica.conf, ~/.config/silica/silica.conf,
         // /etc/silica/silica.conf
-        if (findConfigFile(allocator) catch null) |config_path| {
+        if (findConfigFile(io, allocator, opts.environ_map) catch null) |config_path| {
             defer allocator.free(config_path);
 
             var loader = ConfigLoader.init(allocator, config_path);
             defer loader.deinit();
 
             // Load and apply config file (ignore errors - use defaults if file is invalid)
-            loader.load() catch |err| {
+            loader.load(io) catch |err| {
                 // Log warning but continue with defaults
                 log.warn("Failed to load config from {s}: {}", .{ config_path, err });
             };
@@ -1367,6 +1386,7 @@ pub const Database = struct {
         }
 
         return .{
+            .io = io,
             .allocator = allocator,
             .pager = pager,
             .pool = pool,
@@ -1375,10 +1395,10 @@ pub const Database = struct {
             .wal = wal_ptr,
             .tm = tm,
             .db_path = path_copy,
-            .lock_manager = LockManager.init(allocator),
+            .lock_manager = LockManager.init(io, allocator),
             .fsm = FreeSpaceMap.init(allocator, pager.page_size),
             .auto_vacuum = vacuum_mod.AutoVacuumDaemon.init(allocator, opts.auto_vacuum),
-            .standby_coordinator = try StandbyCoordinator.init(allocator, opts.standby_mode),
+            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
     }
@@ -1388,7 +1408,7 @@ pub const Database = struct {
         // Abort any active transaction and release its locks
         if (self.current_txn) |*txn| {
             self.lock_manager.releaseAllLocks(txn.xid);
-            self.tm.abort(txn.xid) catch {};
+            self.tm.abort(self.io, txn.xid) catch {};
             txn.deinit();
             self.current_txn = null;
         }
@@ -1398,7 +1418,7 @@ pub const Database = struct {
         self.lock_manager.deinit();
         self.fsm.deinit();
         // Release shared TM (decrements refcount, frees path if last connection)
-        global_tm_registry.release(self.db_path);
+        global_tm_registry.release(self.io, self.db_path);
         // Note: db_path is freed by registry when refcount reaches 0
         // For connections with refcount > 0, the registry still owns the path
         self.allocator.free(self.db_path);
@@ -1427,8 +1447,8 @@ pub const Database = struct {
     /// Returns a PreparedStatement that can be executed multiple times with
     /// different bound parameter values, avoiding expensive parse/analyze steps.
     pub fn prepare(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
-        self.exec_mutex.lock();
-        defer self.exec_mutex.unlock();
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
         // Create arena for AST (will be owned by PreparedStatement)
         const arena = try allocator.create(AstArena);
         arena.* = AstArena.init(allocator);
@@ -2091,7 +2111,7 @@ pub const Database = struct {
         // Already in a transaction
         if (self.current_txn != null) return EngineError.TransactionError;
 
-        const xid = self.tm.begin(isolation) catch return EngineError.TransactionError;
+        const xid = self.tm.begin(self.io, isolation) catch return EngineError.TransactionError;
         self.current_txn = .{
             .xid = xid,
             .isolation = isolation,
@@ -2100,7 +2120,8 @@ pub const Database = struct {
 
         // For REPEATABLE READ / SERIALIZABLE, take snapshot at BEGIN time
         if (isolation != .read_committed) {
-            const snap = self.tm.getSnapshot(xid) catch return EngineError.TransactionError;
+            const snap = self.tm.getSnapshot(self.io, xid) catch
+                return EngineError.TransactionError;
             self.current_txn.?.snapshot = snap;
         }
     }
@@ -2117,12 +2138,12 @@ pub const Database = struct {
             self.current_txn.?.snapshot = null;
         }
         // TransactionManager.commit() handles SSI check and finishTransaction internally
-        self.tm.commit(txn.xid) catch |err| {
+        self.tm.commit(self.io, txn.xid) catch |err| {
             if (err == error.SerializationFailure) {
                 // Serialization failure — abort instead of commit
                 self.current_txn.?.snapshot = null;
                 // abort() should not fail here since txn is known active
-                self.tm.abort(txn.xid) catch return EngineError.TransactionError;
+                self.tm.abort(self.io, txn.xid) catch return EngineError.TransactionError;
                 self.current_txn.?.deinit();
                 self.current_txn = null;
                 return EngineError.SerializationFailure;
@@ -2151,7 +2172,7 @@ pub const Database = struct {
         if (txn.isolation != .read_committed) {
             self.current_txn.?.snapshot = null;
         }
-        self.tm.abort(txn.xid) catch return EngineError.TransactionError;
+        self.tm.abort(self.io, txn.xid) catch return EngineError.TransactionError;
         if (self.wal) |w| {
             w.rollback() catch {};
         }
@@ -2168,7 +2189,8 @@ pub const Database = struct {
         const alloc = txn.allocator orelse return EngineError.TransactionError;
 
         // Get current CID to save the transaction's command position
-        const cid = self.tm.getCurrentCid(txn.xid) catch return EngineError.TransactionError;
+        const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
+            return EngineError.TransactionError;
 
         // Duplicate the name for ownership
         const owned_name = alloc.dupe(u8, name) catch return EngineError.OutOfMemory;
@@ -2235,7 +2257,7 @@ pub const Database = struct {
         // Reset the CID to the savepoint's value, effectively making
         // commands issued after the savepoint invisible within this transaction's
         // visibility rules (cid-based filtering in isTupleVisible).
-        self.tm.resetCid(txn.xid, saved_cid) catch return EngineError.TransactionError;
+        self.tm.resetCid(self.io, txn.xid, saved_cid) catch return EngineError.TransactionError;
 
         // Replay undo records to physically revert mutations after the savepoint.
         // This ensures that rolled-back rows are actually removed from storage,
@@ -2344,16 +2366,19 @@ pub const Database = struct {
     /// Get MVCC context, optionally storing RC snapshot in OperatorChain.
     fn getMvccContextWithOps(self: *Database, ops: ?*OperatorChain) EngineError!?MvccContext {
         if (self.current_txn) |txn| {
-            const cid = self.tm.getCurrentCid(txn.xid) catch return EngineError.TransactionError;
+            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
+                return EngineError.TransactionError;
 
             // For READ COMMITTED: fresh snapshot per statement
             if (txn.isolation == .read_committed) {
-                const snap = self.tm.getSnapshot(txn.xid) catch return EngineError.TransactionError;
+                const snap = self.tm.getSnapshot(self.io, txn.xid) catch
+                    return EngineError.TransactionError;
                 // If we have an OperatorChain, store the snapshot there for cleanup
                 if (ops) |o| {
                     o.rc_snapshot = snap;
                 }
                 return MvccContext{
+                    .io = self.io,
                     .snapshot = snap,
                     .current_xid = txn.xid,
                     .current_cid = cid,
@@ -2363,6 +2388,7 @@ pub const Database = struct {
             // REPEATABLE READ / SERIALIZABLE: use stored snapshot (not owned by us)
             if (txn.snapshot) |snap| {
                 return MvccContext{
+                    .io = self.io,
                     .snapshot = snap,
                     .current_xid = txn.xid,
                     .current_cid = cid,
@@ -2373,6 +2399,7 @@ pub const Database = struct {
         // Auto-commit mode: use empty snapshot with TM for visibility filtering.
         // This ensures aborted transactions are filtered out even without an explicit transaction.
         return MvccContext{
+            .io = self.io,
             .snapshot = mvcc_mod.Snapshot.EMPTY,
             .current_xid = mvcc_mod.INVALID_XID,
             .current_cid = 0,
@@ -2384,7 +2411,8 @@ pub const Database = struct {
     fn ssiRegisterRead(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
-                self.tm.registerRead(txn.xid, table_page_id) catch return EngineError.OutOfMemory;
+                self.tm.registerRead(self.io, txn.xid, table_page_id) catch
+                    return EngineError.OutOfMemory;
             }
         }
     }
@@ -2393,7 +2421,8 @@ pub const Database = struct {
     fn ssiRegisterWrite(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
-                self.tm.registerWrite(txn.xid, table_page_id) catch return EngineError.OutOfMemory;
+                self.tm.registerWrite(self.io, txn.xid, table_page_id) catch
+                    return EngineError.OutOfMemory;
             }
         }
     }
@@ -2402,15 +2431,15 @@ pub const Database = struct {
     /// Returns the CID to use for this statement's writes.
     fn advanceStatementCid(self: *Database) EngineError!u16 {
         if (self.current_txn) |txn| {
-            return self.tm.advanceCid(txn.xid) catch return EngineError.TransactionError;
+            return self.tm.advanceCid(self.io, txn.xid) catch return EngineError.TransactionError;
         }
         return 0; // Auto-commit: CID doesn't matter
     }
 
     /// Execute a SQL statement and return results.
     pub fn exec(self: *Database, sql: []const u8) EngineError!QueryResult {
-        self.exec_mutex.lock();
-        defer self.exec_mutex.unlock();
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
         // Delegate to execSQL which handles both DDL and DML correctly
         return self.execSQLUnlocked(sql);
     }
@@ -2471,7 +2500,7 @@ pub const Database = struct {
         ) catch return EngineError.ExecutionError;
 
         // Collect all rows from the SELECT and capture column names
-        var result_rows = std.ArrayListUnmanaged([]Value){};
+        var result_rows = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (result_rows.items) |row_vals| {
                 for (row_vals) |v| v.free(self.allocator);
@@ -2537,7 +2566,7 @@ pub const Database = struct {
         // Build column schema for the new table.
         // Prefer captured_names (from actual execution) for correctness with SELECT *.
         // Fall back to AST-based names when result was empty (named columns only).
-        var columns = std.ArrayListUnmanaged(ast_mod.ColumnDef){};
+        var columns = std.ArrayListUnmanaged(ast_mod.ColumnDef).empty;
         defer {
             for (columns.items) |col| self.allocator.free(col.name);
             columns.deinit(self.allocator);
@@ -2794,7 +2823,7 @@ pub const Database = struct {
                         self.allocator.free(policy_names);
                     }
                     // Build OR condition from all USING expressions for PERMISSIVE policies
-                    var rls_conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .{};
+                    var rls_conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .empty;
                     defer rls_conditions.deinit(self.allocator);
 
                     for (policy_names) |policy_name| {
@@ -2908,7 +2937,7 @@ pub const Database = struct {
             self.allocator.free(policy_names);
         }
 
-        var conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .{};
+        var conditions: std.ArrayListUnmanaged(*const ast_mod.Expr) = .empty;
         defer conditions.deinit(self.allocator);
 
         for (policy_names) |policy_name| {
@@ -2995,6 +3024,7 @@ pub const Database = struct {
                         .allocator = self.allocator,
                     };
                     const result = evalExpr(
+                        self.io,
                         self.allocator,
                         expr,
                         &row,
@@ -3044,6 +3074,7 @@ pub const Database = struct {
             executor_mod.MatchRecognizeOp,
         ) catch return EngineError.OutOfMemory;
         match_recognize_op.* = executor_mod.MatchRecognizeOp.init(
+            self.io,
             self.allocator,
             input,
             mr.spec,
@@ -3101,6 +3132,7 @@ pub const Database = struct {
 
             // Evaluate the array argument using the context row
             const array_value = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &context_row,
@@ -3121,7 +3153,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
             for (array_value.array, 1..) |elem, ord| {
                 const vals = try self.allocator.alloc(executor_mod.Value, unnest_ctx_n_cols);
                 vals[0] = try elem.dupe(self.allocator);
@@ -3150,6 +3182,7 @@ pub const Database = struct {
 
             // Evaluate the arguments using the context row
             const start_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &context_row,
@@ -3159,6 +3192,7 @@ pub const Database = struct {
             defer start_val.free(self.allocator);
 
             const stop_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[1],
                 &context_row,
@@ -3169,6 +3203,7 @@ pub const Database = struct {
 
             const step_val = if (tfs.args.len > 2)
                 executor_mod.evalExpr(
+                    self.io,
                     self.allocator,
                     tfs.args[2],
                     &context_row,
@@ -3186,7 +3221,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             const is_float =
                 start_val == .real or stop_val == .real or
@@ -3302,6 +3337,7 @@ pub const Database = struct {
 
             // Evaluate with context row instead of empty row
             const json_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &context_row,
@@ -3342,7 +3378,7 @@ pub const Database = struct {
                 tfsColName(tfs, 2, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             // Parse and iterate JSON object entries
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3389,10 +3425,10 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try std.fmt.format(
-                                                buf.writer(self.allocator),
+                                            try buf.print(
+                                                self.allocator,
                                                 "{f}",
                                                 .{std.json.fmt(v, .{})},
                                             );
@@ -3403,13 +3439,9 @@ pub const Database = struct {
                                     }
                                 } else {
                                     // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
-                                    try std.fmt.format(
-                                        buf.writer(self.allocator),
-                                        "{f}",
-                                        .{std.json.fmt(v, .{})},
-                                    );
+                                    try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
                                     break :blk executor_mod.Value{
                                         .text = try self.allocator.dupe(u8, buf.items),
                                     };
@@ -3451,6 +3483,7 @@ pub const Database = struct {
 
             // Evaluate with context row
             const json_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &context_row,
@@ -3489,7 +3522,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value){};
+            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
             // Parse and iterate JSON array elements
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3532,10 +3565,10 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try std.fmt.format(
-                                                buf.writer(self.allocator),
+                                            try buf.print(
+                                                self.allocator,
                                                 "{f}",
                                                 .{std.json.fmt(elem, .{})},
                                             );
@@ -3545,10 +3578,10 @@ pub const Database = struct {
                                         },
                                     }
                                 } else {
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
-                                    try std.fmt.format(
-                                        buf.writer(self.allocator),
+                                    try buf.print(
+                                        self.allocator,
                                         "{f}",
                                         .{std.json.fmt(elem, .{})},
                                     );
@@ -3606,6 +3639,7 @@ pub const Database = struct {
 
             // Evaluate the array argument
             const array_value = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &empty_row,
@@ -3628,7 +3662,7 @@ pub const Database = struct {
             }
 
             // Convert array elements into rows (with 1-based ordinality if requested)
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
             for (array_value.array, 1..) |elem, ord| {
                 const vals = try self.allocator.alloc(Value, unnest_n_cols);
                 vals[0] = try elem.dupe(self.allocator);
@@ -3667,6 +3701,7 @@ pub const Database = struct {
 
             // Evaluate the arguments
             const start_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &empty_row,
@@ -3676,6 +3711,7 @@ pub const Database = struct {
             defer start_val.free(self.allocator);
 
             const stop_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[1],
                 &empty_row,
@@ -3686,6 +3722,7 @@ pub const Database = struct {
 
             const step_val = if (tfs.args.len > 2)
                 executor_mod.evalExpr(
+                    self.io,
                     self.allocator,
                     tfs.args[2],
                     &empty_row,
@@ -3703,7 +3740,7 @@ pub const Database = struct {
                 col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "ordinality"));
             }
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // Check if we're dealing with floats or integers
             const is_float =
@@ -3817,6 +3854,7 @@ pub const Database = struct {
 
             var empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
             const json_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &empty_row,
@@ -3857,7 +3895,7 @@ pub const Database = struct {
                 tfsColName(tfs, 2, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // Parse and iterate JSON object entries
             if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
@@ -3901,10 +3939,10 @@ pub const Database = struct {
                                             ),
                                         },
                                         else => {
-                                            var buf = std.ArrayListUnmanaged(u8){};
+                                            var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try std.fmt.format(
-                                                buf.writer(self.allocator),
+                                            try buf.print(
+                                                self.allocator,
                                                 "{f}",
                                                 .{std.json.fmt(v, .{})},
                                             );
@@ -3915,13 +3953,9 @@ pub const Database = struct {
                                     }
                                 } else {
                                     // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8){};
+                                    var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
-                                    try std.fmt.format(
-                                        buf.writer(self.allocator),
-                                        "{f}",
-                                        .{std.json.fmt(v, .{})},
-                                    );
+                                    try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
                                     break :blk Value{
                                         .text = try self.allocator.dupe(u8, buf.items),
                                     };
@@ -3963,6 +3997,7 @@ pub const Database = struct {
 
             var empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
             const json_val = executor_mod.evalExpr(
+                self.io,
                 self.allocator,
                 tfs.args[0],
                 &empty_row,
@@ -3980,7 +4015,7 @@ pub const Database = struct {
                 tfsColName(tfs, 1, "ordinality"),
             );
 
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
 
             // NULL → empty result
             if (json_val != .null_value) {
@@ -4036,10 +4071,10 @@ pub const Database = struct {
                                                 ),
                                             },
                                             else => {
-                                                var buf = std.ArrayListUnmanaged(u8){};
+                                                var buf = std.ArrayListUnmanaged(u8).empty;
                                                 defer buf.deinit(self.allocator);
-                                                try std.fmt.format(
-                                                    buf.writer(self.allocator),
+                                                try buf.print(
+                                                    self.allocator,
                                                     "{f}",
                                                     .{std.json.fmt(item, .{})},
                                                 );
@@ -4049,10 +4084,10 @@ pub const Database = struct {
                                             },
                                         }
                                     } else {
-                                        var buf = std.ArrayListUnmanaged(u8){};
+                                        var buf = std.ArrayListUnmanaged(u8).empty;
                                         defer buf.deinit(self.allocator);
-                                        try std.fmt.format(
-                                            buf.writer(self.allocator),
+                                        try buf.print(
+                                            self.allocator,
                                             "{f}",
                                             .{std.json.fmt(item, .{})},
                                         );
@@ -4110,7 +4145,7 @@ pub const Database = struct {
         }
 
         // Materialize all rows by evaluating their expressions
-        var materialized = std.ArrayListUnmanaged([]Value){};
+        var materialized = std.ArrayListUnmanaged([]Value).empty;
 
         // Create empty row context (VALUES table has no input rows to reference)
         var empty_row = Row{
@@ -4122,7 +4157,7 @@ pub const Database = struct {
         for (vts.rows) |row_exprs| {
             const vals = try alloc.alloc(Value, row_exprs.len);
             for (row_exprs, 0..) |expr, i| {
-                vals[i] = executor_mod.evalExpr(alloc, expr, &empty_row, null) catch {
+                vals[i] = executor_mod.evalExpr(self.io, alloc, expr, &empty_row, null) catch {
                     // On error, free allocated values and return error
                     for (vals[0..i]) |v| v.free(alloc);
                     alloc.free(vals);
@@ -4151,7 +4186,7 @@ pub const Database = struct {
         view_info: catalog_mod.Catalog.ViewInfo,
     ) EngineError!RowIterator {
         // Phase 1: Parse and execute the view's SQL (uses temporary arenas)
-        var rows = std.ArrayListUnmanaged([]Value){};
+        var rows = std.ArrayListUnmanaged([]Value).empty;
         var first_row_cols: ?[]const []const u8 = null;
 
         {
@@ -4322,7 +4357,7 @@ pub const Database = struct {
             else blk: {
                 // Strip "table." prefix from inner query column names
                 const inner = row_cols[i];
-                if (std.mem.indexOfScalar(u8, inner, '.')) |dot| {
+                if (std.mem.findScalar(u8, inner, '.')) |dot| {
                     break :blk inner[dot + 1 ..];
                 }
                 break :blk inner;
@@ -4370,7 +4405,7 @@ pub const Database = struct {
         ctes: []const planner_mod.CtePlan,
         ops: *OperatorChain,
     ) EngineError!void {
-        var cte_map = std.StringHashMapUnmanaged(*MaterializedOp){};
+        var cte_map = std.StringHashMapUnmanaged(*MaterializedOp).empty;
 
         for (ctes) |cte| {
             if (cte.recursive) {
@@ -4394,7 +4429,7 @@ pub const Database = struct {
             ) catch return EngineError.ExecutionError;
 
             // Materialize all rows from the CTE query
-            var rows = std.ArrayListUnmanaged([]Value){};
+            var rows = std.ArrayListUnmanaged([]Value).empty;
             var first_row_cols: ?[]const []const u8 = null;
 
             while (cte_iter.next() catch return EngineError.ExecutionError) |row_data| {
@@ -4443,7 +4478,7 @@ pub const Database = struct {
                     inner_cols.len,
                 ) catch return EngineError.OutOfMemory;
                 for (inner_cols, 0..) |c, i| {
-                    const base = if (std.mem.indexOfScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
+                    const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
                     names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
                     self.allocator.free(@constCast(c));
                 }
@@ -4508,12 +4543,14 @@ pub const Database = struct {
         if (cte.cycle) |cy| {
             const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
             cycle_to_val = evalExpr(
+                self.io,
                 self.allocator,
                 cy.cycle_value,
                 &empty_row,
                 null,
             ) catch .{ .integer = 1 };
             cycle_default_val = evalExpr(
+                self.io,
                 self.allocator,
                 cy.no_cycle_value,
                 &empty_row,
@@ -4522,7 +4559,7 @@ pub const Database = struct {
         }
 
         // Cycle tracking: set of cycle keys seen so far (globally across all iterations)
-        var cycle_seen = std.StringHashMapUnmanaged(void){};
+        var cycle_seen = std.StringHashMapUnmanaged(void).empty;
         defer {
             var it = cycle_seen.keyIterator();
             while (it.next()) |key| self.allocator.free(key.*);
@@ -4545,7 +4582,7 @@ pub const Database = struct {
         // Collect anchor rows and determine column names (without cycle col)
         // all_rows: rows with cycle col appended (if CYCLE clause present)
         // working_rows: rows without cycle col (feed to recursive step)
-        var all_rows = std.ArrayListUnmanaged([]Value){};
+        var all_rows = std.ArrayListUnmanaged([]Value).empty;
         var col_names: ?[]const []const u8 = null;
 
         // Cycle column indices in base cols (determined after first anchor row)
@@ -4566,7 +4603,7 @@ pub const Database = struct {
                         indices[i] = col_names.?.len; // sentinel: not found = out of bounds
                         for (col_names.?, 0..) |cn, j| {
                             const base_cn =
-                                if (std.mem.indexOfScalar(u8, cn, '.')) |dot|
+                                if (std.mem.findScalar(u8, cn, '.')) |dot|
                                     cn[dot + 1 ..]
                                 else
                                     cn;
@@ -4622,7 +4659,7 @@ pub const Database = struct {
         } else col_names.?;
 
         // Step 2: Build initial working set from anchor rows (base cols only)
-        var working_rows = std.ArrayListUnmanaged([]Value){};
+        var working_rows = std.ArrayListUnmanaged([]Value).empty;
         for (all_rows.items) |row_vals| {
             const base_len = if (has_cycle) row_vals.len - 1 else row_vals.len;
             const base_copy = self.allocator.alloc(
@@ -4677,7 +4714,7 @@ pub const Database = struct {
             ) catch return EngineError.ExecutionError;
 
             // Collect new rows from this iteration
-            working_rows = .{};
+            working_rows = .empty;
             while (rec_iter.next() catch return EngineError.ExecutionError) |row_data| {
                 var row = row_data;
                 const base_vals = try self.dupeRowValues(row.values);
@@ -4779,7 +4816,7 @@ pub const Database = struct {
         vals: []const Value,
         col_indices: []const usize,
     ) EngineError![]const u8 {
-        var buf = std.ArrayList(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         const alloc = self.allocator;
         for (col_indices, 0..) |idx, i| {
             // null-byte separator
@@ -4790,16 +4827,10 @@ pub const Database = struct {
             }
             switch (vals[idx]) {
                 .null_value => buf.appendSlice(alloc, "\xfe") catch return EngineError.OutOfMemory,
-                .integer => |n| std.fmt.format(
-                    buf.writer(alloc),
-                    "{d}",
-                    .{n},
-                ) catch return EngineError.OutOfMemory,
-                .real => |r| std.fmt.format(
-                    buf.writer(alloc),
-                    "{d}",
-                    .{r},
-                ) catch return EngineError.OutOfMemory,
+                .integer => |n| buf.print(alloc, "{d}", .{n}) catch
+                    return EngineError.OutOfMemory,
+                .real => |r| buf.print(alloc, "{d}", .{r}) catch
+                    return EngineError.OutOfMemory,
                 .text => |t| buf.appendSlice(alloc, t) catch return EngineError.OutOfMemory,
                 .blob => |b| buf.appendSlice(alloc, b) catch return EngineError.OutOfMemory,
                 .boolean => |b| buf.append(
@@ -4848,7 +4879,7 @@ pub const Database = struct {
             row.columns.len,
         ) catch return EngineError.OutOfMemory;
         for (row.columns, 0..) |c, i| {
-            const base = if (std.mem.indexOfScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
+            const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
             names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
         }
         return names;
@@ -5185,7 +5216,7 @@ pub const Database = struct {
                 const gin_filter_op = self.allocator.create(
                     FilterOp,
                 ) catch return EngineError.OutOfMemory;
-                gin_filter_op.* = FilterOp.init(self.allocator, iter, filter.predicate);
+                gin_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
                 gin_filter_op.catalog = &self.catalog;
                 gin_filter_op.outer_row = ops.outer_row;
                 ops.filter = gin_filter_op;
@@ -5198,7 +5229,7 @@ pub const Database = struct {
                 const bitmap_filter_op = self.allocator.create(
                     FilterOp,
                 ) catch return EngineError.OutOfMemory;
-                bitmap_filter_op.* = FilterOp.init(self.allocator, iter, filter.predicate);
+                bitmap_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
                 bitmap_filter_op.catalog = &self.catalog;
                 bitmap_filter_op.outer_row = ops.outer_row;
                 ops.filter = bitmap_filter_op;
@@ -5208,7 +5239,7 @@ pub const Database = struct {
 
         const input = try self.buildIterator(filter.input, ops);
         const filter_op = self.allocator.create(FilterOp) catch return EngineError.OutOfMemory;
-        filter_op.* = FilterOp.init(self.allocator, input, filter.predicate);
+        filter_op.* = FilterOp.init(self.io, self.allocator, input, filter.predicate);
         filter_op.catalog = &self.catalog;
         filter_op.outer_row = ops.outer_row;
         ops.filter = filter_op;
@@ -5379,7 +5410,8 @@ pub const Database = struct {
 
         // RHS must evaluate as a constant (no column references) to serve as a search key.
         const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        const rhs_val = evalExpr(self.allocator, pred.rhs, &empty_row, null) catch return null;
+        const rhs_val = evalExpr(self.io, self.allocator, pred.rhs, &empty_row, null) catch
+            return null;
         defer rhs_val.free(self.allocator);
         if (rhs_val == .null_value) return null;
         const query_value = executor_mod.serializeValueBytes(
@@ -5475,7 +5507,7 @@ pub const Database = struct {
         self.ssiRegisterRead(table_info.data_root_page_id) catch return null;
 
         // Try to collect OR leaves first (prefer bitmap-OR when ALL disjuncts are indexed)
-        var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate){};
+        var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
         defer or_leaves.deinit(self.allocator);
         if (collectOrLeaves(self, predicate, scan, &or_leaves) catch false) {
             if (or_leaves.items.len >= 2) {
@@ -5486,7 +5518,7 @@ pub const Database = struct {
         or_leaves.clearRetainingCapacity();
 
         // Try to collect AND leaves (prefer bitmap-AND when AND has >=2 indexed-equality conjuncts)
-        var and_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate){};
+        var and_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
         defer and_leaves.deinit(self.allocator);
         collectAndLeaves(self, predicate, scan, &and_leaves) catch return null;
         if (and_leaves.items.len >= 2) {
@@ -5673,7 +5705,13 @@ pub const Database = struct {
         }
 
         const project_op = self.allocator.create(ProjectOp) catch return EngineError.OutOfMemory;
-        project_op.* = ProjectOp.init(self.allocator, input, project.columns, &self.catalog);
+        project_op.* = ProjectOp.init(
+            self.io,
+            self.allocator,
+            input,
+            project.columns,
+            &self.catalog,
+        );
         ops.project = project_op;
         return project_op.iterator();
     }
@@ -5688,18 +5726,20 @@ pub const Database = struct {
         // Evaluate limit/offset expressions (they should be integer literals)
         const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
         const limit_count: ?u64 = if (limit.limit_expr) |expr| blk: {
-            const val = evalExpr(self.allocator, expr, &empty_row, null) catch break :blk null;
+            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
+                break :blk null;
             defer val.free(self.allocator);
             break :blk if (val.toInteger()) |i| @intCast(i) else null;
         } else null;
         const offset_count: u64 = if (limit.offset_expr) |expr| blk: {
-            const val = evalExpr(self.allocator, expr, &empty_row, null) catch break :blk 0;
+            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
+                break :blk 0;
             defer val.free(self.allocator);
             break :blk if (val.toInteger()) |i| @intCast(i) else 0;
         } else 0;
 
         const limit_op = self.allocator.create(LimitOp) catch return EngineError.OutOfMemory;
-        limit_op.* = LimitOp.init(self.allocator, input, limit_count, offset_count);
+        limit_op.* = LimitOp.init(self.io, self.allocator, input, limit_count, offset_count);
         limit_op.with_ties = limit.with_ties;
         limit_op.order_by = limit.order_by;
         ops.limit = limit_op;
@@ -5713,7 +5753,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(sort.input, ops);
         const sort_op = self.allocator.create(SortOp) catch return EngineError.OutOfMemory;
-        sort_op.* = SortOp.init(self.allocator, input, sort.order_by);
+        sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
         sort_op.catalog = &self.catalog;
         ops.sort = sort_op;
         return sort_op.iterator();
@@ -5726,7 +5766,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(agg.input, ops);
         const agg_op = self.allocator.create(AggregateOp) catch return EngineError.OutOfMemory;
-        agg_op.* = AggregateOp.init(self.allocator, input, agg.group_by, agg.aggregates);
+        agg_op.* = AggregateOp.init(self.io, self.allocator, input, agg.group_by, agg.aggregates);
         if (agg.grouping_sets) |gs| agg_op.grouping_sets = gs;
         ops.aggregate = agg_op;
         return agg_op.iterator();
@@ -5769,6 +5809,7 @@ pub const Database = struct {
                     NestedLoopJoinOp,
                 ) catch return EngineError.OutOfMemory;
                 join_op.* = NestedLoopJoinOp.init(
+                    self.io,
                     self.allocator,
                     left,
                     right,
@@ -5783,6 +5824,7 @@ pub const Database = struct {
                     HashJoinOp,
                 ) catch return EngineError.OutOfMemory;
                 join_op.* = HashJoinOp.init(
+                    self.io,
                     self.allocator,
                     left,
                     right,
@@ -5797,6 +5839,7 @@ pub const Database = struct {
                     MergeJoinOp,
                 ) catch return EngineError.OutOfMemory;
                 join_op.* = MergeJoinOp.init(
+                    self.io,
                     self.allocator,
                     left,
                     right,
@@ -5816,7 +5859,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(d.input, ops);
         const distinct_op = self.allocator.create(DistinctOp) catch return EngineError.OutOfMemory;
-        distinct_op.* = DistinctOp.init(self.allocator, input, d.on_exprs);
+        distinct_op.* = DistinctOp.init(self.io, self.allocator, input, d.on_exprs);
         ops.distinct = distinct_op;
         return distinct_op.iterator();
     }
@@ -5828,7 +5871,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(w.input, ops);
         const window_op = self.allocator.create(WindowOp) catch return EngineError.OutOfMemory;
-        window_op.* = WindowOp.init(self.allocator, input, w.funcs, w.aliases);
+        window_op.* = WindowOp.init(self.io, self.allocator, input, w.funcs, w.aliases);
         ops.window = window_op;
         return window_op.iterator();
     }
@@ -5866,7 +5909,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const col_names: []const []const u8 = if (values.columns) |cols| cols else &.{};
         const values_op = self.allocator.create(ValuesOp) catch return EngineError.OutOfMemory;
-        values_op.* = ValuesOp.init(self.allocator, col_names, values.rows);
+        values_op.* = ValuesOp.init(self.io, self.allocator, col_names, values.rows);
         ops.values = values_op;
         return values_op.iterator();
     }
@@ -5975,7 +6018,7 @@ pub const Database = struct {
         }
 
         // Collect inserted rows if RETURNING clause is present
-        var inserted_rows = std.ArrayListUnmanaged([]Value){};
+        var inserted_rows = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (inserted_rows.items) |row| {
                 for (row) |v| v.free(self.allocator);
@@ -6009,6 +6052,7 @@ pub const Database = struct {
 
             for (row_exprs, 0..) |expr, i| {
                 user_vals[i] = evalExpr(
+                    self.io,
                     self.allocator,
                     expr,
                     &empty_row,
@@ -6230,6 +6274,7 @@ pub const Database = struct {
             // Compute MVCC header and row data
             const row_header = if (self.current_txn) |txn| blk: {
                 const cid = self.tm.getCurrentCid(
+                    self.io,
                     txn.xid,
                 ) catch return EngineError.TransactionError;
                 break :blk TupleHeader.forInsert(txn.xid, cid);
@@ -6435,6 +6480,7 @@ pub const Database = struct {
 
                             for (oc.assignments) |assign| {
                                 const new_val = evalExpr(
+                                    self.io,
                                     self.allocator,
                                     assign.value,
                                     &combined_row,
@@ -6460,6 +6506,7 @@ pub const Database = struct {
                             // Compute MVCC header for the updated row
                             const new_header = if (self.current_txn) |txn| blk: {
                                 const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 break :blk TupleHeader.forInsert(txn.xid, cid);
@@ -6653,8 +6700,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (values_node.returning) |returning_cols| {
             // Build column names for result set
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -6686,7 +6733,7 @@ pub const Database = struct {
 
             // Build result rows by evaluating RETURNING expressions for each inserted row
             for (inserted_rows.items) |inserted_row| {
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -6711,7 +6758,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -6857,7 +6910,7 @@ pub const Database = struct {
                     // Determine the value to insert: covering entry or plain row_key
                     const idx_val = if (idx.covering_storage) blk: {
                         // Resolve included_columns to their values
-                        var included_vals_list = std.ArrayListUnmanaged(Value){};
+                        var included_vals_list = std.ArrayListUnmanaged(Value).empty;
                         defer included_vals_list.deinit(self.allocator);
 
                         for (idx.included_columns) |included_name| {
@@ -7075,7 +7128,7 @@ pub const Database = struct {
             .integer => |n| std.fmt.allocPrint(allocator, "{d}", .{n}),
             .real => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
             .text => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7086,11 +7139,11 @@ pub const Database = struct {
                 break :blk buf.toOwnedSlice(allocator);
             },
             .blob => |b| blk: {
-                var hex = std.ArrayListUnmanaged(u8){};
+                var hex = std.ArrayListUnmanaged(u8).empty;
                 errdefer hex.deinit(allocator);
                 try hex.appendSlice(allocator, "X'");
                 for (b) |byte| {
-                    try hex.writer(allocator).print("{x:0>2}", .{byte});
+                    try hex.print(allocator, "{x:0>2}", .{byte});
                 }
                 try hex.append(allocator, '\'');
                 break :blk hex.toOwnedSlice(allocator);
@@ -7105,19 +7158,19 @@ pub const Database = struct {
             ),
             .numeric => |n| executor_mod.formatNumeric(allocator, n),
             .uuid => |u| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.appendSlice(allocator, "'");
                 for (0..16) |i| {
                     if (i == 4 or i == 6 or i == 8 or i == 10) try buf.append(allocator, '-');
-                    try buf.writer(allocator).print("{x:0>2}", .{u[i]});
+                    try buf.print(allocator, "{x:0>2}", .{u[i]});
                 }
                 try buf.append(allocator, '\'');
                 break :blk buf.toOwnedSlice(allocator);
             },
             .array => allocator.dupe(u8, "ARRAY[]"), // Simplified: arrays to empty ARRAY[]
             .tsvector => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7128,7 +7181,7 @@ pub const Database = struct {
                 break :blk buf.toOwnedSlice(allocator);
             },
             .tsquery => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8){};
+                var buf = std.ArrayListUnmanaged(u8).empty;
                 errdefer buf.deinit(allocator);
                 try buf.append(allocator, '\'');
                 for (s) |c| {
@@ -7201,7 +7254,7 @@ pub const Database = struct {
     /// Substitute NEW.col and OLD.col references in a WHEN condition string with SQL literal
     /// values.
     fn substituteRowRefs(allocator: Allocator, cond: []const u8, ctx: TriggerRowContext) ![]u8 {
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
 
         var i: usize = 0;
@@ -7480,7 +7533,7 @@ pub const Database = struct {
         }
 
         // Build the list of column names being SET in this UPDATE (for UPDATE OF enforcement).
-        var updated_col_names = std.ArrayListUnmanaged([]const u8){};
+        var updated_col_names = std.ArrayListUnmanaged([]const u8).empty;
         defer updated_col_names.deinit(self.allocator);
         for (assignments) |asgn| {
             if (asgn.alias) |col| {
@@ -7511,7 +7564,7 @@ pub const Database = struct {
             };
 
         // Collect key-value pairs to update (can't modify B+Tree while iterating)
-        var updates = std.ArrayListUnmanaged(UpdateEntry){};
+        var updates = std.ArrayListUnmanaged(UpdateEntry).empty;
         defer {
             for (updates.items) |item| {
                 self.allocator.free(item.key);
@@ -7545,6 +7598,7 @@ pub const Database = struct {
                     );
                     original_xmin = hdr.xmin; // Save for later comparison after lock
                     if (!mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         hdr,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -7557,7 +7611,7 @@ pub const Database = struct {
                     // Conflict detection: if row has xmax set by another active txn,
                     // that means a concurrent writer is modifying this row.
                     if (hdr.xmax != mvcc_mod.INVALID_XID and hdr.xmax != ctx.current_xid) {
-                        if (self.tm.getState(hdr.xmax)) |state| {
+                        if (self.tm.getState(self.io, hdr.xmax)) |state| {
                             if (state == .active) {
                                 self.allocator.free(entry.value);
                                 return EngineError.LockConflict;
@@ -7582,7 +7636,7 @@ pub const Database = struct {
                                 }
                                 // Also check if xmax committed after we took our snapshot
                                 if (ctx.tm) |tm| {
-                                    if (tm.isCommitted(hdr.xmax)) {
+                                    if (tm.isCommitted(ctx.io, hdr.xmax)) {
                                         if (!ctx.snapshot.isVisible(hdr.xmax)) {
                                             self.allocator.free(entry.value);
                                             return EngineError.SerializationFailure;
@@ -7616,7 +7670,7 @@ pub const Database = struct {
 
             // Check predicate
             if (predicate) |pred| {
-                const val = evalExpr(self.allocator, pred, &row, null) catch {
+                const val = evalExpr(self.io, self.allocator, pred, &row, null) catch {
                     for (row.values) |v| v.free(self.allocator);
                     self.allocator.free(row.values);
                     continue;
@@ -7674,6 +7728,7 @@ pub const Database = struct {
                         fresh_value_bytes[1..][0..mvcc_mod.TUPLE_HEADER_SIZE],
                     );
                     if (!mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         fresh_hdr,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -7763,7 +7818,8 @@ pub const Database = struct {
 
             // Apply assignments
             for (assignments) |assign| {
-                const new_val = evalExpr(self.allocator, assign.expr, &row, null) catch continue;
+                const new_val = evalExpr(self.io, self.allocator, assign.expr, &row, null) catch
+                    continue;
                 // Find column index by alias (= column name)
                 const col_name = assign.alias orelse {
                     new_val.free(self.allocator);
@@ -7821,7 +7877,7 @@ pub const Database = struct {
 
             // Compute MVCC header for the updated row
             const update_header = if (self.current_txn) |txn| blk: {
-                const cid = self.tm.getCurrentCid(txn.xid) catch {
+                const cid = self.tm.getCurrentCid(self.io, txn.xid) catch {
                     self.allocator.free(raw_before);
                     for (old_values) |ov| ov.free(self.allocator);
                     self.allocator.free(old_values);
@@ -8067,8 +8123,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (plan.returning) |returning_cols| {
             // Collect updated rows for RETURNING (from the updates collection)
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -8113,7 +8169,7 @@ pub const Database = struct {
                     self.allocator.free(new_values);
                 }
 
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const ret_col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -8138,7 +8194,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -8294,7 +8356,7 @@ pub const Database = struct {
 
         // Collect keys to delete (with row values for index maintenance, and the
         // raw pre-delete row bytes for undo-log recording, issue #125 step 3/8).
-        var deletes = std.ArrayListUnmanaged(DeleteEntry){};
+        var deletes = std.ArrayListUnmanaged(DeleteEntry).empty;
         defer {
             for (deletes.items) |d| {
                 self.allocator.free(d.key);
@@ -8323,6 +8385,7 @@ pub const Database = struct {
                         entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE],
                     );
                     if (!mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         hdr,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -8336,7 +8399,7 @@ pub const Database = struct {
                     // Conflict detection: if row has xmax set by another active txn,
                     // that means a concurrent writer is modifying this row.
                     if (hdr.xmax != mvcc_mod.INVALID_XID and hdr.xmax != ctx.current_xid) {
-                        if (self.tm.getState(hdr.xmax)) |state| {
+                        if (self.tm.getState(self.io, hdr.xmax)) |state| {
                             if (state == .active) {
                                 self.allocator.free(entry.value);
                                 self.allocator.free(entry.key);
@@ -8371,7 +8434,7 @@ pub const Database = struct {
                     .allocator = self.allocator,
                 };
 
-                const val = evalExpr(self.allocator, pred, &row, null) catch {
+                const val = evalExpr(self.io, self.allocator, pred, &row, null) catch {
                     for (values) |v| v.free(self.allocator);
                     self.allocator.free(values);
                     self.allocator.free(entry.key);
@@ -8531,8 +8594,8 @@ pub const Database = struct {
         // Handle RETURNING clause
         if (plan.returning) |returning_cols| {
             // Collect deleted rows for RETURNING (from the deletes collection)
-            var result_col_names = std.ArrayListUnmanaged([]const u8){};
-            var result_rows = std.ArrayListUnmanaged([]Value){};
+            var result_col_names = std.ArrayListUnmanaged([]const u8).empty;
+            var result_rows = std.ArrayListUnmanaged([]Value).empty;
 
             for (returning_cols) |ret_col| {
                 switch (ret_col) {
@@ -8563,7 +8626,7 @@ pub const Database = struct {
 
             // Build result rows by evaluating RETURNING expressions for each deleted row
             for (deletes.items) |d| {
-                var result_row = std.ArrayListUnmanaged(Value){};
+                var result_row = std.ArrayListUnmanaged(Value).empty;
 
                 // Create a Row object for expression evaluation
                 const ret_col_names = try self.allocator.alloc([]const u8, table_info.columns.len);
@@ -8588,7 +8651,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -8689,7 +8758,7 @@ pub const Database = struct {
         }
 
         // Collect source row values and column names. Each element is an owned []Value slice.
-        var source_row_vals_list = std.ArrayListUnmanaged([]Value){};
+        var source_row_vals_list = std.ArrayListUnmanaged([]Value).empty;
         defer {
             for (source_row_vals_list.items) |vals| {
                 for (vals) |v| v.free(self.allocator);
@@ -8879,7 +8948,7 @@ pub const Database = struct {
         try self.ssiRegisterWrite(target_info.data_root_page_id);
 
         // Track matched target row keys for WHEN NOT MATCHED BY SOURCE processing.
-        var target_matched = std.StringHashMapUnmanaged(void){};
+        var target_matched = std.StringHashMapUnmanaged(void).empty;
         defer {
             var it = target_matched.keyIterator();
             while (it.next()) |k| self.allocator.free(k.*);
@@ -8953,7 +9022,13 @@ pub const Database = struct {
                 };
                 // Do NOT call combined_row.deinit() — memory managed by defers above.
 
-                const on_result = evalExpr(self.allocator, merge.on, &combined_row, null) catch
+                const on_result = evalExpr(
+                    self.io,
+                    self.allocator,
+                    merge.on,
+                    &combined_row,
+                    null,
+                ) catch
                     return EngineError.ExecutionError;
                 defer on_result.free(self.allocator);
 
@@ -9017,6 +9092,7 @@ pub const Database = struct {
                             .allocator = self.allocator,
                         };
                         const cond_result = evalExpr(
+                            self.io,
                             self.allocator,
                             cond,
                             &combined_ec_row,
@@ -9102,6 +9178,7 @@ pub const Database = struct {
                                 }
                                 if (col_idx) |ci| {
                                     const new_val = evalExpr(
+                                        self.io,
                                         self.allocator,
                                         assign.value,
                                         &src_row,
@@ -9115,6 +9192,7 @@ pub const Database = struct {
 
                             const new_data = if (self.current_txn) |txn| blk: {
                                 const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -9151,7 +9229,13 @@ pub const Database = struct {
                     if (clause.condition != .not_matched) continue;
 
                     if (clause.extra_cond) |cond| {
-                        const cond_result = evalExpr(self.allocator, cond, &src_row, null) catch
+                        const cond_result = evalExpr(
+                            self.io,
+                            self.allocator,
+                            cond,
+                            &src_row,
+                            null,
+                        ) catch
                             return EngineError.ExecutionError;
                         defer cond_result.free(self.allocator);
                         if (!cond_result.isTruthy()) continue;
@@ -9163,7 +9247,7 @@ pub const Database = struct {
                                 &target_tree,
                             ) catch return EngineError.StorageError;
 
-                            var row_vals = std.ArrayListUnmanaged(Value){};
+                            var row_vals = std.ArrayListUnmanaged(Value).empty;
                             defer {
                                 for (row_vals.items) |v| v.free(self.allocator);
                                 row_vals.deinit(self.allocator);
@@ -9185,6 +9269,7 @@ pub const Database = struct {
                                     }
                                     if (col_idx) |ci| {
                                         const val = evalExpr(
+                                            self.io,
                                             self.allocator,
                                             ins.values[i],
                                             &src_row,
@@ -9198,7 +9283,13 @@ pub const Database = struct {
                             } else {
                                 // No columns specified - assume values are in column order
                                 for (ins.values) |expr| {
-                                    const val = evalExpr(self.allocator, expr, &src_row, null) catch
+                                    const val = evalExpr(
+                                        self.io,
+                                        self.allocator,
+                                        expr,
+                                        &src_row,
+                                        null,
+                                    ) catch
                                         return EngineError.ExecutionError;
                                     row_vals.append(
                                         self.allocator,
@@ -9209,6 +9300,7 @@ pub const Database = struct {
 
                             const row_data = if (self.current_txn) |txn| blk: {
                                 const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -9258,7 +9350,7 @@ pub const Database = struct {
             defer cursor.deinit();
             cursor.seekFirst() catch return EngineError.StorageError;
 
-            var unmatched_keys = std.ArrayListUnmanaged([]u8){};
+            var unmatched_keys = std.ArrayListUnmanaged([]u8).empty;
             defer {
                 for (unmatched_keys.items) |k| self.allocator.free(k);
                 unmatched_keys.deinit(self.allocator);
@@ -9316,7 +9408,13 @@ pub const Database = struct {
                             .values = ec_tgt_vals,
                             .allocator = self.allocator,
                         };
-                        const cond_result = evalExpr(self.allocator, cond, &ec_row, null) catch
+                        const cond_result = evalExpr(
+                            self.io,
+                            self.allocator,
+                            cond,
+                            &ec_row,
+                            null,
+                        ) catch
                             return EngineError.ExecutionError;
                         defer cond_result.free(self.allocator);
                         if (!cond_result.isTruthy()) continue;
@@ -9413,6 +9511,7 @@ pub const Database = struct {
                                 }
                                 if (col_idx) |ci| {
                                     const new_val = evalExpr(
+                                        self.io,
                                         self.allocator,
                                         assign.value,
                                         &upd_row_ctx,
@@ -9426,6 +9525,7 @@ pub const Database = struct {
 
                             const new_data = if (self.current_txn) |txn| blk: {
                                 const cid = self.tm.getCurrentCid(
+                                    self.io,
                                     txn.xid,
                                 ) catch return EngineError.TransactionError;
                                 const hdr = TupleHeader.forInsert(txn.xid, cid);
@@ -9490,18 +9590,21 @@ pub const Database = struct {
             .query => return EngineError.ExecutionError, // FROM requires table
         };
 
-        // Open the file with std.fs.cwd()
-        const file = std.fs.cwd().openFile(stmt.path, .{}) catch return EngineError.ExecutionError;
-        defer file.close();
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const file = std.Io.Dir.cwd().openFile(self.io, stmt.path, .{}) catch
+            return EngineError.ExecutionError;
+        defer file.close(self.io);
 
         // Use a temporary arena for CSV reading
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const arena_alloc = arena.allocator();
 
-        const content = file.readToEndAlloc(
+        var file_reader = file.reader(self.io, &.{});
+        const content = file_reader.interface.allocRemaining(
             arena_alloc,
-            100 * 1024 * 1024,
+            .limited(100 * 1024 * 1024),
         ) catch return EngineError.ExecutionError;
 
         var lines = std.mem.splitScalar(u8, content, '\n');
@@ -9517,14 +9620,14 @@ pub const Database = struct {
             }
 
             // Split line by delimiter
-            var fields = std.ArrayListUnmanaged([]const u8){};
+            var fields = std.ArrayListUnmanaged([]const u8).empty;
             var iter = std.mem.splitScalar(u8, trimmed, stmt.options.delimiter);
             while (iter.next()) |field| {
                 try fields.append(arena_alloc, field);
             }
 
             // Build INSERT SQL
-            var sql_buf = std.ArrayListUnmanaged(u8){};
+            var sql_buf = std.ArrayListUnmanaged(u8).empty;
             defer sql_buf.deinit(arena_alloc);
             try sql_buf.appendSlice(arena_alloc, "INSERT INTO ");
             try sql_buf.appendSlice(arena_alloc, table_name);
@@ -9557,7 +9660,7 @@ pub const Database = struct {
         // Get result set to export
         var result = switch (stmt.source) {
             .table => |n| blk: {
-                var sql_buf = std.ArrayListUnmanaged(u8){};
+                var sql_buf = std.ArrayListUnmanaged(u8).empty;
                 defer sql_buf.deinit(self.allocator);
                 try sql_buf.appendSlice(self.allocator, "SELECT * FROM ");
                 try sql_buf.appendSlice(self.allocator, n);
@@ -9605,14 +9708,14 @@ pub const Database = struct {
         defer result.close(self.allocator);
 
         // Open/create output file
-        const file = std.fs.cwd().createFile(
-            stmt.path,
-            .{},
-        ) catch return EngineError.ExecutionError;
-        defer file.close();
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const file = std.Io.Dir.cwd().createFile(self.io, stmt.path, .{}) catch
+            return EngineError.ExecutionError;
+        defer file.close(self.io);
 
         // Use ArrayListUnmanaged to collect output
-        var output = std.ArrayListUnmanaged(u8){};
+        var output = std.ArrayListUnmanaged(u8).empty;
         defer output.deinit(self.allocator);
 
         // Collect all rows from result
@@ -9673,7 +9776,8 @@ pub const Database = struct {
         }
 
         // Write output to file
-        file.writeAll(output.items) catch return EngineError.ExecutionError;
+        file.writeStreamingAll(self.io, output.items) catch
+            return EngineError.ExecutionError;
 
         return .{ .message = "COPY" };
     }
@@ -9970,8 +10074,8 @@ pub const Database = struct {
 
     /// Execute a full SQL statement including DDL. This is the primary entry point.
     pub fn execSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
-        self.exec_mutex.lock();
-        defer self.exec_mutex.unlock();
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
         return self.execSQLUnlocked(sql);
     }
 
@@ -10102,7 +10206,7 @@ pub const Database = struct {
                         continue;
                     };
 
-                    var keys_to_delete = std.ArrayListUnmanaged([]u8){};
+                    var keys_to_delete = std.ArrayListUnmanaged([]u8).empty;
                     defer {
                         for (keys_to_delete.items) |k| self.allocator.free(k);
                         keys_to_delete.deinit(self.allocator);
@@ -10996,7 +11100,7 @@ pub const Database = struct {
                 var show_op = ShowOp.init(self.allocator, s.parameter, &self.config);
                 defer show_op.close();
 
-                var rows = std.ArrayListUnmanaged([]Value){};
+                var rows = std.ArrayListUnmanaged([]Value).empty;
                 errdefer {
                     for (rows.items) |row_vals| {
                         for (row_vals) |v| v.free(self.allocator);
@@ -11076,10 +11180,10 @@ pub const Database = struct {
                 const optimized = opt.optimize(plan) catch return EngineError.PlanError;
 
                 // Format the plan as text using arena allocator
-                var plan_text = std.ArrayList(u8){};
-                defer plan_text.deinit(arena.?.allocator());
+                var plan_text: std.Io.Writer.Allocating = .init(arena.?.allocator());
+                defer plan_text.deinit();
 
-                const writer = plan_text.writer(arena.?.allocator());
+                const writer = &plan_text.writer;
                 planner_mod.formatPlan(
                     optimized.root,
                     writer,
@@ -11104,9 +11208,8 @@ pub const Database = struct {
                             "(Execution failed: {})\n",
                             .{err},
                         ) catch return EngineError.ExecutionError;
-                        const plan_str = plan_text.toOwnedSlice(
-                            arena.?.allocator(),
-                        ) catch return EngineError.OutOfMemory;
+                        const plan_str = plan_text.toOwnedSlice() catch
+                            return EngineError.OutOfMemory;
                         return .{ .message = plan_str, ._arena = arena };
                     };
 
@@ -11117,17 +11220,10 @@ pub const Database = struct {
 
                     // Wrap the iterator with instrumentation
                     var instrumented = executor_mod.InstrumentedIterator.init(
+                        self.io,
                         iter,
                         &root_stats,
-                    ) catch {
-                        writer.writeAll(
-                            "(Failed to initialize instrumentation)\n",
-                        ) catch return EngineError.ExecutionError;
-                        const plan_str = plan_text.toOwnedSlice(
-                            arena.?.allocator(),
-                        ) catch return EngineError.OutOfMemory;
-                        return .{ .message = plan_str, ._arena = arena };
-                    };
+                    );
                     const inst_iter = instrumented.iterator();
 
                     // Execute the query by consuming all rows
@@ -11162,9 +11258,8 @@ pub const Database = struct {
                 }
 
                 // Return plan text as a single-row result; owned by arena
-                const plan_str = plan_text.toOwnedSlice(
-                    arena.?.allocator(),
-                ) catch return EngineError.OutOfMemory;
+                const plan_str = plan_text.toOwnedSlice() catch
+                    return EngineError.OutOfMemory;
 
                 // Keep arena alive - will be freed in QueryResult.close()
                 return .{ .message = plan_str, ._arena = arena };
@@ -11219,6 +11314,7 @@ pub const Database = struct {
             defer table_info.deinit(self.allocator);
 
             _ = vacuum_mod.vacuumTable(
+                self.io,
                 self.allocator,
                 self.pool,
                 table_info.data_root_page_id,
@@ -11250,6 +11346,7 @@ pub const Database = struct {
                 const orig_root = table_info.data_root_page_id;
 
                 _ = vacuum_mod.vacuumTable(
+                    self.io,
                     self.allocator,
                     self.pool,
                     table_info.data_root_page_id,
@@ -11308,7 +11405,7 @@ pub const Database = struct {
         // Scan the table to collect statistics
         var row_count: u64 = 0;
         // col_name -> value list
-        var column_values = std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)){};
+        var column_values = std.StringHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)).empty;
         defer {
             var it = column_values.iterator();
             while (it.next()) |entry| {
@@ -11320,7 +11417,7 @@ pub const Database = struct {
 
         // Initialize value lists for each column
         for (table_info.columns) |col| {
-            const list = std.ArrayListUnmanaged([]const u8){};
+            const list = std.ArrayListUnmanaged([]const u8).empty;
             column_values.put(self.allocator, col.name, list) catch return EngineError.OutOfMemory;
         }
 
@@ -11374,7 +11471,7 @@ pub const Database = struct {
         }
 
         // Create and store table stats
-        const table_stats = stats_mod.TableStats.init(row_count);
+        const table_stats = stats_mod.TableStats.init(self.io, row_count);
         self.catalog.createTableStats(
             table_name,
             table_stats,
@@ -11599,7 +11696,7 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
 
         // Create a new indexes array with the updated index
-        var new_indexes = std.ArrayList(catalog_mod.IndexInfo){};
+        var new_indexes = std.ArrayList(catalog_mod.IndexInfo).empty;
         defer new_indexes.deinit(self.allocator);
 
         for (table_info.indexes) |idx| {
@@ -11627,9 +11724,14 @@ pub const Database = struct {
 
     /// Serialize a value to bytes for statistics collection.
     fn serializeValueForStats(self: *Database, val: Value) EngineError![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8){};
-        const writer = buf.writer(self.allocator);
+        var buf: Io.Writer.Allocating = .init(self.allocator);
+        errdefer buf.deinit();
+        // An Allocating writer can only fail for lack of memory.
+        writeValueForStats(&buf.writer, val) catch return EngineError.OutOfMemory;
+        return try buf.toOwnedSlice();
+    }
 
+    fn writeValueForStats(writer: *Io.Writer, val: Value) Io.Writer.Error!void {
         switch (val) {
             .null_value => try writer.writeByte(0x00),
             .integer => |i| {
@@ -11654,13 +11756,11 @@ pub const Database = struct {
             },
             else => try writer.writeByte(0xFF), // Unsupported type marker
         }
-
-        return try buf.toOwnedSlice(self.allocator);
     }
 
     /// Count distinct values in a list.
     fn countDistinct(self: *Database, values: []const []const u8) EngineError!u64 {
-        var seen = std.StringHashMapUnmanaged(void){};
+        var seen = std.StringHashMapUnmanaged(void).empty;
         defer seen.deinit(self.allocator);
 
         for (values) |val| {
@@ -11707,7 +11807,7 @@ pub const Database = struct {
         values: []const []const u8,
     ) EngineError![]stats_mod.HistogramBucket {
         // Filter out NULL values (marked with 0x00 tag)
-        var non_null = std.ArrayListUnmanaged([]const u8){};
+        var non_null = std.ArrayListUnmanaged([]const u8).empty;
         defer non_null.deinit(self.allocator);
 
         for (values) |val| {
@@ -11744,7 +11844,7 @@ pub const Database = struct {
 
         // If only 1 distinct value, create single bucket
         if (distinct_count == 1) {
-            var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket){};
+            var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket).empty;
             errdefer {
                 for (buckets.items) |bucket| {
                     self.allocator.free(bucket.lower);
@@ -11774,7 +11874,7 @@ pub const Database = struct {
         }
 
         // Build equi-depth histogram: divide sorted values into target_bucket_count buckets
-        var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket){};
+        var buckets = std.ArrayListUnmanaged(stats_mod.HistogramBucket).empty;
         errdefer {
             for (buckets.items) |bucket| {
                 self.allocator.free(bucket.lower);
@@ -11831,7 +11931,7 @@ pub const Database = struct {
     /// efficient.
     fn calculateCorrelation(self: *Database, values: []const []const u8) EngineError!f64 {
         // Filter out NULL values
-        var non_null = std.ArrayListUnmanaged([]const u8){};
+        var non_null = std.ArrayListUnmanaged([]const u8).empty;
         defer non_null.deinit(self.allocator);
 
         for (values) |val| {
@@ -11849,7 +11949,7 @@ pub const Database = struct {
             physical_pos: usize,
         };
 
-        var pairs = std.ArrayListUnmanaged(ValuePos){};
+        var pairs = std.ArrayListUnmanaged(ValuePos).empty;
         defer pairs.deinit(self.allocator);
 
         for (non_null.items, 0..) |val, pos| {
@@ -11867,7 +11967,7 @@ pub const Database = struct {
         }.compare);
 
         // Assign ranks to logical order (handling ties by averaging ranks)
-        var logical_ranks = std.ArrayListUnmanaged(f64){};
+        var logical_ranks = std.ArrayListUnmanaged(f64).empty;
         defer logical_ranks.deinit(self.allocator);
         try logical_ranks.resize(self.allocator, pairs.items.len);
 
@@ -11891,12 +11991,12 @@ pub const Database = struct {
         }
 
         // Compute physical ranks (based on physical_pos, same tie-handling logic)
-        var physical_ranks = std.ArrayListUnmanaged(f64){};
+        var physical_ranks = std.ArrayListUnmanaged(f64).empty;
         defer physical_ranks.deinit(self.allocator);
         try physical_ranks.resize(self.allocator, pairs.items.len);
 
         // Create temporary array sorted by physical position to assign ranks
-        var phys_sorted = std.ArrayListUnmanaged(struct { physical_pos: usize, idx: usize }){};
+        var phys_sorted = std.ArrayListUnmanaged(struct { physical_pos: usize, idx: usize }).empty;
         defer phys_sorted.deinit(self.allocator);
         for (pairs.items, 0..) |pair, idx| {
             phys_sorted.append(
@@ -11967,6 +12067,7 @@ pub const Database = struct {
             const orig_root = table_info.data_root_page_id;
 
             const vac_result = vacuum_mod.vacuumTable(
+                self.io,
                 self.allocator,
                 self.pool,
                 table_info.data_root_page_id,
@@ -12249,7 +12350,7 @@ pub const Database = struct {
         ) catch return .null_value;
         defer p.deinit();
         const expr_ptr = p.parseExpr(0) catch return .null_value;
-        return evalExpr(self.allocator, expr_ptr, row, null) catch .null_value;
+        return evalExpr(self.io, self.allocator, expr_ptr, row, null) catch .null_value;
     }
 
     /// Evaluate all column-level CHECK constraints for a row.
@@ -12285,7 +12386,7 @@ pub const Database = struct {
             ) catch continue;
             defer p.deinit();
             const expr_ptr = p.parseExpr(0) catch continue;
-            const result = evalExpr(self.allocator, expr_ptr, &row, null) catch continue;
+            const result = evalExpr(self.io, self.allocator, expr_ptr, &row, null) catch continue;
             defer result.free(self.allocator);
             const passed = switch (result) {
                 .boolean => |b| b,
@@ -12308,7 +12409,7 @@ pub const Database = struct {
             .values = values,
             .allocator = self.allocator,
         };
-        const result = evalExpr(self.allocator, where_expr, &row, null) catch return false;
+        const result = evalExpr(self.io, self.allocator, where_expr, &row, null) catch return false;
         defer result.free(self.allocator);
         return switch (result) {
             .boolean => |b| b,
@@ -12323,8 +12424,8 @@ pub const Database = struct {
 const testing = std.testing;
 
 fn createTestDb(allocator: Allocator, path: []const u8) !Database {
-    std.fs.cwd().deleteFile(path) catch {};
-    return Database.open(allocator, path, .{});
+    std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+    return Database.open(std.testing.io, allocator, path, .{});
 }
 
 fn cleanupTestDb(db: *Database, path: []const u8) void {
@@ -12337,13 +12438,13 @@ test "Database open and close" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_engine_open.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     {
         var r = try db.execSQL("CREATE TABLE persisted (id INTEGER)");
         r.close(testing.allocator);
@@ -12352,7 +12453,7 @@ test "Database open and close" {
 
     // Re-open should see the table created before close — proves the first
     // close() actually flushed to disk rather than just returning cleanly.
-    var db2 = try Database.open(testing.allocator, path, .{});
+    var db2 = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db2.close();
     try testing.expect(try db2.catalog.tableExists("persisted"));
 }
@@ -12362,7 +12463,7 @@ test "CREATE TABLE via execSQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12386,7 +12487,7 @@ test "CREATE TABLE IF NOT EXISTS" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12412,7 +12513,7 @@ test "DROP TABLE via execSQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12435,7 +12536,7 @@ test "INSERT and SELECT round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12474,7 +12575,7 @@ test "INSERT multiple rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12507,7 +12608,7 @@ test "SELECT with WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12541,7 +12642,7 @@ test "SELECT with ORDER BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12575,7 +12676,7 @@ test "ORDER BY on non-selected column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12629,7 +12730,7 @@ test "SELECT with LIMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12660,7 +12761,7 @@ test "SELECT COUNT(*) aggregate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12698,7 +12799,7 @@ test "DELETE with WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12734,7 +12835,7 @@ test "UPDATE with WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12770,7 +12871,7 @@ test "SELECT * (all columns)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12801,7 +12902,7 @@ test "table not found error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12818,7 +12919,7 @@ test "duplicate CREATE TABLE error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12838,7 +12939,7 @@ test "DROP TABLE IF EXISTS on nonexistent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12856,7 +12957,7 @@ test "empty SELECT result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12880,7 +12981,7 @@ test "SELECT with expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12911,7 +13012,7 @@ test "SELECT with LIMIT and OFFSET" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12952,7 +13053,7 @@ test "DELETE all rows (no WHERE)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -12987,7 +13088,7 @@ test "UPDATE all rows (no WHERE)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13027,7 +13128,7 @@ test "SUM aggregate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13061,7 +13162,7 @@ test "MIN and MAX aggregates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13099,7 +13200,7 @@ test "SELECT with compound WHERE (AND)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13135,7 +13236,7 @@ test "SELECT with OR in WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13170,7 +13271,7 @@ test "NULL value insertion and retrieval" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13202,7 +13303,7 @@ test "data persistence across close and reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13222,7 +13323,7 @@ test "data persistence across close and reopen" {
 
     // Reopen and verify
     {
-        var db = try Database.open(testing.allocator, path, .{});
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{});
         defer cleanupTestDb(&db, path);
 
         // Table should still exist
@@ -13247,7 +13348,7 @@ test "multiple tables in same database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13294,7 +13395,7 @@ test "parse error returns ParseError" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13311,7 +13412,7 @@ test "DROP nonexistent table without IF EXISTS" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13328,7 +13429,7 @@ test "INNER JOIN two tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13374,7 +13475,7 @@ test "LEFT JOIN with unmatched rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13419,7 +13520,7 @@ test "GROUP BY with COUNT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13457,7 +13558,7 @@ test "GROUP BY with SUM" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13492,7 +13593,7 @@ test "AVG aggregate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13533,7 +13634,7 @@ test "multiple aggregates in one query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13569,7 +13670,7 @@ test "ORDER BY DESC" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13608,7 +13709,7 @@ test "SELECT with LIKE in WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13643,7 +13744,7 @@ test "SELECT with BETWEEN in WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13681,7 +13782,7 @@ test "SELECT with IN list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13716,7 +13817,7 @@ test "UPDATE with expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13755,7 +13856,7 @@ test "INSERT and DELETE then re-insert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13802,7 +13903,7 @@ test "large INSERT batch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13842,7 +13943,7 @@ test "SELECT with negative value in WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13877,7 +13978,7 @@ test "empty table aggregate returns zero" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13905,7 +14006,7 @@ test "INSERT with NULL explicit and column types" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13938,7 +14039,7 @@ test "SELECT with IS NULL filter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13973,7 +14074,7 @@ test "transaction statements return OK" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -13997,7 +14098,7 @@ test "index scan: WHERE on PRIMARY KEY integer column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14044,7 +14145,7 @@ test "index scan: WHERE PK not found returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14076,7 +14177,7 @@ test "index scan: multiple inserts then PK lookup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14129,7 +14230,7 @@ test "index scan: DELETE then index lookup returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14171,7 +14272,7 @@ test "index scan: UPDATE then index lookup returns updated value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14211,7 +14312,7 @@ test "index scan: text PRIMARY KEY lookup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14248,7 +14349,7 @@ test "index scan: non-PK column falls back to full scan" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14281,7 +14382,7 @@ test "index scan: persistence across close/reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14299,7 +14400,7 @@ test "index scan: persistence across close/reopen" {
 
     // Reopen and query via index
     {
-        var db = try Database.open(testing.allocator, path, .{});
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{});
         defer cleanupTestDb(&db, path);
 
         var result = try db.execSQL("SELECT * FROM items WHERE id = 42;");
@@ -14446,7 +14547,7 @@ test "WAL mode: open and close" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14458,9 +14559,9 @@ test "WAL mode: open and close" {
         "{s}/test_eng_wal_open.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     try testing.expect(db.wal != null);
     db.close();
 }
@@ -14470,7 +14571,7 @@ test "WAL mode: CREATE TABLE and INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14482,9 +14583,9 @@ test "WAL mode: CREATE TABLE and INSERT" {
         "{s}/test_eng_wal_insert.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
@@ -14515,7 +14616,7 @@ test "WAL mode: data persistence across close and reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14527,11 +14628,11 @@ test "WAL mode: data persistence across close and reopen" {
         "{s}/test_eng_wal_persist.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
     // Session 1: create table and insert data
     {
-        var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
         var r1 = try db.execSQL("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
         r1.close(testing.allocator);
         var r2 = try db.execSQL("INSERT INTO users (id, name) VALUES (1, 'Alice')");
@@ -14543,7 +14644,7 @@ test "WAL mode: data persistence across close and reopen" {
 
     // Session 2: reopen and verify data persisted
     {
-        var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
         defer db.close();
 
         var r = try db.execSQL("SELECT id, name FROM users ORDER BY id");
@@ -14563,7 +14664,7 @@ test "WAL mode: UPDATE and DELETE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14575,9 +14676,9 @@ test "WAL mode: UPDATE and DELETE" {
         "{s}/test_eng_wal_upd_del.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER)");
@@ -14616,7 +14717,7 @@ test "WAL mode: aggregates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14628,9 +14729,9 @@ test "WAL mode: aggregates" {
         "{s}/test_eng_wal_agg.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER)");
@@ -14662,7 +14763,7 @@ test "WAL mode: multiple tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14674,9 +14775,9 @@ test "WAL mode: multiple tables" {
         "{s}/test_eng_wal_multi.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT)");
@@ -14718,7 +14819,7 @@ test "WAL mode: DROP TABLE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14730,9 +14831,9 @@ test "WAL mode: DROP TABLE" {
         "{s}/test_eng_wal_drop.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE temp_wal (id INTEGER PRIMARY KEY)");
@@ -14752,7 +14853,7 @@ test "WAL mode: large batch insert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -14764,9 +14865,9 @@ test "WAL mode: large batch insert" {
         "{s}/test_eng_wal_batch.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE nums (id INTEGER PRIMARY KEY, val INTEGER)");
@@ -14801,13 +14902,13 @@ test "error: parse invalid SQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_parse.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.ParseError, db.execSQL("SELEKT * FROM foo"));
@@ -14820,13 +14921,13 @@ test "error: empty and whitespace SQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_empty.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.ParseError, db.execSQL(""));
@@ -14839,13 +14940,13 @@ test "error: SELECT from non-existent table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_no_table.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.AnalysisError, db.execSQL("SELECT * FROM nonexistent"));
@@ -14856,13 +14957,13 @@ test "error: INSERT into non-existent table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_ins_notbl.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(
@@ -14876,13 +14977,13 @@ test "error: UPDATE non-existent table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_upd_notbl.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.AnalysisError, db.execSQL("UPDATE nonexistent SET x = 1"));
@@ -14893,13 +14994,13 @@ test "error: DELETE from non-existent table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_del_notbl.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.AnalysisError, db.execSQL("DELETE FROM nonexistent"));
@@ -14910,13 +15011,13 @@ test "error: CREATE TABLE that already exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_dup_tbl.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE users (id INTEGER PRIMARY KEY)");
@@ -14933,13 +15034,13 @@ test "error: DROP TABLE that does not exist" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_drop_notbl.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     try testing.expectError(EngineError.TableNotFound, db.execSQL("DROP TABLE nonexistent"));
@@ -14950,13 +15051,13 @@ test "DROP TABLE IF EXISTS on non-existent table succeeds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_drop_ifex.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     var r = try db.execSQL("DROP TABLE IF EXISTS nonexistent");
@@ -14969,13 +15070,13 @@ test "error: SELECT with non-existent column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_nocol.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
@@ -14989,13 +15090,13 @@ test "error: INSERT column count mismatch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_colmis.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     var r1 = try db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
@@ -15013,13 +15114,13 @@ test "successive exec calls on same database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_multi_exec.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Multiple DDL+DML calls in sequence
@@ -15061,13 +15162,13 @@ test "transaction statement returns OK" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_txn_ok.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     var r1 = try db.execSQL("BEGIN");
@@ -15084,13 +15185,13 @@ test "error: exec after error recovers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_err_recover.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Trigger an error
@@ -15120,7 +15221,7 @@ test "MVCC: BEGIN starts a transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15146,7 +15247,7 @@ test "MVCC: ROLLBACK aborts a transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15169,7 +15270,7 @@ test "MVCC: double BEGIN returns error message" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15195,7 +15296,7 @@ test "MVCC: COMMIT without BEGIN returns warning" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15213,7 +15314,7 @@ test "MVCC: INSERT in transaction writes versioned rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15254,7 +15355,7 @@ test "MVCC: multiple inserts in transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15306,7 +15407,7 @@ test "MVCC: UPDATE in transaction writes versioned rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15350,7 +15451,7 @@ test "MVCC: DELETE in transaction writes versioned rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15382,7 +15483,7 @@ test "MVCC: auto-commit mode still works" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15415,7 +15516,7 @@ test "MVCC: transaction manager XID assignment" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15439,7 +15540,7 @@ test "MVCC: transaction context cleanup on close" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15460,7 +15561,7 @@ test "MVCC: mixed auto-commit and explicit transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15501,7 +15602,7 @@ test "MVCC: ROLLBACK with no BEGIN returns warning" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15519,7 +15620,7 @@ test "MVCC: ROLLBACK undoes inserted rows visibility" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15585,7 +15686,7 @@ test "MVCC: committed rows visible in subsequent transactions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15623,7 +15724,7 @@ test "MVCC: empty transaction (BEGIN then COMMIT with no DML)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15649,7 +15750,7 @@ test "MVCC: empty transaction (BEGIN then ROLLBACK with no DML)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15675,7 +15776,7 @@ test "MVCC: DELETE then commit makes row invisible in next txn" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15702,7 +15803,7 @@ test "MVCC: DELETE then commit makes row invisible in next txn" {
     // Third transaction: should see only rows 1 and 3
     try db.beginTransaction(.read_committed);
     var r3 = try db.execSQL("SELECT id FROM t");
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try r3.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -15728,7 +15829,7 @@ test "MVCC: UPDATE then SELECT in same transaction sees updated value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15772,7 +15873,7 @@ test "MVCC: multiple statements with CID progression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15817,7 +15918,7 @@ test "MVCC: NULL values in versioned rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15862,7 +15963,7 @@ test "MVCC: REPEATABLE READ uses same snapshot across statements" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15915,7 +16016,7 @@ test "MVCC: sequential transactions with increasing XIDs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15958,7 +16059,7 @@ test "MVCC: committed INSERT visible after auto-commit SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -15995,7 +16096,7 @@ test "MVCC: mixed legacy and versioned rows backward compatibility" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16050,7 +16151,7 @@ test "MVCC: INSERT then DELETE in same transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16089,7 +16190,7 @@ test "MVCC: multiple tables in single transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16139,7 +16240,7 @@ test "MVCC: ROLLBACK multi-table transaction leaves all tables unchanged" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16197,7 +16298,7 @@ test "MVCC: beginTransaction error when already in transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16215,7 +16316,7 @@ test "MVCC: commitTransaction error when no active transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16231,7 +16332,7 @@ test "MVCC: rollbackTransaction error when no active transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16249,7 +16350,7 @@ test "Lock: INSERT acquires row locks in transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16287,7 +16388,7 @@ test "Lock: locks released on rollback" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16316,7 +16417,7 @@ test "Lock: UPDATE acquires row locks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16351,7 +16452,7 @@ test "Lock: DELETE acquires row locks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16385,7 +16486,7 @@ test "Lock: no locks in auto-commit mode" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16411,7 +16512,7 @@ test "Lock: multiple rows same transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16450,7 +16551,7 @@ test "Lock: Database.close releases locks from active transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16475,7 +16576,7 @@ test "Lock: Database.close releases locks from active transaction" {
 
     // close should abort the txn and release locks
     db.close();
-    std.fs.cwd().deleteFile(path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
 }
 
 test "error recovery: exec succeeds after previous exec error" {
@@ -16483,7 +16584,7 @@ test "error recovery: exec succeeds after previous exec error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16528,7 +16629,7 @@ test "MVCC: transaction commit after successful DML is atomic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16570,7 +16671,7 @@ test "MVCC: transaction rollback makes DML invisible" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16621,7 +16722,7 @@ test "MVCC: UPDATE within transaction is visible" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16665,7 +16766,7 @@ test "MVCC: DELETE within transaction removes row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16712,7 +16813,7 @@ test "MVCC: ROLLBACK undoes UPDATE to original value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16790,7 +16891,7 @@ test "MVCC: ROLLBACK undoes DELETE — row returns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16880,7 +16981,7 @@ test "WAL mode: transaction rollback preserves committed data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16892,9 +16993,9 @@ test "WAL mode: transaction rollback preserves committed data" {
         "{s}/test_wal_txn_rollback.db-wal",
         .{dir_path},
     );
-    defer std.fs.cwd().deleteFile(wal_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
 
-    var db = try Database.open(testing.allocator, path, .{ .wal_mode = true });
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
     defer db.close();
 
     {
@@ -16935,7 +17036,7 @@ test "MVCC: sequential transactions see each other's committed results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -16995,7 +17096,7 @@ test "MVCC: INSERT-UPDATE-DELETE in single transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17071,7 +17172,7 @@ test "VACUUM: basic VACUUM command" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17116,7 +17217,7 @@ test "VACUUM: VACUUM specific table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17157,7 +17258,7 @@ test "VACUUM: error when inside transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17181,7 +17282,7 @@ test "VACUUM: error for nonexistent table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17197,7 +17298,7 @@ test "VACUUM: cleans aborted transaction rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17255,7 +17356,7 @@ test "VACUUM: freezes old committed tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17301,7 +17402,7 @@ test "SAVEPOINT: basic savepoint creation via SQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17328,7 +17429,7 @@ test "SAVEPOINT: release savepoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17359,7 +17460,7 @@ test "SAVEPOINT: rollback to savepoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17407,7 +17508,7 @@ test "SAVEPOINT: error outside transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17431,7 +17532,7 @@ test "SAVEPOINT: release nonexistent savepoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17453,7 +17554,7 @@ test "SAVEPOINT: rollback to nonexistent savepoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17475,7 +17576,7 @@ test "SAVEPOINT: nested savepoints" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17532,7 +17633,7 @@ test "SAVEPOINT: replace same-name savepoint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17580,7 +17681,7 @@ test "SAVEPOINT: replace same-name savepoint" {
     {
         var sel = try db.execSQL("SELECT val FROM sp_rep ORDER BY val ASC");
         defer sel.close(testing.allocator);
-        var vals = std.ArrayListUnmanaged(i64){};
+        var vals = std.ArrayListUnmanaged(i64).empty;
         defer vals.deinit(testing.allocator);
         while (try sel.rows.?.next()) |*row_ptr| {
             var row = row_ptr.*;
@@ -17594,7 +17695,7 @@ test "SAVEPOINT: replace same-name savepoint" {
 
     var sel = try db.execSQL("SELECT val FROM sp_rep ORDER BY val ASC");
     defer sel.close(testing.allocator);
-    var vals = std.ArrayListUnmanaged(i64){};
+    var vals = std.ArrayListUnmanaged(i64).empty;
     defer vals.deinit(testing.allocator);
     while (try sel.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -17609,7 +17710,7 @@ test "SAVEPOINT: transaction commit cleans up savepoints" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17652,7 +17753,7 @@ test "SAVEPOINT: transaction rollback cleans up savepoints" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17690,7 +17791,7 @@ test "MVCC isolation: aborted INSERT invisible after rollback via new transactio
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17732,7 +17833,7 @@ test "MVCC isolation: committed INSERT visible to subsequent transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17776,7 +17877,7 @@ test "MVCC isolation: INSERT then commit then DELETE then commit makes row invis
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17827,7 +17928,7 @@ test "MVCC isolation: UPDATE then commit reflects new value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17878,7 +17979,7 @@ test "MVCC: double commit returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17898,7 +17999,7 @@ test "MVCC: double rollback returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17918,7 +18019,7 @@ test "MVCC: nested BEGIN returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -17943,7 +18044,7 @@ test "SAVEPOINT: create and release within transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18014,7 +18115,7 @@ test "SAVEPOINT: outside transaction returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18045,7 +18146,7 @@ test "undo log: recordUndo is a no-op with no active transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18068,7 +18169,7 @@ test "undo log: recordUndo duplicates buffers rather than aliasing them" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18123,7 +18224,7 @@ test "undo log: Savepoint.undo_len captures the watermark, not the current lengt
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18159,7 +18260,7 @@ test "undo log: replayUndoTo reverts an insert (before=null)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18215,7 +18316,7 @@ test "undo log: replayUndoTo reverts a delete (after=null)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18270,7 +18371,7 @@ test "undo log: replayUndoTo reverts an update (before and after both set)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18325,7 +18426,7 @@ test "undo log: replayUndoTo respects the watermark and only unwinds newer recor
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18424,7 +18525,7 @@ test "step 2: INSERT records an undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18463,7 +18564,7 @@ test "step 2: ON CONFLICT DO NOTHING does not add undo entry for retracted inser
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18521,7 +18622,7 @@ test "step 3: DELETE records an undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18567,7 +18668,7 @@ test "step 3: DELETE with no matching rows adds no undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18606,7 +18707,7 @@ test "step 3: multi-row DELETE records one undo entry per deleted row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18668,7 +18769,7 @@ test "step 4: UPDATE records an undo entry with before and after data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18719,7 +18820,7 @@ test "step 4: UPDATE with no matching rows adds no undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18758,7 +18859,7 @@ test "step 4: multi-row UPDATE records one undo entry per updated row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18823,7 +18924,7 @@ test "step 5: ON CONFLICT DO UPDATE records an undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18886,7 +18987,7 @@ test "step 5: ON CONFLICT DO UPDATE with no prior undo entries from the plain in
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -18942,7 +19043,7 @@ test "step 5: multiple ON CONFLICT DO UPDATE upserts each add one undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19018,7 +19119,7 @@ test "step 6: MERGE WHEN NOT MATCHED THEN INSERT records undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19078,7 +19179,7 @@ test "step 6: MERGE WHEN MATCHED THEN UPDATE records undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19144,7 +19245,7 @@ test "step 6: MERGE WHEN MATCHED THEN DELETE records undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19208,7 +19309,7 @@ test "step 6: MERGE WHEN NOT MATCHED BY SOURCE THEN UPDATE records undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19277,7 +19378,7 @@ test "step 6: MERGE WHEN NOT MATCHED BY SOURCE THEN DELETE records undo entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19344,7 +19445,7 @@ test "step 6: MERGE with multiple mutations records one undo entry per mutation"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19420,7 +19521,7 @@ test "MVCC isolation: multiple sequential transactions accumulate data" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19484,7 +19585,7 @@ test "SSI: single serializable transaction commits successfully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19521,7 +19622,7 @@ test "SSI: non-conflicting serializable transactions both commit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19565,7 +19666,7 @@ test "SSI: write skew detection (classic)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19642,7 +19743,7 @@ test "SSI: one-way dependency allows both commits" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19690,7 +19791,7 @@ test "SSI: serialization failure auto-aborts transaction" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19765,7 +19866,7 @@ test "SSI: read-committed transactions are not tracked by SSI" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19806,7 +19907,7 @@ test "SSI: DELETE creates write dependency" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19879,7 +19980,7 @@ test "SSI: UPDATE creates rw-antidependency (read + write)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19942,7 +20043,7 @@ test "SSI: repeatable-read transactions are not tracked by SSI" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -19983,7 +20084,7 @@ test "SSI: sequential serializable transactions succeed" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20034,7 +20135,7 @@ test "SSI: savepoint rollback preserves SSI tracking" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20124,7 +20225,7 @@ test "SSI: abort cleans up SSI state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20167,12 +20268,12 @@ test "auto-vacuum: tracks DML modifications" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_track.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20196,12 +20297,12 @@ test "auto-vacuum: UPDATE increments dead tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_update.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20226,12 +20327,12 @@ test "auto-vacuum: DELETE increments dead tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_delete.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20257,13 +20358,13 @@ test "auto-vacuum: triggers vacuum when threshold exceeded" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_trigger.db", .{dir_path});
     // Low threshold: vacuum after 2 dead tuples, no min commit interval
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 2,
@@ -20301,12 +20402,12 @@ test "auto-vacuum: disabled config prevents vacuum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_disabled.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = false,
             .threshold = 0,
@@ -20330,12 +20431,12 @@ test "auto-vacuum: DROP TABLE removes tracking" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_drop.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20358,12 +20459,12 @@ test "auto-vacuum: default config has auto-vacuum enabled" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_default.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer cleanupTestDb(&db, path);
 
     try testing.expect(db.auto_vacuum.config.enabled);
@@ -20375,12 +20476,12 @@ test "auto-vacuum: multiple tables tracked independently" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_multi.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20408,13 +20509,13 @@ test "auto-vacuum: auto-commit DML triggers vacuum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_autocommit.db", .{dir_path});
     // Very low threshold — should trigger on single delete
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1,
@@ -20443,12 +20544,12 @@ test "auto-vacuum: commit count tracked across tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_commits.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{
         .auto_vacuum = .{
             .enabled = true,
             .threshold = 1000,
@@ -20483,7 +20584,7 @@ test "CREATE VIEW and SELECT from view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20525,7 +20626,7 @@ test "DROP VIEW removes view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20553,7 +20654,7 @@ test "DROP VIEW IF EXISTS on non-existent view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20571,7 +20672,7 @@ test "CREATE OR REPLACE VIEW updates definition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20612,7 +20713,7 @@ test "CREATE VIEW IF NOT EXISTS does not overwrite" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20648,7 +20749,7 @@ test "view with column aliases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20683,7 +20784,7 @@ test "view on empty table returns no rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20714,7 +20815,7 @@ test "view reflects underlying table changes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20763,7 +20864,7 @@ test "view with WHERE clause filters correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20801,7 +20902,7 @@ test "duplicate CREATE VIEW returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20824,7 +20925,7 @@ test "view does not appear in table list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20859,7 +20960,7 @@ test "view appears in view list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20890,7 +20991,7 @@ test "CTE: simple CTE from table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20924,7 +21025,7 @@ test "CTE: CTE referencing real table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20957,7 +21058,7 @@ test "CTE: CTE with column aliases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -20989,7 +21090,7 @@ test "CTE: multiple CTEs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21024,7 +21125,7 @@ test "CTE: CTE with aggregate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21064,7 +21165,7 @@ test "CTE: CTE with WHERE in main query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21099,7 +21200,7 @@ test "CTE: empty CTE result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21127,7 +21228,7 @@ test "UNION ALL returns all rows from both queries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21162,7 +21263,7 @@ test "UNION removes duplicate rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21197,7 +21298,7 @@ test "INTERSECT returns only common rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21232,7 +21333,7 @@ test "EXCEPT removes rows present in second query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21270,7 +21371,7 @@ test "UNION ALL with ORDER BY and LIMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21300,7 +21401,7 @@ test "UNION ALL with ORDER BY and LIMIT" {
     );
     defer r5.close(testing.allocator);
 
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try r5.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -21319,7 +21420,7 @@ test "UNION with empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21351,7 +21452,7 @@ test "INTERSECT with no common rows returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21380,7 +21481,7 @@ test "UNION with CTE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21414,7 +21515,7 @@ test "EXCEPT with identical tables returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21439,7 +21540,7 @@ test "UNION deduplicates within same table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21470,7 +21571,7 @@ test "SELECT DISTINCT removes duplicate rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21504,7 +21605,7 @@ test "SELECT DISTINCT single column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21534,7 +21635,7 @@ test "SELECT DISTINCT with ORDER BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21550,7 +21651,7 @@ test "SELECT DISTINCT with ORDER BY" {
     var r3 = try db.execSQL("SELECT DISTINCT val FROM t ORDER BY val");
     defer r3.close(testing.allocator);
 
-    var results = std.ArrayListUnmanaged(i64){};
+    var results = std.ArrayListUnmanaged(i64).empty;
     defer results.deinit(testing.allocator);
     while (try r3.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -21568,7 +21669,7 @@ test "SELECT DISTINCT with LIMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21598,7 +21699,7 @@ test "SELECT DISTINCT with NULLs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21629,7 +21730,7 @@ test "SELECT DISTINCT ON returns first row per group" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21653,7 +21754,7 @@ test "SELECT DISTINCT ON returns first row per group" {
     defer r3.close(testing.allocator);
 
     var count: usize = 0;
-    var names = std.ArrayListUnmanaged([]const u8){};
+    var names = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (names.items) |n| testing.allocator.free(@constCast(n));
         names.deinit(testing.allocator);
@@ -21674,7 +21775,7 @@ test "SELECT DISTINCT ON multiple columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21707,7 +21808,7 @@ test "SELECT DISTINCT all same rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21737,7 +21838,7 @@ test "SELECT DISTINCT empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21759,7 +21860,7 @@ test "SELECT DISTINCT with WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21794,7 +21895,7 @@ test "CTE: CTE referencing another CTE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21827,7 +21928,7 @@ test "CTE: CTE with JOIN to real table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21872,7 +21973,7 @@ test "CTE: CTE with GROUP BY and aggregate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21910,7 +22011,7 @@ test "CTE: CTE with LIMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21946,7 +22047,7 @@ test "recursive CTE: counting sequence" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -21979,7 +22080,7 @@ test "recursive CTE: fibonacci sequence" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22014,7 +22115,7 @@ test "recursive CTE: tree traversal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22055,7 +22156,7 @@ test "recursive CTE: single anchor row, no recursion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22085,7 +22186,7 @@ test "recursive CTE: powers of 2" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22119,7 +22220,7 @@ test "recursive CTE: with main query filter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22153,7 +22254,7 @@ test "recursive CTE: with aggregate on result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22181,7 +22282,7 @@ test "recursive CTE: count result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22211,7 +22312,7 @@ test "view with JOIN query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22258,7 +22359,7 @@ test "view with aggregate query" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22301,7 +22402,7 @@ test "view with ORDER BY and LIMIT in definition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22342,7 +22443,7 @@ test "view queried with additional WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22379,7 +22480,7 @@ test "view with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22414,7 +22515,7 @@ test "UNION ALL with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22452,7 +22553,7 @@ test "UNION deduplicates NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22491,7 +22592,7 @@ test "INTERSECT with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22533,7 +22634,7 @@ test "EXCEPT with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22570,7 +22671,7 @@ test "UNION with aggregate queries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22612,7 +22713,7 @@ test "set operation with DISTINCT on left side" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22650,7 +22751,7 @@ test "CTE with set operation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22696,7 +22797,7 @@ test "view with multiple columns and WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22743,7 +22844,7 @@ test "view persistence across close and reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22751,7 +22852,7 @@ test "view persistence across close and reopen" {
 
     // Create table and view, then close
     {
-        var db = try Database.open(testing.allocator, path, .{});
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{});
         defer db.close();
 
         var r1 = try db.execSQL("CREATE TABLE t (id INTEGER, name TEXT)");
@@ -22764,7 +22865,7 @@ test "view persistence across close and reopen" {
 
     // Reopen and verify view works
     {
-        var db = try Database.open(testing.allocator, path, .{});
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{});
         defer db.close();
 
         var r = try db.execSQL("SELECT * FROM v ORDER BY name");
@@ -22782,7 +22883,7 @@ test "view persistence across close and reopen" {
         try testing.expect((try r.rows.?.next()) == null);
     }
 
-    std.fs.cwd().deleteFile(path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
 }
 
 // ── Recursive CTE depth limit test ───────────────────
@@ -22792,7 +22893,7 @@ test "recursive CTE: depth limit caps at 1000 iterations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22823,7 +22924,7 @@ test "recursive CTE: single anchor row with immediate termination" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22852,7 +22953,7 @@ test "recursive CTE: with ORDER BY on result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22889,7 +22990,7 @@ test "CYCLE: basic cycle detection in recursive CTE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22936,7 +23037,7 @@ test "CYCLE: cycle column defaults to 0 for non-cycle rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -22979,7 +23080,7 @@ test "CYCLE: cycle terminates recursion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23025,7 +23126,7 @@ test "CYCLE: filter on is_cycle excludes cycle rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23069,7 +23170,7 @@ test "CYCLE: custom TO/DEFAULT values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23102,7 +23203,7 @@ test "CYCLE: without CYCLE clause still works (no regression)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23134,7 +23235,7 @@ test "INSERT through updatable view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23170,7 +23271,7 @@ test "UPDATE through updatable view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23203,7 +23304,7 @@ test "DELETE through updatable view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23240,7 +23341,7 @@ test "DELETE through updatable view with WHERE merging" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23282,7 +23383,7 @@ test "UPDATE through updatable view with WHERE merging" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23328,7 +23429,7 @@ test "WITH CHECK OPTION blocks INSERT violating view condition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23363,7 +23464,7 @@ test "WITH CHECK OPTION blocks UPDATE violating view condition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23399,7 +23500,7 @@ test "WITH LOCAL CHECK OPTION stored and enforced" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23422,7 +23523,7 @@ test "view without CHECK OPTION allows any INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23448,7 +23549,7 @@ test "non-updatable view rejects INSERT (aggregates)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23469,7 +23570,7 @@ test "non-updatable view rejects INSERT (DISTINCT)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23489,7 +23590,7 @@ test "non-updatable view rejects INSERT (GROUP BY)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23509,7 +23610,7 @@ test "INSERT through updatable view with star columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23535,7 +23636,7 @@ test "DELETE all rows through updatable view" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23562,7 +23663,7 @@ test "WITH CHECK OPTION catalog roundtrip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23586,7 +23687,7 @@ test "LIKE with underscore wildcard" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23620,7 +23721,7 @@ test "LIKE with percent in middle" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23658,7 +23759,7 @@ test "NOT LIKE filters matching rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23687,7 +23788,7 @@ test "LIKE with no wildcard is case-sensitive exact match" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23721,7 +23822,7 @@ test "NULL AND FALSE yields FALSE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23743,7 +23844,7 @@ test "NULL OR TRUE yields TRUE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23769,7 +23870,7 @@ test "NULL AND TRUE yields NULL (row excluded)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23792,7 +23893,7 @@ test "NULL OR FALSE yields NULL (row excluded)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23816,7 +23917,7 @@ test "non-updatable view rejects INSERT (set operation / UNION)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23838,7 +23939,7 @@ test "non-updatable view rejects UPDATE (JOIN)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23861,7 +23962,7 @@ test "non-updatable view rejects DELETE (HAVING clause)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23884,7 +23985,7 @@ test "non-updatable view rejects INSERT (CTE)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23907,7 +24008,7 @@ test "UNION ALL with both sides empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23930,7 +24031,7 @@ test "INTERSECT with one side empty returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23955,7 +24056,7 @@ test "EXCEPT with empty right side returns all left rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -23989,7 +24090,7 @@ test "EXPLAIN SELECT returns plan text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24005,7 +24106,7 @@ test "EXPLAIN SELECT returns plan text" {
     // EXPLAIN now returns plan text (not just "OK")
     try testing.expect(r.rows == null);
     try testing.expect(r.message.len > 0);
-    try testing.expect(std.mem.indexOf(u8, r.message, "Scan: t") != null);
+    try testing.expect(std.mem.find(u8, r.message, "Scan: t") != null);
 }
 
 // ── Stabilization: arithmetic edge case ──────────────────
@@ -24015,7 +24116,7 @@ test "integer arithmetic in SELECT expressions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24044,7 +24145,7 @@ test "IS NULL and IS NOT NULL with mixed values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24084,7 +24185,7 @@ test "CASE WHEN with NULL comparison" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24121,7 +24222,7 @@ test "IN list with multiple matches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24156,7 +24257,7 @@ test "NOT BETWEEN excludes range" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24190,7 +24291,7 @@ test "ROW_NUMBER() OVER (ORDER BY ...)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24233,7 +24334,7 @@ test "RANK() with ties" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24271,7 +24372,7 @@ test "DENSE_RANK() with ties" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24309,7 +24410,7 @@ test "ROW_NUMBER() with PARTITION BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24361,7 +24462,7 @@ test "SUM() OVER (aggregate as window function)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24401,7 +24502,7 @@ test "COUNT(*) OVER (PARTITION BY ...)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24441,7 +24542,7 @@ test "LAG() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24481,7 +24582,7 @@ test "LEAD() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24520,7 +24621,7 @@ test "FIRST_VALUE() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24557,7 +24658,7 @@ test "NTILE() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24603,7 +24704,7 @@ test "Multiple window functions in single SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24645,7 +24746,7 @@ test "Window function with empty OVER()" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24678,7 +24779,7 @@ test "Window function with alias" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24711,7 +24812,7 @@ test "LAST_VALUE() window function with default frame" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24752,7 +24853,7 @@ test "LAST_VALUE() with ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24792,7 +24893,7 @@ test "NTH_VALUE() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24832,7 +24933,7 @@ test "NTH_VALUE() with n > partition size returns NULL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24864,7 +24965,7 @@ test "PERCENT_RANK() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24914,7 +25015,7 @@ test "PERCENT_RANK() single row returns 0.0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24940,7 +25041,7 @@ test "CUME_DIST() window function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -24990,7 +25091,7 @@ test "CUME_DIST() single row returns 1.0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25016,7 +25117,7 @@ test "Window function with NULL in PARTITION BY column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25070,7 +25171,7 @@ test "Window aggregate SUM with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25113,7 +25214,7 @@ test "Window aggregate AVG with NULLs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25153,7 +25254,7 @@ test "LAG() with offset > 1" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25199,7 +25300,7 @@ test "LEAD() with offset > 1" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25245,7 +25346,7 @@ test "LAG() with default value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25285,7 +25386,7 @@ test "Window function on empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25307,7 +25408,7 @@ test "Window function with PARTITION BY and ORDER BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25364,7 +25465,7 @@ test "Window MIN/MAX aggregate functions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25404,7 +25505,7 @@ test "Window function with self-join" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25438,7 +25539,7 @@ test "Window function with CTE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25480,7 +25581,7 @@ test "Window function LAST_VALUE with empty OVER" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25519,7 +25620,7 @@ test "DENSE_RANK with multiple partitions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25567,7 +25668,7 @@ test "Window function COUNT(column) skips NULLs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25607,7 +25708,7 @@ test "SUM OVER with ORDER BY (running sum)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25648,7 +25749,7 @@ test "WINDOW clause: named window with ROW_NUMBER and RANK" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25684,7 +25785,7 @@ test "WINDOW clause: named window with aggregate-as-window SUM" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25724,7 +25825,7 @@ test "WINDOW clause: multiple named windows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25758,7 +25859,7 @@ test "DATE type: CREATE TABLE, INSERT, SELECT with CAST" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25791,7 +25892,7 @@ test "TIMESTAMP type: CREATE TABLE, INSERT, SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25824,7 +25925,7 @@ test "DATE arithmetic: date + integer, date - date" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25851,7 +25952,7 @@ test "NOW() and CURRENT_DATE() functions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25881,7 +25982,7 @@ test "multi-table INSERT does not produce DuplicateKey" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25936,7 +26037,7 @@ test "multi-table INSERT with constrained cache forces evictions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -25945,10 +26046,15 @@ test "multi-table INSERT with constrained cache forces evictions" {
         "{s}/test_eng_multi_insert_small_cache.db",
         .{dir_path},
     );
-    std.fs.cwd().deleteFile(path) catch {};
+    std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     // Use constrained cache (16 frames) and small page size to force splits and evictions.
     // B+Tree splits need 3+ simultaneous pins, so cache_size must be >= 8 for safe operation.
-    var db = try Database.open(testing.allocator, path, .{ .cache_size = 16, .page_size = 512 });
+    var db = try Database.open(
+        std.testing.io,
+        testing.allocator,
+        path,
+        .{ .cache_size = 16, .page_size = 512 },
+    );
     defer cleanupTestDb(&db, path);
 
     var r1 = try db.execSQL("CREATE TABLE dept (id INTEGER, name TEXT)");
@@ -26014,7 +26120,7 @@ test "INTERVAL type: CAST from text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26054,7 +26160,7 @@ test "INTERVAL type: CAST to text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26077,7 +26183,7 @@ test "INTERVAL type: store and retrieve" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26114,7 +26220,7 @@ test "INTERVAL type: arithmetic with dates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26155,7 +26261,7 @@ test "INTERVAL type: arithmetic between intervals" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26194,7 +26300,7 @@ test "INTERVAL type: timestamp arithmetic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26218,7 +26324,7 @@ test "INTERVAL type: typeof function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26238,7 +26344,7 @@ test "INTERVAL type: comparison and ordering" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26279,7 +26385,7 @@ test "INTERVAL type: HH:MM:SS format parsing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26300,7 +26406,7 @@ test "INTERVAL type: zero interval" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26323,7 +26429,7 @@ test "INTERVAL type: multiplication and division" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26353,7 +26459,7 @@ test "INTERVAL type: date plus interval with time component" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26385,7 +26491,7 @@ test "INTERVAL type: ORDER BY on non-selected column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26430,7 +26536,7 @@ test "INTERVAL type: negative interval formatting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26468,7 +26574,7 @@ test "NUMERIC type: CREATE TABLE, INSERT, SELECT with CAST" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26508,7 +26614,7 @@ test "NUMERIC type: arithmetic in SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26548,7 +26654,7 @@ test "NUMERIC type: comparison in WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26583,7 +26689,7 @@ test "NUMERIC type: CAST roundtrip text→numeric→text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26610,7 +26716,7 @@ test "NUMERIC type: CAST integer to numeric" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26632,7 +26738,7 @@ test "NUMERIC type: CAST numeric to integer (truncation)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26653,7 +26759,7 @@ test "DECIMAL type: alias for NUMERIC" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26677,7 +26783,7 @@ test "NUMERIC type: typeof function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26697,7 +26803,7 @@ test "NUMERIC type: mixed scale arithmetic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26718,7 +26824,7 @@ test "NUMERIC type: negative arithmetic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26742,7 +26848,7 @@ test "UUID type: CREATE TABLE, INSERT, SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26779,7 +26885,7 @@ test "UUID type: gen_random_uuid() function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26809,7 +26915,7 @@ test "UUID type: CAST roundtrip text→uuid→text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26832,7 +26938,7 @@ test "UUID type: typeof function" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26853,7 +26959,7 @@ test "UUID type: comparison in WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26892,7 +26998,7 @@ test "UUID type: ORDER BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26932,7 +27038,7 @@ test "UUID type: gen_random_uuid uniqueness" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26961,7 +27067,7 @@ test "UUID type: INSERT with gen_random_uuid" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -26994,7 +27100,7 @@ test "SERIAL type: CREATE TABLE and INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27028,7 +27134,7 @@ test "BIGSERIAL type: CREATE TABLE and INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27053,7 +27159,7 @@ test "SERIAL type: CAST to SERIAL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27074,7 +27180,7 @@ test "NUMERIC type: negative values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27110,7 +27216,7 @@ test "NUMERIC type: arithmetic operations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27131,7 +27237,7 @@ test "UUID type: case-insensitive parsing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27158,7 +27264,7 @@ test "JSON type: CREATE TABLE, INSERT, SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27191,7 +27297,7 @@ test "JSONB type: CREATE TABLE, INSERT, SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27224,7 +27330,7 @@ test "JSON type: CAST from various types" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27259,7 +27365,7 @@ test "JSON/JSONB type: NULL handling" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27292,7 +27398,7 @@ test "TIMESTAMP type: microsecond precision" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27323,7 +27429,7 @@ test "DATE type: comparison operators" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27358,7 +27464,7 @@ test "TIME type: basic operations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27389,7 +27495,7 @@ test "INTERVAL type: negative days formatting" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27410,7 +27516,7 @@ test "INTERVAL type: date plus interval in table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27438,7 +27544,7 @@ test "CREATE TYPE AS ENUM basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27456,7 +27562,7 @@ test "DROP TYPE basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27475,7 +27581,7 @@ test "DROP TYPE IF EXISTS no error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27493,7 +27599,7 @@ test "CREATE TYPE duplicate name error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27511,7 +27617,7 @@ test "DROP TYPE nonexistent error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27528,7 +27634,7 @@ test "CREATE DOMAIN basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27552,7 +27658,7 @@ test "CREATE DOMAIN without constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27575,7 +27681,7 @@ test "DROP DOMAIN basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27594,7 +27700,7 @@ test "DROP DOMAIN IF EXISTS no error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27612,7 +27718,7 @@ test "CREATE DOMAIN duplicate name error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27630,7 +27736,7 @@ test "DROP DOMAIN nonexistent error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27651,7 +27757,7 @@ test "CREATE DOMAIN conflicts with table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27669,7 +27775,7 @@ test "CREATE DOMAIN conflicts with enum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27687,7 +27793,7 @@ test "ANY operator with array literal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27714,7 +27820,7 @@ test "ALL operator with array literal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27741,7 +27847,7 @@ test "ANY with array column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27764,7 +27870,7 @@ test "ALL with comparison operators" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -27789,7 +27895,7 @@ test "ALL with comparison operators" {
 
 test "unnest() with integer array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[1, 2, 3])");
@@ -27813,7 +27919,7 @@ test "unnest() with integer array" {
 
 test "unnest() with text array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY['hello', 'world'])");
@@ -27832,7 +27938,7 @@ test "unnest() with text array" {
 
 test "unnest() with single-element array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[42])");
@@ -27847,7 +27953,7 @@ test "unnest() with single-element array" {
 
 test "unnest() column name default" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT unnest FROM unnest(ARRAY[1, 2])");
@@ -27861,7 +27967,7 @@ test "unnest() column name default" {
 
 test "unnest() with alias" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT unnest FROM unnest(ARRAY[10, 20]) AS value");
@@ -27875,7 +27981,7 @@ test "unnest() with alias" {
 
 test "unnest() with array of booleans" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[true, false, true])");
@@ -27898,7 +28004,7 @@ test "unnest() with array of booleans" {
 
 test "unnest() with WHERE clause" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[1, 2, 3, 4, 5]) WHERE unnest > 3");
@@ -27918,7 +28024,7 @@ test "unnest() with WHERE clause" {
 
 test "unnest() with ORDER BY" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[3, 1, 2]) ORDER BY unnest DESC");
@@ -27944,7 +28050,7 @@ test "unnest() with ORDER BY" {
 
 test "unnest() WITH ORDINALITY — integer array, default column names" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[10, 20, 30]) WITH ORDINALITY");
@@ -27972,7 +28078,7 @@ test "unnest() WITH ORDINALITY — integer array, default column names" {
 
 test "unnest() WITH ORDINALITY AS t(val, ord) — column aliases" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -27995,7 +28101,7 @@ test "unnest() WITH ORDINALITY AS t(val, ord) — column aliases" {
 
 test "unnest() WITH ORDINALITY — text array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28024,7 +28130,7 @@ test "unnest() WITH ORDINALITY — text array" {
 
 test "unnest() WITH ORDINALITY — single element" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[999]) WITH ORDINALITY");
@@ -28040,7 +28146,7 @@ test "unnest() WITH ORDINALITY — single element" {
 
 test "unnest() WITH ORDINALITY — column name 'ordinality' accessible" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     // Reference column by its default name "ordinality"
@@ -28062,7 +28168,7 @@ test "unnest() WITH ORDINALITY — column name 'ordinality' accessible" {
 
 test "unnest() WITH ORDINALITY — WHERE filter on ordinality column" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28091,7 +28197,7 @@ test "unnest() WITH ORDINALITY — WHERE filter on ordinality column" {
 
 test "unnest() WITH ORDINALITY — ORDER BY ordinality DESC reverses output" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28117,7 +28223,7 @@ test "unnest() WITH ORDINALITY — ORDER BY ordinality DESC reverses output" {
 
 test "generate_series() WITH ORDINALITY" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT n, rn FROM generate_series(1, 4) WITH ORDINALITY AS t(n, rn)");
@@ -28148,7 +28254,7 @@ test "generate_series() WITH ORDINALITY" {
 
 test "generate_series() WITH ORDINALITY — step 2" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     // generate_series(1, 5, 2) → 1, 3, 5; ordinality → 1, 2, 3
@@ -28175,7 +28281,7 @@ test "generate_series() WITH ORDINALITY — step 2" {
 
 test "json_array_elements() WITH ORDINALITY" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28202,7 +28308,7 @@ test "json_array_elements() WITH ORDINALITY" {
 
 test "unnest() without ORDINALITY still works (no regression)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM unnest(ARRAY[7, 8, 9])");
@@ -28222,7 +28328,7 @@ test "unnest() without ORDINALITY still works (no regression)" {
 
 test "ts_rank: basic usage" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28242,7 +28348,7 @@ test "ts_rank: basic usage" {
 
 test "ts_rank: with normalization" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28263,7 +28369,7 @@ test "ts_rank: with normalization" {
 
 test "ts_rank: no match returns zero" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28283,7 +28389,7 @@ test "ts_rank: no match returns zero" {
 
 test "ts_rank: NULL propagation" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT ts_rank(NULL, to_tsquery('fox'))");
@@ -28297,7 +28403,7 @@ test "ts_rank: NULL propagation" {
 
 test "ts_rank_cd: basic usage" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28317,7 +28423,7 @@ test "ts_rank_cd: basic usage" {
 
 test "ts_rank_cd: with normalization" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28338,7 +28444,7 @@ test "ts_rank_cd: with normalization" {
 
 test "ts_rank_cd: no match returns zero" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28358,7 +28464,7 @@ test "ts_rank_cd: no match returns zero" {
 
 test "ts_rank comparison: multiple terms" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     // Single document with 2 query terms - should score 2.0
@@ -28390,7 +28496,7 @@ test "ts_rank comparison: multiple terms" {
 
 test "ts_headline: basic usage" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28410,7 +28516,7 @@ test "ts_headline: basic usage" {
 
 test "ts_headline: multiple query terms" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28427,7 +28533,7 @@ test "ts_headline: multiple query terms" {
 
 test "ts_headline: no match" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -28470,7 +28576,7 @@ test "ts_headline: no match" {
 
 test "SELECT division by zero: proper cleanup with defer" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     // Division by zero should fail during row fetch
@@ -28492,12 +28598,12 @@ test "edge case: multiple ORDER BY columns with mixed ASC/DESC" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_order_mixed.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE scores (name TEXT, score INTEGER, time INTEGER)");
@@ -28537,12 +28643,12 @@ test "edge case: WHERE with complex boolean expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_where_complex.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE flags (a INTEGER, b INTEGER, c INTEGER)");
@@ -28569,12 +28675,12 @@ test "CREATE FUNCTION and DROP FUNCTION integration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_create_drop_function.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a simple SQL function that returns a constant
@@ -28620,7 +28726,7 @@ test "SQL function with expression body evaluates correctly (named parameter)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -28629,7 +28735,7 @@ test "SQL function with expression body evaluates correctly (named parameter)" {
         "{s}/test_sql_function_expression.db",
         .{dir_path},
     );
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a function that takes a parameter and adds 1 using named parameter syntax
@@ -28660,7 +28766,7 @@ test "SQL function with $1 positional parameter evaluates correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -28669,7 +28775,7 @@ test "SQL function with $1 positional parameter evaluates correctly" {
         "{s}/test_sql_function_dollar_param.db",
         .{dir_path},
     );
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a function using PostgreSQL-style $1 positional parameter
@@ -28705,12 +28811,12 @@ test "SQL function in WHERE clause returns correct rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_sql_function_where.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create test table
@@ -28762,12 +28868,12 @@ test "SQL function in ORDER BY clause affects sort order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_sql_function_order_by.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create test table
@@ -28793,7 +28899,7 @@ test "SQL function in ORDER BY clause affects sort order" {
     var result2 = try db.exec("SELECT id, num FROM numbers ORDER BY negate(num)");
     defer result2.close(testing.allocator);
 
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result2.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -28834,12 +28940,12 @@ test "CREATE TRIGGER and DROP TRIGGER integration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_create_drop_trigger.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a table first
@@ -28872,12 +28978,12 @@ test "CREATE OR REPLACE TRIGGER integration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_or_replace_trigger.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a table first
@@ -28910,12 +29016,12 @@ test "ALTER TRIGGER ENABLE/DISABLE integration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_alter_trigger.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a table first
@@ -28948,12 +29054,12 @@ test "CREATE TRIGGER with different timings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_timings.db", .{dir_path});
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create a table first
@@ -28990,13 +29096,13 @@ test "CREATE ROLE and DROP ROLE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_create_drop_role.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // CREATE ROLE
@@ -29031,13 +29137,13 @@ test "ALTER ROLE basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_alter_role.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // CREATE ROLE first
@@ -29061,13 +29167,13 @@ test "GRANT and REVOKE basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_revoke.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // GRANT SELECT on table to role
@@ -29092,13 +29198,13 @@ test "GRANT multiple privileges" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_multiple.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // GRANT multiple privileges
@@ -29118,13 +29224,13 @@ test "GRANT with grant option" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_option.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // GRANT with grant option
@@ -29139,13 +29245,13 @@ test "GRANT role membership" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create roles
@@ -29170,13 +29276,13 @@ test "GRANT role with admin option" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role_admin.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create roles
@@ -29200,13 +29306,13 @@ test "GRANT role to multiple members" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_grant_role_multiple.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create roles
@@ -29234,13 +29340,13 @@ test "REVOKE role membership" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_revoke_role.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create roles
@@ -29266,13 +29372,13 @@ test "REVOKE role from multiple members" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_revoke_role_multiple.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create roles
@@ -29302,13 +29408,13 @@ test "CREATE POLICY and DROP POLICY basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_create_drop_policy.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // CREATE POLICY for SELECT
@@ -29355,13 +29461,13 @@ test "ALTER TABLE RLS commands" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_alter_table_rls.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // ALTER TABLE ENABLE RLS
@@ -29391,13 +29497,13 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_policy_update.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // CREATE POLICY UPDATE with both clauses
@@ -29419,20 +29525,20 @@ test "Hot standby prevents INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_insert.db", .{dir_path});
 
     // Create database on primary first
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
     r_create.close(allocator);
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // INSERT should fail in hot standby
@@ -29448,14 +29554,14 @@ test "Hot standby prevents UPDATE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_update.db", .{dir_path});
 
     // Create table on primary (disabled mode)
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
     r_create.close(allocator);
     var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
@@ -29463,7 +29569,7 @@ test "Hot standby prevents UPDATE" {
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // UPDATE should fail in hot standby
@@ -29479,14 +29585,14 @@ test "Hot standby prevents DELETE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_delete.db", .{dir_path});
 
     // Create table on primary (disabled mode)
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
     r_create.close(allocator);
     var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice');");
@@ -29494,7 +29600,7 @@ test "Hot standby prevents DELETE" {
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // DELETE should fail in hot standby
@@ -29510,20 +29616,20 @@ test "Hot standby prevents DROP TABLE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_drop.db", .{dir_path});
 
     // Create table on primary (disabled mode)
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
     r_create.close(allocator);
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // DROP TABLE should fail in hot standby
@@ -29536,14 +29642,14 @@ test "Hot standby allows SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_select.db", .{dir_path});
 
     // Create table and insert data on primary
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_create = try db_primary.execSQL("CREATE TABLE users (id INTEGER, name TEXT);");
     r_create.close(allocator);
     var r_insert = try db_primary.execSQL("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');");
@@ -29551,7 +29657,7 @@ test "Hot standby allows SELECT" {
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // SELECT should work (read-only)
@@ -29573,20 +29679,20 @@ test "Hot standby prevents CREATE TABLE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_standby_create_table.db", .{dir_path});
 
     // Create initial table on primary (disabled mode)
-    var db_primary = try Database.open(allocator, path, .{});
+    var db_primary = try Database.open(std.testing.io, allocator, path, .{});
     var r_init = try db_primary.execSQL("CREATE TABLE initial_table (id INTEGER);");
     r_init.close(allocator);
     db_primary.close();
 
     // Open as hot standby
-    var db = try Database.open(allocator, path, .{ .standby_mode = .hot });
+    var db = try Database.open(std.testing.io, allocator, path, .{ .standby_mode = .hot });
     defer db.close();
 
     // CREATE TABLE should fail in hot standby
@@ -29614,13 +29720,13 @@ test "ANALYZE collects table statistics" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table and insert data
@@ -29674,13 +29780,13 @@ test "ANALYZE all tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_all.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create two tables
@@ -29732,13 +29838,13 @@ test "ANALYZE generates histogram with basic values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_basic.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with integers 0-99 (100 rows)
@@ -29787,13 +29893,13 @@ test "ANALYZE histogram with NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_nulls.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -29838,13 +29944,13 @@ test "ANALYZE histogram with duplicate values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_duplicates.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -29901,13 +30007,13 @@ test "ANALYZE histogram with fewer rows than buckets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_few_rows.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -29950,13 +30056,13 @@ test "ANALYZE histogram edge case: empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_empty.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table but don't insert anything
@@ -29990,13 +30096,13 @@ test "ANALYZE histogram edge case: single value repeated" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_single_value.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30039,13 +30145,13 @@ test "ANALYZE histogram bucket bounds are correct" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_bounds.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30098,13 +30204,13 @@ test "ANALYZE histogram maintains equi-depth distribution" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_equidepth.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30162,13 +30268,13 @@ test "ANALYZE histogram on TEXT column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_histogram_text.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with TEXT column
@@ -30218,13 +30324,13 @@ test "ANALYZE calculates correlation with physical row order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_correlation.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Test 1: Perfectly ordered data (correlation = +1.0)
@@ -30423,13 +30529,13 @@ test "ANALYZE with very large dataset (stress test)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_large.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30487,13 +30593,13 @@ test "ANALYZE with skewed data distribution" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_skewed.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30543,13 +30649,13 @@ test "ANALYZE on multi-column table (independent statistics)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_multicol.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with 3 columns
@@ -30620,13 +30726,13 @@ test "ANALYZE on non-existent table returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_nonexistent.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Attempt to ANALYZE non-existent table
@@ -30640,13 +30746,13 @@ test "ANALYZE with all NULL column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_all_nulls.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30688,13 +30794,13 @@ test "ANALYZE with mixed NULL and non-NULL values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_analyze_mixed_nulls.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -30741,7 +30847,7 @@ test "ANALYZE with mixed NULL and non-NULL values" {
 test "EXPLAIN simple SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS explain_test_1 (id INTEGER, name TEXT)");
@@ -30752,13 +30858,13 @@ test "EXPLAIN simple SELECT" {
 
     // Result should be a message containing the plan
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan: explain_test_1") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan: explain_test_1") != null);
 }
 
 test "EXPLAIN with JOIN" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS explain_test_2 (id INTEGER)");
@@ -30772,13 +30878,13 @@ test "EXPLAIN with JOIN" {
 
     try std.testing.expect(result.message.len > 0);
     // Should contain Join node in plan
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null);
 }
 
 test "EXPLAIN ANALYZE SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS explain_test_4 (id INTEGER)");
@@ -30789,8 +30895,8 @@ test "EXPLAIN ANALYZE SELECT" {
 
     try std.testing.expect(result.message.len > 0);
     // Should contain plan and note about ANALYZE not yet implemented
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan: explain_test_4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "ANALYZE") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan: explain_test_4") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "ANALYZE") != null);
 }
 
 // ── Comprehensive Edge Case Tests for EXPLAIN ────────────────
@@ -30798,7 +30904,7 @@ test "EXPLAIN ANALYZE SELECT" {
 test "EXPLAIN edge case: aggregation with GROUP BY" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS sales (product TEXT, amount INTEGER)");
@@ -30807,13 +30913,13 @@ test "EXPLAIN edge case: aggregation with GROUP BY" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Aggregate") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Aggregate") != null);
 }
 
 test "EXPLAIN edge case: window function" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS scores (player TEXT, score INTEGER)");
@@ -30824,13 +30930,13 @@ test "EXPLAIN edge case: window function" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Window") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Window") != null);
 }
 
 test "EXPLAIN edge case: CTE (WITH clause)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS products (id INTEGER, price INTEGER)");
@@ -30843,13 +30949,13 @@ test "EXPLAIN edge case: CTE (WITH clause)" {
 
     try std.testing.expect(result.message.len > 0);
     // Plan should show CTE materialization or scan
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: UNION ALL set operation" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS t1 (id INTEGER)");
@@ -30859,14 +30965,14 @@ test "EXPLAIN edge case: UNION ALL set operation" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "SetOp") != null or
-        std.mem.indexOf(u8, result.message, "Union") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "SetOp") != null or
+        std.mem.find(u8, result.message, "Union") != null);
 }
 
 test "EXPLAIN edge case: DISTINCT elimination" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS categories (name TEXT)");
@@ -30875,14 +30981,14 @@ test "EXPLAIN edge case: DISTINCT elimination" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Distinct") != null or
-        std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Distinct") != null or
+        std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: LEFT JOIN with filter" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS customers (id INTEGER, name TEXT)");
@@ -30895,13 +31001,13 @@ test "EXPLAIN edge case: LEFT JOIN with filter" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null);
 }
 
 test "EXPLAIN edge case: cross join (Cartesian product)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS colors (name TEXT)");
@@ -30911,14 +31017,14 @@ test "EXPLAIN edge case: cross join (Cartesian product)" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Join") != null or
-        std.mem.indexOf(u8, result.message, "Scan") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Join") != null or
+        std.mem.find(u8, result.message, "Scan") != null);
 }
 
 test "EXPLAIN edge case: invalid query returns error" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // EXPLAIN should propagate analysis errors (generic AnalysisError, not specific TableNotFound)
@@ -30929,7 +31035,7 @@ test "EXPLAIN edge case: invalid query returns error" {
 test "EXPLAIN ANALYZE edge case: multiple aggregates" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS metrics (value INTEGER)");
@@ -30941,14 +31047,14 @@ test "EXPLAIN ANALYZE edge case: multiple aggregates" {
     defer result.close(allocator);
 
     try std.testing.expect(result.message.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "Aggregate") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.message, "ANALYZE") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "Aggregate") != null);
+    try std.testing.expect(std.mem.find(u8, result.message, "ANALYZE") != null);
 }
 
 test "SQL function NULLIF integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS nullif_test (a INTEGER, b INTEGER, name TEXT)");
@@ -30990,7 +31096,7 @@ test "SQL function NULLIF integration" {
 test "SQL function GREATEST integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL(
@@ -31042,7 +31148,7 @@ test "SQL function GREATEST integration" {
 test "SQL function LEAST integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE IF NOT EXISTS least_test (a INTEGER, b INTEGER, c INTEGER)");
@@ -31086,7 +31192,7 @@ test "SQL function LEAST integration" {
 test "SQL function COALESCE integration" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL(
@@ -31130,7 +31236,7 @@ test "CREATE INDEX creates index on table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31161,7 +31267,7 @@ test "CREATE INDEX IF NOT EXISTS" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31189,7 +31295,7 @@ test "CREATE UNIQUE INDEX creates unique index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31219,7 +31325,7 @@ test "CREATE INDEX with INCLUDE clause stores included columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31251,7 +31357,7 @@ test "DROP INDEX removes index from table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31289,7 +31395,7 @@ test "DROP INDEX IF EXISTS does not error when index missing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31313,7 +31419,7 @@ test "CREATE INDEX USING HASH parses successfully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31341,7 +31447,7 @@ test "CREATE INDEX USING HASH stores hash index in catalog" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31376,7 +31482,7 @@ test "CREATE UNIQUE INDEX USING HASH creates unique hash index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31413,7 +31519,7 @@ test "CREATE INDEX USING BTREE is default if USING clause omitted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31448,7 +31554,7 @@ test "CREATE INDEX USING HASH with INCLUDE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31486,7 +31592,7 @@ test "Hash index INSERT stores values in hash index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31518,7 +31624,7 @@ test "Hash index equality SELECT uses hash index for equality queries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31561,7 +31667,7 @@ test "Hash index rejects range queries and falls back to seq scan" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31644,7 +31750,7 @@ test "Hash index supports IN clause for multiple equality checks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31690,7 +31796,7 @@ test "CREATE INDEX USING HASH IF NOT EXISTS" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31722,7 +31828,7 @@ test "Hash index with NULL values in indexed column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31756,7 +31862,7 @@ test "Hash index error when no column specified in CREATE INDEX" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31786,7 +31892,7 @@ test "Parse CREATE INDEX CONCURRENTLY basic syntax" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31818,7 +31924,7 @@ test "Create index concurrently on empty table starts in building state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31848,7 +31954,7 @@ test "Create unique index concurrently should mark as unique" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31877,7 +31983,7 @@ test "Create index concurrently with IF NOT EXISTS" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31909,7 +32015,7 @@ test "Create index concurrently with USING clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31933,7 +32039,7 @@ test "Create index concurrently with INCLUDE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31959,7 +32065,7 @@ test "Create unique index concurrently with multiple columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -31991,7 +32097,7 @@ test "Concurrent writes still work during index build" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32019,7 +32125,7 @@ test "Index marked valid after successful build" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32047,7 +32153,7 @@ test "Second create index concurrently on same name fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32083,7 +32189,7 @@ test "Create unique index concurrently with hash type" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32115,7 +32221,7 @@ test "REINDEX INDEX rebuilds a btree index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32162,7 +32268,7 @@ test "REINDEX INDEX rebuilds a hash index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32216,7 +32322,7 @@ test "REINDEX TABLE rebuilds all indexes on a table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32265,7 +32371,7 @@ test "REINDEX INDEX handles concurrent index state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32293,7 +32399,7 @@ test "REINDEX INDEX updates statistics" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32330,7 +32436,7 @@ test "REINDEX INDEX on nonexistent index fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32352,7 +32458,7 @@ test "REINDEX TABLE on nonexistent table fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32374,7 +32480,7 @@ test "REINDEX TABLE on table without indexes succeeds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32402,7 +32508,7 @@ test "REINDEX DATABASE rebuilds all indexes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32435,7 +32541,7 @@ test "REINDEX INDEX preserves index type" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32471,7 +32577,7 @@ test "REINDEX INDEX preserves UNIQUE constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32515,7 +32621,7 @@ test "REINDEX INDEX on invalid index state" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32549,7 +32655,7 @@ test "Column-level UNIQUE constraint is enforced on duplicate INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32575,7 +32681,7 @@ test "Table-level single-column UNIQUE constraint is enforced on duplicate INSER
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32601,7 +32707,7 @@ test "Column-level UNIQUE constraint allows distinct non-duplicate values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32639,7 +32745,7 @@ test "prepared stmt: basic prepare and execute SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32684,7 +32790,7 @@ test "prepared stmt: bind multiple parameters INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32731,7 +32837,7 @@ test "prepared stmt: repeated execution with different binds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32773,7 +32879,7 @@ test "prepared stmt: SELECT with repeated execution" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32823,7 +32929,7 @@ test "prepared stmt: NULL parameter binding" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32866,7 +32972,7 @@ test "prepared stmt: all parameter types" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32920,7 +33026,7 @@ test "prepared stmt: error on invalid SQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32939,7 +33045,7 @@ test "prepared stmt: error on wrong parameter count" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32972,7 +33078,7 @@ test "prepared stmt: error on invalid parameter index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -32997,7 +33103,7 @@ test "prepared stmt: error on execute without bind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33022,7 +33128,7 @@ test "prepared stmt: memory leak detection" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33054,7 +33160,7 @@ test "prepared stmt: complex SELECT with JOIN" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33105,7 +33211,7 @@ test "prepared stmt: UPDATE with parameter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33145,7 +33251,7 @@ test "prepared stmt: DELETE with parameter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33184,7 +33290,7 @@ test "prepared stmt: SELECT with multiple WHERE parameters" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33231,7 +33337,7 @@ test "prepared stmt: performance vs direct exec" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33272,7 +33378,7 @@ test "prepared stmt: rebind after execution" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33323,7 +33429,7 @@ test "prepared stmt: bind date parameter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33367,7 +33473,7 @@ test "prepared stmt: bind timestamp parameter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33409,7 +33515,7 @@ test "prepared stmt: bind numeric parameter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33450,7 +33556,7 @@ test "prepared stmt: bind date in WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33494,7 +33600,7 @@ test "prepared stmt: bind date in WHERE clause" {
 }
 
 // NOTE: We previously had a "zzz_cleanup_global_registry" test here that called
-// cleanupGlobalTmRegistry() to prevent memory leak warnings. This test caused
+// cleanupGlobalTmRegistry(std.testing.io) to prevent memory leak warnings. This test caused
 // deadlocks because:
 // 1. Zig test runner doesn't guarantee execution order (despite "zzz_" prefix)
 // 2. Cleanup could run while other tests are still using the registry
@@ -33512,7 +33618,7 @@ test "numbered param: $1 in SELECT WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33556,7 +33662,7 @@ test "numbered param: $1 and $2 in INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33599,7 +33705,7 @@ test "numbered param: reuse same parameter $1 twice" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33646,7 +33752,7 @@ test "numbered param: out of order $2 before $1" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33693,7 +33799,7 @@ test "numbered param: $1-style rejects $0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33719,7 +33825,7 @@ test "numbered param: mixed ? and $1 rejected" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33744,7 +33850,7 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - median with even set"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33783,7 +33889,7 @@ test "percentile_cont(0.0) WITHIN GROUP (ORDER BY value) - minimum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33819,7 +33925,7 @@ test "percentile_cont(1.0) WITHIN GROUP (ORDER BY value) - maximum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33855,7 +33961,7 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - single row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33891,7 +33997,7 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - all NULLs returns NUL
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33922,7 +34028,7 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value) - discrete median" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33956,7 +34062,7 @@ test "percentile_disc(0.0) WITHIN GROUP (ORDER BY value) - first value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33987,7 +34093,7 @@ test "percentile_disc(1.0) WITHIN GROUP (ORDER BY value) - last value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34018,7 +34124,7 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY value DESC) - with descending 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34052,7 +34158,7 @@ test "mode() WITHIN GROUP (ORDER BY value) - most frequent value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34084,7 +34190,7 @@ test "mode() WITHIN GROUP (ORDER BY value) - equal frequency returns smallest" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34116,7 +34222,7 @@ test "percentile_cont(0.25) WITHIN GROUP (ORDER BY value) - Q1 quartile" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34155,7 +34261,7 @@ test "percentile_cont(0.25) WITHIN GROUP (ORDER BY value) - Q1 quartile" {
 
 test "generate_series basic 1 to 5" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(1, 5)");
@@ -34187,7 +34293,7 @@ test "generate_series basic 1 to 5" {
 
 test "generate_series with step 2" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(1, 10, 2)");
@@ -34219,7 +34325,7 @@ test "generate_series with step 2" {
 
 test "generate_series with negative step" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(5, 1, -1)");
@@ -34251,7 +34357,7 @@ test "generate_series with negative step" {
 
 test "generate_series single element" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(3, 3)");
@@ -34267,7 +34373,7 @@ test "generate_series single element" {
 
 test "generate_series empty range" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(1, 0)");
@@ -34279,7 +34385,7 @@ test "generate_series empty range" {
 
 test "generate_series with alias" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT generate_series FROM generate_series(1, 3) AS gs");
@@ -34303,7 +34409,7 @@ test "generate_series with alias" {
 
 test "generate_series float step" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(1.0, 2.0, 0.5)");
@@ -34354,7 +34460,7 @@ test "generate_series float step" {
 
 test "generate_series with WHERE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT * FROM generate_series(1, 10) WHERE generate_series > 7");
@@ -34383,7 +34489,7 @@ test "INSERT RETURNING *" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34418,7 +34524,7 @@ test "INSERT RETURNING specific column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34455,7 +34561,7 @@ test "INSERT RETURNING expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34492,7 +34598,7 @@ test "UPDATE RETURNING *" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34529,7 +34635,7 @@ test "UPDATE RETURNING specific column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34569,7 +34675,7 @@ test "DELETE RETURNING *" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34606,7 +34712,7 @@ test "DELETE RETURNING specific column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34642,7 +34748,7 @@ test "UPDATE RETURNING multiple rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34684,7 +34790,7 @@ test "INSERT RETURNING multiple rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34731,7 +34837,7 @@ test "percentile_cont with integers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34771,7 +34877,7 @@ test "mode() WITHIN GROUP - all same value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34803,7 +34909,7 @@ test "percentile_cont empty table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34834,7 +34940,7 @@ test "INSERT ON CONFLICT DO NOTHING — basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34894,7 +35000,7 @@ test "INSERT ON CONFLICT DO NOTHING — no conflict" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34942,7 +35048,7 @@ test "INSERT ON CONFLICT DO UPDATE SET — basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34986,7 +35092,7 @@ test "INSERT ON CONFLICT DO UPDATE SET — uses EXCLUDED" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35036,7 +35142,7 @@ test "INSERT ON CONFLICT DO UPDATE SET — with expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35081,7 +35187,7 @@ test "INSERT ON CONFLICT DO NOTHING — multiple values, some conflict" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35128,7 +35234,7 @@ test "INSERT ON CONFLICT DO UPDATE SET — multiple assignments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35174,7 +35280,7 @@ test "INSERT ON CONFLICT DO NOTHING — with RETURNING" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35232,7 +35338,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35295,7 +35401,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35364,14 +35470,16 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
 
 test "json_each — basic object returns key-value rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM json_each('{\"a\":1,\"b\":\"hello\"}')");
     defer r.close(testing.allocator);
 
     // Collect all rows (order may vary for JSON object keys)
-    var rows_collected = std.ArrayListUnmanaged(struct { key: []const u8, value: []const u8 }){};
+    var rows_collected = std.ArrayListUnmanaged(
+        struct { key: []const u8, value: []const u8 },
+    ).empty;
     defer {
         for (rows_collected.items) |row| {
             testing.allocator.free(row.key);
@@ -35409,7 +35517,7 @@ test "json_each — basic object returns key-value rows" {
 
 test "json_each — empty object returns no rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM json_each('{}')");
@@ -35420,7 +35528,7 @@ test "json_each — empty object returns no rows" {
 
 test "json_each — NULL arg returns empty or error" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     // NULL argument should either return empty result or be handled gracefully
@@ -35433,7 +35541,7 @@ test "json_each — NULL arg returns empty or error" {
 
 test "json_each — nested object value stays as JSON text" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM json_each('{\"obj\":{\"x\":1}}')");
@@ -35450,14 +35558,14 @@ test "json_each — nested object value stays as JSON text" {
 
 test "json_each_text — string values are unquoted" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM json_each_text('{\"name\":\"alice\",\"age\":30}')");
     defer r.close(testing.allocator);
 
     // Collect rows in a map to handle order variation
-    var rows_map = std.StringHashMapUnmanaged([]const u8){};
+    var rows_map = std.StringHashMapUnmanaged([]const u8).empty;
     defer {
         var iter = rows_map.iterator();
         while (iter.next()) |entry| {
@@ -35495,7 +35603,7 @@ test "json_each_text — string values are unquoted" {
 
 test "json_each_text — null value becomes NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM json_each_text('{\"k\":null}')");
@@ -35512,7 +35620,7 @@ test "json_each_text — null value becomes NULL" {
 
 test "json_array_elements — basic array returns element rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements('[1,2,3]')");
@@ -35535,7 +35643,7 @@ test "json_array_elements — basic array returns element rows" {
 
 test "json_array_elements — array of objects" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements('[{\"x\":1},{\"x\":2}]')");
@@ -35554,7 +35662,7 @@ test "json_array_elements — array of objects" {
 
 test "json_array_elements — empty array returns no rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements('[]')");
@@ -35565,7 +35673,7 @@ test "json_array_elements — empty array returns no rows" {
 
 test "json_array_elements — with LIMIT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements('[10,20,30,40]') LIMIT 2");
@@ -35584,7 +35692,7 @@ test "json_array_elements — with LIMIT" {
 
 test "json_array_elements_text — string elements unquoted" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements_text('[\"foo\",\"bar\"]')");
@@ -35603,7 +35711,7 @@ test "json_array_elements_text — string elements unquoted" {
 
 test "json_array_elements_text — null element becomes NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM json_array_elements_text('[null,\"x\"]')");
@@ -35622,7 +35730,7 @@ test "json_array_elements_text — null element becomes NULL" {
 
 test "jsonb_each — works like json_each" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT key, value FROM jsonb_each('{\"z\":99}')");
@@ -35639,7 +35747,7 @@ test "jsonb_each — works like json_each" {
 
 test "jsonb_array_elements — works like json_array_elements" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec("SELECT value FROM jsonb_array_elements('[true,false]')");
@@ -35658,7 +35766,7 @@ test "jsonb_array_elements — works like json_array_elements" {
 
 test "json_each with WHERE clause" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(testing.allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.exec(
@@ -35667,7 +35775,7 @@ test "json_each with WHERE clause" {
     defer r.close(testing.allocator);
 
     // Collect rows to check count and verify both a and c are present
-    var keys = std.ArrayListUnmanaged([]const u8){};
+    var keys = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (keys.items) |k| testing.allocator.free(k);
         keys.deinit(testing.allocator);
@@ -35695,7 +35803,7 @@ test "LATERAL — json_each expands column from table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35715,7 +35823,7 @@ test "LATERAL — json_each expands column from table" {
     var r3 = try db.execSQL("SELECT key, value FROM t, LATERAL json_each(t.data) j");
     defer r3.close(testing.allocator);
 
-    var rows = std.ArrayListUnmanaged([2][]const u8){};
+    var rows = std.ArrayListUnmanaged([2][]const u8).empty;
     defer {
         for (rows.items) |row_pair| {
             testing.allocator.free(row_pair[0]);
@@ -35758,7 +35866,7 @@ test "LATERAL — json_each multiple rows expand independently" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35800,7 +35908,7 @@ test "LATERAL — LEFT JOIN LATERAL with empty JSON object" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35864,7 +35972,7 @@ test "LATERAL — json_array_elements expands column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35884,7 +35992,7 @@ test "LATERAL — json_array_elements expands column" {
     var r3 = try db.execSQL("SELECT t.id, e.value FROM t, LATERAL json_array_elements(t.data) e");
     defer r3.close(testing.allocator);
 
-    var values = std.ArrayListUnmanaged([]const u8){};
+    var values = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (values.items) |v| testing.allocator.free(v);
         values.deinit(testing.allocator);
@@ -35909,7 +36017,7 @@ test "LATERAL — generate_series with column as stop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35953,7 +36061,7 @@ test "row_to_json integration: basic row from table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -35993,12 +36101,12 @@ test "row_to_json integration: basic row from table" {
         const json_text = row.values[0].text;
 
         // First row should contain Alice's data
-        if (std.mem.indexOf(u8, json_text, "Alice") != null) {
+        if (std.mem.find(u8, json_text, "Alice") != null) {
             has_alice_json = true;
         }
 
         // Second row should contain Bob's data
-        if (std.mem.indexOf(u8, json_text, "Bob") != null) {
+        if (std.mem.find(u8, json_text, "Bob") != null) {
             has_bob_json = true;
         }
     }
@@ -36016,7 +36124,7 @@ test "row_to_json integration: filtered single row with WHERE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36054,7 +36162,7 @@ test "row_to_json integration: filtered single row with WHERE" {
         const json_text = row.values[0].text;
 
         // Should contain Bob (id=2) but not Alice or Charlie
-        if (std.mem.indexOf(u8, json_text, "Bob") != null) {
+        if (std.mem.find(u8, json_text, "Bob") != null) {
             found_bob = true;
         }
     }
@@ -36073,7 +36181,7 @@ test "FILTER — COUNT(*) FILTER (WHERE condition)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36124,7 +36232,7 @@ test "FILTER — COUNT(*) FILTER (WHERE false) returns 0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36164,7 +36272,7 @@ test "FILTER — SUM(x) FILTER (WHERE x > 0)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36204,7 +36312,7 @@ test "FILTER — AVG(x) FILTER (WHERE x IS NOT NULL)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36244,7 +36352,7 @@ test "FILTER — Multiple FILTER clauses in one SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36297,7 +36405,7 @@ test "FILTER — with GROUP BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36322,7 +36430,7 @@ test "FILTER — with GROUP BY" {
     );
     defer r3.close(testing.allocator);
 
-    var rows = std.ArrayListUnmanaged([2][]const u8){};
+    var rows = std.ArrayListUnmanaged([2][]const u8).empty;
     defer {
         for (rows.items) |row_pair| {
             testing.allocator.free(row_pair[0]);
@@ -36377,7 +36485,7 @@ test "FILTER — COUNT(DISTINCT x) FILTER (WHERE x > 0)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36421,7 +36529,7 @@ test "ROLLUP: basic two-column rollup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36482,7 +36590,7 @@ test "ROLLUP: one-column rollup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36525,7 +36633,7 @@ test "CUBE: basic two-column cube" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36588,7 +36696,7 @@ test "GROUPING SETS: explicit three groupings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36647,7 +36755,7 @@ test "GROUPING SETS: single grouping set" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36692,7 +36800,7 @@ test "ROLLUP: NULL in non-grouped columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36755,7 +36863,7 @@ test "GROUPING() with ROLLUP — detect grand total rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36823,7 +36931,7 @@ test "GROUPING() with GROUPING SETS — bitmask for two-arg GROUPING" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36905,7 +37013,7 @@ test "GROUPING() returns 0 for regular GROUP BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -36952,7 +37060,7 @@ test "ORDER BY ASC NULLS FIRST — NULLs appear before non-NULLs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37003,7 +37111,7 @@ test "ORDER BY ASC NULLS LAST — NULLs appear after non-NULLs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37054,7 +37162,7 @@ test "ORDER BY DESC NULLS LAST — NULLs appear after non-NULLs in DESC sort" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37105,7 +37213,7 @@ test "ORDER BY DESC NULLS FIRST — NULLs appear before non-NULLs in DESC sort" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37156,7 +37264,7 @@ test "FETCH FIRST n ROWS ONLY — basic limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37193,7 +37301,7 @@ test "FETCH NEXT n ROWS ONLY — NEXT is alias for FIRST" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37230,7 +37338,7 @@ test "FETCH FIRST 1 ROW ONLY — singular ROW keyword" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37270,7 +37378,7 @@ test "FETCH FIRST 0 ROWS ONLY — zero rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37303,7 +37411,7 @@ test "DEFAULT ASC ordering — NULLs go last without explicit NULLS clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37350,7 +37458,7 @@ test "DEFAULT DESC ordering — NULLs go first without explicit NULLS clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37397,7 +37505,7 @@ test "Multi-column ORDER BY with different NULLS policies" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37450,7 +37558,7 @@ test "NULLS FIRST with TEXT column — NULLs sort before text values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37504,7 +37612,7 @@ test "FETCH FIRST combined with OFFSET" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37544,7 +37652,7 @@ test "FETCH FIRST more rows than available" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37586,7 +37694,7 @@ test "ORDER BY with all NULLs in column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37636,7 +37744,7 @@ test "Window function ORDER BY with NULLS FIRST" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37703,7 +37811,7 @@ test "GENERATED ALWAYS AS — basic string concatenation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37755,7 +37863,7 @@ test "GENERATED ALWAYS AS — arithmetic expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37803,7 +37911,7 @@ test "GENERATED ALWAYS AS — generated column survives UPDATE of base columns" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37859,7 +37967,7 @@ test "GENERATED ALWAYS AS — error when inserting into generated column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37896,7 +38004,7 @@ test "GENERATED ALWAYS AS — generated column is selectable like any other" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -37951,7 +38059,7 @@ test "GENERATED ALWAYS AS — multiple generated columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38001,7 +38109,7 @@ test "SERIAL: auto-increment when column omitted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38034,7 +38142,7 @@ test "BIGSERIAL: auto-increment when column omitted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38073,7 +38181,7 @@ test "SERIAL: explicit value skips auto-increment" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38106,7 +38214,7 @@ test "SERIAL: INSERT without column list auto-increments" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38148,7 +38256,7 @@ test "SERIAL: multiple auto-increments in sequence" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38197,7 +38305,7 @@ test "SERIAL: auto-increment with NULL omitted from column list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38231,7 +38339,7 @@ test "CHECK: basic constraint enforced on INSERT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38255,7 +38363,7 @@ test "CHECK: NULL value passes constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38282,7 +38390,7 @@ test "CHECK: zero fails strictly-greater constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38303,7 +38411,7 @@ test "CHECK: UPDATE enforces constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38327,7 +38435,7 @@ test "CHECK: UPDATE to valid value succeeds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38357,7 +38465,7 @@ test "CHECK: multi-column expression references column by name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38383,7 +38491,7 @@ test "CHECK: text comparison constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38409,7 +38517,7 @@ test "CHECK: constraint persisted across db reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38424,7 +38532,7 @@ test "CHECK: constraint persisted across db reopen" {
     }
 
     // Reopen database
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer cleanupTestDb(&db, path);
 
     // Verify constraint is still enforced
@@ -38440,7 +38548,7 @@ test "CHECK: BETWEEN expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38474,7 +38582,7 @@ test "CHECK: IN expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38503,7 +38611,7 @@ test "CHECK: arithmetic expression" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38530,7 +38638,7 @@ test "CHECK: multiple CHECK constraints on one column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38564,7 +38672,7 @@ test "SERIAL: counter persists across db reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38581,7 +38689,7 @@ test "SERIAL: counter persists across db reopen" {
     }
 
     // Second session: counter should continue from 4
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer cleanupTestDb(&db, path);
 
     _ = try db.exec("INSERT INTO t (val) VALUES ('d')");
@@ -38604,7 +38712,7 @@ test "GENERATED ALWAYS AS — expression persists across db reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38626,7 +38734,7 @@ test "GENERATED ALWAYS AS — expression persists across db reopen" {
     }
 
     // Second session: generated column must still compute correctly
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer cleanupTestDb(&db, path);
 
     // Insert a new row — generated expression must be evaluated from catalog
@@ -38650,7 +38758,7 @@ test "ALTER TABLE ADD COLUMN — new column appears with NULL for existing rows"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38704,7 +38812,7 @@ test "ALTER TABLE ADD COLUMN with DEFAULT — existing rows get default value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38751,7 +38859,7 @@ test "ALTER TABLE RENAME COLUMN — new name accessible, old name fails" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38785,7 +38893,7 @@ test "ALTER TABLE RENAME TO — table accessible under new name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38820,7 +38928,7 @@ test "ALTER TABLE DROP COLUMN — column no longer accessible" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38855,7 +38963,7 @@ test "ALTER TABLE DROP COLUMN IF EXISTS — no error on missing column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38884,7 +38992,7 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — odd count — median" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38919,7 +39027,7 @@ test "percentile_cont(0.5) WITHIN GROUP (ORDER BY v) — even count — interpol
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -38954,7 +39062,7 @@ test "percentile_cont(0.0) and percentile_cont(1.0) — min and max" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39007,7 +39115,7 @@ test "percentile_disc(0.5) WITHIN GROUP (ORDER BY v) — discrete percentile" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39042,7 +39150,7 @@ test "percentile_disc(0.25) and percentile_disc(0.75) — quartiles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39099,7 +39207,7 @@ test "percentile_cont — NULL handling (skips NULLs)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39135,7 +39243,7 @@ test "percentile_cont ORDER BY DESC — reverses sort order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39174,7 +39282,7 @@ test "percentile_disc WITH GROUP BY — aggregate per group" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39235,7 +39343,7 @@ test "CREATE TABLE AS SELECT — basic copy of all columns from source table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39280,7 +39388,7 @@ test "CREATE TABLE AS SELECT — with column selection and WHERE filter" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39338,7 +39446,7 @@ test "CREATE TABLE AS SELECT — with computed/aliased column" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39381,7 +39489,7 @@ test "CREATE TABLE AS SELECT — with aggregation and GROUP BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39446,7 +39554,7 @@ test "CREATE TABLE AS SELECT — fails if target table already exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39470,7 +39578,7 @@ test "CREATE TABLE IF NOT EXISTS AS SELECT — succeeds then no-op on second att
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -39523,7 +39631,7 @@ test "CREATE TABLE IF NOT EXISTS AS SELECT — succeeds then no-op on second att
 test "IS DISTINCT FROM: NULL IS DISTINCT FROM NULL returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT NULL IS DISTINCT FROM NULL as result");
@@ -39542,7 +39650,7 @@ test "IS DISTINCT FROM: NULL IS DISTINCT FROM NULL returns FALSE" {
 test "IS DISTINCT FROM: NULL IS DISTINCT FROM 1 returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT NULL IS DISTINCT FROM 1 as result");
@@ -39561,7 +39669,7 @@ test "IS DISTINCT FROM: NULL IS DISTINCT FROM 1 returns TRUE" {
 test "IS DISTINCT FROM: 1 IS DISTINCT FROM 1 returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT 1 IS DISTINCT FROM 1 as result");
@@ -39580,7 +39688,7 @@ test "IS DISTINCT FROM: 1 IS DISTINCT FROM 1 returns FALSE" {
 test "IS DISTINCT FROM: 1 IS DISTINCT FROM 2 returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT 1 IS DISTINCT FROM 2 as result");
@@ -39599,7 +39707,7 @@ test "IS DISTINCT FROM: 1 IS DISTINCT FROM 2 returns TRUE" {
 test "IS DISTINCT FROM: string literals" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // 'hello' IS DISTINCT FROM 'hello' → FALSE
@@ -39630,7 +39738,7 @@ test "IS DISTINCT FROM: string literals" {
 test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM NULL returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT NULL IS NOT DISTINCT FROM NULL as result");
@@ -39649,7 +39757,7 @@ test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM NULL returns TRUE" {
 test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM 1 returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT NULL IS NOT DISTINCT FROM 1 as result");
@@ -39668,7 +39776,7 @@ test "IS NOT DISTINCT FROM: NULL IS NOT DISTINCT FROM 1 returns FALSE" {
 test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 1 returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT 1 IS NOT DISTINCT FROM 1 as result");
@@ -39687,7 +39795,7 @@ test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 1 returns TRUE" {
 test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 2 returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT 1 IS NOT DISTINCT FROM 2 as result");
@@ -39706,7 +39814,7 @@ test "IS NOT DISTINCT FROM: 1 IS NOT DISTINCT FROM 2 returns FALSE" {
 test "IS NOT DISTINCT FROM: string literals" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // 'foo' IS NOT DISTINCT FROM 'foo' → TRUE
@@ -39737,9 +39845,9 @@ test "IS NOT DISTINCT FROM: string literals" {
 test "IS DISTINCT FROM: with table columns" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    std.fs.cwd().deleteFile(":memory:") catch {};
-    defer std.fs.cwd().deleteFile(":memory:") catch {};
-    var db = try Database.open(allocator, ":memory:", .{});
+    std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE test_vals (id INTEGER, val INTEGER)");
@@ -39779,9 +39887,9 @@ test "IS DISTINCT FROM: with table columns" {
 test "IS NOT DISTINCT FROM: in WHERE clause" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    std.fs.cwd().deleteFile(":memory:") catch {};
-    defer std.fs.cwd().deleteFile(":memory:") catch {};
-    var db = try Database.open(allocator, ":memory:", .{});
+    std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE nullable_vals (id INTEGER, note TEXT)");
@@ -39811,9 +39919,9 @@ test "IS NOT DISTINCT FROM: in WHERE clause" {
 test "IS DISTINCT FROM: in WHERE clause with non-NULL values" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    std.fs.cwd().deleteFile(":memory:") catch {};
-    defer std.fs.cwd().deleteFile(":memory:") catch {};
-    var db = try Database.open(allocator, ":memory:", .{});
+    std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, ":memory:") catch {};
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE cmp_vals (id INTEGER, val INTEGER)");
@@ -39841,7 +39949,7 @@ test "IS DISTINCT FROM: in WHERE clause with non-NULL values" {
 test "IS DISTINCT FROM: with both operands NULL via expressions" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Both operands evaluate to NULL
@@ -39862,7 +39970,7 @@ test "IS DISTINCT FROM: with both operands NULL via expressions" {
 test "IS NOT DISTINCT FROM: with both operands NULL via expressions" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Both operands evaluate to NULL
@@ -39883,7 +39991,7 @@ test "IS NOT DISTINCT FROM: with both operands NULL via expressions" {
 test "scalar subquery: SELECT (SELECT 42) AS val" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT (SELECT 42) AS val");
@@ -39901,7 +40009,7 @@ test "scalar subquery: SELECT (SELECT 42) AS val" {
 test "scalar subquery: returns first column of first row from table" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE scores (s INTEGER)");
@@ -39922,7 +40030,7 @@ test "scalar subquery: returns first column of first row from table" {
 test "scalar subquery: returns NULL when subquery has no rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE empty_tbl (id INTEGER)");
@@ -39942,7 +40050,7 @@ test "scalar subquery: returns NULL when subquery has no rows" {
 test "EXISTS: returns TRUE when subquery has rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE t (id INTEGER)");
@@ -39963,7 +40071,7 @@ test "EXISTS: returns TRUE when subquery has rows" {
 test "EXISTS: returns FALSE when subquery has no matching rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE t (id INTEGER)");
@@ -39984,7 +40092,7 @@ test "EXISTS: returns FALSE when subquery has no matching rows" {
 test "NOT EXISTS: returns TRUE when subquery empty" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE t (id INTEGER)");
@@ -40005,7 +40113,7 @@ test "NOT EXISTS: returns TRUE when subquery empty" {
 test "WHERE EXISTS: filters rows based on subquery" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE users (id INTEGER, name TEXT)");
@@ -40035,7 +40143,7 @@ test "WHERE EXISTS: filters rows based on subquery" {
 test "IN (subquery): matches rows from subquery result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE t1 (id INTEGER)");
@@ -40061,7 +40169,7 @@ test "IN (subquery): matches rows from subquery result" {
 test "NOT IN (subquery): excludes rows from subquery result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE t1 (id INTEGER)");
@@ -40090,7 +40198,7 @@ test "NOT IN (subquery): excludes rows from subquery result" {
 test "scalar subquery in arithmetic expression" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT (SELECT 10) + 5 AS result");
@@ -40110,7 +40218,7 @@ test "scalar subquery in arithmetic expression" {
 test "SELECT FOR UPDATE acquires exclusive row locks" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert test data
@@ -40149,7 +40257,7 @@ test "SELECT FOR UPDATE acquires exclusive row locks" {
 test "SELECT FOR SHARE acquires shared row locks" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert test data
@@ -40188,7 +40296,7 @@ test "SELECT FOR SHARE acquires shared row locks" {
 test "SELECT FOR UPDATE NOWAIT with pre-locked row raises LockConflict" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table with test data
@@ -40244,7 +40352,7 @@ test "SELECT FOR UPDATE NOWAIT with pre-locked row raises LockConflict" {
 test "SELECT FOR UPDATE SKIP LOCKED skips pre-locked rows" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert multiple rows
@@ -40300,7 +40408,7 @@ test "SELECT FOR UPDATE SKIP LOCKED skips pre-locked rows" {
 test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create tables
@@ -40354,7 +40462,7 @@ test "SELECT FOR UPDATE OF table locks only specified table in JOIN" {
 test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert data
@@ -40429,7 +40537,7 @@ test "MERGE basic: insert when not matched" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40501,7 +40609,7 @@ test "MERGE basic: update when matched" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40572,7 +40680,7 @@ test "MERGE: insert and update in same statement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40644,7 +40752,7 @@ test "MERGE: delete when matched" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40710,7 +40818,7 @@ test "MERGE: when matched with additional condition" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40779,7 +40887,7 @@ test "MERGE: not matched by source delete" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40851,7 +40959,7 @@ test "MERGE: using subquery as source" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40922,7 +41030,7 @@ test "MERGE: no rows affected when no match and no clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -40989,7 +41097,7 @@ test "MERGE: error when target table does not exist" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41022,7 +41130,7 @@ test "MERGE: error when source table does not exist" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41050,7 +41158,7 @@ test "MERGE: handles NULL values in match column correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41117,7 +41225,7 @@ test "MERGE: with conditional WHEN MATCHED clause filters correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41191,7 +41299,7 @@ test "MERGE DELETE action: rows_affected count is accurate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41261,7 +41369,7 @@ test "MERGE DELETE action: rows_affected count is accurate" {
 test "SELECT FOR UPDATE on non-existent table returns error" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try db.beginTransaction(.read_committed);
@@ -41277,7 +41385,7 @@ test "SELECT FOR UPDATE on non-existent table returns error" {
 test "SELECT FOR UPDATE: locks released on ROLLBACK" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert test data
@@ -41317,7 +41425,7 @@ test "SELECT FOR UPDATE: locks released on ROLLBACK" {
 test "SELECT FOR UPDATE: multiple rows acquire multiple locks" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Create table and insert test data
@@ -41359,7 +41467,7 @@ test "SELECT FOR UPDATE: multiple rows acquire multiple locks" {
 test "VALUES table expr: basic select all columns" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT * FROM (VALUES (1, 'Alice'), (2, 'Bob')) AS t(id, name)");
@@ -41377,7 +41485,7 @@ test "VALUES table expr: basic select all columns" {
 test "VALUES table expr: with WHERE filter" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL(
@@ -41398,7 +41506,7 @@ test "VALUES table expr: with WHERE filter" {
 test "VALUES table expr: column access by name" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT name FROM (VALUES ('hello'), ('world')) AS t(name)");
@@ -41421,7 +41529,7 @@ test "VALUES table expr: column access by name" {
 test "VALUES table expr: numeric expressions in values" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT a, b FROM (VALUES (1+2, 3*4), (5-1, 6/2)) AS t(a, b)");
@@ -41446,7 +41554,7 @@ test "VALUES table expr: numeric expressions in values" {
 test "VALUES table expr: single column" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT x FROM (VALUES (10), (20), (30)) AS t(x)");
@@ -41471,7 +41579,7 @@ test "VALUES table expr: JOIN with real table" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -41517,7 +41625,7 @@ test "VALUES table expr: JOIN with real table" {
 test "VALUES table expr: single row" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT id, name FROM (VALUES (1, 'only')) AS t(id, name)");
@@ -41543,7 +41651,7 @@ test "VALUES table expr: single row" {
 test "VALUES table expr: NULL in values" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL(
@@ -41577,7 +41685,7 @@ test "VALUES table expr: NULL in values" {
 test "version() returns Silica version string in SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT version()");
@@ -41596,7 +41704,7 @@ test "version() returns Silica version string in SELECT" {
 test "current_user() returns 'silica' in SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT current_user()");
@@ -41615,7 +41723,7 @@ test "current_user() returns 'silica' in SELECT" {
 test "current_schema() returns 'public' in SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT current_schema()");
@@ -41634,7 +41742,7 @@ test "current_schema() returns 'public' in SELECT" {
 test "current_database() returns 'silica' in SELECT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT current_database()");
@@ -41653,7 +41761,7 @@ test "current_database() returns 'silica' in SELECT" {
 test "clock_timestamp() returns non-NULL timestamp" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT clock_timestamp()");
@@ -41672,7 +41780,7 @@ test "clock_timestamp() returns non-NULL timestamp" {
 test "txid_current() in autocommit returns positive integer" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT txid_current()");
@@ -41691,7 +41799,7 @@ test "txid_current() in autocommit returns positive integer" {
 test "txid_current() in explicit transaction returns real xid >= FIRST_NORMAL_XID" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Start explicit transaction
@@ -41729,7 +41837,7 @@ test "txid_current() in explicit transaction returns real xid >= FIRST_NORMAL_XI
 test "txid_current() returns same xid for multiple calls in same transaction" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // Start explicit transaction
@@ -41779,7 +41887,7 @@ test "txid_current() returns same xid for multiple calls in same transaction" {
 test "txid_current() returns different xids for separate transactions" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     // First transaction
@@ -41834,7 +41942,7 @@ test "txid_current() returns different xids for separate transactions" {
 test "num_nulls with mixed NULL and non-NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT num_nulls(1, NULL, 2, NULL)");
@@ -41853,7 +41961,7 @@ test "num_nulls with mixed NULL and non-NULL" {
 test "num_nonnulls with mixed NULL and non-NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT num_nonnulls(1, NULL, 2, NULL)");
@@ -41872,7 +41980,7 @@ test "num_nonnulls with mixed NULL and non-NULL" {
 test "setseed with valid seed returns NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT setseed(0.5)");
@@ -41893,13 +42001,13 @@ test "pg_table_size returns positive integer after inserting rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pg_table_size.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create and populate table
@@ -41932,13 +42040,13 @@ test "pg_total_relation_size returns value >= pg_table_size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_pg_total_size.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create and populate table
@@ -41968,7 +42076,7 @@ test "pg_total_relation_size returns value >= pg_table_size" {
 test "pg_database_size returns positive integer" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var r = try db.execSQL("SELECT pg_database_size('silica')");
@@ -41993,7 +42101,7 @@ test "trigger: AFTER INSERT ROW trigger fires and executes body SQL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42003,7 +42111,7 @@ test "trigger: AFTER INSERT ROW trigger fires and executes body SQL" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42048,7 +42156,7 @@ test "trigger: AFTER DELETE ROW trigger fires on DELETE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42058,7 +42166,7 @@ test "trigger: AFTER DELETE ROW trigger fires on DELETE" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42107,7 +42215,7 @@ test "trigger: AFTER UPDATE ROW trigger fires on UPDATE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42117,7 +42225,7 @@ test "trigger: AFTER UPDATE ROW trigger fires on UPDATE" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42166,13 +42274,13 @@ test "trigger: BEFORE INSERT trigger fires before the row is inserted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_before_insert.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42217,13 +42325,13 @@ test "trigger: AFTER INSERT fires for each row (multiple inserts)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_multiple_rows.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42274,13 +42382,13 @@ test "trigger: Disabled trigger does not fire" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_disabled.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42338,7 +42446,7 @@ test "trigger: AFTER INSERT STATEMENT trigger fires once for multi-row insert" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42348,7 +42456,7 @@ test "trigger: AFTER INSERT STATEMENT trigger fires once for multi-row insert" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the events table
@@ -42395,13 +42503,13 @@ test "TRIGGER WHEN condition TRUE fires trigger" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_when_true.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table
@@ -42447,13 +42555,13 @@ test "TRIGGER WHEN condition FALSE suppresses trigger" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_when_false.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table
@@ -42499,7 +42607,7 @@ test "TRIGGER WHEN condition with arithmetic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42509,7 +42617,7 @@ test "TRIGGER WHEN condition with arithmetic" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table
@@ -42560,13 +42668,13 @@ test "RLS USING expression filters rows in SELECT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_rls_using_filter.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -42627,13 +42735,13 @@ test "RLS USING expression with FALSE suppresses all rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_rls_using_false.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -42680,13 +42788,13 @@ test "RLS DELETE USING — only deletes rows matching policy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_rls_delete_using.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with status column
@@ -42742,13 +42850,13 @@ test "RLS UPDATE USING — only updates rows matching policy" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_rls_update_using.db", .{dir_path});
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with category and price
@@ -42823,7 +42931,7 @@ test "RLS INSERT WITH CHECK — blocks violating inserts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42833,7 +42941,7 @@ test "RLS INSERT WITH CHECK — blocks violating inserts" {
         .{dir_path},
     );
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with salary column
@@ -42884,7 +42992,7 @@ test "RLS INSERT WITH CHECK — allows valid inserts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -42894,7 +43002,7 @@ test "RLS INSERT WITH CHECK — allows valid inserts" {
         .{dir_path},
     );
 
-    var db = try Database.open(allocator, path, .{});
+    var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
     // Create table with salary column
@@ -42947,7 +43055,7 @@ test "RLS INSERT WITH CHECK — allows valid inserts" {
 test "json_object_agg: basic aggregation of text key and integer value" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE kv (k TEXT, v INTEGER)");
@@ -42970,7 +43078,7 @@ test "json_object_agg: basic aggregation of text key and integer value" {
 test "json_object_agg: jsonb_object_agg alias produces same result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE kv2 (k TEXT, v INTEGER)");
@@ -42992,7 +43100,7 @@ test "json_object_agg: jsonb_object_agg alias produces same result" {
 test "json_object_agg: text value is JSON-escaped" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE kv3 (k TEXT, v TEXT)");
@@ -43013,7 +43121,7 @@ test "json_object_agg: text value is JSON-escaped" {
 test "json_object_agg: empty table returns NULL" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE kv4 (k TEXT, v INTEGER)");
@@ -43031,7 +43139,7 @@ test "json_object_agg: empty table returns NULL" {
 test "json_object_agg: with GROUP BY produces per-group objects" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE props (cat TEXT, k TEXT, v INTEGER)");
@@ -43062,7 +43170,7 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
 test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE kv_std (k TEXT, v INTEGER)");
@@ -43084,7 +43192,7 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
 test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE nums (id INTEGER, val INTEGER)");
@@ -43109,7 +43217,7 @@ test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
 test "string_agg ORDER BY ASC produces alphabetically sorted result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE names (id INTEGER, name TEXT)");
@@ -43130,7 +43238,7 @@ test "string_agg ORDER BY ASC produces alphabetically sorted result" {
 test "string_agg ORDER BY DESC produces reverse alphabetically sorted result" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE names2 (id INTEGER, name TEXT)");
@@ -43151,7 +43259,7 @@ test "string_agg ORDER BY DESC produces reverse alphabetically sorted result" {
 test "array_agg ORDER BY produces sorted JSON array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE nums (val INTEGER)");
@@ -43173,7 +43281,7 @@ test "array_agg ORDER BY produces sorted JSON array" {
 test "string_agg with GROUP BY and ORDER BY produces ordered per-group concatenation" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE items (cat TEXT, item TEXT)");
@@ -43210,7 +43318,7 @@ test "string_agg with GROUP BY and ORDER BY produces ordered per-group concatena
 test "string_agg ORDER BY numeric column sorts correctly" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE scores (name TEXT, score INTEGER)");
@@ -43231,7 +43339,7 @@ test "string_agg ORDER BY numeric column sorts correctly" {
 test "json_agg ORDER BY different column returns array in specified order" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE people (id INTEGER, name TEXT)");
@@ -43253,7 +43361,7 @@ test "json_agg ORDER BY different column returns array in specified order" {
 test "string_agg with FILTER and ORDER BY combines both clauses" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE filtered (val TEXT, keep INTEGER)");
@@ -43276,7 +43384,7 @@ test "string_agg with FILTER and ORDER BY combines both clauses" {
 test "string_agg ORDER BY with NULL values in sort column (NULLs last)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE sort_nulls (name TEXT, priority INTEGER)");
@@ -43297,7 +43405,7 @@ test "string_agg ORDER BY with NULL values in sort column (NULLs last)" {
 test "string_agg ORDER BY multiple columns (compound sort key)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE multi_sort (id INTEGER, cat TEXT, name TEXT)");
@@ -43321,7 +43429,7 @@ test "string_agg ORDER BY multiple columns (compound sort key)" {
 test "string_agg ORDER BY with NULL values in aggregated column (should skip NULLs)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE agg_nulls (val TEXT, sort_key INTEGER)");
@@ -43342,7 +43450,7 @@ test "string_agg ORDER BY with NULL values in aggregated column (should skip NUL
 test "array_agg ORDER BY DESC with integers (reverse numeric order)" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE nums_desc (val INTEGER)");
@@ -43363,7 +43471,7 @@ test "array_agg ORDER BY DESC with integers (reverse numeric order)" {
 test "json_agg ORDER BY with GROUP BY: per-group ordered arrays" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     _ = try db.exec("CREATE TABLE grouped_agg (cat TEXT, val INTEGER)");
@@ -43401,7 +43509,7 @@ test "COPY FROM basic CSV import without header" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43418,7 +43526,7 @@ test "COPY FROM basic CSV import without header" {
 
     // Write CSV file (2 rows of data)
     const csv_content = "1,Alice,30\n2,Bob,25\n";
-    try std.fs.cwd().writeFile(.{ .sub_path = csv_path, .data = csv_content });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = csv_path, .data = csv_content });
 
     // COPY FROM the CSV file
     var sql_buf: [768]u8 = undefined;
@@ -43442,7 +43550,7 @@ test "COPY FROM with HEADER skips first line" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43459,7 +43567,7 @@ test "COPY FROM with HEADER skips first line" {
 
     // Write CSV file with header row
     const csv_content = "id,product_name,price\n1,Widget,9.99\n2,Gadget,19.99\n3,Doohickey,14.50\n";
-    try std.fs.cwd().writeFile(.{ .sub_path = csv_path, .data = csv_content });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = csv_path, .data = csv_content });
 
     // COPY FROM with HEADER option
     var sql_buf: [768]u8 = undefined;
@@ -43487,7 +43595,7 @@ test "COPY FROM with custom DELIMITER" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43508,7 +43616,7 @@ test "COPY FROM with custom DELIMITER" {
 
     // Write pipe-delimited CSV file
     const csv_content = "alpha|beta|gamma\none|two|three\n";
-    try std.fs.cwd().writeFile(.{ .sub_path = csv_path, .data = csv_content });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = csv_path, .data = csv_content });
 
     // COPY FROM with custom delimiter
     var sql_buf: [768]u8 = undefined;
@@ -43536,7 +43644,7 @@ test "COPY TO basic export to CSV" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43561,10 +43669,11 @@ test "COPY TO basic export to CSV" {
     defer r3.close(testing.allocator);
 
     // Verify file was created and contains data
-    const file = try std.fs.cwd().openFile(csv_path, .{});
-    defer file.close();
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, csv_path, .{});
+    defer file.close(std.testing.io);
 
-    const content = try file.readToEndAlloc(testing.allocator, 10_000);
+    var file_reader = file.reader(testing.io, &.{});
+    const content = try file_reader.interface.allocRemaining(testing.allocator, .limited(10_000));
     defer testing.allocator.free(content);
 
     // Should contain both rows as CSV: each row has id,name on its own line
@@ -43585,7 +43694,7 @@ test "COPY TO with HEADER includes column names" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43614,14 +43723,15 @@ test "COPY TO with HEADER includes column names" {
     defer r3.close(testing.allocator);
 
     // Verify file contains header row
-    const file = try std.fs.cwd().openFile(csv_path, .{});
-    defer file.close();
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, csv_path, .{});
+    defer file.close(std.testing.io);
 
-    const content = try file.readToEndAlloc(testing.allocator, 10_000);
+    var file_reader = file.reader(testing.io, &.{});
+    const content = try file_reader.interface.allocRemaining(testing.allocator, .limited(10_000));
     defer testing.allocator.free(content);
 
     // First line should be the header row with both column names separated by comma
-    const first_line_end = std.mem.indexOfScalar(u8, content, '\n') orelse content.len;
+    const first_line_end = std.mem.findScalar(u8, content, '\n') orelse content.len;
     const first_line = std.mem.trim(u8, content[0..first_line_end], "\r");
     try testing.expectEqualStrings("id,item_name", first_line);
     // Data row should follow: 10,Widget
@@ -43633,7 +43743,7 @@ test "COPY (query) TO exports query result subset" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43665,10 +43775,11 @@ test "COPY (query) TO exports query result subset" {
     defer r3.close(testing.allocator);
 
     // Verify file contains only 2 rows (the completed orders)
-    const file = try std.fs.cwd().openFile(csv_path, .{});
-    defer file.close();
+    const file = try std.Io.Dir.cwd().openFile(std.testing.io, csv_path, .{});
+    defer file.close(std.testing.io);
 
-    const content = try file.readToEndAlloc(testing.allocator, 10_000);
+    var file_reader = file.reader(testing.io, &.{});
+    const content = try file_reader.interface.allocRemaining(testing.allocator, .limited(10_000));
     defer testing.allocator.free(content);
 
     // Should contain completed orders but not pending
@@ -43682,7 +43793,7 @@ test "COPY FROM nonexistent file returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43705,7 +43816,7 @@ test "COPY FROM type coercion across columns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43722,7 +43833,7 @@ test "COPY FROM type coercion across columns" {
 
     // Write CSV with mixed types
     const csv_content = "1,Widget,9.99\n2,Gadget,19.50\n";
-    try std.fs.cwd().writeFile(.{ .sub_path = csv_path, .data = csv_content });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = csv_path, .data = csv_content });
 
     // COPY FROM
     var sql_buf: [768]u8 = undefined;
@@ -43750,7 +43861,7 @@ test "ALTER COLUMN SET DEFAULT applies to new inserts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43780,7 +43891,7 @@ test "ALTER COLUMN DROP DEFAULT removes default" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43819,7 +43930,7 @@ test "ALTER COLUMN SET NOT NULL adds constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43851,7 +43962,7 @@ test "ALTER COLUMN DROP NOT NULL removes constraint" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43887,7 +43998,7 @@ test "ALTER COLUMN SET DEFAULT with string literal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43921,7 +44032,7 @@ test "ALTER COLUMN SET DEFAULT persists across reopen" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43943,7 +44054,7 @@ test "ALTER COLUMN SET DEFAULT persists across reopen" {
 
     // Second session: reopen DB, verify default is still there
     {
-        var db = try Database.open(testing.allocator, path, .{});
+        var db = try Database.open(std.testing.io, testing.allocator, path, .{});
         defer db.close();
 
         // Insert without specifying qty
@@ -43970,7 +44081,7 @@ test "trigger WHEN (NEW.col > threshold) fires only when condition true on INSER
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -43980,7 +44091,7 @@ test "trigger WHEN (NEW.col > threshold) fires only when condition true on INSER
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table with an amount column
@@ -44030,7 +44141,7 @@ test "trigger WHEN (OLD.status != NEW.status) fires only on UPDATE change" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44040,7 +44151,7 @@ test "trigger WHEN (OLD.status != NEW.status) fires only on UPDATE change" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table with a status column
@@ -44094,7 +44205,7 @@ test "trigger WHEN (OLD.amount < 0) fires on DELETE with OLD row reference" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44104,7 +44215,7 @@ test "trigger WHEN (OLD.amount < 0) fires on DELETE with OLD row reference" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table with an amount column
@@ -44157,7 +44268,7 @@ test "trigger WHEN (NEW.col < 0) condition false suppresses INSERT trigger" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44167,7 +44278,7 @@ test "trigger WHEN (NEW.col < 0) condition false suppresses INSERT trigger" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table
@@ -44219,7 +44330,7 @@ test "trigger WHEN (NEW.col >= 0 AND NEW.col <= 50) compound condition on INSERT
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44229,7 +44340,7 @@ test "trigger WHEN (NEW.col >= 0 AND NEW.col <= 50) compound condition on INSERT
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the main table
@@ -44291,7 +44402,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - basic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44372,7 +44483,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - uses target column value i
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44451,7 +44562,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN DELETE - verifies delete still work
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44518,7 +44629,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE THEN UPDATE - empty source updates all" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44579,7 +44690,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN DELETE - filters corr
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44671,7 +44782,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE AND condition THEN UPDATE - conditional 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44764,7 +44875,7 @@ test "MERGE: WHEN NOT MATCHED BY SOURCE - multiple clauses with conditions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44866,7 +44977,7 @@ test "FETCH FIRST n ROWS WITH TIES — basic, returns tied rows at boundary" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44932,7 +45043,7 @@ test "FETCH FIRST n ROWS WITH TIES — no tie at boundary, returns exactly n row
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -44993,7 +45104,7 @@ test "FETCH FIRST n ROWS WITH TIES — all remaining rows tie" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45039,7 +45150,7 @@ test "FETCH FIRST 1 ROWS WITH TIES — single row with no tie" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45091,7 +45202,7 @@ test "FETCH FIRST n ROWS WITH TIES — with NULL values and NULLS LAST" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45146,7 +45257,7 @@ test "trigger: UPDATE OF salary fires when salary column is updated" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45156,7 +45267,7 @@ test "trigger: UPDATE OF salary fires when salary column is updated" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the employees table
@@ -45209,7 +45320,7 @@ test "trigger: UPDATE OF salary suppressed when only name column is updated" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45219,7 +45330,7 @@ test "trigger: UPDATE OF salary suppressed when only name column is updated" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the employees table
@@ -45272,7 +45383,7 @@ test "trigger: UPDATE OF (multiple columns) fires when any specified column is u
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45282,7 +45393,7 @@ test "trigger: UPDATE OF (multiple columns) fires when any specified column is u
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the employees table
@@ -45335,7 +45446,7 @@ test "trigger: UPDATE OF (multiple columns) suppressed when no specified column 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45345,7 +45456,7 @@ test "trigger: UPDATE OF (multiple columns) suppressed when no specified column 
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the employees table
@@ -45399,13 +45510,13 @@ test "trigger: Regular AFTER UPDATE (without UPDATE OF) fires for all updates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_trigger_regular_update.db", .{dir_path});
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create the employees table
@@ -45459,7 +45570,7 @@ test "gist index INSERT maintains index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45500,7 +45611,7 @@ test "gist index DELETE removes index entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45543,7 +45654,7 @@ test "gin index INSERT maintains index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45584,7 +45695,7 @@ test "gin index DELETE removes index entry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45627,7 +45738,7 @@ test "gist index created with USING GIN keyword recognizes gin in catalog" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45659,7 +45770,7 @@ test "GIN index on array column — catalog wiring sets array_ops opclass" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45690,7 +45801,7 @@ test "GIN index on jsonb column — catalog wiring sets jsonb_ops opclass" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45721,7 +45832,7 @@ test "GIN index on tsvector column assigns tsvector_ops opclass" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45752,7 +45863,7 @@ test "GIN index on scalar column — backward compatibility (gin_opclass remains
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45782,7 +45893,7 @@ test "GIN native storage — array_ops INSERT populates native GIN posting list"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45853,7 +45964,7 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45927,7 +46038,7 @@ test "GIN native storage — jsonb_ops INSERT populates native GIN posting list"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -45999,7 +46110,7 @@ test "GIN native storage — tsvector_ops INSERT verifies opclass and GIN search
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46052,7 +46163,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46147,7 +46258,7 @@ test "GinIndexScanOp basic single match — returns matching row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46229,7 +46340,7 @@ test "GinIndexScanOp multiple matches — returns all matching rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46301,7 +46412,7 @@ test "GinIndexScanOp no match — returns null immediately" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46357,7 +46468,7 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46392,6 +46503,7 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
     // Create an MVCC context with a snapshot that makes the inserted row invisible
     // (simulating a concurrent transaction started before the insert)
     const mvcc_ctx = executor_mod.MvccContext{
+        .io = std.testing.io,
         .snapshot = .{ .xmin = 0, .xmax = 1, .active_xids = &.{}, .allocator = null },
         .current_xid = 100,
         .current_cid = 0,
@@ -46429,7 +46541,7 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46497,7 +46609,7 @@ test "GinIndexScanOp strategy 1 (overlaps/OR) — returns union of matches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46554,7 +46666,7 @@ test "GinIndexScanOp strategy 1 (overlaps/OR) — returns union of matches" {
     defer gin_scan.close();
 
     var result_count: usize = 0;
-    var found_ids = std.ArrayListUnmanaged(i64){};
+    var found_ids = std.ArrayListUnmanaged(i64).empty;
     defer found_ids.deinit(allocator);
 
     while (try gin_scan.next()) |row| : (result_count += 1) {
@@ -46572,7 +46684,7 @@ test "multiple rows with gist index — all found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46618,7 +46730,7 @@ test "TABLESAMPLE BERNOULLI(100) returns all rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46653,7 +46765,7 @@ test "TABLESAMPLE BERNOULLI(0) returns no rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46688,7 +46800,7 @@ test "TABLESAMPLE BERNOULLI(50) REPEATABLE is deterministic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46740,7 +46852,7 @@ test "TABLESAMPLE SYSTEM(100) returns all rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46775,7 +46887,7 @@ test "TABLESAMPLE BERNOULLI with alias" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46811,7 +46923,7 @@ test "window EXCLUDE CURRENT ROW: SUM excludes current row from running total" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46860,7 +46972,7 @@ test "window EXCLUDE NO OTHERS: explicit — same as default running SUM" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46897,7 +47009,7 @@ test "window EXCLUDE GROUP: excludes all peers from full-partition frame" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46948,7 +47060,7 @@ test "window EXCLUDE TIES: excludes peers but not current row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -46991,7 +47103,7 @@ test "window EXCLUDE CURRENT ROW: COUNT(*) reduces by one per row" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47031,7 +47143,7 @@ test "SIMILAR TO: basic pattern matching in WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47095,7 +47207,7 @@ test "SIMILAR TO: alternation pattern" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47141,7 +47253,7 @@ test "SIMILAR TO: quantifier patterns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47198,7 +47310,7 @@ test "SIMILAR TO: character class pattern" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47238,7 +47350,7 @@ test "SIMILAR TO: NOT SIMILAR TO excludes matching rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47283,7 +47395,7 @@ test "SIMILAR TO: NULL value handling" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47321,7 +47433,7 @@ test "SIMILAR TO: underscore wildcard" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47364,7 +47476,7 @@ test "SIMILAR TO: grouping and quantifiers" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47412,7 +47524,7 @@ test "row constructor: (a, b) = (1, 2) equality" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47457,7 +47569,7 @@ test "row constructor: (a, b) <> (3, 4) inequality" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47504,7 +47616,7 @@ test "row constructor: (a, b) < (2, 0) lexicographic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47558,7 +47670,7 @@ test "row constructor: (a, b) IN ((1, 2), (5, 6))" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47609,7 +47721,7 @@ test "row constructor: ROW(a, b) = ROW(1, 2) explicit keyword" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47653,7 +47765,7 @@ test "row constructor: (a, b) = (1, 2) with NULL returns NULL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47696,7 +47808,7 @@ test "TRUNCATE TABLE removes all rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47735,7 +47847,7 @@ test "TRUNCATE TABLE without TABLE keyword" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47774,7 +47886,7 @@ test "TRUNCATE TABLE on empty table succeeds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47803,7 +47915,7 @@ test "TRUNCATE TABLE multiple tables" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47861,7 +47973,7 @@ test "TRUNCATE TABLE preserves schema" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47901,7 +48013,7 @@ test "TRUNCATE TABLE clears secondary indexes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47947,7 +48059,7 @@ test "TRUNCATE TABLE non-existent table returns error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -47981,7 +48093,7 @@ fn expectBooleanResult(db: *Database, sql: []const u8, expected: bool) !void {
 test "IS JSON: valid object literal returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT '{\"a\":1}' IS JSON as result", true);
@@ -47990,7 +48102,7 @@ test "IS JSON: valid object literal returns TRUE" {
 test "IS JSON: malformed text returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT 'not json' IS JSON as result", false);
@@ -47999,7 +48111,7 @@ test "IS JSON: malformed text returns FALSE" {
 test "IS NOT JSON: malformed text returns TRUE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT 'not json' IS NOT JSON as result", true);
@@ -48008,7 +48120,7 @@ test "IS NOT JSON: malformed text returns TRUE" {
 test "IS JSON OBJECT: object matches, array does not" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT '{\"a\":1}' IS JSON OBJECT as result", true);
@@ -48018,7 +48130,7 @@ test "IS JSON OBJECT: object matches, array does not" {
 test "IS JSON ARRAY: array matches, object does not" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT '[1,2,3]' IS JSON ARRAY as result", true);
@@ -48028,7 +48140,7 @@ test "IS JSON ARRAY: array matches, object does not" {
 test "IS JSON SCALAR: number matches, object/array do not" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT '42' IS JSON SCALAR as result", true);
@@ -48040,7 +48152,7 @@ test "IS JSON SCALAR: number matches, object/array do not" {
 test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     var result = try db.execSQL("SELECT NULL IS JSON as result");
@@ -48069,7 +48181,7 @@ test "IS JSON: NULL operand yields NULL (unknown), not TRUE/FALSE" {
 test "IS JSON: non-string operand (integer) returns FALSE" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var db = try Database.open(allocator, ":memory:", .{});
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
     defer db.close();
 
     try expectBooleanResult(&db, "SELECT 42 IS JSON as result", false);
@@ -48080,7 +48192,7 @@ test "IS JSON: filters rows in WHERE clause" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48099,7 +48211,7 @@ test "IS JSON: filters rows in WHERE clause" {
 
     var result = try db.execSQL("SELECT id FROM docs WHERE payload IS JSON ORDER BY id");
     defer result.close(testing.allocator);
-    var ids = std.ArrayListUnmanaged(i64){};
+    var ids = std.ArrayListUnmanaged(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
@@ -48115,7 +48227,7 @@ test "PreparedStatement: numbered params can be prepared and executed twice in a
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48124,7 +48236,7 @@ test "PreparedStatement: numbered params can be prepared and executed twice in a
         "{s}/test_prepared_numbered_params_twice.db",
         .{dir_path},
     );
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     _ = try db.execSQL("CREATE TABLE test_params (id INTEGER, name TEXT, value INTEGER)");
@@ -48203,7 +48315,7 @@ test "concurrent multi-threaded SQL execution on shared Database" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48213,7 +48325,7 @@ test "concurrent multi-threaded SQL execution on shared Database" {
         .{dir_path},
     );
 
-    var db = try Database.open(testing.allocator, path, .{});
+    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
     defer db.close();
 
     // Create table
@@ -48284,7 +48396,7 @@ test "GIN cutover — jsonb_ops @> uses native GIN scan and excludes non-matchin
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48322,7 +48434,7 @@ test "GIN cutover — jsonb_ops @> uses native GIN scan and excludes non-matchin
     defer result.close(testing.allocator);
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -48340,7 +48452,7 @@ test "GIN cutover — jsonb_ops @> with no matches returns empty result" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48378,7 +48490,7 @@ test "GIN cutover — tsvector_ops @@ uses native GIN scan and excludes non-matc
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48421,7 +48533,7 @@ test "GIN cutover — array_ops @> uses native GIN scan and excludes non-matchin
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48449,7 +48561,7 @@ test "GIN cutover — array_ops @> uses native GIN scan and excludes non-matchin
     defer result.close(testing.allocator);
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(testing.allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -48555,7 +48667,7 @@ test "step 3: btree index with covering_storage=true writes covering entry, not 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48645,7 +48757,7 @@ test "step 3: btree index with covering_storage=false writes plain row_key (back
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48701,7 +48813,7 @@ test "step 3: hash index ignores covering_storage flag (no-op for non-btree)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48759,7 +48871,7 @@ test "step 4: CREATE INDEX INCLUDE sets covering_storage and writes covering ent
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48831,7 +48943,7 @@ test "step 4: CREATE INDEX without INCLUDE keeps covering_storage=false (backwar
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48905,7 +49017,7 @@ test "step 6: Full scan with covering index uses Index Only Scan path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -48943,7 +49055,7 @@ test "step 6: Full scan with covering index uses Index Only Scan path" {
 
     // THIS ASSERTION WILL FAIL until step 6 is implemented (plan will say "Scan:" instead of "Index
     // Only Scan:")
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") != null);
 
     // Verify SELECT results are correct (regression guard for incorrect implementations)
     var select_result = try db.execSQL("SELECT name, email FROM users ORDER BY name");
@@ -48987,7 +49099,7 @@ test "step 6: WHERE equality on indexed column uses Index Only Scan path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49032,7 +49144,7 @@ test "step 6: WHERE equality on indexed column uses Index Only Scan path" {
 
     // THIS ASSERTION WILL FAIL until step 6 is implemented (plan will say "Scan:" instead of "Index
     // Only Scan:")
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") != null);
 
     // Verify SELECT results are correct
     var select_result = try db.execSQL(
@@ -49069,7 +49181,7 @@ test "step 6: SELECT * must fallback to heap scan (not in covering index)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49107,9 +49219,9 @@ test "step 6: SELECT * must fallback to heap scan (not in covering index)" {
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan (because category is not covered)
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
     // Should use regular Scan
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Scan: products") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Scan: products") != null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL("SELECT id, name, category FROM products");
@@ -49136,7 +49248,7 @@ test "step 6: Partial coverage fallback to heap scan" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49174,9 +49286,9 @@ test "step 6: Partial coverage fallback to heap scan" {
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan because discount is not covered
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
     // Should use regular Scan
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Scan: sales") != null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Scan: sales") != null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL("SELECT product, amount, discount FROM sales");
@@ -49202,7 +49314,7 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49239,7 +49351,7 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     defer explain_result.close(allocator);
 
     // Should NOT use Index Only Scan (non-covering index)
-    try testing.expect(std.mem.indexOf(u8, explain_result.message, "Index Only Scan") == null);
+    try testing.expect(std.mem.find(u8, explain_result.message, "Index Only Scan") == null);
 
     // Verify SELECT results are correct (regression guard)
     var select_result = try db.execSQL(
@@ -49366,7 +49478,7 @@ test "phase 0b: insertIndexEntries with composite_key=true allows duplicate inde
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49454,7 +49566,7 @@ test "phase 0b: deleteIndexEntries with composite_key=true removes only the spec
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49535,7 +49647,7 @@ test "phase 0b: collectRowKeysForEquality returns all row_keys for a given idx_k
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49636,7 +49748,7 @@ test "phase 0b: collectRowKeysForEquality returns empty slice when no matches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49696,7 +49808,7 @@ test "phase 0b: composite_key=false (legacy) rejects duplicate values for unique
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49751,7 +49863,7 @@ test "phase 0d: CREATE INDEX on non-unique column sets composite_key=true" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49789,7 +49901,7 @@ test "phase 0d: CREATE UNIQUE INDEX keeps composite_key=false" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49826,7 +49938,7 @@ test "phase 0d: end-to-end INSERT with duplicate indexed value on non-unique ind
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49896,7 +50008,7 @@ test "phase 5: Bitmap-OR basic correctness — two indexed columns with OR predi
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -49943,7 +50055,7 @@ test "phase 5: Bitmap-OR basic correctness — two indexed columns with OR predi
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -49964,7 +50076,7 @@ test "phase 5: Bitmap-AND basic correctness — two indexed columns with AND pre
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50015,7 +50127,7 @@ test "phase 5: Bitmap-AND basic correctness — two indexed columns with AND pre
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50034,7 +50146,7 @@ test "phase 5: Mixed AND-of-OR predicate falls back correctly (no regression)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50076,7 +50188,7 @@ test "phase 5: Mixed AND-of-OR predicate falls back correctly (no regression)" {
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50096,7 +50208,7 @@ test "phase 5: OR with one non-indexed column falls back correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50142,7 +50254,7 @@ test "phase 5: OR with one non-indexed column falls back correctly" {
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50162,7 +50274,7 @@ test "phase 5: MVCC visibility through bitmap-OR path — invisible rows do not 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50208,7 +50320,7 @@ test "phase 5: MVCC visibility through bitmap-OR path — invisible rows do not 
 
     try testing.expect(result.rows != null);
 
-    var ids = std.ArrayList(i64){};
+    var ids = std.ArrayList(i64).empty;
     defer ids.deinit(allocator);
     while (try result.rows.?.next()) |*rp| {
         var row = rp.*;
@@ -50231,7 +50343,7 @@ test "phase 5: Empty result correctness — bitmap-OR/AND with zero matches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50306,7 +50418,7 @@ test "phase 5: OperatorChain reuse with JOIN of filtered subqueries (memory leak
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50400,7 +50512,7 @@ test "MATCH_RECOGNIZE: classic V-shape stock price pattern" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50447,7 +50559,7 @@ test "MATCH_RECOGNIZE: ALL ROWS PER MATCH outputs all matched rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50490,7 +50602,7 @@ test "MATCH_RECOGNIZE: PARTITION BY with multiple partitions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50545,7 +50657,7 @@ test "MATCH_RECOGNIZE: MEASURES with FIRST/LAST/MATCH_NUMBER/CLASSIFIER" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50608,7 +50720,7 @@ test "MATCH_RECOGNIZE: AFTER MATCH SKIP TO NEXT ROW allows overlapping matches" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50651,7 +50763,7 @@ test "MATCH_RECOGNIZE: AFTER MATCH SKIP PAST LAST ROW prevents overlapping match
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50690,7 +50802,7 @@ test "MATCH_RECOGNIZE: error path - DEFINE variable not in PATTERN" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50718,7 +50830,7 @@ test "MATCH_RECOGNIZE: error path - missing ORDER BY" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50745,7 +50857,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: RUNNING LAST() in ALL ROWS PER MATCH g
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50776,7 +50888,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: RUNNING LAST() in ALL ROWS PER MATCH g
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify running_last values
-    var running_last_values = std.ArrayListUnmanaged(i64){};
+    var running_last_values = std.ArrayListUnmanaged(i64).empty;
     defer running_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {
@@ -50807,7 +50919,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: FINAL LAST() in ALL ROWS PER MATCH is 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50838,7 +50950,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: FINAL LAST() in ALL ROWS PER MATCH is 
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify final_last values
-    var final_last_values = std.ArrayListUnmanaged(i64){};
+    var final_last_values = std.ArrayListUnmanaged(i64).empty;
     defer final_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {
@@ -50866,7 +50978,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: no keyword defaults to RUNNING (grows 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -50897,7 +51009,7 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: no keyword defaults to RUNNING (grows 
     defer r3.close(testing.allocator);
 
     // Collect all rows and verify default_last values
-    var default_last_values = std.ArrayListUnmanaged(i64){};
+    var default_last_values = std.ArrayListUnmanaged(i64).empty;
     defer default_last_values.deinit(testing.allocator);
 
     while (try r3.rows.?.next()) |*row_ptr| {

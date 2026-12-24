@@ -117,8 +117,8 @@ pub const Regex = struct {
         compiler.arena = arena;
         compiler.alloc = alloc;
         compiler.group_count = group_count;
-        compiler.insts = std.ArrayListUnmanaged(Inst){};
-        compiler.char_classes = std.ArrayListUnmanaged(CharClass){};
+        compiler.insts = std.ArrayListUnmanaged(Inst).empty;
+        compiler.char_classes = std.ArrayListUnmanaged(CharClass).empty;
         defer compiler.insts.deinit(alloc);
         defer compiler.char_classes.deinit(alloc);
 
@@ -126,7 +126,7 @@ pub const Regex = struct {
 
         const insts = try alloc.dupe(Inst, compiler.insts.items);
 
-        var char_classes_out = std.ArrayListUnmanaged(CharClass){};
+        var char_classes_out = std.ArrayListUnmanaged(CharClass).empty;
 
         for (compiler.char_classes.items) |cc| {
             const items = try alloc.dupe(ClsItem, cc.items);
@@ -220,7 +220,7 @@ pub const Regex = struct {
         saves: *[64]?usize,
         flags: Flags,
     ) Error!?usize {
-        var stack = std.ArrayListUnmanaged(Thread){};
+        var stack = std.ArrayListUnmanaged(Thread).empty;
         defer stack.deinit(alloc);
 
         try stack.append(alloc, Thread{ .pc = 0, .pos = start_pos, .saves = saves.* });
@@ -370,7 +370,7 @@ pub const Regex = struct {
         global: bool,
         flags: Flags,
     ) Error![]u8 {
-        var result = std.ArrayListUnmanaged(u8){};
+        var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(alloc);
 
         var search_pos: usize = 0;
@@ -449,7 +449,7 @@ const Parser = struct {
     }
 
     fn parseExpr(self: *Parser) Error!*const Node {
-        var terms = std.ArrayListUnmanaged(*const Node){};
+        var terms = std.ArrayListUnmanaged(*const Node).empty;
 
         try terms.append(self.arena, try self.parseTerm());
 
@@ -472,7 +472,7 @@ const Parser = struct {
     }
 
     fn parseTerm(self: *Parser) Error!*const Node {
-        var factors = std.ArrayListUnmanaged(*const Node){};
+        var factors = std.ArrayListUnmanaged(*const Node).empty;
 
         while (self.peek() != null and self.peek() != '|' and self.peek() != ')') {
             try factors.append(self.arena, try self.parseFactor());
@@ -544,7 +544,7 @@ const Parser = struct {
                     if (self.consume() != '}') return Error.InvalidPattern;
 
                     // Expand into AST: min mandatory copies + optional tail
-                    var parts = std.ArrayListUnmanaged(*const Node){};
+                    var parts = std.ArrayListUnmanaged(*const Node).empty;
                     var i: u32 = 0;
                     while (i < min) : (i += 1) {
                         try parts.append(self.arena, atom);
@@ -690,7 +690,7 @@ const Parser = struct {
     }
 
     fn parseCharClass(self: *Parser) Error!*const Node {
-        var items = std.ArrayListUnmanaged(ClsItem){};
+        var items = std.ArrayListUnmanaged(ClsItem).empty;
 
         const negated = if (self.peek() == '^') neg: {
             _ = self.consume();

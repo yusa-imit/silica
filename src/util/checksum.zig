@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-const Crc32c = std.hash.crc.Crc32Iscsi;
+const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
 /// Compute CRC32C checksum over the given data.
 pub fn crc32c(data: []const u8) u32 {
@@ -15,8 +15,10 @@ pub fn crc32c(data: []const u8) u32 {
 /// Compute CRC32C checksum incrementally, starting from a previous value.
 pub fn crc32cUpdate(prev: u32, data: []const u8) u32 {
     var h = Crc32c.init();
-    // Reverse the finalization of the previous value to get internal state
-    h.crc = prev ^ 0xFFFFFFFF;
+    // `h.crc` now holds the state for prev = 0 (no data). The rest of any state is `prev` xored
+    // onto it, whatever form std keeps it in: the raw register in its table version, the finished
+    // value in its SSE4.2 version. Assuming the raw register corrupts WAL checksums on x86-64.
+    h.crc ^= prev;
     h.update(data);
     return h.final();
 }
@@ -112,6 +114,14 @@ test "crc32c all 0xFF buffer" {
     const result = crc32c(&buf);
     try std.testing.expect(result != 0);
     try std.testing.expect(verify(&buf, result));
+}
+
+test "crc32c incremental reaches the known value at every split" {
+    const data = "123456789";
+    for (0..data.len + 1) |split| {
+        const partial = crc32c(data[0..split]);
+        try std.testing.expectEqual(0xE3069283, crc32cUpdate(partial, data[split..]));
+    }
 }
 
 test "crc32c empty update preserves value" {
