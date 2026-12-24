@@ -4275,46 +4275,45 @@ test "backward compatibility: deserialize old format without is_unique and index
     // [col_index:u16][root_page_id:u32]
     // Missing: is_unique (1 byte) and index_type (1 byte) and included_columns
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
     // data_root_page_id
-    try buf.writer(allocator).writeInt(u32, 70, .little);
+    try buf.writer.writeInt(u32, 70, .little);
 
     // column_count = 2
-    try buf.writer(allocator).writeInt(u16, 2, .little);
+    try buf.writer.writeInt(u16, 2, .little);
 
     // Column 1: "id", integer, primary_key + not_null
-    try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
-    try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @backingInt(ColumnType.integer));
-    try buf.append(
-        allocator,
+    try buf.writer.writeInt(u16, 2, .little); // name_len
+    try buf.writer.writeAll("id");
+    try buf.writer.writeByte(@backingInt(ColumnType.integer));
+    try buf.writer.writeByte(
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
     );
 
     // Column 2: "name", text, not_null
-    try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
-    try buf.appendSlice(allocator, "name");
-    try buf.append(allocator, @backingInt(ColumnType.text));
-    try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{ .not_null = true })));
+    try buf.writer.writeInt(u16, 4, .little); // name_len
+    try buf.writer.writeAll("name");
+    try buf.writer.writeByte(@backingInt(ColumnType.text));
+    try buf.writer.writeByte(@as(u8, @bitCast(ConstraintFlags{ .not_null = true })));
 
     // table_constraint_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
 
     // index_count = 1
-    try buf.writer(allocator).writeInt(u16, 1, .little);
+    try buf.writer.writeInt(u16, 1, .little);
 
     // Index: "idx_name"
-    try buf.writer(allocator).writeInt(u16, 8, .little); // index_name_len
-    try buf.appendSlice(allocator, "idx_name");
-    try buf.writer(allocator).writeInt(u16, 4, .little); // column_name_len
-    try buf.appendSlice(allocator, "name");
-    try buf.writer(allocator).writeInt(u16, 1, .little); // column_index
-    try buf.writer(allocator).writeInt(u32, 150, .little); // root_page_id
+    try buf.writer.writeInt(u16, 8, .little); // index_name_len
+    try buf.writer.writeAll("idx_name");
+    try buf.writer.writeInt(u16, 4, .little); // column_name_len
+    try buf.writer.writeAll("name");
+    try buf.writer.writeInt(u16, 1, .little); // column_index
+    try buf.writer.writeInt(u32, 150, .little); // root_page_id
     // NO is_unique, NO index_type, NO included_columns
 
-    const data = try buf.toOwnedSlice(allocator);
+    const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
     const table = try deserializeTable(allocator, "legacy_table", data);
@@ -4483,14 +4482,14 @@ const TestCatalog = struct {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
 
-        const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+        const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
         defer allocator.free(dir_path);
 
         var path_buf: [512]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, name });
 
         const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(allocator, path, .{});
+        pager.* = try Pager.init(std.testing.io, allocator, path, .{});
 
         const pool = try allocator.create(BufferPool);
         pool.* = try BufferPool.init(allocator, pager, 64);
@@ -7576,7 +7575,7 @@ test "Catalog createTableStats and getTableStats" {
     defer tc.teardown(allocator);
 
     // Create table stats
-    const stats = TableStats.init(1000);
+    const stats = TableStats.init(std.testing.io, 1000);
     try tc.catalog.createTableStats("users", stats);
 
     // Retrieve stats
@@ -7626,7 +7625,7 @@ test "Catalog dropTableStats" {
     var tc = try TestCatalog.setup(allocator, "test_catalog_drop_table_stats.db");
     defer tc.teardown(allocator);
 
-    const stats = TableStats.init(1000);
+    const stats = TableStats.init(std.testing.io, 1000);
     try tc.catalog.createTableStats("products", stats);
 
     // Verify stats exist
@@ -7684,7 +7683,7 @@ test "Catalog tableStatsExist" {
     try std.testing.expect(!try tc.catalog.tableStatsExist("inventory"));
 
     // Create stats
-    const stats = TableStats.init(500);
+    const stats = TableStats.init(std.testing.io, 500);
     try tc.catalog.createTableStats("inventory", stats);
 
     // Now stats exist
@@ -7742,11 +7741,11 @@ test "Catalog update existing table stats" {
     defer tc.teardown(allocator);
 
     // Create initial stats
-    const stats1 = TableStats.init(1000);
+    const stats1 = TableStats.init(std.testing.io, 1000);
     try tc.catalog.createTableStats("users", stats1);
 
     // Update with new stats (should overwrite)
-    const stats2 = TableStats.init(2000);
+    const stats2 = TableStats.init(std.testing.io, 2000);
     try tc.catalog.createTableStats("users", stats2);
 
     // Retrieve and verify updated value
@@ -7800,7 +7799,7 @@ test "Catalog stats with empty table name" {
     defer tc.teardown(allocator);
 
     // Empty table name should work (edge case for temporary tables)
-    const stats = TableStats.init(100);
+    const stats = TableStats.init(std.testing.io, 100);
     try tc.catalog.createTableStats("", stats);
 
     const retrieved = try tc.catalog.getTableStats("");
@@ -7895,7 +7894,7 @@ test "Catalog drop column stats preserves table stats" {
     defer tc.teardown(allocator);
 
     // Create table and column stats
-    const table_stats = TableStats.init(1000);
+    const table_stats = TableStats.init(std.testing.io, 1000);
     try tc.catalog.createTableStats("orders", table_stats);
 
     const column_stats = ColumnStats{
@@ -8539,54 +8538,53 @@ test "backward compatibility: deserialize old format without gin_opclass default
     // [included_count:u16][...]
     // Missing: gin_opclass (1 byte) at the very end
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
     // data_root_page_id
-    try buf.writer(allocator).writeInt(u32, 80, .little);
+    try buf.writer.writeInt(u32, 80, .little);
 
     // column_count = 2
-    try buf.writer(allocator).writeInt(u16, 2, .little);
+    try buf.writer.writeInt(u16, 2, .little);
 
     // Column 1: "id", integer, primary_key + not_null
-    try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
-    try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @backingInt(ColumnType.integer));
-    try buf.append(
-        allocator,
+    try buf.writer.writeInt(u16, 2, .little); // name_len
+    try buf.writer.writeAll("id");
+    try buf.writer.writeByte(@backingInt(ColumnType.integer));
+    try buf.writer.writeByte(
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
     );
 
     // Column 2: "data", jsonb
-    try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
-    try buf.appendSlice(allocator, "data");
-    try buf.append(allocator, @backingInt(ColumnType.jsonb));
-    try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
+    try buf.writer.writeInt(u16, 4, .little); // name_len
+    try buf.writer.writeAll("data");
+    try buf.writer.writeByte(@backingInt(ColumnType.jsonb));
+    try buf.writer.writeByte(@as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
 
     // index_count = 1
-    try buf.writer(allocator).writeInt(u16, 1, .little);
+    try buf.writer.writeInt(u16, 1, .little);
 
     // Index: "idx_data_gin"
-    try buf.writer(allocator).writeInt(u16, 12, .little); // index_name_len
-    try buf.appendSlice(allocator, "idx_data_gin");
-    try buf.writer(allocator).writeInt(u16, 4, .little); // column_name_len
-    try buf.appendSlice(allocator, "data");
-    try buf.writer(allocator).writeInt(u16, 1, .little); // column_index
-    try buf.writer(allocator).writeInt(u32, 200, .little); // root_page_id
+    try buf.writer.writeInt(u16, 12, .little); // index_name_len
+    try buf.writer.writeAll("idx_data_gin");
+    try buf.writer.writeInt(u16, 4, .little); // column_name_len
+    try buf.writer.writeAll("data");
+    try buf.writer.writeInt(u16, 1, .little); // column_index
+    try buf.writer.writeInt(u32, 200, .little); // root_page_id
     // is_unique
-    try buf.append(allocator, @as(u8, 0));
+    try buf.writer.writeByte(@as(u8, 0));
     // index_type = gin (3)
-    try buf.append(allocator, @backingInt(IndexType.gin));
+    try buf.writer.writeByte(@backingInt(IndexType.gin));
     // state = valid (1)
-    try buf.append(allocator, @backingInt(IndexState.valid));
+    try buf.writer.writeByte(@backingInt(IndexState.valid));
     // included_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
     // NO gin_opclass byte — this is old format
 
-    const data = try buf.toOwnedSlice(allocator);
+    const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
     const table = try deserializeTable(allocator, "legacy_gin_table", data);
@@ -8709,56 +8707,55 @@ test "backward compatibility: deserialize old format without covering_storage de
     // [included_count:u16][...][gin_opclass:u8]
     // Missing: covering_storage (1 byte) at the very end
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
     // data_root_page_id
-    try buf.writer(allocator).writeInt(u32, 80, .little);
+    try buf.writer.writeInt(u32, 80, .little);
 
     // column_count = 2
-    try buf.writer(allocator).writeInt(u16, 2, .little);
+    try buf.writer.writeInt(u16, 2, .little);
 
     // Column 1: "id", integer, primary_key + not_null
-    try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
-    try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @backingInt(ColumnType.integer));
-    try buf.append(
-        allocator,
+    try buf.writer.writeInt(u16, 2, .little); // name_len
+    try buf.writer.writeAll("id");
+    try buf.writer.writeByte(@backingInt(ColumnType.integer));
+    try buf.writer.writeByte(
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
     );
 
     // Column 2: "name", text
-    try buf.writer(allocator).writeInt(u16, 4, .little); // name_len
-    try buf.appendSlice(allocator, "name");
-    try buf.append(allocator, @backingInt(ColumnType.text));
-    try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
+    try buf.writer.writeInt(u16, 4, .little); // name_len
+    try buf.writer.writeAll("name");
+    try buf.writer.writeByte(@backingInt(ColumnType.text));
+    try buf.writer.writeByte(@as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
 
     // index_count = 1
-    try buf.writer(allocator).writeInt(u16, 1, .little);
+    try buf.writer.writeInt(u16, 1, .little);
 
     // Index: "idx_name_btree"
-    try buf.writer(allocator).writeInt(u16, 14, .little); // index_name_len
-    try buf.appendSlice(allocator, "idx_name_btree");
-    try buf.writer(allocator).writeInt(u16, 4, .little); // column_name_len
-    try buf.appendSlice(allocator, "name");
-    try buf.writer(allocator).writeInt(u16, 1, .little); // column_index
-    try buf.writer(allocator).writeInt(u32, 200, .little); // root_page_id
+    try buf.writer.writeInt(u16, 14, .little); // index_name_len
+    try buf.writer.writeAll("idx_name_btree");
+    try buf.writer.writeInt(u16, 4, .little); // column_name_len
+    try buf.writer.writeAll("name");
+    try buf.writer.writeInt(u16, 1, .little); // column_index
+    try buf.writer.writeInt(u32, 200, .little); // root_page_id
     // is_unique
-    try buf.append(allocator, @as(u8, 0));
+    try buf.writer.writeByte(@as(u8, 0));
     // index_type = btree (0)
-    try buf.append(allocator, @backingInt(IndexType.btree));
+    try buf.writer.writeByte(@backingInt(IndexType.btree));
     // state = valid (1)
-    try buf.append(allocator, @backingInt(IndexState.valid));
+    try buf.writer.writeByte(@backingInt(IndexState.valid));
     // included_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
     // gin_opclass = none (0)
-    try buf.append(allocator, @backingInt(GinOpClass.none));
+    try buf.writer.writeByte(@backingInt(GinOpClass.none));
     // NO covering_storage byte — this is old format
 
-    const data = try buf.toOwnedSlice(allocator);
+    const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
     const table = try deserializeTable(allocator, "legacy_index_table", data);
@@ -8880,58 +8877,57 @@ test "backward compatibility: deserialize old format without composite_key defau
     // This simulates a catalog serialized after gin_opclass and covering_storage were added,
     // but before composite_key existed.
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
 
     // data_root_page_id
-    try buf.writer(allocator).writeInt(u32, 90, .little);
+    try buf.writer.writeInt(u32, 90, .little);
 
     // column_count = 2
-    try buf.writer(allocator).writeInt(u16, 2, .little);
+    try buf.writer.writeInt(u16, 2, .little);
 
     // Column 1: "id", integer, primary_key + not_null
-    try buf.writer(allocator).writeInt(u16, 2, .little); // name_len
-    try buf.appendSlice(allocator, "id");
-    try buf.append(allocator, @backingInt(ColumnType.integer));
-    try buf.append(
-        allocator,
+    try buf.writer.writeInt(u16, 2, .little); // name_len
+    try buf.writer.writeAll("id");
+    try buf.writer.writeByte(@backingInt(ColumnType.integer));
+    try buf.writer.writeByte(
         @as(u8, @bitCast(ConstraintFlags{ .primary_key = true, .not_null = true })),
     );
 
     // Column 2: "value", text
-    try buf.writer(allocator).writeInt(u16, 5, .little); // name_len
-    try buf.appendSlice(allocator, "value");
-    try buf.append(allocator, @backingInt(ColumnType.text));
-    try buf.append(allocator, @as(u8, @bitCast(ConstraintFlags{})));
+    try buf.writer.writeInt(u16, 5, .little); // name_len
+    try buf.writer.writeAll("value");
+    try buf.writer.writeByte(@backingInt(ColumnType.text));
+    try buf.writer.writeByte(@as(u8, @bitCast(ConstraintFlags{})));
 
     // table_constraint_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
 
     // index_count = 1
-    try buf.writer(allocator).writeInt(u16, 1, .little);
+    try buf.writer.writeInt(u16, 1, .little);
 
     // Index: "idx_value_legacy"
-    try buf.writer(allocator).writeInt(u16, 16, .little); // index_name_len
-    try buf.appendSlice(allocator, "idx_value_legacy");
-    try buf.writer(allocator).writeInt(u16, 5, .little); // column_name_len
-    try buf.appendSlice(allocator, "value");
-    try buf.writer(allocator).writeInt(u16, 1, .little); // column_index
-    try buf.writer(allocator).writeInt(u32, 210, .little); // root_page_id
+    try buf.writer.writeInt(u16, 16, .little); // index_name_len
+    try buf.writer.writeAll("idx_value_legacy");
+    try buf.writer.writeInt(u16, 5, .little); // column_name_len
+    try buf.writer.writeAll("value");
+    try buf.writer.writeInt(u16, 1, .little); // column_index
+    try buf.writer.writeInt(u32, 210, .little); // root_page_id
     // is_unique
-    try buf.append(allocator, @as(u8, 0));
+    try buf.writer.writeByte(@as(u8, 0));
     // index_type = btree (0)
-    try buf.append(allocator, @backingInt(IndexType.btree));
+    try buf.writer.writeByte(@backingInt(IndexType.btree));
     // state = valid (1)
-    try buf.append(allocator, @backingInt(IndexState.valid));
+    try buf.writer.writeByte(@backingInt(IndexState.valid));
     // included_count = 0
-    try buf.writer(allocator).writeInt(u16, 0, .little);
+    try buf.writer.writeInt(u16, 0, .little);
     // gin_opclass = none (0)
-    try buf.append(allocator, @backingInt(GinOpClass.none));
+    try buf.writer.writeByte(@backingInt(GinOpClass.none));
     // covering_storage = false (0)
-    try buf.append(allocator, @as(u8, 0));
+    try buf.writer.writeByte(@as(u8, 0));
     // NO composite_key byte — this is old format (pre-composite_key)
 
-    const data = try buf.toOwnedSlice(allocator);
+    const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
     const table = try deserializeTable(allocator, "legacy_composite_index_table", data);

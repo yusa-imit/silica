@@ -4,6 +4,7 @@
 //! and coordinating commit acknowledgments from replicas.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const LSN = protocol.LSN;
@@ -32,6 +33,8 @@ pub const StandbyState = struct {
 
 /// Synchronous replication coordinator
 pub const SyncCoordinator = struct {
+    /// Used for the lock, the condition and the clocks. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Synchronous replication mode
@@ -41,24 +44,26 @@ pub const SyncCoordinator = struct {
     /// Connected standbys (name -> StandbyState)
     standbys: std.StringHashMap(StandbyState),
     /// Mutex for thread-safe access
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
     /// Condition variable for commit waiters
-    commit_cond: std.Thread.Condition,
+    commit_cond: Io.Condition,
 
     /// Initialize synchronous replication coordinator
     pub fn init(
+        io: Io,
         allocator: Allocator,
         mode: SyncMode,
         sync_standby_names: []const u8,
     ) !SyncCoordinator {
         const names_copy = try allocator.dupe(u8, sync_standby_names);
         return .{
+            .io = io,
             .allocator = allocator,
             .mode = mode,
             .sync_standby_names = names_copy,
             .standbys = std.StringHashMap(StandbyState).init(allocator),
-            .mutex = .{},
-            .commit_cond = .{},
+            .mutex = .init,
+            .commit_cond = .init,
         };
     }
 
@@ -75,8 +80,8 @@ pub const SyncCoordinator = struct {
 
     /// Register a standby connection
     pub fn registerStandby(self: *SyncCoordinator, name: []const u8) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // If already registered, remove old entry to avoid leak
         if (self.standbys.fetchRemove(name)) |entry| {
@@ -91,7 +96,7 @@ pub const SyncCoordinator = struct {
             .name = name_copy, // Share the same allocation for key and state.name
             .is_sync = is_sync,
             .flush_lsn = 0,
-            .last_update = std.time.microTimestamp(),
+            .last_update = Io.Clock.real.now(self.io).toMicroseconds(),
         };
 
         try self.standbys.put(name_copy, state);
@@ -99,8 +104,8 @@ pub const SyncCoordinator = struct {
 
     /// Unregister a standby connection
     pub fn unregisterStandby(self: *SyncCoordinator, name: []const u8) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.standbys.fetchRemove(name)) |entry| {
             // entry.key and entry.value.name are the same pointer, free only once
@@ -110,25 +115,26 @@ pub const SyncCoordinator = struct {
 
     /// Update standby flush LSN
     pub fn updateFlushLSN(self: *SyncCoordinator, name: []const u8, flush_lsn: LSN) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const state = self.standbys.getPtr(name) orelse return error.StandbyNotFound;
         state.flush_lsn = flush_lsn;
-        state.last_update = std.time.microTimestamp();
+        state.last_update = Io.Clock.real.now(self.io).toMicroseconds();
 
         // Wake up waiting commits
-        self.commit_cond.broadcast();
+        self.commit_cond.broadcast(self.io);
     }
 
     /// Wait for synchronous standbys to acknowledge WAL flush up to target_lsn
     pub fn waitForSync(self: *SyncCoordinator, target_lsn: LSN, timeout_ms: u64) !void {
         if (self.mode == .off) return; // No synchronous replication
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
 
-        const deadline = std.time.microTimestamp() + @as(i64, @intCast(timeout_ms * 1000));
+        const timeout_us = @as(i64, @intCast(timeout_ms * 1000));
+        const deadline = Io.Clock.awake.now(self.io).toMicroseconds() + timeout_us;
 
         while (true) {
             // Check if synchronous condition is met
@@ -137,14 +143,21 @@ pub const SyncCoordinator = struct {
             }
 
             // Check timeout
-            const now = std.time.microTimestamp();
+            const now = Io.Clock.awake.now(self.io).toMicroseconds();
             if (now >= deadline) {
                 return error.SyncTimeout;
             }
 
-            // Wait for updates (with timeout)
-            const wait_us = @as(u64, @intCast(deadline - now));
-            _ = self.commit_cond.timedWait(&self.mutex, wait_us) catch {};
+            // Wait for updates (with timeout). The remaining microseconds are used as nanoseconds,
+            // so the state is re-checked long before the deadline: unregisterStandby() can satisfy
+            // a quorum without signaling the condition.
+            const poll: Io.Clock.Duration = .{ .raw = .fromNanoseconds(deadline - now), .clock = .awake };
+            self.commit_cond.waitTimeout(self.io, &self.mutex, .{ .duration = poll }) catch |err| {
+                switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                }
+            };
         }
     }
 
@@ -186,8 +199,8 @@ pub const SyncCoordinator = struct {
 
     /// Get current synchronous standby count
     pub fn getSyncStandbyCount(self: *SyncCoordinator) u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var count: u32 = 0;
         var it = self.standbys.iterator();
@@ -201,8 +214,8 @@ pub const SyncCoordinator = struct {
 
     /// Get minimum flush LSN among synchronous standbys
     pub fn getMinSyncFlushLSN(self: *SyncCoordinator) LSN {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var min_lsn: LSN = std.math.maxInt(LSN);
         var found = false;
@@ -228,7 +241,7 @@ pub const SyncCoordinator = struct {
 
 test "SyncCoordinator: init and deinit" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2");
     defer coord.deinit();
 
     try std.testing.expectEqual(SyncMode.on, coord.mode);
@@ -237,7 +250,7 @@ test "SyncCoordinator: init and deinit" {
 
 test "SyncCoordinator: register and unregister standby" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -249,7 +262,7 @@ test "SyncCoordinator: register and unregister standby" {
 
 test "SyncCoordinator: isSyncStandby matching" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1, replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1, replica2");
     defer coord.deinit();
 
     try std.testing.expect(coord.isSyncStandby("replica1"));
@@ -259,7 +272,7 @@ test "SyncCoordinator: isSyncStandby matching" {
 
 test "SyncCoordinator: updateFlushLSN and getMinSyncFlushLSN" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -274,7 +287,7 @@ test "SyncCoordinator: updateFlushLSN and getMinSyncFlushLSN" {
 
 test "SyncCoordinator: waitForSync with mode off" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .off, "");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .off, "");
     defer coord.deinit();
 
     // Should return immediately when mode is off
@@ -283,7 +296,7 @@ test "SyncCoordinator: waitForSync with mode off" {
 
 test "SyncCoordinator: waitForSync mode on (at least one)" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -298,7 +311,7 @@ test "SyncCoordinator: waitForSync mode on (at least one)" {
 
 test "SyncCoordinator: waitForSync mode quorum (all)" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .quorum, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .quorum, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -314,7 +327,7 @@ test "SyncCoordinator: waitForSync mode quorum (all)" {
 
 test "SyncCoordinator: waitForSync timeout" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -326,7 +339,7 @@ test "SyncCoordinator: waitForSync timeout" {
 
 test "SyncCoordinator: async standby not counted for sync" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -344,7 +357,7 @@ test "SyncCoordinator: async standby not counted for sync" {
 
 test "SyncCoordinator: unregister standby updates count" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -357,7 +370,7 @@ test "SyncCoordinator: unregister standby updates count" {
 
 test "SyncCoordinator: getMinSyncFlushLSN with no sync standbys" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     // No standbys registered
@@ -371,7 +384,7 @@ test "SyncCoordinator: getMinSyncFlushLSN with no sync standbys" {
 
 test "SyncCoordinator: empty sync_standby_names" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -384,7 +397,7 @@ test "SyncCoordinator: empty sync_standby_names" {
 
 test "SyncCoordinator: updateFlushLSN for non-existent standby" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -396,7 +409,7 @@ test "SyncCoordinator: updateFlushLSN for non-existent standby" {
 
 test "SyncCoordinator: register same standby twice" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -409,7 +422,7 @@ test "SyncCoordinator: register same standby twice" {
 
 test "SyncCoordinator: unregister non-existent standby" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     // Unregister standby that was never registered (should be no-op)
@@ -419,7 +432,7 @@ test "SyncCoordinator: unregister non-existent standby" {
 
 test "SyncCoordinator: getMinSyncFlushLSN with mixed sync and async standbys" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1"); // sync
@@ -437,7 +450,7 @@ test "SyncCoordinator: getMinSyncFlushLSN with mixed sync and async standbys" {
 
 test "SyncCoordinator: standby names with whitespace" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "  replica1  ,  replica2  ");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "  replica1  ,  replica2  ");
     defer coord.deinit();
 
     // Should match after trimming whitespace
@@ -447,7 +460,7 @@ test "SyncCoordinator: standby names with whitespace" {
 
 test "SyncCoordinator: very large LSN values" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -464,7 +477,7 @@ test "SyncCoordinator: very large LSN values" {
 
 test "SyncCoordinator: waitForSync with partial quorum" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .quorum, "replica1,replica2");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .quorum, "replica1,replica2");
     defer coord.deinit();
 
     try coord.registerStandby("replica1");
@@ -479,7 +492,7 @@ test "SyncCoordinator: waitForSync with partial quorum" {
 
 test "SyncCoordinator: mode quorum with no sync standbys" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .quorum, "");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .quorum, "");
     defer coord.deinit();
 
     try coord.registerStandby("replica1"); // async
@@ -492,7 +505,7 @@ test "SyncCoordinator: mode quorum with no sync standbys" {
 
 test "SyncCoordinator: concurrent stress test with multiple threads" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(allocator, .on, "replica1,replica2,replica3");
+    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2,replica3");
     defer coord.deinit();
 
     const num_threads = 8;

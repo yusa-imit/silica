@@ -4,6 +4,7 @@
 //! Tracks replication status, lag, and connection state.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const slot = @import("slot.zig");
@@ -184,10 +185,12 @@ const AlertState = struct {
 
 /// Replication monitor tracks active replication connections
 pub const ReplicationMonitor = struct {
+    /// Used for `mutex` and the wall clock. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Mutex for thread-safe access
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
     /// Active replication stats by slot name
     stats: std.StringHashMap(ReplicationStat),
     /// WAL sender reference (optional)
@@ -203,10 +206,11 @@ pub const ReplicationMonitor = struct {
     /// Alert states by slot name (tracks current alert status to prevent duplicate alerts)
     alert_states: std.StringHashMap(AlertState),
 
-    pub fn init(allocator: Allocator) ReplicationMonitor {
+    pub fn init(io: Io, allocator: Allocator) ReplicationMonitor {
         return .{
+            .io = io,
             .allocator = allocator,
-            .mutex = .{},
+            .mutex = .init,
             .stats = std.StringHashMap(ReplicationStat).init(allocator),
             .wal_sender = null,
             .wal_receiver = null,
@@ -218,8 +222,8 @@ pub const ReplicationMonitor = struct {
     }
 
     pub fn deinit(self: *ReplicationMonitor) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var it = self.stats.iterator();
         while (it.next()) |entry| {
@@ -239,22 +243,22 @@ pub const ReplicationMonitor = struct {
 
     /// Set WAL sender for monitoring
     pub fn setWalSender(self: *ReplicationMonitor, wal_sender: *sender.WalSender) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.wal_sender = wal_sender;
     }
 
     /// Set WAL receiver for monitoring
     pub fn setWalReceiver(self: *ReplicationMonitor, wal_receiver: *receiver.WalReceiver) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.wal_receiver = wal_receiver;
     }
 
     /// Configure lag alerting
     pub fn setAlertConfig(self: *ReplicationMonitor, config: LagAlertConfig) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.alert_config = config;
     }
 
@@ -264,8 +268,8 @@ pub const ReplicationMonitor = struct {
         callback: ?AlertCallback,
         user_data: ?*anyopaque,
     ) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.alert_callback = callback;
         self.alert_user_data = user_data;
     }
@@ -277,8 +281,8 @@ pub const ReplicationMonitor = struct {
             return;
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var it = self.stats.iterator();
         while (it.next()) |entry| {
@@ -363,7 +367,7 @@ pub const ReplicationMonitor = struct {
                     .severity = .critical,
                     .lag_us = current_lag,
                     .lag_type = lag_type,
-                    .timestamp = std.time.microTimestamp(),
+                    .timestamp = Io.Clock.real.now(self.io).toMicroseconds(),
                 }, self.alert_user_data);
             }
         } else if (current_lag >= warning_threshold) {
@@ -377,7 +381,7 @@ pub const ReplicationMonitor = struct {
                     .severity = .warning,
                     .lag_us = current_lag,
                     .lag_type = lag_type,
-                    .timestamp = std.time.microTimestamp(),
+                    .timestamp = Io.Clock.real.now(self.io).toMicroseconds(),
                 }, self.alert_user_data);
             } else if (critical_state.*) {
                 // Downgrade from critical to warning
@@ -388,7 +392,7 @@ pub const ReplicationMonitor = struct {
                     .severity = .recovery,
                     .lag_us = current_lag,
                     .lag_type = lag_type,
-                    .timestamp = std.time.microTimestamp(),
+                    .timestamp = Io.Clock.real.now(self.io).toMicroseconds(),
                 }, self.alert_user_data);
             }
         } else {
@@ -402,7 +406,7 @@ pub const ReplicationMonitor = struct {
                     .severity = .recovery,
                     .lag_us = current_lag,
                     .lag_type = lag_type,
-                    .timestamp = std.time.microTimestamp(),
+                    .timestamp = Io.Clock.real.now(self.io).toMicroseconds(),
                 }, self.alert_user_data);
             }
         }
@@ -420,8 +424,8 @@ pub const ReplicationMonitor = struct {
             return error.InvalidSlotName;
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Check if already exists
         if (self.stats.contains(slot_name)) {
@@ -432,7 +436,7 @@ pub const ReplicationMonitor = struct {
             stat.application_name = try self.allocator.dupe(u8, application_name);
             stat.client_addr = try self.allocator.dupe(u8, client_addr);
             stat.client_port = client_port;
-            stat.backend_start = std.time.microTimestamp();
+            stat.backend_start = Io.Clock.real.now(self.io).toMicroseconds();
             stat.state = .startup;
         } else {
             // Create new entry
@@ -440,7 +444,7 @@ pub const ReplicationMonitor = struct {
                 .application_name = try self.allocator.dupe(u8, application_name),
                 .client_addr = try self.allocator.dupe(u8, client_addr),
                 .client_port = client_port,
-                .backend_start = std.time.microTimestamp(),
+                .backend_start = Io.Clock.real.now(self.io).toMicroseconds(),
                 .state = .startup,
                 .sent_lsn = 0,
                 .write_lsn = 0,
@@ -459,8 +463,8 @@ pub const ReplicationMonitor = struct {
 
     /// Unregister a replication connection
     pub fn unregisterConnection(self: *ReplicationMonitor, slot_name: []const u8) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.stats.fetchRemove(slot_name)) |kv| {
             var stat = kv.value;
@@ -482,8 +486,8 @@ pub const ReplicationMonitor = struct {
         slot_name: []const u8,
         state: ReplicationState,
     ) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.stats.getPtr(slot_name)) |stat| {
             stat.state = state;
@@ -501,8 +505,8 @@ pub const ReplicationMonitor = struct {
         flush_lsn: LSN,
         replay_lsn: LSN,
     ) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.stats.getPtr(slot_name)) |stat| {
             // Update LSNs
@@ -528,8 +532,8 @@ pub const ReplicationMonitor = struct {
         sync_priority: u32,
         sync_state: SyncState,
     ) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.stats.getPtr(slot_name)) |stat| {
             stat.sync_priority = sync_priority;
@@ -541,8 +545,8 @@ pub const ReplicationMonitor = struct {
 
     /// Get replication statistics for a specific slot
     pub fn getStat(self: *ReplicationMonitor, slot_name: []const u8) Error!ReplicationStat {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.stats.get(slot_name)) |stat| {
             // Return a copy with duplicated strings
@@ -570,8 +574,8 @@ pub const ReplicationMonitor = struct {
 
     /// Get all replication statistics
     pub fn getAllStats(self: *ReplicationMonitor) Error![]ReplicationStat {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const result = try self.allocator.alloc(ReplicationStat, self.stats.count());
         var i: usize = 0;
@@ -601,15 +605,15 @@ pub const ReplicationMonitor = struct {
 
     /// Get count of active replicas
     pub fn getReplicaCount(self: *ReplicationMonitor) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.stats.count();
     }
 
     /// Get count of synchronous replicas
     pub fn getSyncReplicaCount(self: *ReplicationMonitor) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var count: usize = 0;
         var it = self.stats.iterator();
@@ -623,8 +627,8 @@ pub const ReplicationMonitor = struct {
 
     /// Check if replication is healthy
     pub fn isHealthy(self: *ReplicationMonitor, max_lag_us: i64) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var it = self.stats.iterator();
         while (it.next()) |entry| {
@@ -648,7 +652,7 @@ pub const ReplicationMonitor = struct {
 
 test "ReplicationMonitor: init and deinit" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), monitor.getReplicaCount());
@@ -656,7 +660,7 @@ test "ReplicationMonitor: init and deinit" {
 
 test "ReplicationMonitor: register and unregister connection" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -668,7 +672,7 @@ test "ReplicationMonitor: register and unregister connection" {
 
 test "ReplicationMonitor: update state" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -681,7 +685,7 @@ test "ReplicationMonitor: update state" {
 
 test "ReplicationMonitor: update progress and lag" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -700,7 +704,7 @@ test "ReplicationMonitor: update progress and lag" {
 
 test "ReplicationMonitor: update sync state" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -714,7 +718,7 @@ test "ReplicationMonitor: update sync state" {
 
 test "ReplicationMonitor: get all stats" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -732,7 +736,7 @@ test "ReplicationMonitor: get all stats" {
 
 test "ReplicationMonitor: sync replica count" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -745,7 +749,7 @@ test "ReplicationMonitor: sync replica count" {
 
 test "ReplicationMonitor: health check" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -760,7 +764,7 @@ test "ReplicationMonitor: health check" {
 
 test "ReplicationMonitor: slot not found errors" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try std.testing.expectError(error.SlotNotFound, monitor.updateState("nonexistent", .streaming));
@@ -778,7 +782,7 @@ test "ReplicationMonitor: slot not found errors" {
 
 test "ReplicationMonitor: invalid slot name" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     // Empty slot name
@@ -797,7 +801,7 @@ test "ReplicationMonitor: invalid slot name" {
 
 test "ReplicationMonitor: reregister connection" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     // Register slot1
@@ -820,7 +824,7 @@ test "ReplicationMonitor: reregister connection" {
 
 test "ReplicationMonitor: zero lag" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -835,7 +839,7 @@ test "ReplicationMonitor: zero lag" {
 
 test "ReplicationMonitor: max LSN values" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -850,7 +854,7 @@ test "ReplicationMonitor: max LSN values" {
 
 test "ReplicationMonitor: health check with stopped replica" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -862,7 +866,7 @@ test "ReplicationMonitor: health check with stopped replica" {
 
 test "ReplicationMonitor: health check with no replicas" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     // Healthy if no replicas (nothing to fail)
@@ -871,7 +875,7 @@ test "ReplicationMonitor: health check with no replicas" {
 
 test "ReplicationMonitor: multiple sync states" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -903,7 +907,7 @@ test "ReplicationMonitor: SyncState toString" {
 
 test "ReplicationMonitor: getAllStats with empty monitor" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const stats = try monitor.getAllStats();
@@ -913,19 +917,19 @@ test "ReplicationMonitor: getAllStats with empty monitor" {
 
 test "ReplicationMonitor: setWalSender and setWalReceiver" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
-    var slot_manager = slot.SlotManager.init(allocator);
+    var slot_manager = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_manager.deinit();
 
-    var wal_sender = try sender.WalSender.init(allocator, &slot_manager, "test-system-id", 1, .{});
+    var wal_sender = try sender.WalSender.init(std.testing.io, allocator, &slot_manager, "test-system-id", 1, .{});
     defer wal_sender.deinit();
 
     monitor.setWalSender(&wal_sender);
     try std.testing.expect(monitor.wal_sender != null);
 
-    var wal_receiver = try receiver.WalReceiver.init(allocator, .{
+    var wal_receiver = try receiver.WalReceiver.init(std.testing.io, allocator, .{
         .primary_conninfo = "host=localhost",
         .slot_name = "test_slot",
     });
@@ -952,7 +956,7 @@ test "LagAlertConfig: default values" {
 
 test "ReplicationMonitor: set alert config" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const custom_config = LagAlertConfig{
@@ -972,7 +976,7 @@ test "ReplicationMonitor: set alert config" {
 
 test "ReplicationMonitor: alert callback on warning threshold" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     // Configure low thresholds to trigger alerts easily
@@ -1019,7 +1023,7 @@ test "ReplicationMonitor: alert callback on warning threshold" {
 
 test "ReplicationMonitor: alert callback on critical threshold" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1058,7 +1062,7 @@ test "ReplicationMonitor: alert callback on critical threshold" {
 
 test "ReplicationMonitor: alert recovery" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1114,7 +1118,7 @@ test "ReplicationMonitor: alert recovery" {
 
 test "ReplicationMonitor: no duplicate alerts" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1156,7 +1160,7 @@ test "ReplicationMonitor: no duplicate alerts" {
 
 test "ReplicationMonitor: alerts disabled" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1192,7 +1196,7 @@ test "ReplicationMonitor: alerts disabled" {
 
 test "ReplicationMonitor: alert state cleanup on unregister" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1232,7 +1236,7 @@ test "ReplicationMonitor: alert state cleanup on unregister" {
 
 test "ReplicationMonitor: multiple lag types alert independently" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1282,7 +1286,7 @@ test "ReplicationMonitor: multiple lag types alert independently" {
 
 test "ReplicationMonitor: concurrent register/update/unregister stress" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const num_threads = 8;
@@ -1370,7 +1374,7 @@ test "ReplicationMonitor: concurrent register/update/unregister stress" {
 
 test "ReplicationMonitor: zero lag (all LSNs equal)" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     try monitor.registerConnection("slot1", "walreceiver", "192.168.1.10", 5432);
@@ -1388,7 +1392,7 @@ test "ReplicationMonitor: zero lag (all LSNs equal)" {
 
 test "ReplicationMonitor: exact threshold boundary values" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1446,7 +1450,7 @@ test "ReplicationMonitor: exact threshold boundary values" {
 
 test "ReplicationMonitor: very large lag values" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{
@@ -1490,7 +1494,7 @@ test "ReplicationMonitor: very large lag values" {
 
 test "ReplicationMonitor: rapid threshold crossing" {
     const allocator = std.testing.allocator;
-    var monitor = ReplicationMonitor.init(allocator);
+    var monitor = ReplicationMonitor.init(std.testing.io, allocator);
     defer monitor.deinit();
 
     const config = LagAlertConfig{

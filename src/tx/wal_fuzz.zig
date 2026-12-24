@@ -47,23 +47,23 @@ fn makePageData(allocator: std.mem.Allocator, page_id: u32, seed: u32, page_size
 }
 
 /// Write a raw WAL header directly to a file.
-fn writeRawWalHeader(file: std.fs.File, header: WalHeader) !void {
+fn writeRawWalHeader(file: std.Io.File, header: WalHeader) !void {
     var buf: [WAL_HEADER_SIZE]u8 = undefined;
     header.serialize(&buf);
-    try file.pwriteAll(&buf, 0);
+    try file.writePositionalAll(std.testing.io, &buf, 0);
 }
 
 /// Write a raw WAL frame header + data directly to a file.
 fn writeRawWalFrame(
-    file: std.fs.File,
+    file: std.Io.File,
     offset: u64,
     fh: WalFrameHeader,
     page_data: []const u8,
 ) !void {
     var fh_buf: [WAL_FRAME_HEADER_SIZE]u8 = undefined;
     fh.serialize(&fh_buf);
-    try file.pwriteAll(&fh_buf, offset);
-    try file.pwriteAll(page_data, offset + WAL_FRAME_HEADER_SIZE);
+    try file.writePositionalAll(std.testing.io, &fh_buf, offset);
+    try file.writePositionalAll(std.testing.io, page_data, offset + WAL_FRAME_HEADER_SIZE);
 }
 
 /// Compute frame checksum (same as internal WAL function).
@@ -86,7 +86,7 @@ test "fuzz: WAL header with random magic bytes rejects invalid magic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -101,8 +101,8 @@ test "fuzz: WAL header with random magic bytes rejects invalid magic" {
     for (0..50) |_| {
         // Create WAL file with random magic
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             var header = WalHeader{
                 .page_size = 512,
@@ -122,7 +122,7 @@ test "fuzz: WAL header with random magic bytes rejects invalid magic" {
         }
 
         // Opening WAL should detect invalid magic and delete corrupt file
-        var wal = try Wal.init(allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, allocator, path, 512);
         defer wal.deinit();
 
         // Verify corrupt WAL was deleted (recovery failed, started fresh)
@@ -135,7 +135,7 @@ test "fuzz: WAL header with random version numbers rejects unsupported versions"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -152,8 +152,8 @@ test "fuzz: WAL header with random version numbers rejects unsupported versions"
 
         // Create WAL with invalid version
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             var buf: [WAL_HEADER_SIZE]u8 = undefined;
             const header = WalHeader{
@@ -170,11 +170,11 @@ test "fuzz: WAL header with random version numbers rejects unsupported versions"
             const cksum = checksum_mod.crc32c(buf[0..28]);
             std.mem.writeInt(u32, buf[28..32], cksum, .little);
 
-            try file.pwriteAll(&buf, 0);
+            try file.writePositionalAll(std.testing.io, &buf, 0);
         }
 
         // Opening should detect unsupported version and delete corrupt WAL
-        var wal = try Wal.init(allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, allocator, path, 512);
         defer wal.deinit();
 
         try std.testing.expectEqual(@as(u32, 0), wal.committed_frame_count);
@@ -186,7 +186,7 @@ test "fuzz: WAL header with corrupted checksum is rejected" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -201,8 +201,8 @@ test "fuzz: WAL header with corrupted checksum is rejected" {
     for (0..50) |_| {
         // Create valid WAL header then corrupt checksum
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             var buf: [WAL_HEADER_SIZE]u8 = undefined;
             const header = WalHeader{
@@ -216,11 +216,11 @@ test "fuzz: WAL header with corrupted checksum is rejected" {
             const corrupt_cksum = random.int(u32);
             std.mem.writeInt(u32, buf[28..32], corrupt_cksum, .little);
 
-            try file.pwriteAll(&buf, 0);
+            try file.writePositionalAll(std.testing.io, &buf, 0);
         }
 
         // Opening should detect corrupt checksum and delete WAL
-        var wal = try Wal.init(allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, allocator, path, 512);
         defer wal.deinit();
 
         try std.testing.expectEqual(@as(u32, 0), wal.committed_frame_count);
@@ -232,7 +232,7 @@ test "fuzz: WAL header with mismatched page sizes is rejected" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -245,8 +245,8 @@ test "fuzz: WAL header with mismatched page sizes is rejected" {
     for (mismatched_sizes) |wrong_size| {
         // Create WAL with wrong page_size
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             const header = WalHeader{
                 .page_size = wrong_size,
@@ -257,7 +257,7 @@ test "fuzz: WAL header with mismatched page sizes is rejected" {
         }
 
         // Opening with page_size=512 should detect mismatch
-        var wal = try Wal.init(allocator, path, 512);
+        var wal = try Wal.init(std.testing.io, allocator, path, 512);
         defer wal.deinit();
 
         // Corrupt WAL should be deleted
@@ -270,7 +270,7 @@ test "fuzz: WAL header with random salts is accepted (salts are opaque)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -285,8 +285,8 @@ test "fuzz: WAL header with random salts is accepted (salts are opaque)" {
     for (0..50) |_| {
         // Create WAL with random salts
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             const header = WalHeader{
                 .page_size = 512,
@@ -298,7 +298,7 @@ test "fuzz: WAL header with random salts is accepted (salts are opaque)" {
 
         // Should accept any salts
         {
-            var wal = try Wal.init(allocator, path, 512);
+            var wal = try Wal.init(std.testing.io, allocator, path, 512);
             defer wal.deinit();
 
             // No frames, but header should be loaded
@@ -306,7 +306,7 @@ test "fuzz: WAL header with random salts is accepted (salts are opaque)" {
         }
 
         // Clean up for next iteration
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -319,7 +319,7 @@ test "fuzz: WAL frames with random checksums are detected as corrupt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -336,8 +336,8 @@ test "fuzz: WAL frames with random checksums are detected as corrupt" {
 
     // Create WAL with corrupted frame checksums
     {
-        const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-        defer file.close();
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+        defer file.close(std.testing.io);
 
         const header = WalHeader{
             .page_size = page_size,
@@ -366,7 +366,7 @@ test "fuzz: WAL frames with random checksums are detected as corrupt" {
     }
 
     // Recovery should detect corrupt checksums and stop early
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     // First frame should fail checksum, so 0 committed
@@ -378,7 +378,7 @@ test "fuzz: WAL frames with mismatched salts stop recovery" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -395,8 +395,8 @@ test "fuzz: WAL frames with mismatched salts stop recovery" {
 
     // Create WAL with good frames then frame with mismatched salt
     {
-        const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-        defer file.close();
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+        defer file.close(std.testing.io);
 
         const header = WalHeader{
             .page_size = page_size,
@@ -443,7 +443,7 @@ test "fuzz: WAL frames with mismatched salts stop recovery" {
     }
 
     // Recovery should stop at salt mismatch, recovering only first 5 frames
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     try std.testing.expectEqual(@as(u32, 5), wal.committed_frame_count);
@@ -454,7 +454,7 @@ test "fuzz: WAL with partial frames at end is truncated gracefully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -473,8 +473,8 @@ test "fuzz: WAL with partial frames at end is truncated gracefully" {
     for (0..20) |_| {
         // Create WAL with committed frames + partial trailing frame
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             const header = WalHeader{
                 .page_size = page_size,
@@ -509,18 +509,18 @@ test "fuzz: WAL with partial frames at end is truncated gracefully" {
             defer allocator.free(partial_data);
             @memset(partial_data, 0xEE);
 
-            try file.pwriteAll(partial_data, offset);
+            try file.writePositionalAll(std.testing.io, partial_data, offset);
         }
 
         // Recovery should ignore partial frame, recover only committed frames
         {
-            var wal = try Wal.init(allocator, path, page_size);
+            var wal = try Wal.init(std.testing.io, allocator, path, page_size);
             defer wal.deinit();
 
             try std.testing.expectEqual(@as(u32, 3), wal.committed_frame_count);
         }
 
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -529,7 +529,7 @@ test "fuzz: WAL with very large frame sequences handles correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -539,7 +539,7 @@ test "fuzz: WAL with very large frame sequences handles correctly" {
 
     // Create WAL with 100+ frames
     {
-        var wal = try Wal.init(allocator, path, page_size);
+        var wal = try Wal.init(std.testing.io, allocator, path, page_size);
         defer wal.deinit();
 
         // Write 150 frames in batches of 10
@@ -559,7 +559,7 @@ test "fuzz: WAL with very large frame sequences handles correctly" {
     }
 
     // Reopen and verify recovery
-    var wal2 = try Wal.init(allocator, path, page_size);
+    var wal2 = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal2.deinit();
 
     try std.testing.expectEqual(@as(u32, 150), wal2.committed_frame_count);
@@ -575,7 +575,7 @@ test "fuzz: WAL with interleaved commit and non-commit frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -586,7 +586,7 @@ test "fuzz: WAL with interleaved commit and non-commit frames" {
 
     const page_size: u32 = 512;
 
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     var committed_count: u32 = 0;
@@ -624,7 +624,7 @@ test "fuzz: WAL recovery with interrupted writes (partial frame at end)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -637,7 +637,7 @@ test "fuzz: WAL recovery with interrupted writes (partial frame at end)" {
     for (0..20) |_| {
         // Write committed transaction + partial uncommitted frame
         {
-            var wal = try Wal.init(allocator, path, page_size);
+            var wal = try Wal.init(std.testing.io, allocator, path, page_size);
 
             // Committed transaction
             for (0..5) |i| {
@@ -658,7 +658,7 @@ test "fuzz: WAL recovery with interrupted writes (partial frame at end)" {
 
         // Recovery should discard uncommitted frame
         {
-            var wal2 = try Wal.init(allocator, path, page_size);
+            var wal2 = try Wal.init(std.testing.io, allocator, path, page_size);
             defer wal2.deinit();
 
             try std.testing.expectEqual(@as(u32, 5), wal2.committed_frame_count);
@@ -668,7 +668,7 @@ test "fuzz: WAL recovery with interrupted writes (partial frame at end)" {
             try std.testing.expect(!found); // Uncommitted page should be gone
         }
 
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -677,7 +677,7 @@ test "fuzz: WAL recovery discards uncommitted trailing frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -695,7 +695,7 @@ test "fuzz: WAL recovery discards uncommitted trailing frames" {
 
         // Create WAL with committed + uncommitted frames
         {
-            var wal = try Wal.init(allocator, path, page_size);
+            var wal = try Wal.init(std.testing.io, allocator, path, page_size);
 
             // Committed frames
             for (0..5) |i| {
@@ -719,13 +719,13 @@ test "fuzz: WAL recovery discards uncommitted trailing frames" {
 
         // Recovery should keep only committed frames
         {
-            var wal2 = try Wal.init(allocator, path, page_size);
+            var wal2 = try Wal.init(std.testing.io, allocator, path, page_size);
             defer wal2.deinit();
 
             try std.testing.expectEqual(@as(u32, 5), wal2.committed_frame_count);
         }
 
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -734,7 +734,7 @@ test "fuzz: WAL recovery with multiple committed transactions replays all" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -753,7 +753,7 @@ test "fuzz: WAL recovery with multiple committed transactions replays all" {
 
         // Create WAL with multiple committed transactions
         {
-            var wal = try Wal.init(allocator, path, page_size);
+            var wal = try Wal.init(std.testing.io, allocator, path, page_size);
 
             for (0..tx_count) |tx| {
                 const frames_in_tx = random.intRangeAtMost(u32, 1, 5);
@@ -774,13 +774,13 @@ test "fuzz: WAL recovery with multiple committed transactions replays all" {
 
         // Recovery should replay all transactions
         {
-            var wal2 = try Wal.init(allocator, path, page_size);
+            var wal2 = try Wal.init(std.testing.io, allocator, path, page_size);
             defer wal2.deinit();
 
             try std.testing.expectEqual(total_frames, wal2.committed_frame_count);
         }
 
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -789,7 +789,7 @@ test "fuzz: WAL recovery with mixed valid and corrupt frames" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -809,8 +809,8 @@ test "fuzz: WAL recovery with mixed valid and corrupt frames" {
 
         // Create WAL with good frames then corrupt frame
         {
-            const file = try std.fs.cwd().createFile(wal_path, .{ .read = true });
-            defer file.close();
+            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            defer file.close(std.testing.io);
 
             const header = WalHeader{
                 .page_size = page_size,
@@ -857,13 +857,13 @@ test "fuzz: WAL recovery with mixed valid and corrupt frames" {
 
         // Recovery should stop at corrupt frame, keep committed good frames
         {
-            var wal = try Wal.init(allocator, path, page_size);
+            var wal = try Wal.init(std.testing.io, allocator, path, page_size);
             defer wal.deinit();
 
             try std.testing.expectEqual(good_frames, wal.committed_frame_count);
         }
 
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -872,7 +872,7 @@ test "fuzz: WAL recovery handles empty WAL file gracefully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -882,12 +882,12 @@ test "fuzz: WAL recovery handles empty WAL file gracefully" {
 
     // Create empty WAL file
     {
-        const file = try std.fs.cwd().createFile(wal_path, .{});
-        file.close();
+        const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{});
+        file.close(std.testing.io);
     }
 
     // Opening should handle empty file gracefully
-    var wal = try Wal.init(allocator, path, 512);
+    var wal = try Wal.init(std.testing.io, allocator, path, 512);
     defer wal.deinit();
 
     // Empty WAL means corrupt, should be deleted and reset
@@ -903,7 +903,7 @@ test "fuzz: checkpoint with large WAL files (1000+ frames)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -911,7 +911,7 @@ test "fuzz: checkpoint with large WAL files (1000+ frames)" {
 
     const page_size: u32 = 512;
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = page_size });
     defer pager.deinit();
 
     // Allocate pages
@@ -919,7 +919,7 @@ test "fuzz: checkpoint with large WAL files (1000+ frames)" {
         _ = try pager.allocPage();
     }
 
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     // Write 1000 frames in 100 transactions
@@ -950,7 +950,7 @@ test "fuzz: checkpoint does not corrupt with concurrent operations" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -959,14 +959,14 @@ test "fuzz: checkpoint does not corrupt with concurrent operations" {
 
     const page_size: u32 = 512;
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = page_size });
     defer pager.deinit();
 
     for (0..10) |_| {
         _ = try pager.allocPage();
     }
 
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     // Committed transaction
@@ -994,7 +994,7 @@ test "fuzz: checkpoint with pending transaction preserves uncommitted" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1008,13 +1008,13 @@ test "fuzz: checkpoint with pending transaction preserves uncommitted" {
     const page_size: u32 = 512;
 
     for (0..10) |_| {
-        var pager = try Pager.init(allocator, path, .{ .page_size = page_size });
+        var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = page_size });
 
         for (0..20) |_| {
             _ = try pager.allocPage();
         }
 
-        var wal = try Wal.init(allocator, path, page_size);
+        var wal = try Wal.init(std.testing.io, allocator, path, page_size);
 
         // Committed transaction
         const committed_frames = random.intRangeAtMost(u32, 5, 15);
@@ -1035,8 +1035,8 @@ test "fuzz: checkpoint with pending transaction preserves uncommitted" {
 
         wal.deinit();
         pager.deinit();
-        std.fs.cwd().deleteFile(path) catch {};
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }
 
@@ -1060,7 +1060,7 @@ test "fuzz: WAL handles maximum page_id (u32::MAX)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1068,7 +1068,7 @@ test "fuzz: WAL handles maximum page_id (u32::MAX)" {
 
     const page_size: u32 = 512;
 
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     // Write frame with maximum page_id
@@ -1090,7 +1090,7 @@ test "fuzz: WAL with random page IDs (out-of-order) tracks correctly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1101,7 +1101,7 @@ test "fuzz: WAL with random page IDs (out-of-order) tracks correctly" {
 
     const page_size: u32 = 512;
 
-    var wal = try Wal.init(allocator, path, page_size);
+    var wal = try Wal.init(std.testing.io, allocator, path, page_size);
     defer wal.deinit();
 
     var written_pages = std.AutoHashMap(u32, void).init(allocator);
@@ -1137,7 +1137,7 @@ test "fuzz: WAL repeated page_id in same transaction (later frame wins)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -1151,7 +1151,7 @@ test "fuzz: WAL repeated page_id in same transaction (later frame wins)" {
     const page_size: u32 = 512;
 
     for (0..20) |_| {
-        var wal = try Wal.init(allocator, path, page_size);
+        var wal = try Wal.init(std.testing.io, allocator, path, page_size);
 
         const page_id: u32 = 42;
         const updates = random.intRangeAtMost(u32, 2, 10);
@@ -1185,6 +1185,6 @@ test "fuzz: WAL repeated page_id in same transaction (later frame wins)" {
         );
 
         wal.deinit();
-        std.fs.cwd().deleteFile(wal_path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
     }
 }

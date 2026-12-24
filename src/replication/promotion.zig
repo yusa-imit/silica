@@ -4,6 +4,7 @@
 //! Used for failover and switchover scenarios.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const receiver = @import("receiver.zig");
 const standby = @import("standby.zig");
@@ -36,6 +37,8 @@ pub const PromotionState = enum(u8) {
 
 /// Replica promotion coordinator
 pub const PromotionCoordinator = struct {
+    /// Used for the wall clock. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Current promotion state
@@ -54,8 +57,9 @@ pub const PromotionCoordinator = struct {
     error_message: ?[]const u8,
 
     /// Initialize promotion coordinator
-    pub fn init(allocator: Allocator) PromotionCoordinator {
+    pub fn init(io: Io, allocator: Allocator) PromotionCoordinator {
         return .{
+            .io = io,
             .allocator = allocator,
             .state = .idle,
             .wal_receiver = null,
@@ -99,12 +103,12 @@ pub const PromotionCoordinator = struct {
         }
 
         self.state = .in_progress;
-        self.start_time = std.time.microTimestamp();
+        self.start_time = Io.Clock.real.now(self.io).toMicroseconds();
         self.new_timeline_id = new_timeline_id;
 
         errdefer {
             self.state = .failed;
-            self.end_time = std.time.microTimestamp();
+            self.end_time = Io.Clock.real.now(self.io).toMicroseconds();
         }
 
         // Step 1: Stop WAL receiver
@@ -119,7 +123,7 @@ pub const PromotionCoordinator = struct {
 
         // Step 3: Mark promotion as completed
         self.state = .completed;
-        self.end_time = std.time.microTimestamp();
+        self.end_time = Io.Clock.real.now(self.io).toMicroseconds();
     }
 
     /// Get current promotion state
@@ -130,7 +134,7 @@ pub const PromotionCoordinator = struct {
     /// Get promotion duration in microseconds (if completed or failed)
     pub fn getDuration(self: *PromotionCoordinator) ?i64 {
         if (self.start_time == 0) return null;
-        const end = if (self.end_time > 0) self.end_time else std.time.microTimestamp();
+        const end = if (self.end_time > 0) self.end_time else Io.Clock.real.now(self.io).toMicroseconds();
         return end - self.start_time;
     }
 
@@ -158,7 +162,7 @@ pub const PromotionCoordinator = struct {
 
 test "PromotionCoordinator: init and deinit" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     try std.testing.expectEqual(PromotionState.idle, coord.state);
@@ -168,17 +172,17 @@ test "PromotionCoordinator: init and deinit" {
 
 test "PromotionCoordinator: setWalReceiver and setStandbyCoordinator" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -190,17 +194,17 @@ test "PromotionCoordinator: setWalReceiver and setStandbyCoordinator" {
 
 test "PromotionCoordinator: promote from standby" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -217,7 +221,7 @@ test "PromotionCoordinator: promote from standby" {
 
 test "PromotionCoordinator: promote when not standby" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     // No WAL receiver or standby coordinator set
@@ -227,17 +231,17 @@ test "PromotionCoordinator: promote when not standby" {
 
 test "PromotionCoordinator: promotion already in progress" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -252,7 +256,7 @@ test "PromotionCoordinator: promotion already in progress" {
 
 test "PromotionCoordinator: getDuration returns null before promotion" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     try std.testing.expect(coord.getDuration() == null);
@@ -260,17 +264,17 @@ test "PromotionCoordinator: getDuration returns null before promotion" {
 
 test "PromotionCoordinator: reset clears state" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -287,17 +291,17 @@ test "PromotionCoordinator: reset clears state" {
 
 test "PromotionCoordinator: promotion stops WAL receiver" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -318,14 +322,14 @@ test "PromotionCoordinator: promotion stops WAL receiver" {
 
 test "PromotionCoordinator: promote only WAL receiver set" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
     // Set only WAL receiver, not standby coordinator
@@ -337,10 +341,10 @@ test "PromotionCoordinator: promote only WAL receiver set" {
 
 test "PromotionCoordinator: promote only standby coordinator set" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     // Set only standby coordinator, not WAL receiver
@@ -352,12 +356,12 @@ test "PromotionCoordinator: promote only standby coordinator set" {
 
 test "PromotionCoordinator: getDuration while in progress" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     // Manually set state to in_progress and start_time
     coord.state = .in_progress;
-    coord.start_time = std.time.microTimestamp();
+    coord.start_time = Io.Clock.real.now(std.testing.io).toMicroseconds();
 
     // getDuration should return elapsed time even if not complete
     const duration = coord.getDuration();
@@ -367,17 +371,17 @@ test "PromotionCoordinator: getDuration while in progress" {
 
 test "PromotionCoordinator: multiple promotions without reset" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);
@@ -394,12 +398,12 @@ test "PromotionCoordinator: multiple promotions without reset" {
 
 test "PromotionCoordinator: reset while in progress" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     // Set state to in_progress manually
     coord.state = .in_progress;
-    coord.start_time = std.time.microTimestamp();
+    coord.start_time = Io.Clock.real.now(std.testing.io).toMicroseconds();
     coord.new_timeline_id = 5;
 
     coord.reset();
@@ -411,7 +415,7 @@ test "PromotionCoordinator: reset while in progress" {
 
 test "PromotionCoordinator: isComplete returns false for failed state" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     coord.state = .failed;
@@ -420,17 +424,17 @@ test "PromotionCoordinator: isComplete returns false for failed state" {
 
 test "PromotionCoordinator: new_timeline_id persists after promotion" {
     const allocator = std.testing.allocator;
-    var coord = PromotionCoordinator.init(allocator);
+    var coord = PromotionCoordinator.init(std.testing.io, allocator);
     defer coord.deinit();
 
     const recv_config = receiver.Config{
         .primary_conninfo = "conninfo",
         .slot_name = "slot1",
     };
-    var recv = try receiver.WalReceiver.init(allocator, recv_config);
+    var recv = try receiver.WalReceiver.init(std.testing.io, allocator, recv_config);
     defer recv.deinit();
 
-    var standby_coord = try standby.StandbyCoordinator.init(allocator, .hot);
+    var standby_coord = try standby.StandbyCoordinator.init(std.testing.io, allocator, .hot);
     defer standby_coord.deinit();
 
     coord.setWalReceiver(&recv);

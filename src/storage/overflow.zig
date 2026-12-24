@@ -318,13 +318,13 @@ test "write and read overflow chain - single page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -355,13 +355,13 @@ test "write and read overflow chain - multiple pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_multi.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -397,13 +397,13 @@ test "write and read overflow chain - with inline prefix" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_prefix.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -439,13 +439,13 @@ test "free overflow chain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_free.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -478,13 +478,13 @@ test "overflow chain - empty data returns zero" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 10);
@@ -501,13 +501,13 @@ test "overflow chain - exact page boundary" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_exact.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -534,13 +534,13 @@ test "overflow chain - large multi-page chain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_large.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 200);
@@ -569,13 +569,13 @@ test "overflow chain - minimum page size stress" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_minpage.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 200);
@@ -600,13 +600,13 @@ test "free and rewrite overflow chain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_rewrite.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -636,7 +636,7 @@ test "Overflow: CorruptOverflowChain error when page type is not overflow" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -644,7 +644,7 @@ test "Overflow: CorruptOverflowChain error when page type is not overflow" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -677,7 +677,7 @@ test "Overflow: CorruptOverflowChain when chain is incomplete" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -685,7 +685,7 @@ test "Overflow: CorruptOverflowChain when chain is incomplete" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -707,7 +707,7 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -715,7 +715,7 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -761,7 +761,7 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -769,7 +769,7 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
         dir_path,
     });
 
-    var pager = try Pager.init(allocator, test_path, .{ .page_size = page_size });
+    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);

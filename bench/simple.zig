@@ -8,15 +8,15 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     // Clean up any existing test database
-    std.fs.cwd().deleteFile("bench_test.db") catch {};
-    std.fs.cwd().deleteFile("bench_test.db-wal") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "bench_test.db-wal") catch {};
 
     // Create test database
-    var db = try silica.engine.Database.open(allocator, "bench_test.db", .{});
+    var db = try silica.engine.Database.open(io, allocator, "bench_test.db", .{});
     defer {
         db.close();
-        std.fs.cwd().deleteFile("bench_test.db") catch {};
-        std.fs.cwd().deleteFile("bench_test.db-wal") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "bench_test.db") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "bench_test.db-wal") catch {};
     }
 
     // Create test table

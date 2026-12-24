@@ -438,7 +438,7 @@ fn resolveExprType(
 /// text functions map to fixed OIDs, MIN/MAX follow their first argument, and
 /// unknown functions default to TEXT.
 fn resolveFunctionCallType(
-    func: std.meta.TagPayload(ast.Expr, .function_call),
+    func: @FieldType(ast.Expr, "function_call"),
     schema: analyzer_mod.SchemaProvider,
     allocator: Allocator,
     default_table: ?[]const u8,
@@ -2295,10 +2295,9 @@ test "formatPlan simple select" {
     const plan = try parseAndPlan(testing.allocator, "SELECT * FROM users;", &arena, &schema);
 
     var buf: [1024]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     try testing.expect(std.mem.find(u8, output, "Project") != null);
     try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
 }
@@ -2342,10 +2341,9 @@ test "formatPlan with filter and sort" {
     );
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     try testing.expect(std.mem.find(u8, output, "Sort") != null);
     try testing.expect(std.mem.find(u8, output, "Filter") != null);
     try testing.expect(std.mem.find(u8, output, "Scan") != null);
@@ -2825,10 +2823,9 @@ test "formatPlan set operation" {
     );
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     try testing.expect(std.mem.find(u8, output, "SetOp: Union All") != null);
     try testing.expect(std.mem.find(u8, output, "Scan: users") != null);
     try testing.expect(std.mem.find(u8, output, "Scan: orders") != null);
@@ -2967,10 +2964,9 @@ test "formatPlan distinct" {
     );
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     try testing.expect(std.mem.find(u8, output, "Distinct\n") != null);
 }
 
@@ -2988,10 +2984,9 @@ test "formatPlan distinct on" {
     );
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
     try testing.expect(std.mem.find(u8, output, "Distinct On (1 exprs)") != null);
 }
 
@@ -4065,11 +4060,10 @@ test "formatPlan: MATCH_RECOGNIZE node outputs MatchRecognize text" {
 
     // Collect formatPlan output via fixedBufferStream
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
 
     try formatPlan(plan.root, &w, 0);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Verify output contains "MatchRecognize"
     try testing.expect(std.mem.find(u8, output, "MatchRecognize") != null);
@@ -4091,11 +4085,10 @@ test "formatPlan: MATCH_RECOGNIZE indents nested scan correctly" {
     );
 
     var buf: [2048]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    var w = fbs.writer();
+    var w: std.Io.Writer = .fixed(&buf);
 
     try formatPlan(plan.root, &w, 1);
-    const output = fbs.getWritten();
+    const output = w.buffered();
 
     // Output should start with 2 spaces (depth=1, 2 spaces per level)
     try testing.expect(output.len >= 2);

@@ -15,12 +15,13 @@
 //!   3. /etc/silica/silica.conf
 //!
 //! Hot-reload behavior:
-//!   - Watches config file for changes using std.fs.Watch
+//!   - Watches config file for changes using kqueue (macOS) or inotify (Linux)
 //!   - Reloads only changed parameters
 //!   - Skips parameters marked as restart-required
 //!   - Runtime SET overrides persist until RESET (restores file value)
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ConfigManager = @import("manager.zig").ConfigManager;
 
@@ -67,14 +68,16 @@ pub const ConfigLoader = struct {
     }
 
     /// Load configuration from file
-    pub fn load(self: *ConfigLoader) !void {
+    pub fn load(self: *ConfigLoader, io: Io) !void {
         // Read file content
-        const content = std.fs.cwd().readFileAlloc(
-            self.allocator,
+        const content = std.Io.Dir.cwd().readFileAlloc(
+            io,
             self.file_path,
-            10 * 1024 * 1024,
+            self.allocator,
+            .limited(file_bytes_max + 1), // The limit itself is already an error.
         ) catch |err| {
             return switch (err) {
+                error.Canceled => error.Canceled,
                 error.AccessDenied => error.PermissionDenied,
                 else => error.FileReadError,
             };
@@ -104,16 +107,22 @@ pub const ConfigLoader = struct {
     }
 };
 
+/// Largest accepted config file.
+const file_bytes_max = 10 * 1024 * 1024;
+
 /// File watcher for hot-reload
 pub const FileWatcher = struct {
+    /// Used to open and close the watched file. Must outlive the watcher.
+    io: Io,
     allocator: Allocator,
     file_path: []const u8,
     watcher_thread: ?std.Thread = null,
     should_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    file_fd: ?std.posix.fd_t = null,
+    file: ?Io.File = null,
 
-    pub fn init(allocator: Allocator, path: []const u8) FileWatcher {
+    pub fn init(io: Io, allocator: Allocator, path: []const u8) FileWatcher {
         return .{
+            .io = io,
             .allocator = allocator,
             .file_path = path,
         };
@@ -128,25 +137,26 @@ pub const FileWatcher = struct {
             thread.join();
         }
 
-        // Close file descriptor if open
-        if (self.file_fd) |fd| {
-            std.posix.close(fd);
+        // Close the watched file if open
+        if (self.file) |file| {
+            file.close(self.io);
         }
     }
 
     /// Start watching for file changes
     pub fn start(self: *FileWatcher, callback: *const fn () void) !void {
         // Verify file exists and open it for kqueue watching
-        const file = std.fs.cwd().openFile(self.file_path, .{}) catch |err| {
+        const file = std.Io.Dir.cwd().openFile(self.io, self.file_path, .{}) catch |err| {
             return switch (err) {
+                error.Canceled => error.Canceled,
                 error.FileNotFound => error.FileNotFound,
                 error.AccessDenied => error.PermissionDenied,
                 else => error.FileReadError,
             };
         };
 
-        // Store the file descriptor and keep it open for the watcher thread
-        self.file_fd = file.handle;
+        // Keep the file open for the watcher thread
+        self.file = file;
 
         // Spawn watcher thread
         const WatcherContext = struct {
@@ -178,7 +188,7 @@ pub const FileWatcher = struct {
         const watcher_ctx = WatcherContext{
             .allocator = self.allocator,
             .file_path = self.file_path,
-            .file_fd = self.file_fd.?,
+            .file_fd = file.handle,
             .callback = callback,
             .should_stop = &self.should_stop,
         };
@@ -203,8 +213,9 @@ fn watchFileKqueue(
     }
 
     // Create kqueue
-    const kq = try std.posix.kqueue();
-    defer std.posix.close(kq);
+    const kq = std.c.kqueue();
+    if (kq < 0) return std.posix.unexpectedErrno(std.posix.errno(kq));
+    defer _ = std.posix.system.close(kq);
 
     // Constants for kqueue (from sys/event.h on macOS)
     const EVFILT_VNODE: i16 = -4;
@@ -224,25 +235,26 @@ fn watchFileKqueue(
     var kevents: [1]std.c.Kevent = undefined;
     // Use zero timeout so kevent returns immediately after registering the event.
     // null would block indefinitely waiting for the first file modification.
-    var zero_timeout: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = try std.posix.kevent(kq, &[_]std.c.Kevent{kevent}, &kevents, &zero_timeout);
+    const zero_timeout: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const registered = std.c.kevent(kq, (&kevent)[0..1], 1, &kevents, 0, &zero_timeout);
+    if (registered < 0) return std.posix.unexpectedErrno(std.posix.errno(registered));
 
     // Event loop: wait for file changes
     while (!should_stop.load(.acquire)) {
         var event_list: [1]std.c.Kevent = undefined;
 
         // Use timeout to allow periodic checks of should_stop flag
-        var timeout: std.c.timespec = .{
+        const timeout: std.c.timespec = .{
             .sec = 0,
             .nsec = 50 * std.time.ns_per_ms, // 50ms timeout
         };
 
-        const events = std.posix.kevent(kq, &[_]std.c.Kevent{}, &event_list, &timeout) catch |err| {
-            if (err == error.Interrupted) {
-                continue;
-            }
-            return err;
-        };
+        const events = std.c.kevent(kq, &event_list, 0, &event_list, 1, &timeout);
+        switch (std.posix.errno(events)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
 
         // Check for file modification events
         if (events > 0) {
@@ -271,13 +283,19 @@ fn watchFileInotify(
     }
 
     // Initialize inotify
-    const inotify_fd = try std.posix.inotify_init1(std.os.linux.IN.CLOEXEC);
-    defer std.posix.close(inotify_fd);
+    const linux = std.os.linux;
+    const init_rc = linux.inotify_init1(linux.IN.CLOEXEC);
+    if (linux.errno(init_rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(init_rc));
+    const inotify_fd: std.posix.fd_t = @intCast(init_rc);
+    defer _ = linux.close(inotify_fd);
 
     // Add watch for file modifications (IN_MODIFY event)
     const IN_MODIFY: u32 = 0x00000002;
-    const watch_fd = try std.posix.inotify_add_watch(inotify_fd, file_path, IN_MODIFY);
-    defer std.posix.inotify_rm_watch(inotify_fd, watch_fd);
+    const path_z = try std.posix.toPosixPath(file_path);
+    const watch_rc = linux.inotify_add_watch(inotify_fd, &path_z, IN_MODIFY);
+    if (linux.errno(watch_rc) != .SUCCESS) return std.posix.unexpectedErrno(linux.errno(watch_rc));
+    const watch_fd: i32 = @intCast(watch_rc);
+    defer _ = linux.inotify_rm_watch(inotify_fd, watch_fd);
 
     // Event loop: wait for file changes
     while (!should_stop.load(.acquire)) {
@@ -291,12 +309,7 @@ fn watchFileInotify(
         };
 
         // Poll with 50ms timeout to allow periodic checks of should_stop flag
-        const ready = std.posix.poll(&poll_fds, 50) catch |err| {
-            if (err == error.Interrupted) {
-                continue;
-            }
-            return err;
-        };
+        const ready = try std.posix.poll(&poll_fds, 50);
         if (ready > 0 and (poll_fds[0].revents & std.posix.POLL.IN) != 0) {
             // Read inotify events
             var event_buf: [4096]u8 align(@alignOf(std.os.linux.inotify_event)) = undefined;
@@ -511,22 +524,28 @@ pub fn parseConfigFile(allocator: Allocator, content: []const u8) !ConfigMap {
 }
 
 /// Load configuration file from path
-pub fn loadConfigFile(allocator: Allocator, path: []const u8) !ConfigLoader {
+pub fn loadConfigFile(io: Io, allocator: Allocator, path: []const u8) !ConfigLoader {
     // Check if file exists and is readable
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         return switch (err) {
+            error.Canceled => error.Canceled,
             error.AccessDenied => error.PermissionDenied,
             else => error.FileReadError,
         };
     };
-    file.close();
+    file.close(io);
 
     const loader = ConfigLoader.init(allocator, path);
     return loader;
 }
 
-/// Find configuration file in standard locations
-pub fn findConfigFile(allocator: Allocator) !?[]const u8 {
+/// Find configuration file in standard locations.
+/// `environ_map` supplies the home directory; null skips the user config directory.
+pub fn findConfigFile(
+    io: Io,
+    allocator: Allocator,
+    environ_map: ?*const std.process.Environ.Map,
+) !?[]const u8 {
     // Search order:
     // 1. ./silica.conf (current directory)
     // 2. User config directory (platform-dependent)
@@ -540,40 +559,40 @@ pub fn findConfigFile(allocator: Allocator) !?[]const u8 {
     };
 
     // Try current directory first
-    if (std.fs.cwd().openFile(locations[0], .{})) |file| {
-        file.close();
-        return try allocator.dupe(u8, locations[0]);
-    } else |_| {}
+    if (try canOpen(io, locations[0])) return try allocator.dupe(u8, locations[0]);
 
     // Try user config directory (cross-platform)
     const builtin = @import("builtin");
     const home_env_var = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
-    if (std.process.getEnvVarOwned(allocator, home_env_var)) |home| {
-        defer allocator.free(home);
-
+    const home_dir = if (environ_map) |map| map.get(home_env_var) else null;
+    if (home_dir) |home| {
         const user_config = if (builtin.os.tag == .windows)
             try std.fmt.allocPrint(allocator, "{s}\\AppData\\Roaming\\silica\\silica.conf", .{home})
         else
             try std.fmt.allocPrint(allocator, "{s}/.config/silica/silica.conf", .{home});
         defer allocator.free(user_config);
 
-        if (std.fs.cwd().openFile(user_config, .{})) |file| {
-            file.close();
-            return try allocator.dupe(u8, user_config);
-        } else |_| {}
-    } else |_| {}
+        if (try canOpen(io, user_config)) return try allocator.dupe(u8, user_config);
+    }
 
     // Try system config (POSIX only)
     if (builtin.os.tag != .windows) {
         const system_config = "/etc/silica/silica.conf";
-        if (std.fs.cwd().openFile(system_config, .{})) |file| {
-            file.close();
-            return try allocator.dupe(u8, system_config);
-        } else |_| {}
+        if (try canOpen(io, system_config)) return try allocator.dupe(u8, system_config);
     }
 
     // Not found in any standard location
     return null;
+}
+
+/// Whether `path` can be opened for reading. Any failure but a cancelation counts as "no".
+fn canOpen(io: Io, path: []const u8) Io.Cancelable!bool {
+    const file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    file.close(io);
+    return true;
 }
 
 /// Check if parameter is hot-reloadable
@@ -811,17 +830,17 @@ test "loadConfigFile loads from file path" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\nmax_connections = 200\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "test.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
 
-    try loader.load();
+    try loader.load(std.testing.io);
 
     try std.testing.expectEqualStrings("8MB", loader.config_map.get("work_mem").?);
     try std.testing.expectEqualStrings("200", loader.config_map.get("max_connections").?);
@@ -832,16 +851,16 @@ test "loadConfigFile applies to ConfigManager" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\nmax_connections = 200\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "test.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
-    try loader.load();
+    try loader.load(std.testing.io);
 
     var config = ConfigManager.init(std.testing.allocator);
     defer config.deinit();
@@ -867,7 +886,7 @@ test "loadConfigFile applies to ConfigManager" {
 }
 
 test "loadConfigFile skips missing files gracefully" {
-    const result = loadConfigFile(std.testing.allocator, "/nonexistent/path/silica.conf");
+    const result = loadConfigFile(std.testing.io, std.testing.allocator, "/nonexistent/path/silica.conf");
     try std.testing.expectError(error.FileReadError, result);
 }
 
@@ -876,22 +895,22 @@ test "loadConfigFile handles permission denied" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "test.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = "work_mem = 8MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
     // Change permissions to no-read (chmod 000)
-    if (std.fs.cwd().openFile(file_path, .{})) |file| {
-        defer file.close();
-        try file.chmod(0o000);
+    if (std.Io.Dir.cwd().openFile(std.testing.io, file_path, .{})) |file| {
+        defer file.close(std.testing.io);
+        try file.setPermissions(std.testing.io, .fromMode(0o000));
 
         // Restore permissions for cleanup
-        defer file.chmod(0o644) catch {};
+        defer file.setPermissions(std.testing.io, .fromMode(0o644)) catch {};
 
-        const result = loadConfigFile(std.testing.allocator, file_path);
+        const result = loadConfigFile(std.testing.io, std.testing.allocator, file_path);
         try std.testing.expectError(error.PermissionDenied, result);
     } else |_| {
         // Skip test if we can't set permissions (e.g., non-Unix system)
@@ -900,7 +919,7 @@ test "loadConfigFile handles permission denied" {
 }
 
 test "findConfigFile searches standard locations" {
-    const path = try findConfigFile(std.testing.allocator);
+    const path = try findConfigFile(std.testing.io, std.testing.allocator, null);
     if (path) |p| {
         defer std.testing.allocator.free(p);
         // If found, it should be one of the standard locations
@@ -915,11 +934,37 @@ test "findConfigFile searches standard locations" {
 test "findConfigFile returns null if no config exists" {
     // This test assumes standard locations don't have config files
     // In a real environment, we'd mock the filesystem
-    const path = try findConfigFile(std.testing.allocator);
+    const path = try findConfigFile(std.testing.io, std.testing.allocator, null);
     if (path) |p| {
         std.testing.allocator.free(p);
     }
     // Either null or valid path is acceptable
+}
+
+test "findConfigFile finds the user config through the environment map" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // ./silica.conf would win over the user config.
+    if (try canOpen(std.testing.io, "silica.conf")) return error.SkipZigTest;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(std.testing.io, ".config/silica");
+    try tmp_dir.dir.writeFile(std.testing.io, .{
+        .sub_path = ".config/silica/silica.conf",
+        .data = "work_mem = 8MB\n",
+    });
+    const home = try tmp_dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(home);
+
+    var environ_map: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environ_map.deinit();
+    try environ_map.put("HOME", home);
+
+    const path = (try findConfigFile(std.testing.io, std.testing.allocator, &environ_map)).?;
+    defer std.testing.allocator.free(path);
+    try std.testing.expect(std.mem.startsWith(u8, path, home));
+    try std.testing.expect(std.mem.endsWith(u8, path, "/.config/silica/silica.conf"));
 }
 
 test "isReloadable identifies reloadable parameters" {
@@ -941,7 +986,7 @@ test "ConfigLoader init and deinit" {
 }
 
 test "FileWatcher init and deinit" {
-    var watcher = FileWatcher.init(std.testing.allocator, "/tmp/test.conf");
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, "/tmp/test.conf");
     defer watcher.deinit();
 }
 
@@ -953,14 +998,14 @@ test "FileWatcher detects file changes" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/watch.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     var callback_invoked = false;
@@ -976,13 +1021,13 @@ test "FileWatcher detects file changes" {
     try watcher.start(&callback.cb);
 
     // Give the watcher thread time to start
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Modify file to trigger change detection
-    try tmp_dir.dir.writeFile(.{ .sub_path = "watch.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 8MB\n" });
 
     // Wait for watcher thread to detect the change
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Callback should have been invoked
     try std.testing.expect(callback_invoked);
@@ -993,16 +1038,16 @@ test "hot-reload preserves unchanged parameters" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\nmax_connections = 200\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "reload.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "reload.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/reload.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
-    try loader.load();
+    try loader.load(std.testing.io);
 
     var config = ConfigManager.init(std.testing.allocator);
     defer config.deinit();
@@ -1024,12 +1069,12 @@ test "hot-reload preserves unchanged parameters" {
 
     // Modify only work_mem in file
     const new_content = "work_mem = 16MB\nmax_connections = 200\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "reload.conf", .data = new_content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "reload.conf", .data = new_content });
 
     // Reload
-    var new_loader = try loadConfigFile(std.testing.allocator, file_path);
+    var new_loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer new_loader.deinit();
-    try new_loader.load();
+    try new_loader.load(std.testing.io);
     try new_loader.applyTo(&config);
 
     // work_mem should be updated, max_connections unchanged
@@ -1042,16 +1087,16 @@ test "hot-reload skips restart-required parameters" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\nmax_connections = 200\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "reload.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "reload.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/reload.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
-    try loader.load();
+    try loader.load(std.testing.io);
 
     var config = ConfigManager.init(std.testing.allocator);
     defer config.deinit();
@@ -1077,12 +1122,12 @@ test "hot-reload skips restart-required parameters" {
 
     // Modify config file with new values
     const new_content = "work_mem = 16MB\nmax_connections = 500\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "reload.conf", .data = new_content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "reload.conf", .data = new_content });
 
     // Load new config and apply
-    var new_loader = try loadConfigFile(std.testing.allocator, file_path);
+    var new_loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer new_loader.deinit();
-    try new_loader.load();
+    try new_loader.load(std.testing.io);
     try new_loader.applyTo(&config);
 
     // For now, both parameters will be updated since hot-reload filtering isn't implemented yet
@@ -1104,16 +1149,16 @@ test "runtime SET overrides config file value" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "test.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
-    try loader.load();
+    try loader.load(std.testing.io);
 
     var config = ConfigManager.init(std.testing.allocator);
     defer config.deinit();
@@ -1138,16 +1183,16 @@ test "RESET restores config file value not default" {
     defer tmp_dir.cleanup();
 
     const content = "work_mem = 8MB\n";
-    try tmp_dir.dir.writeFile(.{ .sub_path = "test.conf", .data = content });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = content });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var loader = try loadConfigFile(std.testing.allocator, file_path);
+    var loader = try loadConfigFile(std.testing.io, std.testing.allocator, file_path);
     defer loader.deinit();
-    try loader.load();
+    try loader.load(std.testing.io);
 
     var config = ConfigManager.init(std.testing.allocator);
     defer config.deinit();
@@ -1240,14 +1285,14 @@ test "parseConfigFile handles multiline values" {
 // ── FileWatcher Tests ────────────────────────
 
 test "FileWatcher init creates instance" {
-    var watcher = FileWatcher.init(std.testing.allocator, "/tmp/test.conf");
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, "/tmp/test.conf");
     defer watcher.deinit();
 
     try std.testing.expectEqualStrings("/tmp/test.conf", watcher.file_path);
 }
 
 test "FileWatcher deinit cleans up properly" {
-    var watcher = FileWatcher.init(std.testing.allocator, "/tmp/test.conf");
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, "/tmp/test.conf");
     watcher.deinit();
     // Should not crash - deinit should be idempotent
 }
@@ -1259,14 +1304,14 @@ test "FileWatcher start requires valid file path" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "config.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "config.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/config.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     const callback = struct {
@@ -1282,7 +1327,7 @@ test "FileWatcher start requires valid file path" {
 test "FileWatcher start rejects invalid file path" {
     const invalid_path = "/nonexistent/path/does/not/exist.conf";
 
-    var watcher = FileWatcher.init(std.testing.allocator, invalid_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, invalid_path);
     defer watcher.deinit();
 
     const callback = struct {
@@ -1300,10 +1345,10 @@ test "FileWatcher callback invocation on file modification" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "watch_test.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch_test.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/watch_test.conf", .{
         tmp_path,
     });
@@ -1320,20 +1365,20 @@ test "FileWatcher callback invocation on file modification" {
     };
     callback.invoked = &callback_invoked;
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     // Start watching - should succeed on macOS and Linux
     try watcher.start(&callback.cb);
 
     // Give the watcher thread time to start
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Modify file to trigger change detection
-    try tmp_dir.dir.writeFile(.{ .sub_path = "watch_test.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch_test.conf", .data = "work_mem = 8MB\n" });
 
     // Wait for watcher thread to detect the change
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Callback should have been invoked
     try std.testing.expect(callback_invoked);
@@ -1346,16 +1391,16 @@ test "FileWatcher handles file deletion gracefully" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "delete_test.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "delete_test.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/delete_test.conf", .{
         tmp_path,
     });
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     const callback = struct {
@@ -1365,10 +1410,10 @@ test "FileWatcher handles file deletion gracefully" {
     const result = watcher.start(&callback);
     if (result) |_| {
         // After implementation, delete file
-        try tmp_dir.dir.deleteFile("delete_test.conf");
+        try tmp_dir.dir.deleteFile(std.testing.io, "delete_test.conf");
 
         // Wait for detection
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        try std.testing.io.sleep(.fromNanoseconds(100 * std.time.ns_per_ms), .awake);
 
         // Should either callback or cleanly handle the deletion
         // Behavior TBD by implementation
@@ -1385,10 +1430,10 @@ test "FileWatcher thread safety - multiple rapid file changes" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "rapid.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "rapid.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/rapid.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
@@ -1402,7 +1447,7 @@ test "FileWatcher thread safety - multiple rapid file changes" {
     };
     callback.count = &callback_count;
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     const result = watcher.start(&callback.cb);
@@ -1411,12 +1456,12 @@ test "FileWatcher thread safety - multiple rapid file changes" {
         for (0..5) |i| {
             var buf: [64]u8 = undefined;
             const content = try std.fmt.bufPrint(&buf, "work_mem = {}MB\n", .{i + 1});
-            try tmp_dir.dir.writeFile(.{ .sub_path = "rapid.conf", .data = content });
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+            try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "rapid.conf", .data = content });
+            try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake);
         }
 
         // Wait for watcher to process all changes
-        std.Thread.sleep(200 * std.time.ns_per_ms);
+        try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
         // Verify callback was called (at least once, possibly more)
         try std.testing.expect(callback_count > 0);
@@ -1433,11 +1478,11 @@ test "FileWatcher does not callback for non-watched files" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
-    try tmp_dir.dir.writeFile(.{ .sub_path = "other.conf", .data = "shared_buffers = 128MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "other.conf", .data = "shared_buffers = 128MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const watch_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/watch.conf", .{tmp_path});
     defer std.testing.allocator.free(watch_path);
 
@@ -1451,18 +1496,18 @@ test "FileWatcher does not callback for non-watched files" {
     };
     callback.count = &callback_count;
 
-    var watcher = FileWatcher.init(std.testing.allocator, watch_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, watch_path);
     defer watcher.deinit();
 
     const result = watcher.start(&callback.cb);
     if (result) |_| {
         // Modify the OTHER file (not watched)
-        try tmp_dir.dir.writeFile(.{
+        try tmp_dir.dir.writeFile(std.testing.io, .{
             .sub_path = "other.conf",
             .data = "shared_buffers = 256MB\n",
         });
 
-        std.Thread.sleep(100 * std.time.ns_per_ms);
+        try std.testing.io.sleep(.fromNanoseconds(100 * std.time.ns_per_ms), .awake);
 
         // Callback should NOT be invoked for non-watched file
         try std.testing.expectEqual(@as(usize, 0), callback_count);
@@ -1478,10 +1523,10 @@ test "FileWatcher can be stopped and restarted" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "restart.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/restart.conf", .{
         tmp_path,
     });
@@ -1497,15 +1542,15 @@ test "FileWatcher can be stopped and restarted" {
     callback.count = &callback_count;
 
     // First watcher instance
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     try watcher.start(&callback.cb);
 
     // Wait for watcher to start
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Trigger file change
-    try tmp_dir.dir.writeFile(.{ .sub_path = "restart.conf", .data = "work_mem = 8MB\n" });
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 8MB\n" });
+    try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Should have detected at least one change
     const first_count = callback_count;
@@ -1518,16 +1563,16 @@ test "FileWatcher can be stopped and restarted" {
     callback_count = 0;
 
     // Start new watcher instance on same file
-    var watcher2 = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher2 = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher2.deinit();
     try watcher2.start(&callback.cb);
 
     // Wait for new watcher to start
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Trigger another file change
-    try tmp_dir.dir.writeFile(.{ .sub_path = "restart.conf", .data = "work_mem = 16MB\n" });
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 16MB\n" });
+    try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Second watcher should also detect changes
     try std.testing.expect(callback_count > 0);
@@ -1540,16 +1585,16 @@ test "FileWatcher callback receives correct file path context" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "context.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "context.conf", .data = "work_mem = 4MB\n" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/context.conf", .{
         tmp_path,
     });
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     // Verify the watcher has the correct file path
@@ -1564,7 +1609,7 @@ test "FileWatcher callback receives correct file path context" {
 }
 
 test "FileWatcher memory is properly cleaned up on error" {
-    var watcher = FileWatcher.init(std.testing.allocator, "/invalid/path.conf");
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, "/invalid/path.conf");
 
     const callback = struct {
         fn cb() void {}
@@ -1585,14 +1630,14 @@ test "FileWatcher handles zero-byte file modifications" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(.{ .sub_path = "empty.conf", .data = "" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "empty.conf", .data = "" });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/empty.conf", .{tmp_path});
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     var callback_called = false;
@@ -1609,13 +1654,13 @@ test "FileWatcher handles zero-byte file modifications" {
     try watcher.start(&callback.cb);
 
     // Give the watcher thread time to start
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Write content to previously empty file
-    try tmp_dir.dir.writeFile(.{ .sub_path = "empty.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "empty.conf", .data = "work_mem = 4MB\n" });
 
     // Wait for watcher thread to detect the change
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Should detect the change
     try std.testing.expect(callback_called);
@@ -1623,7 +1668,7 @@ test "FileWatcher handles zero-byte file modifications" {
 
 test "FileWatcher is allocator aware" {
     // Ensure FileWatcher properly tracks allocator
-    var watcher = FileWatcher.init(std.testing.allocator, "/tmp/test.conf");
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, "/tmp/test.conf");
     defer watcher.deinit();
 
     // Allocator should be stored and accessible
@@ -1640,14 +1685,14 @@ test "FileWatcher supports long file paths" {
     defer tmp_dir.cleanup();
 
     // Create nested directories for a long path
-    try tmp_dir.dir.makePath("very/long/nested/directory/structure");
-    try tmp_dir.dir.writeFile(.{
+    try tmp_dir.dir.createDirPath(std.testing.io, "very/long/nested/directory/structure");
+    try tmp_dir.dir.writeFile(std.testing.io, .{
         .sub_path = "very/long/nested/directory/structure/config.conf",
         .data = "work_mem = 4MB\n",
     });
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try tmp_dir.dir.realpath(".", &path_buf);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
     const file_path = try std.fmt.allocPrint(
         std.testing.allocator,
         "{s}/very/long/nested/directory/structure/config.conf",
@@ -1655,7 +1700,7 @@ test "FileWatcher supports long file paths" {
     );
     defer std.testing.allocator.free(file_path);
 
-    var watcher = FileWatcher.init(std.testing.allocator, file_path);
+    var watcher = FileWatcher.init(std.testing.io, std.testing.allocator, file_path);
     defer watcher.deinit();
 
     // Watcher should accept the long path

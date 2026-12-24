@@ -15,6 +15,7 @@
 //!   Values   — literal row set (INSERT VALUES)
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const bitmap_mod = @import("bitmap.zig");
@@ -606,9 +607,9 @@ fn hexDigit(c: u8) ?u4 {
 }
 
 /// Generate a random v4 UUID.
-fn generateUuidV4() [16]u8 {
+fn generateUuidV4(io: Io) [16]u8 {
     var bytes: [16]u8 = undefined;
-    std.crypto.random.bytes(&bytes);
+    io.random(&bytes);
     // Set version 4 (bits 48-51)
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     // Set variant 2 (bits 64-65)
@@ -1200,6 +1201,8 @@ fn parseArrayString(allocator: Allocator, s: []const u8) ?[]Value {
 /// MVCC context passed to scan operators for visibility filtering.
 /// When null/disabled, all rows are visible (legacy/auto-commit mode).
 pub const MvccContext = struct {
+    /// For status lookups in `tm`, which take its lock.
+    io: Io,
     snapshot: Snapshot,
     current_xid: u32,
     current_cid: u16,
@@ -1908,6 +1911,7 @@ pub const SubqueryEvaluator = struct {
 
 /// Evaluates a simple (`CASE x WHEN ...`) or searched (`CASE WHEN cond ...`) CASE expression.
 fn evalCaseExpr(
+    io: Io,
     allocator: Allocator,
     ce: anytype,
     row: *const Row,
@@ -1916,32 +1920,33 @@ fn evalCaseExpr(
     std.debug.assert(ce.when_clauses.len <= std.math.maxInt(u32));
     std.debug.assert(@intFromPtr(row) != 0);
     if (ce.operand) |operand| {
-        const op_val = try evalExpr(allocator, operand, row, catalog);
+        const op_val = try evalExpr(io, allocator, operand, row, catalog);
         defer op_val.free(allocator);
         for (ce.when_clauses) |wc| {
-            const when_val = try evalExpr(allocator, wc.condition, row, catalog);
+            const when_val = try evalExpr(io, allocator, wc.condition, row, catalog);
             defer when_val.free(allocator);
             if (op_val.eql(when_val)) {
-                return evalExpr(allocator, wc.result, row, catalog);
+                return evalExpr(io, allocator, wc.result, row, catalog);
             }
         }
     } else {
         for (ce.when_clauses) |wc| {
-            const cond = try evalExpr(allocator, wc.condition, row, catalog);
+            const cond = try evalExpr(io, allocator, wc.condition, row, catalog);
             defer cond.free(allocator);
             if (cond.isTruthy()) {
-                return evalExpr(allocator, wc.result, row, catalog);
+                return evalExpr(io, allocator, wc.result, row, catalog);
             }
         }
     }
     if (ce.else_expr) |else_e| {
-        return evalExpr(allocator, else_e, row, catalog);
+        return evalExpr(io, allocator, else_e, row, catalog);
     }
     return .null_value;
 }
 
 /// Evaluate an AST expression against a row, producing a Value.
 pub fn evalExpr(
+    io: Io,
     allocator: Allocator,
     expr: *const ast.Expr,
     row: *const Row,
@@ -1964,33 +1969,33 @@ pub fn evalExpr(
                 return EvalError.ColumnNotFound).dupe(allocator) catch return EvalError.OutOfMemory;
         },
 
-        .paren => |inner| return evalExpr(allocator, inner, row, catalog),
+        .paren => |inner| return evalExpr(io, allocator, inner, row, catalog),
 
         .unary_op => |op| {
-            const operand = try evalExpr(allocator, op.operand, row, catalog);
+            const operand = try evalExpr(io, allocator, op.operand, row, catalog);
             defer operand.free(allocator);
             return evalUnaryOp(op.op, operand);
         },
 
         .binary_op => |op| {
-            const left = try evalExpr(allocator, op.left, row, catalog);
+            const left = try evalExpr(io, allocator, op.left, row, catalog);
             defer left.free(allocator);
-            const right = try evalExpr(allocator, op.right, row, catalog);
+            const right = try evalExpr(io, allocator, op.right, row, catalog);
             defer right.free(allocator);
             return evalBinaryOp(allocator, op.op, left, right);
         },
 
         .is_null => |is| {
-            const val = try evalExpr(allocator, is.expr, row, catalog);
+            const val = try evalExpr(io, allocator, is.expr, row, catalog);
             defer val.free(allocator);
             const result = val == .null_value;
             return .{ .boolean = if (is.negated) !result else result };
         },
 
         .is_distinct_from => |idf| {
-            const lv = try evalExpr(allocator, idf.left, row, catalog);
+            const lv = try evalExpr(io, allocator, idf.left, row, catalog);
             defer lv.free(allocator);
-            const rv = try evalExpr(allocator, idf.right, row, catalog);
+            const rv = try evalExpr(io, allocator, idf.right, row, catalog);
             defer rv.free(allocator);
             const l_null = lv == .null_value;
             const r_null = rv == .null_value;
@@ -2007,7 +2012,7 @@ pub fn evalExpr(
         },
 
         .is_json => |ij| {
-            const val = try evalExpr(allocator, ij.expr, row, catalog);
+            const val = try evalExpr(io, allocator, ij.expr, row, catalog);
             defer val.free(allocator);
             // Per SQL:2016 / PostgreSQL: a NULL operand makes the predicate unknown (NULL),
             // not false — even under IS NOT JSON.
@@ -2025,18 +2030,18 @@ pub fn evalExpr(
         },
 
         .between => |bt| {
-            const val = try evalExpr(allocator, bt.expr, row, catalog);
+            const val = try evalExpr(io, allocator, bt.expr, row, catalog);
             defer val.free(allocator);
-            const low = try evalExpr(allocator, bt.low, row, catalog);
+            const low = try evalExpr(io, allocator, bt.low, row, catalog);
             defer low.free(allocator);
-            const high = try evalExpr(allocator, bt.high, row, catalog);
+            const high = try evalExpr(io, allocator, bt.high, row, catalog);
             defer high.free(allocator);
             const in_range = val.compare(low) != .lt and val.compare(high) != .gt;
             return .{ .boolean = if (bt.negated) !in_range else in_range };
         },
 
         .in_list => |il| {
-            const val = try evalExpr(allocator, il.expr, row, catalog);
+            const val = try evalExpr(io, allocator, il.expr, row, catalog);
             defer val.free(allocator);
             // Special case: IN (subquery) — single-item list containing a subquery
             if (il.list.len == 1 and il.list[0].* == .subquery) {
@@ -2054,7 +2059,7 @@ pub fn evalExpr(
             var found = false;
             var has_unknown = false;
             for (il.list) |item| {
-                const item_val = try evalExpr(allocator, item, row, catalog);
+                const item_val = try evalExpr(io, allocator, item, row, catalog);
                 defer item_val.free(allocator);
                 // Row constructor IN: use SQL NULL semantics (element-wise)
                 if (val == .array and item_val == .array) {
@@ -2075,9 +2080,9 @@ pub fn evalExpr(
         },
 
         .like => |lk| {
-            const val = try evalExpr(allocator, lk.expr, row, catalog);
+            const val = try evalExpr(io, allocator, lk.expr, row, catalog);
             defer val.free(allocator);
-            const pat = try evalExpr(allocator, lk.pattern, row, catalog);
+            const pat = try evalExpr(io, allocator, lk.pattern, row, catalog);
             defer pat.free(allocator);
             const text_val = switch (val) {
                 .text => |t| t,
@@ -2096,16 +2101,16 @@ pub fn evalExpr(
             return .{ .boolean = if (lk.negated) !matches else matches };
         },
 
-        .case_expr => |ce| return evalCaseExpr(allocator, ce, row, catalog),
+        .case_expr => |ce| return evalCaseExpr(io, allocator, ce, row, catalog),
 
         .cast => |c| {
-            const val = try evalExpr(allocator, c.expr, row, catalog);
+            const val = try evalExpr(io, allocator, c.expr, row, catalog);
             defer val.free(allocator);
             return evalCast(allocator, val, c.target_type);
         },
 
         .function_call => |fc| {
-            return evalFunctionCall(allocator, fc, row, catalog);
+            return evalFunctionCall(io, allocator, fc, row, catalog);
         },
 
         // Window function values are pre-computed by WindowOp and stored in the row.
@@ -2121,16 +2126,16 @@ pub fn evalExpr(
                 allocator.free(elems);
             }
             for (elements, 0..) |elem_expr, i| {
-                elems[i] = try evalExpr(allocator, elem_expr, row, catalog);
+                elems[i] = try evalExpr(io, allocator, elem_expr, row, catalog);
                 inited += 1;
             }
             return .{ .array = elems };
         },
 
         .array_subscript => |sub| {
-            const arr_val = try evalExpr(allocator, sub.array, row, catalog);
+            const arr_val = try evalExpr(io, allocator, sub.array, row, catalog);
             defer arr_val.free(allocator);
-            const idx_val = try evalExpr(allocator, sub.index, row, catalog);
+            const idx_val = try evalExpr(io, allocator, sub.index, row, catalog);
             defer idx_val.free(allocator);
             const arr = switch (arr_val) {
                 .array => |a| a,
@@ -2143,9 +2148,9 @@ pub fn evalExpr(
         },
 
         .any => |any_expr| {
-            const lhs = try evalExpr(allocator, any_expr.expr, row, catalog);
+            const lhs = try evalExpr(io, allocator, any_expr.expr, row, catalog);
             defer lhs.free(allocator);
-            const arr_val = try evalExpr(allocator, any_expr.array, row, catalog);
+            const arr_val = try evalExpr(io, allocator, any_expr.array, row, catalog);
             defer arr_val.free(allocator);
 
             const arr = switch (arr_val) {
@@ -2163,9 +2168,9 @@ pub fn evalExpr(
         },
 
         .all => |all_expr| {
-            const lhs = try evalExpr(allocator, all_expr.expr, row, catalog);
+            const lhs = try evalExpr(io, allocator, all_expr.expr, row, catalog);
             defer lhs.free(allocator);
-            const arr_val = try evalExpr(allocator, all_expr.array, row, catalog);
+            const arr_val = try evalExpr(io, allocator, all_expr.array, row, catalog);
             defer arr_val.free(allocator);
 
             const arr = switch (arr_val) {
@@ -2214,7 +2219,7 @@ pub fn evalExpr(
                 allocator.free(elems);
             }
             for (elements, 0..) |elem_expr, i| {
-                elems[i] = try evalExpr(allocator, elem_expr, row, catalog);
+                elems[i] = try evalExpr(io, allocator, elem_expr, row, catalog);
                 inited += 1;
             }
             return .{ .array = elems };
@@ -2344,8 +2349,8 @@ fn jsonToOwned(allocator: Allocator, value: std.json.Value) EvalError![]u8 {
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
-    std.fmt.format(
-        buf.writer(allocator),
+    buf.print(
+        allocator,
         "{f}",
         .{std.json.fmt(value, .{})},
     ) catch return EvalError.OutOfMemory;
@@ -2858,11 +2863,15 @@ fn evalJsonDeletePath(allocator: Allocator, json_val: Value, path: Value) EvalEr
         };
 
         // Build new object without the key
-        var new_obj = std.json.ObjectMap.init(parse_allocator);
+        var new_obj: std.json.ObjectMap = .empty;
         var it = obj.iterator();
         while (it.next()) |entry| {
             if (!std.mem.eql(u8, entry.key_ptr.*, key)) {
-                new_obj.put(entry.key_ptr.*, entry.value_ptr.*) catch return EvalError.OutOfMemory;
+                new_obj.put(
+                    parse_allocator,
+                    entry.key_ptr.*,
+                    entry.value_ptr.*,
+                ) catch return EvalError.OutOfMemory;
             }
         }
 
@@ -3018,13 +3027,13 @@ fn prettyPrintJsonCompact(allocator: Allocator, compact: []const u8) EvalError!V
 fn stripJsonNulls(arena_alloc: Allocator, val: std.json.Value) Allocator.Error!std.json.Value {
     return switch (val) {
         .object => |obj| blk: {
-            var new_obj = std.json.ObjectMap.init(arena_alloc);
+            var new_obj: std.json.ObjectMap = .empty;
             var it = obj.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.* != .null) {
                     const stripped = try stripJsonNulls(arena_alloc, entry.value_ptr.*);
                     const key_dup = try arena_alloc.dupe(u8, entry.key_ptr.*);
-                    try new_obj.put(key_dup, stripped);
+                    try new_obj.put(arena_alloc, key_dup, stripped);
                 }
             }
             break :blk .{ .object = new_obj };
@@ -3098,7 +3107,7 @@ fn jsonObjSet(
     new_json: std.json.Value,
     create_missing: bool,
 ) Allocator.Error!std.json.Value {
-    var new_obj = std.json.ObjectMap.init(arena);
+    var new_obj: std.json.ObjectMap = .empty;
     var found = false;
     var it = obj.iterator();
     while (it.next()) |entry| {
@@ -3106,15 +3115,15 @@ fn jsonObjSet(
         if (std.mem.eql(u8, entry.key_ptr.*, key)) {
             found = true;
             const sub = try jsonSetAtPath(arena, entry.value_ptr.*, rest, new_json, create_missing);
-            try new_obj.put(key_dup, sub);
+            try new_obj.put(arena, key_dup, sub);
         } else {
-            try new_obj.put(key_dup, entry.value_ptr.*);
+            try new_obj.put(arena, key_dup, entry.value_ptr.*);
         }
     }
     if (!found and create_missing) {
         const key_dup = try arena.dupe(u8, key);
         const sub = try jsonSetAtPath(arena, .null, rest, new_json, create_missing);
-        try new_obj.put(key_dup, sub);
+        try new_obj.put(arena, key_dup, sub);
     }
     std.debug.assert(new_obj.count() >= obj.count());
     std.debug.assert(new_obj.count() <= obj.count() + 1);
@@ -3139,9 +3148,10 @@ fn jsonSetAtPath(
                 .object => |obj| return jsonObjSet(arena, obj, k, rest, new_json, create_missing),
                 else => {
                     if (!create_missing) return value;
-                    var new_obj = std.json.ObjectMap.init(arena);
+                    var new_obj: std.json.ObjectMap = .empty;
                     const key_dup = try arena.dupe(u8, k);
                     try new_obj.put(
+                        arena,
                         key_dup,
                         try jsonSetAtPath(arena, .null, path[1..], new_json, create_missing),
                     );
@@ -3192,11 +3202,11 @@ fn jsonObjInsert(
 ) Allocator.Error!std.json.Value {
     std.debug.assert(path.len >= 1);
     std.debug.assert(obj.get(k) == null);
-    var new_obj = std.json.ObjectMap.init(arena);
+    var new_obj: std.json.ObjectMap = .empty;
     var it = obj.iterator();
     while (it.next()) |entry| {
         const key_dup = try arena.dupe(u8, entry.key_ptr.*);
-        try new_obj.put(key_dup, entry.value_ptr.*);
+        try new_obj.put(arena, key_dup, entry.value_ptr.*);
     }
     const key_dup = try arena.dupe(u8, k);
     // Leaf: insert new_json directly; deeper path: recurse
@@ -3204,7 +3214,7 @@ fn jsonObjInsert(
         new_json
     else
         try jsonInsertAtPath(arena, .null, path[1..], new_json, insert_after);
-    try new_obj.put(key_dup, nested_val);
+    try new_obj.put(arena, key_dup, nested_val);
     return .{ .object = new_obj };
 }
 
@@ -3314,8 +3324,8 @@ fn evalJsonSet(
 
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(aa);
-    std.fmt.format(
-        buf.writer(aa),
+    buf.print(
+        aa,
         "{f}",
         .{std.json.fmt(result_json, .{})},
     ) catch return EvalError.OutOfMemory;
@@ -3366,8 +3376,8 @@ fn evalJsonInsert(
 
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(aa);
-    std.fmt.format(
-        buf.writer(aa),
+    buf.print(
+        aa,
         "{f}",
         .{std.json.fmt(result_json, .{})},
     ) catch return EvalError.OutOfMemory;
@@ -4488,6 +4498,7 @@ fn countBTreeLeafPages(
 }
 
 fn evalFunctionCall(
+    io: Io,
     allocator: Allocator,
     fc: anytype,
     row: *const Row,
@@ -4511,7 +4522,7 @@ fn evalFunctionCall(
     // Built-in scalar functions
     if (std.ascii.eqlIgnoreCase(fc.name, "abs")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .integer => |v| Value{ .integer = if (v < 0) -v else v },
@@ -4521,7 +4532,7 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "length")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .text => |v| Value{ .integer = @intCast(v.len) },
@@ -4531,7 +4542,7 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "upper")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .text => |v| blk: {
@@ -4544,7 +4555,7 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "lower")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .text => |v| blk: {
@@ -4557,7 +4568,7 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "coalesce")) {
         for (fc.args) |arg| {
-            const val = try evalExpr(allocator, arg, row, catalog);
+            const val = try evalExpr(io, allocator, arg, row, catalog);
             if (val != .null_value) return val;
             val.free(allocator);
         }
@@ -4565,9 +4576,9 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "nullif")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const val1 = try evalExpr(allocator, fc.args[0], row, catalog);
+        const val1 = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer val1.free(allocator);
-        const val2 = try evalExpr(allocator, fc.args[1], row, catalog);
+        const val2 = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer val2.free(allocator);
         // Return NULL if values are equal, otherwise return first value
         const cmp = val1.compare(val2);
@@ -4582,7 +4593,7 @@ fn evalFunctionCall(
         defer if (max_val) |v| v.free(allocator);
 
         for (fc.args) |arg| {
-            const val = try evalExpr(allocator, arg, row, catalog);
+            const val = try evalExpr(io, allocator, arg, row, catalog);
             // Skip NULL values in GREATEST/LEAST
             if (val == .null_value) {
                 val.free(allocator);
@@ -4611,7 +4622,7 @@ fn evalFunctionCall(
         defer if (min_val) |v| v.free(allocator);
 
         for (fc.args) |arg| {
-            const val = try evalExpr(allocator, arg, row, catalog);
+            const val = try evalExpr(io, allocator, arg, row, catalog);
             // Skip NULL values in GREATEST/LEAST
             if (val == .null_value) {
                 val.free(allocator);
@@ -4636,7 +4647,7 @@ fn evalFunctionCall(
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "typeof")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         const type_name: []const u8 = switch (arg) {
             .integer => "integer",
@@ -4660,19 +4671,19 @@ fn evalFunctionCall(
 
     // Temporal functions
     if (std.ascii.eqlIgnoreCase(fc.name, "current_date")) {
-        const now = std.time.timestamp();
+        const now = Io.Clock.real.now(io).toSeconds();
         const days: i32 = @intCast(@divTrunc(now, 86400)); // seconds per day
         return Value{ .date = days };
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "current_time")) {
-        const now = std.time.timestamp();
+        const now = Io.Clock.real.now(io).toSeconds();
         const micros_today = @mod(now, 86400) * MICROS_PER_SECOND;
         return Value{ .time = micros_today };
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "current_timestamp") or
         std.ascii.eqlIgnoreCase(fc.name, "now"))
     {
-        const now = std.time.timestamp();
+        const now = Io.Clock.real.now(io).toSeconds();
         return Value{ .timestamp = now * MICROS_PER_SECOND };
     }
 
@@ -4699,7 +4710,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "clock_timestamp")) {
         if (fc.args.len != 0) return EvalError.TypeError;
-        const now = std.time.timestamp();
+        const now = Io.Clock.real.now(io).toSeconds();
         return Value{ .timestamp = now * MICROS_PER_SECOND };
     }
 
@@ -4717,7 +4728,7 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "num_nulls")) {
         var count: i64 = 0;
         for (fc.args) |arg| {
-            const v = try evalExpr(allocator, arg, row, catalog);
+            const v = try evalExpr(io, allocator, arg, row, catalog);
             defer v.free(allocator);
             if (v == .null_value) count += 1;
         }
@@ -4727,7 +4738,7 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "num_nonnulls")) {
         var count: i64 = 0;
         for (fc.args) |arg| {
-            const v = try evalExpr(allocator, arg, row, catalog);
+            const v = try evalExpr(io, allocator, arg, row, catalog);
             defer v.free(allocator);
             if (v != .null_value) count += 1;
         }
@@ -4736,7 +4747,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "setseed")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const seed_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const seed_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer seed_val.free(allocator);
         const seed: f64 = switch (seed_val) {
             .real => |f| f,
@@ -4750,7 +4761,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "pg_table_size")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const name_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer name_val.free(allocator);
         if (name_val == .null_value) return Value.null_value;
         const table_name = switch (name_val) {
@@ -4771,7 +4782,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "pg_total_relation_size")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const name_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer name_val.free(allocator);
         if (name_val == .null_value) return Value.null_value;
         const table_name = switch (name_val) {
@@ -4806,7 +4817,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "pg_database_size")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const name_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const name_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer name_val.free(allocator);
         // argument is ignored; always returns current database size
         if (catalog) |cat| {
@@ -4819,13 +4830,13 @@ fn evalFunctionCall(
 
     // UUID generation
     if (std.ascii.eqlIgnoreCase(fc.name, "gen_random_uuid")) {
-        return Value{ .uuid = generateUuidV4() };
+        return Value{ .uuid = generateUuidV4(io) };
     }
 
     // Array functions
     if (std.ascii.eqlIgnoreCase(fc.name, "array_length")) {
         if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .array => |a| Value{ .integer = @intCast(a.len) },
@@ -4836,7 +4847,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "array_upper")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .array => |a| if (a.len == 0) .null_value else Value{ .integer = @intCast(a.len) },
@@ -4846,7 +4857,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "array_lower")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .array => |a| if (a.len == 0) .null_value else Value{ .integer = 1 },
@@ -4856,7 +4867,7 @@ fn evalFunctionCall(
 
     if (std.ascii.eqlIgnoreCase(fc.name, "cardinality")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return switch (arg) {
             .array => |a| Value{ .integer = @intCast(a.len) },
@@ -4873,7 +4884,7 @@ fn evalFunctionCall(
             if (fc.args.len == 2) 1 else if (fc.args.len == 1) 0 else return EvalError.TypeError;
         if (fc.args.len > 2) return EvalError.TypeError;
 
-        const arg = try evalExpr(allocator, fc.args[text_arg_idx], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[text_arg_idx], row, catalog);
         defer arg.free(allocator);
 
         const text = switch (arg) {
@@ -4894,7 +4905,7 @@ fn evalFunctionCall(
             if (fc.args.len == 2) 1 else if (fc.args.len == 1) 0 else return EvalError.TypeError;
         if (fc.args.len > 2) return EvalError.TypeError;
 
-        const arg = try evalExpr(allocator, fc.args[query_arg_idx], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[query_arg_idx], row, catalog);
         defer arg.free(allocator);
 
         const query = switch (arg) {
@@ -4914,9 +4925,9 @@ fn evalFunctionCall(
         // normalization is optional integer bitmask (default: 0)
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
 
-        const vec_arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const vec_arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer vec_arg.free(allocator);
-        const query_arg = try evalExpr(allocator, fc.args[1], row, catalog);
+        const query_arg = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer query_arg.free(allocator);
 
         const tsvec = switch (vec_arg) {
@@ -4934,7 +4945,7 @@ fn evalFunctionCall(
         // Optional normalization parameter
         var normalization: i64 = 0;
         if (fc.args.len == 3) {
-            const norm_arg = try evalExpr(allocator, fc.args[2], row, catalog);
+            const norm_arg = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer norm_arg.free(allocator);
             normalization = switch (norm_arg) {
                 .integer => |n| n,
@@ -4951,9 +4962,9 @@ fn evalFunctionCall(
         // ts_rank_cd(tsvector, tsquery [, normalization]) - cover density ranking
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
 
-        const vec_arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const vec_arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer vec_arg.free(allocator);
-        const query_arg = try evalExpr(allocator, fc.args[1], row, catalog);
+        const query_arg = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer query_arg.free(allocator);
 
         const tsvec = switch (vec_arg) {
@@ -4971,7 +4982,7 @@ fn evalFunctionCall(
         // Optional normalization parameter
         var normalization: i64 = 0;
         if (fc.args.len == 3) {
-            const norm_arg = try evalExpr(allocator, fc.args[2], row, catalog);
+            const norm_arg = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer norm_arg.free(allocator);
             normalization = switch (norm_arg) {
                 .integer => |n| n,
@@ -4988,9 +4999,9 @@ fn evalFunctionCall(
         // ts_headline(document, query) - generate search result snippet with highlighting
         if (fc.args.len != 2) return EvalError.TypeError;
 
-        const doc_arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const doc_arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer doc_arg.free(allocator);
-        const query_arg = try evalExpr(allocator, fc.args[1], row, catalog);
+        const query_arg = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer query_arg.free(allocator);
 
         const document = switch (doc_arg) {
@@ -5034,7 +5045,7 @@ fn evalFunctionCall(
             }
 
             for (fc.args, 0..) |arg_expr, i| {
-                arg_values[i] = try evalExpr(allocator, arg_expr, row, catalog);
+                arg_values[i] = try evalExpr(io, allocator, arg_expr, row, catalog);
                 inited_args += 1;
             }
 
@@ -5066,7 +5077,7 @@ fn evalFunctionCall(
 
             // Parse and evaluate the function body
             const result = switch (func_info.return_type) {
-                .scalar => |_| blk: {
+                .scalar => blk: {
                     // SQL function bodies can be either:
                     // 1. A bare expression: 'x + 1' → wrap in SELECT
                     // 2. A SELECT statement: 'SELECT x + 1' → use as-is
@@ -5112,7 +5123,7 @@ fn evalFunctionCall(
                     } else break :blk Value.null_value;
 
                     // Evaluate the expression with the parameter row
-                    const expr_result = evalExpr(allocator, expr, &param_row, catalog) catch {
+                    const expr_result = evalExpr(io, allocator, expr, &param_row, catalog) catch {
                         // Evaluation error - return null
                         break :blk Value.null_value;
                     };
@@ -5136,9 +5147,9 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_exists"))
     {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const key_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const key_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer key_val.free(allocator);
         return evalJsonKeyExists(json_val, key_val);
     }
@@ -5147,7 +5158,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_typeof"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const json_text = switch (arg) {
@@ -5177,7 +5188,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_object_keys"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const json_text = switch (arg) {
@@ -5211,7 +5222,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_array_length"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         return try evalJsonArrayLength(arg);
     }
@@ -5230,9 +5241,9 @@ fn evalFunctionCall(
         var first = true;
         var i: usize = 0;
         while (i < fc.args.len) : (i += 2) {
-            const key_val = try evalExpr(allocator, fc.args[i], row, catalog);
+            const key_val = try evalExpr(io, allocator, fc.args[i], row, catalog);
             defer key_val.free(allocator);
-            const val_val = try evalExpr(allocator, fc.args[i + 1], row, catalog);
+            const val_val = try evalExpr(io, allocator, fc.args[i + 1], row, catalog);
             defer val_val.free(allocator);
 
             const key = switch (key_val) {
@@ -5276,7 +5287,7 @@ fn evalFunctionCall(
 
         var first = true;
         for (fc.args) |arg_expr| {
-            const arg_val = try evalExpr(allocator, arg_expr, row, catalog);
+            const arg_val = try evalExpr(io, allocator, arg_expr, row, catalog);
             defer arg_val.free(allocator);
 
             if (!first) buf.append(allocator, ',') catch return EvalError.OutOfMemory;
@@ -5298,7 +5309,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_strip_nulls"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
 
         if (arg == .null_value) return Value.null_value;
@@ -5322,8 +5333,8 @@ fn evalFunctionCall(
         // Serialize within the arena scope
         var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(arena.allocator());
-        std.fmt.format(
-            buf.writer(arena.allocator()),
+        buf.print(
+            arena.allocator(),
             "{f}",
             .{std.json.fmt(stripped, .{})},
         ) catch return EvalError.OutOfMemory;
@@ -5338,11 +5349,11 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_set"))
     {
         if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const path_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer path_val.free(allocator);
-        const new_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const new_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer new_val.free(allocator);
 
         return try evalJsonSet(allocator, json_val, path_val, new_val);
@@ -5353,15 +5364,15 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_insert"))
     {
         if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const path_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer path_val.free(allocator);
-        const new_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const new_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer new_val.free(allocator);
 
         const insert_after = if (fc.args.len == 4) blk: {
-            const insert_after_val = try evalExpr(allocator, fc.args[3], row, catalog);
+            const insert_after_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer insert_after_val.free(allocator);
             break :blk insert_after_val == .boolean and insert_after_val.boolean;
         } else false;
@@ -5374,7 +5385,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_extract_path"))
     {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
 
         var path_items = std.ArrayListUnmanaged(Value).empty;
@@ -5383,7 +5394,7 @@ fn evalFunctionCall(
             path_items.deinit(allocator);
         }
         for (fc.args[1..]) |arg_expr| {
-            const pval = try evalExpr(allocator, arg_expr, row, catalog);
+            const pval = try evalExpr(io, allocator, arg_expr, row, catalog);
             path_items.append(allocator, pval) catch return EvalError.OutOfMemory;
         }
         const path_val = Value{ .array = path_items.items };
@@ -5395,7 +5406,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_extract_path_text"))
     {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
 
         var path_items = std.ArrayListUnmanaged(Value).empty;
@@ -5404,7 +5415,7 @@ fn evalFunctionCall(
             path_items.deinit(allocator);
         }
         for (fc.args[1..]) |arg_expr| {
-            const pval = try evalExpr(allocator, arg_expr, row, catalog);
+            const pval = try evalExpr(io, allocator, arg_expr, row, catalog);
             path_items.append(allocator, pval) catch return EvalError.OutOfMemory;
         }
         const path_val = Value{ .array = path_items.items };
@@ -5416,7 +5427,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "to_jsonb"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer val.free(allocator);
         const json_str = try valueToJsonString(allocator, val);
         return Value{ .text = json_str };
@@ -5431,7 +5442,7 @@ fn evalFunctionCall(
         if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
 
         const pretty = if (fc.args.len == 2) blk: {
-            const pv = try evalExpr(allocator, fc.args[1], row, catalog);
+            const pv = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer pv.free(allocator);
             break :blk pv == .boolean and pv.boolean;
         } else false;
@@ -5491,7 +5502,7 @@ fn evalFunctionCall(
         }
 
         // Fallback: evaluate the expression normally (scalar → wrap in JSON)
-        const val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer val.free(allocator);
         if (val == .null_value) return Value.null_value;
         const json_str = try valueToJsonString(allocator, val);
@@ -5503,7 +5514,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "json_pretty"))
     {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const json_text = switch (arg) {
@@ -5577,7 +5588,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "jsonb_object"))
     {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const first = try evalExpr(allocator, fc.args[0], row, catalog);
+        const first = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer first.free(allocator);
         if (first == .null_value) return Value.null_value;
 
@@ -5640,7 +5651,7 @@ fn evalFunctionCall(
             }
         } else {
             // Two-array form: keys array, values array
-            const second = try evalExpr(allocator, fc.args[1], row, catalog);
+            const second = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer second.free(allocator);
             if (second == .null_value) {
                 buf.deinit(allocator);
@@ -5721,14 +5732,14 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "substr"))
     {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const str = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const from_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const from_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer from_val.free(allocator);
         const from_1based: i64 = switch (from_val) {
             .integer => |v| v,
@@ -5737,7 +5748,7 @@ fn evalFunctionCall(
         const start: usize = if (from_1based <= 1) 0 else @intCast(from_1based - 1);
         if (start >= str.len) return Value{ .text = try allocator.dupe(u8, "") };
         if (fc.args.len >= 3) {
-            const len_val = try evalExpr(allocator, fc.args[2], row, catalog);
+            const len_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer len_val.free(allocator);
             const len: i64 = switch (len_val) {
                 .integer => |v| v,
@@ -5752,7 +5763,7 @@ fn evalFunctionCall(
     // trim(str) — remove leading+trailing whitespace
     if (std.ascii.eqlIgnoreCase(fc.name, "trim")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const s = switch (arg) {
@@ -5766,7 +5777,7 @@ fn evalFunctionCall(
     // ltrim(str) / ltrim(str, chars) — remove leading chars
     if (std.ascii.eqlIgnoreCase(fc.name, "ltrim")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const s = switch (arg) {
@@ -5774,7 +5785,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
         if (fc.args.len >= 2) {
-            const chars_val = try evalExpr(allocator, fc.args[1], row, catalog);
+            const chars_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer chars_val.free(allocator);
             const chars = switch (chars_val) {
                 .text => |t| t,
@@ -5791,7 +5802,7 @@ fn evalFunctionCall(
     // rtrim(str) / rtrim(str, chars) — remove trailing chars
     if (std.ascii.eqlIgnoreCase(fc.name, "rtrim")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const s = switch (arg) {
@@ -5799,7 +5810,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
         if (fc.args.len >= 2) {
-            const chars_val = try evalExpr(allocator, fc.args[1], row, catalog);
+            const chars_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer chars_val.free(allocator);
             const chars = switch (chars_val) {
                 .text => |t| t,
@@ -5816,20 +5827,20 @@ fn evalFunctionCall(
     // replace(str, from, to) — replace all occurrences
     if (std.ascii.eqlIgnoreCase(fc.name, "replace")) {
         if (fc.args.len < 3) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const from_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const from_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer from_val.free(allocator);
         const from_str = switch (from_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const to_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const to_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer to_val.free(allocator);
         const to_str = switch (to_val) {
             .text => |t| t,
@@ -5843,14 +5854,14 @@ fn evalFunctionCall(
     // strpos(str, substr) — 1-based position, 0 if not found
     if (std.ascii.eqlIgnoreCase(fc.name, "strpos")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const sub_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const sub_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer sub_val.free(allocator);
         const sub = switch (sub_val) {
             .text => |t| t,
@@ -5865,14 +5876,14 @@ fn evalFunctionCall(
     // lpad(str, len) / lpad(str, len, fill) — left pad to length
     if (std.ascii.eqlIgnoreCase(fc.name, "lpad")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const len_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const len_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer len_val.free(allocator);
         const total_len: usize = switch (len_val) {
             .integer => |v| if (v <= 0) 0 else @intCast(v),
@@ -5884,6 +5895,7 @@ fn evalFunctionCall(
         errdefer allocator.free(buf);
         // Evaluate fill before writing — keep fill_val alive until buf is filled
         const fill_val: Value = if (fc.args.len >= 3) try evalExpr(
+            io,
             allocator,
             fc.args[2],
             row,
@@ -5905,14 +5917,14 @@ fn evalFunctionCall(
     // rpad(str, len) / rpad(str, len, fill) — right pad to length
     if (std.ascii.eqlIgnoreCase(fc.name, "rpad")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const len_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const len_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer len_val.free(allocator);
         const total_len: usize = switch (len_val) {
             .integer => |v| if (v <= 0) 0 else @intCast(v),
@@ -5925,6 +5937,7 @@ fn evalFunctionCall(
         @memcpy(buf[0..s.len], s);
         // Evaluate fill before writing — keep fill_val alive until buf is filled
         const fill_val: Value = if (fc.args.len >= 3) try evalExpr(
+            io,
             allocator,
             fc.args[2],
             row,
@@ -5945,14 +5958,14 @@ fn evalFunctionCall(
     // repeat(str, count) — repeat string N times
     if (std.ascii.eqlIgnoreCase(fc.name, "repeat")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const cnt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const cnt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer cnt_val.free(allocator);
         const n: usize = switch (cnt_val) {
             .integer => |v| if (v <= 0) 0 else @intCast(v),
@@ -5967,20 +5980,20 @@ fn evalFunctionCall(
     // split_part(str, delim, field) — 1-based split field
     if (std.ascii.eqlIgnoreCase(fc.name, "split_part")) {
         if (fc.args.len < 3) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const delim_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer delim_val.free(allocator);
         const delim = switch (delim_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const field_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const field_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer field_val.free(allocator);
         const field: usize = switch (field_val) {
             .integer => |v| if (v <= 0) return Value{ .text = try allocator.dupe(
@@ -6002,14 +6015,14 @@ fn evalFunctionCall(
     // left(str, n) — first N characters
     if (std.ascii.eqlIgnoreCase(fc.name, "left")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const n_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const n_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer n_val.free(allocator);
         const n: usize = switch (n_val) {
             .integer => |v| if (v <= 0) 0 else @intCast(v),
@@ -6022,14 +6035,14 @@ fn evalFunctionCall(
     // right(str, n) — last N characters
     if (std.ascii.eqlIgnoreCase(fc.name, "right")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         if (str_val == .null_value) return Value.null_value;
         const s = switch (str_val) {
             .text => |t| t,
             else => return Value.null_value,
         };
-        const n_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const n_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer n_val.free(allocator);
         const n: usize = switch (n_val) {
             .integer => |v| if (v <= 0) 0 else @intCast(v),
@@ -6042,7 +6055,7 @@ fn evalFunctionCall(
     // reverse(str) — reverse characters
     if (std.ascii.eqlIgnoreCase(fc.name, "reverse")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const s = switch (arg) {
@@ -6059,7 +6072,7 @@ fn evalFunctionCall(
         var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(allocator);
         for (fc.args) |arg_expr| {
-            const v = try evalExpr(allocator, arg_expr, row, catalog);
+            const v = try evalExpr(io, allocator, arg_expr, row, catalog);
             defer v.free(allocator);
             if (v == .null_value) continue;
             switch (v) {
@@ -6083,7 +6096,7 @@ fn evalFunctionCall(
     // initcap(str) — capitalize first letter of each word
     if (std.ascii.eqlIgnoreCase(fc.name, "initcap")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
         if (arg == .null_value) return Value.null_value;
         const s = switch (arg) {
@@ -6110,7 +6123,7 @@ fn evalFunctionCall(
     // round(num) / round(num, scale)
     if (std.ascii.eqlIgnoreCase(fc.name, "round")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer num_val.free(allocator);
         if (num_val == .null_value) return Value.null_value;
         const f: f64 = switch (num_val) {
@@ -6119,7 +6132,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
         if (fc.args.len >= 2) {
-            const scale_val = try evalExpr(allocator, fc.args[1], row, catalog);
+            const scale_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer scale_val.free(allocator);
             const scale: i64 = switch (scale_val) {
                 .integer => |v| v,
@@ -6134,7 +6147,7 @@ fn evalFunctionCall(
     // floor(num)
     if (std.ascii.eqlIgnoreCase(fc.name, "floor")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer num_val.free(allocator);
         if (num_val == .null_value) return Value.null_value;
         return switch (num_val) {
@@ -6149,7 +6162,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "ceiling"))
     {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer num_val.free(allocator);
         if (num_val == .null_value) return Value.null_value;
         return switch (num_val) {
@@ -6162,7 +6175,7 @@ fn evalFunctionCall(
     // sqrt(num)
     if (std.ascii.eqlIgnoreCase(fc.name, "sqrt")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer num_val.free(allocator);
         if (num_val == .null_value) return Value.null_value;
         const f: f64 = switch (num_val) {
@@ -6178,10 +6191,10 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "power"))
     {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const base_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const base_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer base_val.free(allocator);
         if (base_val == .null_value) return Value.null_value;
-        const exp_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const exp_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer exp_val.free(allocator);
         if (exp_val == .null_value) return Value.null_value;
         const base_f: f64 = switch (base_val) {
@@ -6200,10 +6213,10 @@ fn evalFunctionCall(
     // mod(a, b)
     if (std.ascii.eqlIgnoreCase(fc.name, "mod")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const a_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const a_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer a_val.free(allocator);
         if (a_val == .null_value) return Value.null_value;
-        const b_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const b_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer b_val.free(allocator);
         if (b_val == .null_value) return Value.null_value;
         return switch (a_val) {
@@ -6224,7 +6237,7 @@ fn evalFunctionCall(
     // sign(num) — returns -1, 0, or 1
     if (std.ascii.eqlIgnoreCase(fc.name, "sign")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer num_val.free(allocator);
         if (num_val == .null_value) return Value.null_value;
         return switch (num_val) {
@@ -6243,14 +6256,14 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "date_part")) {
         if (fc.args.len != 2) return EvalError.TypeError;
 
-        const field_expr = try evalExpr(allocator, fc.args[0], row, catalog);
+        const field_expr = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer field_expr.free(allocator);
         const field_str = switch (field_expr) {
             .text => |s| s,
             else => return .null_value,
         };
 
-        const source_expr = try evalExpr(allocator, fc.args[1], row, catalog);
+        const source_expr = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer source_expr.free(allocator);
 
         // Parse source to get timestamp
@@ -6325,14 +6338,14 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "date_trunc")) {
         if (fc.args.len != 2) return EvalError.TypeError;
 
-        const field_expr = try evalExpr(allocator, fc.args[0], row, catalog);
+        const field_expr = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer field_expr.free(allocator);
         const field_str = switch (field_expr) {
             .text => |s| s,
             else => return .null_value,
         };
 
-        const source_expr = try evalExpr(allocator, fc.args[1], row, catalog);
+        const source_expr = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer source_expr.free(allocator);
 
         // Parse source to get timestamp
@@ -6431,11 +6444,11 @@ fn evalFunctionCall(
     // make_date(year, month, day) → DATE
     if (std.ascii.eqlIgnoreCase(fc.name, "make_date")) {
         if (fc.args.len != 3) return EvalError.TypeError;
-        const year_v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const year_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer year_v.free(allocator);
-        const month_v = try evalExpr(allocator, fc.args[1], row, catalog);
+        const month_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer month_v.free(allocator);
-        const day_v = try evalExpr(allocator, fc.args[2], row, catalog);
+        const day_v = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer day_v.free(allocator);
         if (year_v == .null_value or month_v == .null_value or
             day_v == .null_value) return .null_value;
@@ -6466,11 +6479,11 @@ fn evalFunctionCall(
     // sec can be integer or float (for fractional seconds)
     if (std.ascii.eqlIgnoreCase(fc.name, "make_time")) {
         if (fc.args.len != 3) return EvalError.TypeError;
-        const hour_v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const hour_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer hour_v.free(allocator);
-        const min_v = try evalExpr(allocator, fc.args[1], row, catalog);
+        const min_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer min_v.free(allocator);
-        const sec_v = try evalExpr(allocator, fc.args[2], row, catalog);
+        const sec_v = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer sec_v.free(allocator);
         if (hour_v == .null_value or min_v == .null_value or
             sec_v == .null_value) return .null_value;
@@ -6507,17 +6520,17 @@ fn evalFunctionCall(
     // make_timestamp(year, month, day, hour, min, sec) → TIMESTAMP
     if (std.ascii.eqlIgnoreCase(fc.name, "make_timestamp")) {
         if (fc.args.len != 6) return EvalError.TypeError;
-        const year_v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const year_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer year_v.free(allocator);
-        const month_v = try evalExpr(allocator, fc.args[1], row, catalog);
+        const month_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer month_v.free(allocator);
-        const day_v = try evalExpr(allocator, fc.args[2], row, catalog);
+        const day_v = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer day_v.free(allocator);
-        const hour_v = try evalExpr(allocator, fc.args[3], row, catalog);
+        const hour_v = try evalExpr(io, allocator, fc.args[3], row, catalog);
         defer hour_v.free(allocator);
-        const min_v = try evalExpr(allocator, fc.args[4], row, catalog);
+        const min_v = try evalExpr(io, allocator, fc.args[4], row, catalog);
         defer min_v.free(allocator);
-        const sec_v = try evalExpr(allocator, fc.args[5], row, catalog);
+        const sec_v = try evalExpr(io, allocator, fc.args[5], row, catalog);
         defer sec_v.free(allocator);
         if (year_v == .null_value or month_v == .null_value or day_v == .null_value or
             hour_v == .null_value or min_v == .null_value or
@@ -6577,7 +6590,7 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "age")) {
         if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
 
-        const ts1_v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const ts1_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer ts1_v.free(allocator);
         if (ts1_v == .null_value) return .null_value;
 
@@ -6589,7 +6602,7 @@ fn evalFunctionCall(
         };
 
         const ts2_micros: i64 = if (fc.args.len == 2) blk: {
-            const ts2_v = try evalExpr(allocator, fc.args[1], row, catalog);
+            const ts2_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer ts2_v.free(allocator);
             if (ts2_v == .null_value) return .null_value;
             break :blk switch (ts2_v) {
@@ -6600,7 +6613,7 @@ fn evalFunctionCall(
             };
         } else blk: {
             // age(ts) = age(now, ts)
-            const now = std.time.timestamp();
+            const now = Io.Clock.real.now(io).toSeconds();
             break :blk now * MICROS_PER_SECOND;
         };
 
@@ -6615,7 +6628,7 @@ fn evalFunctionCall(
     // chr(n) — return character from codepoint
     if (std.ascii.eqlIgnoreCase(fc.name, "chr")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
 
         const code: i64 = switch (arg) {
@@ -6636,7 +6649,7 @@ fn evalFunctionCall(
     // ascii(str) — return code of first character
     if (std.ascii.eqlIgnoreCase(fc.name, "ascii")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
 
         switch (arg) {
@@ -6652,7 +6665,7 @@ fn evalFunctionCall(
     // octet_length(str) — return byte count
     if (std.ascii.eqlIgnoreCase(fc.name, "octet_length")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
 
         switch (arg) {
@@ -6668,7 +6681,7 @@ fn evalFunctionCall(
         std.ascii.eqlIgnoreCase(fc.name, "character_length"))
     {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arg.free(allocator);
 
         switch (arg) {
@@ -6692,7 +6705,7 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "translate")) {
         if (fc.args.len != 3) return EvalError.TypeError;
 
-        const str_expr = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_expr = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_expr.free(allocator);
         const str = switch (str_expr) {
             .text => |s| s,
@@ -6700,7 +6713,7 @@ fn evalFunctionCall(
             else => return .null_value,
         };
 
-        const from_expr = try evalExpr(allocator, fc.args[1], row, catalog);
+        const from_expr = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer from_expr.free(allocator);
         const from = switch (from_expr) {
             .text => |s| s,
@@ -6708,7 +6721,7 @@ fn evalFunctionCall(
             else => return .null_value,
         };
 
-        const to_expr = try evalExpr(allocator, fc.args[2], row, catalog);
+        const to_expr = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer to_expr.free(allocator);
         const to = switch (to_expr) {
             .text => |s| s,
@@ -6739,7 +6752,7 @@ fn evalFunctionCall(
     // md5(text) → 32-char lowercase hex MD5 hash
     if (std.ascii.eqlIgnoreCase(fc.name, "md5")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         const s = switch (str_val) {
             .text => |t| t,
@@ -6761,14 +6774,14 @@ fn evalFunctionCall(
     // encode(data, format) → text  formats: 'hex', 'base64', 'escape'
     if (std.ascii.eqlIgnoreCase(fc.name, "encode")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const data_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const data_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer data_val.free(allocator);
         const data = switch (data_val) {
             .text => |t| t,
             .null_value => return .null_value,
             else => return .null_value,
         };
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt = switch (fmt_val) {
             .text => |t| t,
@@ -6810,14 +6823,14 @@ fn evalFunctionCall(
     // decode(data, format) → text  formats: 'hex', 'base64'
     if (std.ascii.eqlIgnoreCase(fc.name, "decode")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const data_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const data_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer data_val.free(allocator);
         const data = switch (data_val) {
             .text => |t| t,
             .null_value => return .null_value,
             else => return .null_value,
         };
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt = switch (fmt_val) {
             .text => |t| t,
@@ -6850,7 +6863,7 @@ fn evalFunctionCall(
     // quote_ident(text) → double-quoted identifier with internal double-quotes doubled
     if (std.ascii.eqlIgnoreCase(fc.name, "quote_ident")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         const s = switch (str_val) {
             .text => |t| t,
@@ -6871,7 +6884,7 @@ fn evalFunctionCall(
     // quote_literal(text) → single-quoted string with internal single-quotes doubled
     if (std.ascii.eqlIgnoreCase(fc.name, "quote_literal")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         const s = switch (str_val) {
             .text => |t| t,
@@ -6895,7 +6908,7 @@ fn evalFunctionCall(
     // If no value args or all NULL → return empty string
     if (std.ascii.eqlIgnoreCase(fc.name, "concat_ws")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const sep_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const sep_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer sep_val.free(allocator);
         const sep = switch (sep_val) {
             .text => |t| t,
@@ -6906,7 +6919,7 @@ fn evalFunctionCall(
         defer result.deinit(allocator);
         var first = true;
         for (fc.args[1..]) |arg_expr| {
-            const val = try evalExpr(allocator, arg_expr, row, catalog);
+            const val = try evalExpr(io, allocator, arg_expr, row, catalog);
             defer val.free(allocator);
             if (val != .null_value) {
                 const text = switch (val) {
@@ -6936,7 +6949,7 @@ fn evalFunctionCall(
     // %% → literal %, %N$s/etc → positional (1-based)
     if (std.ascii.eqlIgnoreCase(fc.name, "format")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const fmt_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer fmt_val.free(allocator);
         const fmt = switch (fmt_val) {
             .text => |t| t,
@@ -6991,7 +7004,7 @@ fn evalFunctionCall(
 
                 if (arg_idx >= fc.args.len) continue;
 
-                const arg_val = try evalExpr(allocator, fc.args[arg_idx], row, catalog);
+                const arg_val = try evalExpr(io, allocator, fc.args[arg_idx], row, catalog);
                 defer arg_val.free(allocator);
 
                 switch (spec) {
@@ -7052,21 +7065,21 @@ fn evalFunctionCall(
     // Default for = length(placing).
     if (std.ascii.eqlIgnoreCase(fc.name, "overlay")) {
         if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
         const s = switch (str_val) {
             .text => |t| t,
             .null_value => return .null_value,
             else => return .null_value,
         };
-        const placing_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const placing_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer placing_val.free(allocator);
         const placing = switch (placing_val) {
             .text => |t| t,
             .null_value => return .null_value,
             else => return .null_value,
         };
-        const from_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const from_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer from_val.free(allocator);
         const from_pos = switch (from_val) {
             .integer => |n| n,
@@ -7074,7 +7087,7 @@ fn evalFunctionCall(
             else => return .null_value,
         };
         const for_len: i64 = if (fc.args.len == 4) blk: {
-            const for_val = try evalExpr(allocator, fc.args[3], row, catalog);
+            const for_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer for_val.free(allocator);
             break :blk switch (for_val) {
                 .integer => |n| n,
@@ -7097,7 +7110,7 @@ fn evalFunctionCall(
     // exp(x) — exponential function (e^x)
     if (std.ascii.eqlIgnoreCase(fc.name, "exp")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7110,7 +7123,7 @@ fn evalFunctionCall(
     // ln(x) — natural logarithm (log_e)
     if (std.ascii.eqlIgnoreCase(fc.name, "ln")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7126,7 +7139,7 @@ fn evalFunctionCall(
         if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
         if (fc.args.len == 1) {
             // log(x) — base 10
-            const v = try evalExpr(allocator, fc.args[0], row, catalog);
+            const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
             defer v.free(allocator);
             const x: f64 = switch (v) {
                 .real => |f| f,
@@ -7137,9 +7150,9 @@ fn evalFunctionCall(
             return .{ .real = std.math.log10(x) };
         } else {
             // log(b, x) — base b
-            const base_v = try evalExpr(allocator, fc.args[0], row, catalog);
+            const base_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
             defer base_v.free(allocator);
-            const x_v = try evalExpr(allocator, fc.args[1], row, catalog);
+            const x_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer x_v.free(allocator);
             const b: f64 = switch (base_v) {
                 .real => |f| f,
@@ -7159,7 +7172,7 @@ fn evalFunctionCall(
     // trunc(x) — truncate toward zero; trunc(x, scale) — truncate to decimal places
     if (std.ascii.eqlIgnoreCase(fc.name, "trunc")) {
         if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7169,7 +7182,7 @@ fn evalFunctionCall(
         if (fc.args.len == 1) {
             return .{ .real = @trunc(x) };
         } else {
-            const scale_v = try evalExpr(allocator, fc.args[1], row, catalog);
+            const scale_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
             defer scale_v.free(allocator);
             const scale: i32 = switch (scale_v) {
                 .integer => |n| @intCast(@min(@as(i64, 38), @max(@as(i64, -38), n))),
@@ -7183,13 +7196,14 @@ fn evalFunctionCall(
     // random() — random float in [0, 1)
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
-        return .{ .real = std.crypto.random.float(f64) };
+        const source: std.Random.IoSource = .{ .io = io };
+        return .{ .real = source.interface().float(f64) };
     }
 
     // sin(x) — sine
     if (std.ascii.eqlIgnoreCase(fc.name, "sin")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7202,7 +7216,7 @@ fn evalFunctionCall(
     // cos(x) — cosine
     if (std.ascii.eqlIgnoreCase(fc.name, "cos")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7215,7 +7229,7 @@ fn evalFunctionCall(
     // tan(x) — tangent
     if (std.ascii.eqlIgnoreCase(fc.name, "tan")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7228,7 +7242,7 @@ fn evalFunctionCall(
     // asin(x) — arcsine
     if (std.ascii.eqlIgnoreCase(fc.name, "asin")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7242,7 +7256,7 @@ fn evalFunctionCall(
     // acos(x) — arccosine
     if (std.ascii.eqlIgnoreCase(fc.name, "acos")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7256,7 +7270,7 @@ fn evalFunctionCall(
     // atan(x) — arctangent
     if (std.ascii.eqlIgnoreCase(fc.name, "atan")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7269,9 +7283,9 @@ fn evalFunctionCall(
     // atan2(y, x) — two-argument arctangent
     if (std.ascii.eqlIgnoreCase(fc.name, "atan2")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const y_v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const y_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer y_v.free(allocator);
-        const x_v = try evalExpr(allocator, fc.args[1], row, catalog);
+        const x_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer x_v.free(allocator);
         if (y_v == .null_value or x_v == .null_value) return Value.null_value;
         const y: f64 = switch (y_v) {
@@ -7290,7 +7304,7 @@ fn evalFunctionCall(
     // degrees(x) — convert radians to degrees
     if (std.ascii.eqlIgnoreCase(fc.name, "degrees")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7303,7 +7317,7 @@ fn evalFunctionCall(
     // radians(x) — convert degrees to radians
     if (std.ascii.eqlIgnoreCase(fc.name, "radians")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7316,7 +7330,7 @@ fn evalFunctionCall(
     // cot(x) — cotangent (1 / tan(x))
     if (std.ascii.eqlIgnoreCase(fc.name, "cot")) {
         if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(allocator, fc.args[0], row, catalog);
+        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer v.free(allocator);
         const x: f64 = switch (v) {
             .real => |f| f,
@@ -7331,10 +7345,10 @@ fn evalFunctionCall(
     // to_char(value, format) — format timestamp/date/number as string
     if (std.ascii.eqlIgnoreCase(fc.name, "to_char")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer val.free(allocator);
         if (val == .null_value) return Value.null_value;
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt_str = switch (fmt_val) {
             .text => |s| s,
@@ -7371,14 +7385,14 @@ fn evalFunctionCall(
     // to_timestamp(text, format) — parse string to timestamp
     if (std.ascii.eqlIgnoreCase(fc.name, "to_timestamp")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const text_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const text_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer text_val.free(allocator);
         if (text_val == .null_value) return Value.null_value;
         const text_str = switch (text_val) {
             .text => |s| s,
             else => return Value.null_value,
         };
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt_str = switch (fmt_val) {
             .text => |s| s,
@@ -7396,14 +7410,14 @@ fn evalFunctionCall(
     // to_date(text, format) — parse string to date
     if (std.ascii.eqlIgnoreCase(fc.name, "to_date")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const text_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const text_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer text_val.free(allocator);
         if (text_val == .null_value) return Value.null_value;
         const text_str = switch (text_val) {
             .text => |s| s,
             else => return Value.null_value,
         };
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt_str = switch (fmt_val) {
             .text => |s| s,
@@ -7417,14 +7431,14 @@ fn evalFunctionCall(
     // to_number(text, format) — parse string to numeric value
     if (std.ascii.eqlIgnoreCase(fc.name, "to_number")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const text_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const text_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer text_val.free(allocator);
         if (text_val == .null_value) return Value.null_value;
         const text_str = switch (text_val) {
             .text => |s| s,
             else => return Value.null_value,
         };
-        const fmt_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer fmt_val.free(allocator);
         const fmt_str = switch (fmt_val) {
             .text => |s| s,
@@ -7437,7 +7451,7 @@ fn evalFunctionCall(
     // string_to_array(text, delimiter [, null_string]) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "string_to_array")) {
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const text_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const text_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer text_val.free(allocator);
         if (text_val == .null_value) return Value.null_value;
         const text = switch (text_val) {
@@ -7445,14 +7459,14 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const delim_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer delim_val.free(allocator);
         // NULL delimiter or empty string delimiter → split into chars
         const char_split =
             delim_val == .null_value or (delim_val == .text and delim_val.text.len == 0);
 
         const null_str: ?[]const u8 = if (fc.args.len == 3) blk: {
-            const nsv = try evalExpr(allocator, fc.args[2], row, catalog);
+            const nsv = try evalExpr(io, allocator, fc.args[2], row, catalog);
             if (nsv == .null_value) {
                 nsv.free(allocator);
                 break :blk null;
@@ -7528,7 +7542,7 @@ fn evalFunctionCall(
     // array_to_string(anyarray, delimiter [, null_string]) → text
     if (std.ascii.eqlIgnoreCase(fc.name, "array_to_string")) {
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7536,7 +7550,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const delim_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer delim_val.free(allocator);
         if (delim_val == .null_value) return Value.null_value;
         const delim = switch (delim_val) {
@@ -7545,7 +7559,7 @@ fn evalFunctionCall(
         };
 
         const null_str: ?[]const u8 = if (fc.args.len == 3) blk: {
-            const nsv = try evalExpr(allocator, fc.args[2], row, catalog);
+            const nsv = try evalExpr(io, allocator, fc.args[2], row, catalog);
             if (nsv == .null_value) {
                 nsv.free(allocator);
                 break :blk null;
@@ -7599,7 +7613,7 @@ fn evalFunctionCall(
     // array_append(anyarray, anyelement) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_append")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7607,7 +7621,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const elem = try evalExpr(allocator, fc.args[1], row, catalog);
+        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer elem.free(allocator);
 
         var result = std.ArrayListUnmanaged(Value).empty;
@@ -7627,10 +7641,10 @@ fn evalFunctionCall(
     // array_prepend(anyelement, anyarray) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_prepend")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const elem = try evalExpr(allocator, fc.args[0], row, catalog);
+        const elem = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer elem.free(allocator);
 
-        const arr_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7655,7 +7669,7 @@ fn evalFunctionCall(
     // array_cat(anyarray, anyarray) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_cat")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val1 = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val1 = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val1.free(allocator);
         if (arr_val1 == .null_value) return Value.null_value;
         const arr1 = switch (arr_val1) {
@@ -7663,7 +7677,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const arr_val2 = try evalExpr(allocator, fc.args[1], row, catalog);
+        const arr_val2 = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer arr_val2.free(allocator);
         if (arr_val2 == .null_value) return Value.null_value;
         const arr2 = switch (arr_val2) {
@@ -7690,7 +7704,7 @@ fn evalFunctionCall(
     // array_position(anyarray, anyelement [, start_int]) → integer | null_value
     if (std.ascii.eqlIgnoreCase(fc.name, "array_position")) {
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7698,12 +7712,12 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const elem = try evalExpr(allocator, fc.args[1], row, catalog);
+        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer elem.free(allocator);
 
         var start: usize = 0;
         if (fc.args.len == 3) {
-            const start_val = try evalExpr(allocator, fc.args[2], row, catalog);
+            const start_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer start_val.free(allocator);
             if (start_val == .null_value) return Value.null_value;
             const start_i = switch (start_val) {
@@ -7725,7 +7739,7 @@ fn evalFunctionCall(
     // array_remove(anyarray, anyelement) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_remove")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7733,7 +7747,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const elem = try evalExpr(allocator, fc.args[1], row, catalog);
+        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer elem.free(allocator);
 
         var result = std.ArrayListUnmanaged(Value).empty;
@@ -7754,7 +7768,7 @@ fn evalFunctionCall(
     // array_dims(anyarray) → text
     if (std.ascii.eqlIgnoreCase(fc.name, "array_dims")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7770,7 +7784,7 @@ fn evalFunctionCall(
     // array_ndims(anyarray) → integer
     if (std.ascii.eqlIgnoreCase(fc.name, "array_ndims")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7785,9 +7799,9 @@ fn evalFunctionCall(
     // array_fill(value, dimensions_array) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_fill")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const fill_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const fill_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer fill_val.free(allocator);
-        const dims_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const dims_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer dims_val.free(allocator);
 
         if (dims_val == .null_value) return Value.null_value;
@@ -7827,7 +7841,7 @@ fn evalFunctionCall(
     // array_positions(anyarray, anyelement) → integer[]
     if (std.ascii.eqlIgnoreCase(fc.name, "array_positions")) {
         if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7835,7 +7849,7 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const search_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const search_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer search_val.free(allocator);
 
         var result = std.ArrayListUnmanaged(Value).empty;
@@ -7856,7 +7870,7 @@ fn evalFunctionCall(
     // array_replace(anyarray, search, replacement) → array
     if (std.ascii.eqlIgnoreCase(fc.name, "array_replace")) {
         if (fc.args.len != 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer arr_val.free(allocator);
         if (arr_val == .null_value) return Value.null_value;
         const arr = switch (arr_val) {
@@ -7864,9 +7878,9 @@ fn evalFunctionCall(
             else => return Value.null_value,
         };
 
-        const search_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const search_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer search_val.free(allocator);
-        const replace_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const replace_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer replace_val.free(allocator);
 
         var result = std.ArrayListUnmanaged(Value).empty;
@@ -7889,7 +7903,7 @@ fn evalFunctionCall(
     // to_hex(bigint) → text
     if (std.ascii.eqlIgnoreCase(fc.name, "to_hex")) {
         if (fc.args.len != 1) return EvalError.TypeError;
-        const val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer val.free(allocator);
         if (val == .null_value) return Value.null_value;
         const n: i64 = switch (val) {
@@ -7906,15 +7920,15 @@ fn evalFunctionCall(
     // width_bucket(operand, low, high, count) → integer
     if (std.ascii.eqlIgnoreCase(fc.name, "width_bucket")) {
         if (fc.args.len != 4) return EvalError.TypeError;
-        const op_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const op_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer op_val.free(allocator);
         if (op_val == .null_value) return Value.null_value;
 
-        const lo_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const lo_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer lo_val.free(allocator);
-        const hi_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const hi_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer hi_val.free(allocator);
-        const cnt_val = try evalExpr(allocator, fc.args[3], row, catalog);
+        const cnt_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
         defer cnt_val.free(allocator);
 
         const op: f64 = switch (op_val) {
@@ -7954,9 +7968,9 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_like")) {
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
 
         const str = switch (str_val) {
@@ -7970,7 +7984,7 @@ fn evalFunctionCall(
 
         var flags = regex_mod.Flags{};
         if (fc.args.len == 3) {
-            const flags_val = try evalExpr(allocator, fc.args[2], row, catalog);
+            const flags_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer flags_val.free(allocator);
             if (flags_val == .text) {
                 for (flags_val.text) |c| {
@@ -7991,9 +8005,9 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_match")) {
         if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
 
         const str = switch (str_val) {
@@ -8007,7 +8021,7 @@ fn evalFunctionCall(
 
         var flags = regex_mod.Flags{};
         if (fc.args.len == 3) {
-            const flags_val = try evalExpr(allocator, fc.args[2], row, catalog);
+            const flags_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer flags_val.free(allocator);
             if (flags_val == .text) {
                 for (flags_val.text) |c| {
@@ -8057,11 +8071,11 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_replace")) {
         if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
-        const repl_val = try evalExpr(allocator, fc.args[2], row, catalog);
+        const repl_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
         defer repl_val.free(allocator);
 
         const str = switch (str_val) {
@@ -8080,7 +8094,7 @@ fn evalFunctionCall(
         var flags = regex_mod.Flags{};
         var global = false;
         if (fc.args.len == 4) {
-            const flags_val = try evalExpr(allocator, fc.args[3], row, catalog);
+            const flags_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer flags_val.free(allocator);
             if (flags_val == .text) {
                 for (flags_val.text) |c| {
@@ -8102,9 +8116,9 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_count")) {
         if (fc.args.len < 2 or fc.args.len > 4) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
 
         const str = switch (str_val) {
@@ -8118,14 +8132,14 @@ fn evalFunctionCall(
 
         var start_offset: usize = 0;
         if (fc.args.len >= 3) {
-            const sv = try evalExpr(allocator, fc.args[2], row, catalog);
+            const sv = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer sv.free(allocator);
             if (sv == .integer and sv.integer >= 1) start_offset = @intCast(sv.integer - 1);
         }
 
         var flags = regex_mod.Flags{};
         if (fc.args.len == 4) {
-            const fv = try evalExpr(allocator, fc.args[3], row, catalog);
+            const fv = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer fv.free(allocator);
             if (fv == .text) for (fv.text) |c| {
                 if (c == 'i') flags.ignore_case = true;
@@ -8156,9 +8170,9 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_substr")) {
         if (fc.args.len < 2 or fc.args.len > 5) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
 
         const str = switch (str_val) {
@@ -8172,21 +8186,21 @@ fn evalFunctionCall(
 
         var start_offset: usize = 0;
         if (fc.args.len >= 3) {
-            const sv = try evalExpr(allocator, fc.args[2], row, catalog);
+            const sv = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer sv.free(allocator);
             if (sv == .integer and sv.integer >= 1) start_offset = @intCast(sv.integer - 1);
         }
 
         var occurrence: i64 = 1;
         if (fc.args.len >= 4) {
-            const ov = try evalExpr(allocator, fc.args[3], row, catalog);
+            const ov = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer ov.free(allocator);
             if (ov == .integer and ov.integer >= 1) occurrence = ov.integer;
         }
 
         var flags = regex_mod.Flags{};
         if (fc.args.len == 5) {
-            const fv = try evalExpr(allocator, fc.args[4], row, catalog);
+            const fv = try evalExpr(io, allocator, fc.args[4], row, catalog);
             defer fv.free(allocator);
             if (fv == .text) for (fv.text) |c| {
                 if (c == 'i') flags.ignore_case = true;
@@ -8217,9 +8231,9 @@ fn evalFunctionCall(
     if (std.ascii.eqlIgnoreCase(fc.name, "regexp_instr")) {
         if (fc.args.len < 2 or fc.args.len > 6) return EvalError.TypeError;
 
-        const str_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer str_val.free(allocator);
-        const pat_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const pat_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer pat_val.free(allocator);
 
         const str = switch (str_val) {
@@ -8233,28 +8247,28 @@ fn evalFunctionCall(
 
         var start_offset: usize = 0;
         if (fc.args.len >= 3) {
-            const sv = try evalExpr(allocator, fc.args[2], row, catalog);
+            const sv = try evalExpr(io, allocator, fc.args[2], row, catalog);
             defer sv.free(allocator);
             if (sv == .integer and sv.integer >= 1) start_offset = @intCast(sv.integer - 1);
         }
 
         var occurrence: i64 = 1;
         if (fc.args.len >= 4) {
-            const ov = try evalExpr(allocator, fc.args[3], row, catalog);
+            const ov = try evalExpr(io, allocator, fc.args[3], row, catalog);
             defer ov.free(allocator);
             if (ov == .integer and ov.integer >= 1) occurrence = ov.integer;
         }
 
         var end_option: i64 = 0;
         if (fc.args.len >= 5) {
-            const ev = try evalExpr(allocator, fc.args[4], row, catalog);
+            const ev = try evalExpr(io, allocator, fc.args[4], row, catalog);
             defer ev.free(allocator);
             if (ev == .integer) end_option = ev.integer;
         }
 
         var flags = regex_mod.Flags{};
         if (fc.args.len == 6) {
-            const fv = try evalExpr(allocator, fc.args[5], row, catalog);
+            const fv = try evalExpr(io, allocator, fc.args[5], row, catalog);
             defer fv.free(allocator);
             if (fv == .text) for (fv.text) |c| {
                 if (c == 'i') flags.ignore_case = true;
@@ -8290,9 +8304,9 @@ fn evalFunctionCall(
     // Returns NULL when the path doesn't exist or the value is JSON null.
     if (std.ascii.eqlIgnoreCase(fc.name, "json_value")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const path_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer path_val.free(allocator);
         if (json_val == .null_value or path_val == .null_value) return Value.null_value;
         const path_str = switch (path_val) {
@@ -8307,9 +8321,9 @@ fn evalFunctionCall(
     // Returns NULL when the path doesn't exist.
     if (std.ascii.eqlIgnoreCase(fc.name, "json_query")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const path_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer path_val.free(allocator);
         if (json_val == .null_value or path_val == .null_value) return Value.null_value;
         const path_str = switch (path_val) {
@@ -8323,9 +8337,9 @@ fn evalFunctionCall(
     // Returns true/false whether the path exists in the JSON value.
     if (std.ascii.eqlIgnoreCase(fc.name, "json_exists")) {
         if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(allocator, fc.args[0], row, catalog);
+        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer json_val.free(allocator);
-        const path_val = try evalExpr(allocator, fc.args[1], row, catalog);
+        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer path_val.free(allocator);
         if (json_val == .null_value or path_val == .null_value) return Value{ .boolean = false };
         const path_str = switch (path_val) {
@@ -8749,22 +8763,22 @@ pub const OperatorStats = struct {
 pub const InstrumentedIterator = struct {
     inner: RowIterator,
     stats: *OperatorStats,
-    timer: std.time.Timer,
+    io: Io,
 
-    pub fn init(inner: RowIterator, stats: *OperatorStats) !InstrumentedIterator {
+    pub fn init(io: Io, inner: RowIterator, stats: *OperatorStats) InstrumentedIterator {
         return .{
             .inner = inner,
             .stats = stats,
-            .timer = try std.time.Timer.start(),
+            .io = io,
         };
     }
 
     pub fn next(self: *InstrumentedIterator) ExecError!?Row {
-        const start = self.timer.read();
+        const start = Io.Clock.awake.now(self.io);
         const row = try self.inner.next();
-        const elapsed = self.timer.read() - start;
+        const elapsed = start.untilNow(self.io, .awake);
 
-        self.stats.total_time_us += elapsed / 1000; // ns to µs
+        self.stats.total_time_us += @intCast(elapsed.toMicroseconds());
         self.stats.next_calls += 1;
         if (row != null) {
             self.stats.rows_produced += 1;
@@ -8890,6 +8904,7 @@ pub const ScanOp = struct {
                     const header =
                         TupleHeader.deserialize(entry.?.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
                     if (!mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         header,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -9221,6 +9236,7 @@ pub const IndexScanOp = struct {
                 const header =
                     TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
                 if (!mvcc_mod.isTupleVisibleWithTm(
+                    ctx.io,
                     header,
                     ctx.snapshot,
                     ctx.current_xid,
@@ -9364,6 +9380,7 @@ pub const IndexScanOp = struct {
                 if (self.mvcc_ctx) |ctx| {
                     if (ctx.enabled and
                         !mvcc_mod.isTupleVisibleWithTm(
+                            ctx.io,
                             d.header,
                             ctx.snapshot,
                             ctx.current_xid,
@@ -9607,6 +9624,7 @@ pub const BitmapHeapScanOp = struct {
                 const header =
                     TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
                 if (!mvcc_mod.isTupleVisibleWithTm(
+                    ctx.io,
                     header,
                     ctx.snapshot,
                     ctx.current_xid,
@@ -9816,6 +9834,7 @@ pub const IndexOnlyScanOp = struct {
             if (self.mvcc_ctx) |ctx| {
                 if (ctx.enabled and
                     !mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         decoded.header,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -9918,8 +9937,9 @@ pub const GinIndexScanOp = struct {
         }
 
         // Iterate through candidates until we find a visible row
-        while (self.cursor < (self.candidates orelse &.{}).len) {
-            const candidate = (self.candidates orelse &.{})[self.cursor];
+        const candidates: []const gin_index_mod.ItemPointer = self.candidates orelse &.{};
+        while (self.cursor < candidates.len) {
+            const candidate = candidates[self.cursor];
             self.cursor += 1;
 
             // Unpack the row_key from the ItemPointer (treated as opaque 8-byte handle).
@@ -9943,6 +9963,7 @@ pub const GinIndexScanOp = struct {
                     const header =
                         TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
                     if (!mvcc_mod.isTupleVisibleWithTm(
+                        ctx.io,
                         header,
                         ctx.snapshot,
                         ctx.current_xid,
@@ -10057,14 +10078,17 @@ pub const GinIndexScanOp = struct {
 
 /// Applies a predicate to filter rows from its input.
 pub const FilterOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     predicate: *const ast.Expr,
     catalog: ?*Catalog = null,
     outer_row: ?*const Row = null,
 
-    pub fn init(allocator: Allocator, input: RowIterator, predicate: *const ast.Expr) FilterOp {
+    pub fn init(io: Io, allocator: Allocator, input: RowIterator, predicate: *const ast.Expr) FilterOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .predicate = predicate,
@@ -10083,7 +10107,7 @@ pub const FilterOp = struct {
             else
                 row;
             const val =
-                evalExpr(self.allocator, self.predicate, &eval_row, self.catalog) catch |err| {
+                evalExpr(self.io, self.allocator, self.predicate, &eval_row, self.catalog) catch |err| {
                     if (self.outer_row != null) eval_row.deinit();
                     row.deinit();
                     return switch (err) {
@@ -10122,18 +10146,22 @@ pub const FilterOp = struct {
 
 /// Selects/computes output columns from each input row.
 pub const ProjectOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     columns: []const PlanNode.ProjectColumn,
     catalog: ?*Catalog,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         columns: []const PlanNode.ProjectColumn,
         catalog: ?*Catalog,
     ) ProjectOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .columns = columns,
@@ -10158,7 +10186,7 @@ pub const ProjectOp = struct {
         errdefer self.allocator.free(col_names);
 
         for (self.columns, 0..) |col, i| {
-            vals[i] = evalExpr(self.allocator, col.expr, &row, self.catalog) catch |err| {
+            vals[i] = evalExpr(self.io, self.allocator, col.expr, &row, self.catalog) catch |err| {
                 // When an aggregate function has an alias (e.g., SUM(x) AS total),
                 // the AggregateOp stores the result under the alias name. Try looking
                 // up by alias before reporting an error.
@@ -10244,6 +10272,8 @@ fn exprColumnName(expr: *const ast.Expr) []const u8 {
 
 /// Restricts output to a maximum number of rows, with optional offset.
 pub const LimitOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     limit_count: ?u64,
@@ -10256,12 +10286,14 @@ pub const LimitOp = struct {
     tie_key: ?[]Value = null,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         limit_count: ?u64,
         offset_count: u64,
     ) LimitOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .limit_count = limit_count,
@@ -10328,7 +10360,7 @@ pub const LimitOp = struct {
         }
         const key = try self.allocator.alloc(Value, self.order_by.len);
         for (key, self.order_by) |*kv, ob| {
-            const v = evalExpr(self.allocator, ob.expr, &row, null) catch Value.null_value;
+            const v = evalExpr(self.io, self.allocator, ob.expr, &row, null) catch Value.null_value;
             kv.* = v;
         }
         self.tie_key = key;
@@ -10337,7 +10369,7 @@ pub const LimitOp = struct {
     fn sameOrderByKey(self: *LimitOp, row: Row) bool {
         const key = self.tie_key orelse return false;
         for (key, self.order_by) |k, ob| {
-            const v = evalExpr(self.allocator, ob.expr, &row, null) catch return false;
+            const v = evalExpr(self.io, self.allocator, ob.expr, &row, null) catch return false;
             defer v.free(self.allocator);
             const cmp = k.compare(v);
             if (cmp != .eq) return false;
@@ -10350,6 +10382,8 @@ pub const LimitOp = struct {
 
 /// In-memory sort. Materializes all input rows, sorts, then emits.
 pub const SortOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     order_by: []const ast.OrderByItem,
@@ -10359,11 +10393,13 @@ pub const SortOp = struct {
     materialized: bool = false,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         order_by: []const ast.OrderByItem,
     ) SortOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .order_by = order_by,
@@ -10380,6 +10416,7 @@ pub const SortOp = struct {
         // Sort using order_by expressions
         const ctx = SortContext{
             .order_by = self.order_by,
+            .io = self.io,
             .allocator = self.allocator,
             .catalog = self.catalog,
         };
@@ -10417,14 +10454,15 @@ pub const SortOp = struct {
 
     const SortContext = struct {
         order_by: []const ast.OrderByItem,
+        io: Io,
         allocator: Allocator,
         catalog: ?*Catalog = null,
 
         fn lessThan(ctx: SortContext, a: Row, b: Row) bool {
             for (ctx.order_by) |ob| {
-                const av = evalExpr(ctx.allocator, ob.expr, &a, ctx.catalog) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, ob.expr, &a, ctx.catalog) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, ob.expr, &b, ctx.catalog) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, ob.expr, &b, ctx.catalog) catch Value.null_value;
                 defer bv.free(ctx.allocator);
 
                 // Handle NULL ordering
@@ -10469,6 +10507,8 @@ pub const SortOp = struct {
 /// Window function operator. Buffers all input rows, sorts by partition+order keys,
 /// then emits each row with computed window function values appended as extra columns.
 pub const WindowOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     /// Window function AST expressions (each is .window_function variant).
@@ -10481,12 +10521,14 @@ pub const WindowOp = struct {
     materialized: bool = false,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         funcs: []const *const ast.Expr,
         aliases: []const ?[]const u8,
     ) WindowOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .funcs = funcs,
@@ -10535,6 +10577,7 @@ pub const WindowOp = struct {
                 .partition_by = wf.partition_by,
                 .order_by = wf.order_by,
                 .rows = input_rows.items,
+                .io = self.io,
                 .allocator = alloc,
             };
             std.sort.block(usize, indices, sort_ctx, WindowSortContext.lessThan);
@@ -10548,6 +10591,7 @@ pub const WindowOp = struct {
                 var partition_end = ri + 1;
                 while (partition_end < num_rows) {
                     if (!samePartition(
+                        self.io,
                         alloc,
                         wf.partition_by,
                         &input_rows.items[indices[partition_start]],
@@ -10558,6 +10602,7 @@ pub const WindowOp = struct {
 
                 // Compute values for each row in this partition
                 computePartitionValues(
+                    self.io,
                     alloc,
                     wf,
                     input_rows.items,
@@ -10633,6 +10678,7 @@ pub const WindowOp = struct {
         partition_by: []const *const ast.Expr,
         order_by: []const ast.OrderByItem,
         rows: []const Row,
+        io: Io,
         allocator: Allocator,
 
         fn lessThan(ctx: WindowSortContext, a_idx: usize, b_idx: usize) bool {
@@ -10640,18 +10686,18 @@ pub const WindowOp = struct {
             const b = &ctx.rows[b_idx];
             // Compare partition keys first
             for (ctx.partition_by) |pb| {
-                const av = evalExpr(ctx.allocator, pb, a, null) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, pb, a, null) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, pb, b, null) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, pb, b, null) catch Value.null_value;
                 defer bv.free(ctx.allocator);
                 const order = av.compare(bv);
                 if (order != .eq) return order == .lt;
             }
             // Then order keys
             for (ctx.order_by) |ob| {
-                const av = evalExpr(ctx.allocator, ob.expr, a, null) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, ob.expr, a, null) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, ob.expr, b, null) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, ob.expr, b, null) catch Value.null_value;
                 defer bv.free(ctx.allocator);
 
                 // Handle NULL ordering
@@ -10684,15 +10730,16 @@ pub const WindowOp = struct {
     };
 
     fn samePartition(
+        io: Io,
         alloc: Allocator,
         partition_by: []const *const ast.Expr,
         a: *const Row,
         b: *const Row,
     ) bool {
         for (partition_by) |pb| {
-            const av = evalExpr(alloc, pb, a, null) catch Value.null_value;
+            const av = evalExpr(io, alloc, pb, a, null) catch Value.null_value;
             defer av.free(alloc);
-            const bv = evalExpr(alloc, pb, b, null) catch Value.null_value;
+            const bv = evalExpr(io, alloc, pb, b, null) catch Value.null_value;
             defer bv.free(alloc);
             if (!av.eql(bv)) return false;
         }
@@ -10709,6 +10756,7 @@ pub const WindowOp = struct {
 
     /// Compute window function values for a partition slice of sorted indices.
     fn computePartitionValues(
+        io: Io,
         alloc: Allocator,
         wf: ast.WindowFunctionExpr,
         all_rows: []const Row,
@@ -10729,6 +10777,7 @@ pub const WindowOp = struct {
             for (partition_indices, 0..) |orig_idx, pos| {
                 if (pos > 0 and
                     !orderKeysEqual(
+                        io,
                         alloc,
                         wf.order_by,
                         &all_rows[partition_indices[pos - 1]],
@@ -10744,6 +10793,7 @@ pub const WindowOp = struct {
             for (partition_indices, 0..) |orig_idx, pos| {
                 if (pos > 0 and
                     !orderKeysEqual(
+                        io,
                         alloc,
                         wf.order_by,
                         &all_rows[partition_indices[pos - 1]],
@@ -10757,6 +10807,7 @@ pub const WindowOp = struct {
         } else if (std.mem.eql(u8, func_name_lower, "ntile")) {
             const n: i64 = if (wf.args.len > 0) blk: {
                 const val: Value = evalExpr(
+                    io,
                     alloc,
                     wf.args[0],
                     &all_rows[partition_indices[0]],
@@ -10773,6 +10824,7 @@ pub const WindowOp = struct {
         } else if (std.mem.eql(u8, func_name_lower, "lag")) {
             const offset: usize = if (wf.args.len > 1) blk: {
                 const val: Value = evalExpr(
+                    io,
                     alloc,
                     wf.args[1],
                     &all_rows[partition_indices[0]],
@@ -10782,6 +10834,7 @@ pub const WindowOp = struct {
             } else 1;
             const default_val: Value = if (wf.args.len > 2)
                 evalExpr(
+                    io,
                     alloc,
                     wf.args[2],
                     &all_rows[partition_indices[0]],
@@ -10794,6 +10847,7 @@ pub const WindowOp = struct {
                     const prev_idx = partition_indices[pos - offset];
                     if (wf.args.len > 0) {
                         results[orig_idx] = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[prev_idx],
@@ -10810,6 +10864,7 @@ pub const WindowOp = struct {
         } else if (std.mem.eql(u8, func_name_lower, "lead")) {
             const offset: usize = if (wf.args.len > 1) blk: {
                 const val: Value = evalExpr(
+                    io,
                     alloc,
                     wf.args[1],
                     &all_rows[partition_indices[0]],
@@ -10819,6 +10874,7 @@ pub const WindowOp = struct {
             } else 1;
             const default_val: Value = if (wf.args.len > 2)
                 evalExpr(
+                    io,
                     alloc,
                     wf.args[2],
                     &all_rows[partition_indices[0]],
@@ -10831,6 +10887,7 @@ pub const WindowOp = struct {
                     const next_idx = partition_indices[pos + offset];
                     if (wf.args.len > 0) {
                         results[orig_idx] = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[next_idx],
@@ -10848,6 +10905,7 @@ pub const WindowOp = struct {
             if (wf.args.len > 0) {
                 for (partition_indices) |orig_idx| {
                     results[orig_idx] = evalExpr(
+                        io,
                         alloc,
                         wf.args[0],
                         &all_rows[partition_indices[0]],
@@ -10870,6 +10928,7 @@ pub const WindowOp = struct {
                 if (use_full_partition) {
                     for (partition_indices) |orig_idx| {
                         results[orig_idx] = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[part_len - 1]],
@@ -10880,6 +10939,7 @@ pub const WindowOp = struct {
                     // Default frame: last_value = current row's value
                     for (partition_indices) |orig_idx| {
                         results[orig_idx] = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[orig_idx],
@@ -10893,6 +10953,7 @@ pub const WindowOp = struct {
         } else if (std.mem.eql(u8, func_name_lower, "nth_value")) {
             const n: usize = if (wf.args.len > 1) blk: {
                 const val: Value = evalExpr(
+                    io,
                     alloc,
                     wf.args[1],
                     &all_rows[partition_indices[0]],
@@ -10903,6 +10964,7 @@ pub const WindowOp = struct {
             if (wf.args.len > 0 and n >= 1 and n <= part_len) {
                 for (partition_indices) |orig_idx| {
                     results[orig_idx] = evalExpr(
+                        io,
                         alloc,
                         wf.args[0],
                         &all_rows[partition_indices[n - 1]],
@@ -10920,6 +10982,7 @@ pub const WindowOp = struct {
                 for (partition_indices, 0..) |orig_idx, pos| {
                     if (pos > 0 and
                         !orderKeysEqual(
+                            io,
                             alloc,
                             wf.order_by,
                             &all_rows[partition_indices[pos - 1]],
@@ -10941,6 +11004,7 @@ pub const WindowOp = struct {
                 var k = pos + 1;
                 while (k < part_len and
                     orderKeysEqual(
+                        io,
                         alloc,
                         wf.order_by,
                         &all_rows[orig_idx],
@@ -10954,13 +11018,14 @@ pub const WindowOp = struct {
             }
         } else {
             // Aggregate as window function (SUM, COUNT, AVG, MIN, MAX)
-            computeAggregateWindow(alloc, wf, all_rows, partition_indices, results);
+            computeAggregateWindow(io, alloc, wf, all_rows, partition_indices, results);
         }
     }
 
     /// Returns true if frame position `fi` should be excluded when computing
     /// the aggregate for the row at partition position `pos`.
     fn shouldExcludeFramePos(
+        io: Io,
         alloc: Allocator,
         exclusion: ast.FrameExclusion,
         fi: usize,
@@ -10973,12 +11038,14 @@ pub const WindowOp = struct {
             .no_others => false,
             .current_row => fi == pos,
             .group => orderKeysEqual(
+                io,
                 alloc,
                 order_by,
                 &all_rows[partition_indices[fi]],
                 &all_rows[partition_indices[pos]],
             ),
             .ties => fi != pos and orderKeysEqual(
+                io,
                 alloc,
                 order_by,
                 &all_rows[partition_indices[fi]],
@@ -10988,6 +11055,7 @@ pub const WindowOp = struct {
     }
 
     fn computeAggregateWindow(
+        io: Io,
         alloc: Allocator,
         wf: ast.WindowFunctionExpr,
         all_rows: []const Row,
@@ -11016,6 +11084,7 @@ pub const WindowOp = struct {
                     var count: i64 = 0;
                     for (frame_start..frame_end) |fi| {
                         if (!shouldExcludeFramePos(
+                            io,
                             alloc,
                             exclusion,
                             fi,
@@ -11032,6 +11101,7 @@ pub const WindowOp = struct {
                 var count: i64 = 0;
                 for (frame_start..frame_end) |fi| {
                     if (shouldExcludeFramePos(
+                        io,
                         alloc,
                         exclusion,
                         fi,
@@ -11042,6 +11112,7 @@ pub const WindowOp = struct {
                     )) continue;
                     if (wf.args.len > 0) {
                         const v = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[fi]],
@@ -11059,6 +11130,7 @@ pub const WindowOp = struct {
                 var has_any = false;
                 for (frame_start..frame_end) |fi| {
                     if (shouldExcludeFramePos(
+                        io,
                         alloc,
                         exclusion,
                         fi,
@@ -11069,6 +11141,7 @@ pub const WindowOp = struct {
                     )) continue;
                     if (wf.args.len > 0) {
                         const v = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[fi]],
@@ -11101,6 +11174,7 @@ pub const WindowOp = struct {
                 var count: usize = 0;
                 for (frame_start..frame_end) |fi| {
                     if (shouldExcludeFramePos(
+                        io,
                         alloc,
                         exclusion,
                         fi,
@@ -11111,6 +11185,7 @@ pub const WindowOp = struct {
                     )) continue;
                     if (wf.args.len > 0) {
                         const v = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[fi]],
@@ -11139,6 +11214,7 @@ pub const WindowOp = struct {
                 var min_val: Value = Value.null_value;
                 for (frame_start..frame_end) |fi| {
                     if (shouldExcludeFramePos(
+                        io,
                         alloc,
                         exclusion,
                         fi,
@@ -11149,6 +11225,7 @@ pub const WindowOp = struct {
                     )) continue;
                     if (wf.args.len > 0) {
                         const v = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[fi]],
@@ -11171,6 +11248,7 @@ pub const WindowOp = struct {
                 var max_val: Value = Value.null_value;
                 for (frame_start..frame_end) |fi| {
                     if (shouldExcludeFramePos(
+                        io,
                         alloc,
                         exclusion,
                         fi,
@@ -11181,6 +11259,7 @@ pub const WindowOp = struct {
                     )) continue;
                     if (wf.args.len > 0) {
                         const v = evalExpr(
+                            io,
                             alloc,
                             wf.args[0],
                             &all_rows[partition_indices[fi]],
@@ -11238,21 +11317,22 @@ pub const WindowOp = struct {
             .unbounded_preceding => 0,
             .unbounded_following => part_len,
             .current_row => pos + 1, // exclusive end for current row
-            .expr_preceding => |_| if (pos > 0) pos else 0, // simplified: treat as 1 preceding
-            .expr_following => |_| @min(pos + 2, part_len), // simplified: treat as 1 following
+            .expr_preceding => if (pos > 0) pos else 0, // simplified: treat as 1 preceding
+            .expr_following => @min(pos + 2, part_len), // simplified: treat as 1 following
         };
     }
 
     fn orderKeysEqual(
+        io: Io,
         alloc: Allocator,
         order_by: []const ast.OrderByItem,
         a: *const Row,
         b: *const Row,
     ) bool {
         for (order_by) |ob| {
-            const av = evalExpr(alloc, ob.expr, a, null) catch Value.null_value;
+            const av = evalExpr(io, alloc, ob.expr, a, null) catch Value.null_value;
             defer av.free(alloc);
-            const bv = evalExpr(alloc, ob.expr, b, null) catch Value.null_value;
+            const bv = evalExpr(io, alloc, ob.expr, b, null) catch Value.null_value;
             defer bv.free(alloc);
             if (!av.eql(bv)) return false;
         }
@@ -11266,6 +11346,8 @@ pub const WindowOp = struct {
 /// then scans for pattern matches within each partition and emits result rows based on
 /// measures evaluation.
 pub const MatchRecognizeOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     spec: ast.MatchRecognizeSpec,
@@ -11278,12 +11360,14 @@ pub const MatchRecognizeOp = struct {
     match_number: usize = 0,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         spec: ast.MatchRecognizeSpec,
         catalog: ?*Catalog,
     ) MatchRecognizeOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .spec = spec,
@@ -11321,6 +11405,7 @@ pub const MatchRecognizeOp = struct {
             .partition_by = self.spec.partition_by,
             .order_by = self.spec.order_by,
             .rows = input_rows.items,
+            .io = self.io,
             .allocator = alloc,
         };
         std.sort.block(usize, indices, sort_ctx, MatchSortContext.lessThan);
@@ -11346,6 +11431,7 @@ pub const MatchRecognizeOp = struct {
             var partition_end = pi + 1;
             while (partition_end < sorted_rows.len) {
                 if (!samePartitionMatch(
+                    self.io,
                     alloc,
                     self.spec.partition_by,
                     &sorted_rows[partition_start],
@@ -11442,6 +11528,7 @@ pub const MatchRecognizeOp = struct {
         // FIRST()/LAST() to pull a specific row's value).
         for (self.spec.partition_by) |pb_expr| {
             const val = evalExpr(
+                self.io,
                 alloc,
                 pb_expr,
                 &all_rows[match.start],
@@ -11601,7 +11688,7 @@ pub const MatchRecognizeOp = struct {
             ctx.current_row_offset orelse (if (ctx.match) |m| m.end_exclusive - 1 else 0);
         const current_row = &ctx.all_rows[current_row_idx];
 
-        return try evalExpr(alloc, expr, current_row, self.catalog);
+        return try evalExpr(self.io, alloc, expr, current_row, self.catalog);
     }
 
     fn evalPrev(
@@ -11614,7 +11701,7 @@ pub const MatchRecognizeOp = struct {
 
         const offset: usize = if (args.len > 1) blk: {
             const dummy_row = Row{ .columns = &.{}, .values = &.{}, .allocator = alloc };
-            const val = try evalExpr(alloc, args[1], &dummy_row, self.catalog);
+            const val = try evalExpr(self.io, alloc, args[1], &dummy_row, self.catalog);
             defer val.free(alloc);
             break :blk @intCast(val.toInteger() orelse 1);
         } else 1;
@@ -11626,7 +11713,7 @@ pub const MatchRecognizeOp = struct {
         if (current_row_idx >= match.start + offset) {
             const prev_idx = current_row_idx - offset;
             const prev_row = &ctx.all_rows[prev_idx];
-            return try evalExpr(alloc, args[0], prev_row, self.catalog);
+            return try evalExpr(self.io, alloc, args[0], prev_row, self.catalog);
         }
 
         return Value.null_value;
@@ -11642,7 +11729,7 @@ pub const MatchRecognizeOp = struct {
 
         const offset: usize = if (args.len > 1) blk: {
             const dummy_row = Row{ .columns = &.{}, .values = &.{}, .allocator = alloc };
-            const val = try evalExpr(alloc, args[1], &dummy_row, self.catalog);
+            const val = try evalExpr(self.io, alloc, args[1], &dummy_row, self.catalog);
             defer val.free(alloc);
             break :blk @intCast(val.toInteger() orelse 1);
         } else 1;
@@ -11654,7 +11741,7 @@ pub const MatchRecognizeOp = struct {
         if (current_row_idx + offset < match.end_exclusive) {
             const next_idx = current_row_idx + offset;
             const next_row = &ctx.all_rows[next_idx];
-            return try evalExpr(alloc, args[0], next_row, self.catalog);
+            return try evalExpr(self.io, alloc, args[0], next_row, self.catalog);
         }
 
         return Value.null_value;
@@ -11670,7 +11757,7 @@ pub const MatchRecognizeOp = struct {
 
         const match = ctx.match orelse return Value.null_value;
         const first_row = &ctx.all_rows[match.start];
-        return try evalExpr(alloc, args[0], first_row, self.catalog);
+        return try evalExpr(self.io, alloc, args[0], first_row, self.catalog);
     }
 
     fn evalLast(
@@ -11684,7 +11771,7 @@ pub const MatchRecognizeOp = struct {
         const match = ctx.match orelse return Value.null_value;
         if (match.end_exclusive > match.start) {
             const last_row = &ctx.all_rows[match.end_exclusive - 1];
-            return try evalExpr(alloc, args[0], last_row, self.catalog);
+            return try evalExpr(self.io, alloc, args[0], last_row, self.catalog);
         }
 
         return Value.null_value;
@@ -11788,6 +11875,7 @@ pub const MatchRecognizeOp = struct {
         partition_by: []const *const ast.Expr,
         order_by: []const ast.OrderByItem,
         rows: []const Row,
+        io: Io,
         allocator: Allocator,
 
         fn lessThan(ctx: MatchSortContext, a_idx: usize, b_idx: usize) bool {
@@ -11795,18 +11883,18 @@ pub const MatchRecognizeOp = struct {
             const b = &ctx.rows[b_idx];
             // Compare partition keys first
             for (ctx.partition_by) |pb| {
-                const av = evalExpr(ctx.allocator, pb, a, null) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, pb, a, null) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, pb, b, null) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, pb, b, null) catch Value.null_value;
                 defer bv.free(ctx.allocator);
                 const order = av.compare(bv);
                 if (order != .eq) return order == .lt;
             }
             // Then order keys
             for (ctx.order_by) |ob| {
-                const av = evalExpr(ctx.allocator, ob.expr, a, null) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, ob.expr, a, null) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, ob.expr, b, null) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, ob.expr, b, null) catch Value.null_value;
                 defer bv.free(ctx.allocator);
 
                 // Handle NULL ordering
@@ -11839,15 +11927,16 @@ pub const MatchRecognizeOp = struct {
 };
 
 fn samePartitionMatch(
+    io: Io,
     alloc: Allocator,
     partition_by: []const *const ast.Expr,
     a: *const Row,
     b: *const Row,
 ) bool {
     for (partition_by) |pb| {
-        const av = evalExpr(alloc, pb, a, null) catch Value.null_value;
+        const av = evalExpr(io, alloc, pb, a, null) catch Value.null_value;
         defer av.free(alloc);
-        const bv = evalExpr(alloc, pb, b, null) catch Value.null_value;
+        const bv = evalExpr(io, alloc, pb, b, null) catch Value.null_value;
         defer bv.free(alloc);
         if (!av.eql(bv)) return false;
     }
@@ -11866,6 +11955,8 @@ fn toLowerMatch(name: []const u8, buf: []u8) []const u8 {
 
 /// GROUP BY with aggregate functions. Materializes all input, groups, then emits.
 pub const AggregateOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     group_by: []const *const ast.Expr,
@@ -11876,12 +11967,14 @@ pub const AggregateOp = struct {
     grouping_sets: ?[]const []const *const ast.Expr = null,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         group_by: []const *const ast.Expr,
         aggregates: []const planner_mod.PlanNode.AggregateExpr,
     ) AggregateOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .group_by = group_by,
@@ -11922,12 +12015,17 @@ pub const AggregateOp = struct {
                     defer self.allocator.free(pass_rows);
                     @memcpy(pass_rows, input_rows.items);
 
-                    const ctx = GroupContext{ .group_by = active_set, .allocator = self.allocator };
+                    const ctx: GroupContext = .{
+                .group_by = active_set,
+                .io = self.io,
+                .allocator = self.allocator,
+            };
                     std.sort.block(Row, pass_rows, ctx, GroupContext.lessThan);
 
                     var group_start: usize = 0;
                     for (pass_rows[1..], 1..) |_, i| {
                         if (!groupKeysEqual(
+                            self.io,
                             self.allocator,
                             active_set,
                             &pass_rows[group_start],
@@ -11953,12 +12051,17 @@ pub const AggregateOp = struct {
         } else {
             // Group rows by GROUP BY key
             // Simple approach: sort by group key, then scan for group boundaries
-            const ctx = GroupContext{ .group_by = self.group_by, .allocator = self.allocator };
+            const ctx: GroupContext = .{
+                .group_by = self.group_by,
+                .io = self.io,
+                .allocator = self.allocator,
+            };
             std.sort.block(Row, input_rows.items, ctx, GroupContext.lessThan);
 
             var group_start: usize = 0;
             for (input_rows.items[1..], 1..) |_, i| {
                 if (!groupKeysEqual(
+                    self.io,
                     self.allocator,
                     self.group_by,
                     &input_rows.items[group_start],
@@ -11990,7 +12093,7 @@ pub const AggregateOp = struct {
         // Group by columns from first row in group
         for (self.group_by, 0..) |gb_expr, i| {
             if (group.len > 0) {
-                vals[i] = evalExpr(self.allocator, gb_expr, &group[0], null) catch .null_value;
+                vals[i] = evalExpr(self.io, self.allocator, gb_expr, &group[0], null) catch .null_value;
             } else {
                 vals[i] = .null_value;
             }
@@ -12036,7 +12139,7 @@ pub const AggregateOp = struct {
         for (self.group_by, 0..) |gb_expr, i| {
             const in_active = exprInGroupingSet(gb_expr, active_set);
             if (in_active and group.len > 0) {
-                vals[i] = evalExpr(self.allocator, gb_expr, &group[0], null) catch .null_value;
+                vals[i] = evalExpr(self.io, self.allocator, gb_expr, &group[0], null) catch .null_value;
             } else {
                 vals[i] = .null_value;
             }
@@ -12074,12 +12177,14 @@ pub const AggregateOp = struct {
         for (indices, 0..) |*idx, i| idx.* = i;
 
         const Ctx = struct {
+            io: Io,
             allocator: std.mem.Allocator,
             group: []const Row,
             exprs: []const *const ast.Expr,
             dirs: []const ast.OrderDirection,
         };
         const ctx = Ctx{
+            .io = self.io,
             .allocator = self.allocator,
             .group = group,
             .exprs = order_exprs,
@@ -12091,9 +12196,9 @@ pub const AggregateOp = struct {
                 for (c.exprs, c.dirs) |expr, dir| {
                     var ra: Row = @constCast(&c.group[a]).*;
                     var rb: Row = @constCast(&c.group[b]).*;
-                    const va = evalExpr(c.allocator, expr, &ra, null) catch return false;
+                    const va = evalExpr(c.io, c.allocator, expr, &ra, null) catch return false;
                     defer va.free(c.allocator);
-                    const vb = evalExpr(c.allocator, expr, &rb, null) catch return false;
+                    const vb = evalExpr(c.io, c.allocator, expr, &rb, null) catch return false;
                     defer vb.free(c.allocator);
                     const ord = Value.compare(va, vb);
                     if (ord == .eq) continue;
@@ -12116,7 +12221,7 @@ pub const AggregateOp = struct {
                 if (agg.filter_expr) |filter| {
                     var count: i64 = 0;
                     for (group) |*row| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv == .boolean and fv.boolean) count += 1;
                     }
@@ -12135,13 +12240,13 @@ pub const AggregateOp = struct {
                     var count: i64 = 0;
                     for (group) |*row| {
                         if (agg.filter_expr) |filter| {
-                            const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                            const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                             defer fv.free(self.allocator);
                             if (fv != .boolean or !fv.boolean) continue;
                         }
                         if (agg.arg) |arg_expr| {
                             const val =
-                                evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                                evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                             defer val.free(self.allocator);
                             if (val == .null_value) continue;
                             const key = serializeRow(self.allocator, &.{val}) catch continue;
@@ -12162,12 +12267,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val != .null_value) count += 1;
                     }
@@ -12182,12 +12287,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         switch (val) {
                             .integer => |v| {
@@ -12213,12 +12318,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12234,12 +12339,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12270,12 +12375,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12323,12 +12428,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, &row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, &row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
                         if (val != .null_value) {
                             values.append(self.allocator, val) catch return .null_value;
                         } else {
@@ -12431,12 +12536,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, &row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, &row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
                         if (val != .null_value) {
                             values.append(self.allocator, val) catch return .null_value;
                         } else {
@@ -12539,12 +12644,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, &row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, &row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12575,6 +12680,7 @@ pub const AggregateOp = struct {
                 if (agg.separator) |sep_expr| {
                     if (group.len > 0) {
                         const sep_val = evalExpr(
+                            self.io,
                             self.allocator,
                             sep_expr,
                             &group[0],
@@ -12618,18 +12724,18 @@ pub const AggregateOp = struct {
 
                 for (group) |*row| {
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     const key_expr = agg.arg orelse continue;
                     const val_expr = agg.arg2 orelse continue;
 
-                    const key_val = evalExpr(self.allocator, key_expr, row, null) catch continue;
+                    const key_val = evalExpr(self.io, self.allocator, key_expr, row, null) catch continue;
                     defer key_val.free(self.allocator);
                     if (key_val == .null_value) continue;
 
-                    const val = evalExpr(self.allocator, val_expr, row, null) catch continue;
+                    const val = evalExpr(self.io, self.allocator, val_expr, row, null) catch continue;
                     defer val.free(self.allocator);
 
                     if (!first) out.appendSlice(self.allocator, ",") catch return .null_value;
@@ -12745,13 +12851,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row_iter, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.allocator, arg_expr, row_iter, null) catch continue;
+                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -12775,13 +12881,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row_iter, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.allocator, arg_expr, row_iter, null) catch continue;
+                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -12805,13 +12911,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row_iter, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.allocator, arg_expr, row_iter, null) catch continue;
+                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const n: i64 = switch (val) {
@@ -12834,13 +12940,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row_iter, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.allocator, arg_expr, row_iter, null) catch continue;
+                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const n: i64 = switch (val) {
@@ -12865,12 +12971,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12884,12 +12990,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -12906,12 +13012,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12925,12 +13031,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -12948,12 +13054,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12967,12 +13073,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -12989,12 +13095,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -13008,12 +13114,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.allocator, arg_expr, row, null) catch continue;
+                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -13029,13 +13135,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row_iter, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.allocator, arg_expr, row_iter, null) catch continue;
+                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -13082,17 +13188,17 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |y_expr| {
                         if (agg.arg2) |x_expr| {
                             const y_val =
-                                evalExpr(self.allocator, y_expr, row, null) catch continue;
+                                evalExpr(self.io, self.allocator, y_expr, row, null) catch continue;
                             defer y_val.free(self.allocator);
                             const x_val =
-                                evalExpr(self.allocator, x_expr, row, null) catch continue;
+                                evalExpr(self.io, self.allocator, x_expr, row, null) catch continue;
                             defer x_val.free(self.allocator);
 
                             if (y_val.toReal()) |y| {
@@ -13178,7 +13284,7 @@ pub const AggregateOp = struct {
                 // Evaluate the fraction argument (should be constant but may be expression)
                 if (agg.arg == null) return .null_value;
                 const frac_val =
-                    evalExpr(self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
+                    evalExpr(self.io, self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
                 defer frac_val.free(self.allocator);
 
                 const fraction = frac_val.toReal() orelse return .null_value;
@@ -13194,13 +13300,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13249,7 +13355,7 @@ pub const AggregateOp = struct {
 
                 if (agg.arg == null) return .null_value;
                 const frac_val =
-                    evalExpr(self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
+                    evalExpr(self.io, self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
                 defer frac_val.free(self.allocator);
 
                 const fraction = frac_val.toReal() orelse return .null_value;
@@ -13265,13 +13371,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13322,13 +13428,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.allocator, filter, row, null) catch continue;
+                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13405,13 +13511,14 @@ pub const AggregateOp = struct {
 
     const GroupContext = struct {
         group_by: []const *const ast.Expr,
+        io: Io,
         allocator: Allocator,
 
         fn lessThan(ctx: GroupContext, a: Row, b: Row) bool {
             for (ctx.group_by) |expr| {
-                const av = evalExpr(ctx.allocator, expr, &a, null) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, expr, &a, null) catch Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.allocator, expr, &b, null) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, expr, &b, null) catch Value.null_value;
                 defer bv.free(ctx.allocator);
                 const order = av.compare(bv);
                 if (order == .eq) continue;
@@ -13423,15 +13530,16 @@ pub const AggregateOp = struct {
 };
 
 fn groupKeysEqual(
+    io: Io,
     allocator: Allocator,
     group_by: []const *const ast.Expr,
     a: *const Row,
     b: *const Row,
 ) bool {
     for (group_by) |expr| {
-        const av = evalExpr(allocator, expr, a, null) catch Value.null_value;
+        const av = evalExpr(io, allocator, expr, a, null) catch Value.null_value;
         defer av.free(allocator);
-        const bv = evalExpr(allocator, expr, b, null) catch Value.null_value;
+        const bv = evalExpr(io, allocator, expr, b, null) catch Value.null_value;
         defer bv.free(allocator);
         if (!av.eql(bv)) return false;
     }
@@ -13522,6 +13630,8 @@ fn aggFuncName(func: AggFunc) []const u8 {
 
 /// Nested loop join — iterates all combinations of left and right rows.
 pub const NestedLoopJoinOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     left: RowIterator,
     right: RowIterator,
@@ -13534,6 +13644,7 @@ pub const NestedLoopJoinOp = struct {
     left_matched: bool = false,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         left: RowIterator,
         right: RowIterator,
@@ -13541,6 +13652,7 @@ pub const NestedLoopJoinOp = struct {
         on_condition: ?*const ast.Expr,
     ) NestedLoopJoinOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .left = left,
             .right = right,
@@ -13579,7 +13691,7 @@ pub const NestedLoopJoinOp = struct {
 
                 // Check join condition
                 if (self.on_condition) |cond| {
-                    const val = evalExpr(self.allocator, cond, &combined, null) catch {
+                    const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
                         combined.deinit();
                         continue;
                     };
@@ -13823,6 +13935,8 @@ fn findColumnIndex(row: *const Row, name: ast.Name) ?usize {
 
 /// Hash join: builds hash table from right side, probes with left side.
 pub const HashJoinOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     left: RowIterator,
     right: RowIterator,
@@ -13838,6 +13952,7 @@ pub const HashJoinOp = struct {
     hash_table_built: bool = false,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         left: RowIterator,
         right: RowIterator,
@@ -13845,6 +13960,7 @@ pub const HashJoinOp = struct {
         on_condition: ?*const ast.Expr,
     ) HashJoinOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .left = left,
             .right = right,
@@ -13864,7 +13980,7 @@ pub const HashJoinOp = struct {
             const hash = self.hashRowWithKeys(&self.all_right_rows.items[row_index], true);
             const gop = self.hash_table.getOrPut(hash) catch return ExecError.OutOfMemory;
             if (!gop.found_existing) {
-                gop.value_ptr.* = .{};
+                gop.value_ptr.* = .empty;
             }
             gop.value_ptr.append(
                 self.allocator,
@@ -13958,7 +14074,7 @@ pub const HashJoinOp = struct {
                             const gop =
                                 self.hash_table.getOrPut(hash) catch return ExecError.OutOfMemory;
                             if (!gop.found_existing) {
-                                gop.value_ptr.* = .{};
+                                gop.value_ptr.* = .empty;
                             }
                             gop.value_ptr.append(
                                 self.allocator,
@@ -13984,7 +14100,7 @@ pub const HashJoinOp = struct {
 
                     // Check join condition
                     if (self.on_condition) |cond| {
-                        const val = evalExpr(self.allocator, cond, &combined, null) catch {
+                        const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
                             combined.deinit();
                             continue;
                         };
@@ -14069,6 +14185,8 @@ pub const HashJoinOp = struct {
 
 /// Merge join: assumes both sides are sorted by join key.
 pub const MergeJoinOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     left: RowIterator,
     right: RowIterator,
@@ -14083,6 +14201,7 @@ pub const MergeJoinOp = struct {
     materialized: bool = false,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         left: RowIterator,
         right: RowIterator,
@@ -14090,6 +14209,7 @@ pub const MergeJoinOp = struct {
         on_condition: ?*const ast.Expr,
     ) MergeJoinOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .left = left,
             .right = right,
@@ -14129,7 +14249,7 @@ pub const MergeJoinOp = struct {
 
                 // Check join condition
                 if (self.on_condition) |cond| {
-                    const val = evalExpr(self.allocator, cond, &combined, null) catch {
+                    const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
                         combined.deinit();
                         continue;
                     };
@@ -14265,17 +14385,21 @@ pub const MergeJoinOp = struct {
 
 /// Produces literal rows from INSERT VALUES.
 pub const ValuesOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     col_names: []const []const u8,
     rows: []const []const *const ast.Expr,
     index: usize = 0,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         col_names: []const []const u8,
         rows: []const []const *const ast.Expr,
     ) ValuesOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .col_names = col_names,
             .rows = rows,
@@ -14303,7 +14427,7 @@ pub const ValuesOp = struct {
         }
 
         for (exprs, 0..) |expr, i| {
-            vals[i] = evalExpr(self.allocator, expr, &empty_row, null) catch |err| {
+            vals[i] = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch |err| {
                 return switch (err) {
                     error.OutOfMemory => ExecError.OutOfMemory,
                     error.TypeError => ExecError.TypeError,
@@ -14467,6 +14591,8 @@ pub const MaterializedOp = struct {
 /// - DISTINCT ON: hashes only the specified expression values, emits only
 ///   the first row per unique key (relies on input being sorted by ON exprs).
 pub const DistinctOp = struct {
+    /// For expressions that read the clock or randomness, e.g. now() and random().
+    io: Io,
     allocator: Allocator,
     input: RowIterator,
     /// For DISTINCT ON: expressions to evaluate for the dedup key.
@@ -14478,11 +14604,13 @@ pub const DistinctOp = struct {
     allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
 
     pub fn init(
+        io: Io,
         allocator: Allocator,
         input: RowIterator,
         on_exprs: []const *const ast.Expr,
     ) DistinctOp {
         return .{
+            .io = io,
             .allocator = allocator,
             .input = input,
             .on_exprs = on_exprs,
@@ -14503,7 +14631,7 @@ pub const DistinctOp = struct {
             vals.deinit(self.allocator);
         }
         for (self.on_exprs) |expr| {
-            const v = evalExpr(self.allocator, expr, row, null) catch return ExecError.OutOfMemory;
+            const v = evalExpr(self.io, self.allocator, expr, row, null) catch return ExecError.OutOfMemory;
             vals.append(self.allocator, v) catch {
                 v.free(self.allocator);
                 return ExecError.OutOfMemory;
@@ -14888,21 +15016,21 @@ test "evalExpr literals" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const int_expr = ast.Expr{ .integer_literal = 42 };
-    const v1 = try evalExpr(allocator, &int_expr, &empty_row, null);
+    const v1 = try evalExpr(std.testing.io, allocator, &int_expr, &empty_row, null);
     defer v1.free(allocator);
     try std.testing.expectEqual(@as(i64, 42), v1.integer);
 
     const str_expr = ast.Expr{ .string_literal = "hello" };
-    const v2 = try evalExpr(allocator, &str_expr, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &str_expr, &empty_row, null);
     defer v2.free(allocator);
     try std.testing.expectEqualStrings("hello", v2.text);
 
     const bool_expr = ast.Expr{ .boolean_literal = true };
-    const v3 = try evalExpr(allocator, &bool_expr, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &bool_expr, &empty_row, null);
     try std.testing.expect(v3.boolean);
 
     const null_expr = ast.Expr{ .null_literal = {} };
-    const v4 = try evalExpr(allocator, &null_expr, &empty_row, null);
+    const v4 = try evalExpr(std.testing.io, allocator, &null_expr, &empty_row, null);
     try std.testing.expectEqual(Value.null_value, v4);
 }
 
@@ -14921,14 +15049,14 @@ test "evalExpr column reference" {
     const row = Row{ .columns = cols, .values = vals, .allocator = allocator };
 
     const ref_expr = ast.Expr{ .column_ref = .{ .name = "id" } };
-    const v = try evalExpr(allocator, &ref_expr, &row, null);
+    const v = try evalExpr(std.testing.io, allocator, &ref_expr, &row, null);
     defer v.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), v.integer);
 
     const bad_ref = ast.Expr{ .column_ref = .{ .name = "nonexistent" } };
     try std.testing.expectError(
         EvalError.ColumnNotFound,
-        evalExpr(allocator, &bad_ref, &row, null),
+        evalExpr(std.testing.io, allocator, &bad_ref, &row, null),
     );
 }
 
@@ -14939,26 +15067,26 @@ test "evalExpr binary arithmetic" {
     const left = ast.Expr{ .integer_literal = 10 };
     const right = ast.Expr{ .integer_literal = 3 };
     const add_expr = ast.Expr{ .binary_op = .{ .op = .add, .left = &left, .right = &right } };
-    const v = try evalExpr(allocator, &add_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &add_expr, &empty_row, null);
     try std.testing.expectEqual(@as(i64, 13), v.integer);
 
     const sub_expr = ast.Expr{ .binary_op = .{ .op = .subtract, .left = &left, .right = &right } };
-    const v2 = try evalExpr(allocator, &sub_expr, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &sub_expr, &empty_row, null);
     try std.testing.expectEqual(@as(i64, 7), v2.integer);
 
     const mul_expr = ast.Expr{ .binary_op = .{ .op = .multiply, .left = &left, .right = &right } };
-    const v3 = try evalExpr(allocator, &mul_expr, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &mul_expr, &empty_row, null);
     try std.testing.expectEqual(@as(i64, 30), v3.integer);
 
     const div_expr = ast.Expr{ .binary_op = .{ .op = .divide, .left = &left, .right = &right } };
-    const v4 = try evalExpr(allocator, &div_expr, &empty_row, null);
+    const v4 = try evalExpr(std.testing.io, allocator, &div_expr, &empty_row, null);
     try std.testing.expectEqual(@as(i64, 3), v4.integer);
 
     const zero = ast.Expr{ .integer_literal = 0 };
     const div_zero = ast.Expr{ .binary_op = .{ .op = .divide, .left = &left, .right = &zero } };
     try std.testing.expectError(
         EvalError.DivisionByZero,
-        evalExpr(allocator, &div_zero, &empty_row, null),
+        evalExpr(std.testing.io, allocator, &div_zero, &empty_row, null),
     );
 }
 
@@ -14970,15 +15098,15 @@ test "evalExpr comparison" {
     const right = ast.Expr{ .integer_literal = 20 };
 
     const lt = ast.Expr{ .binary_op = .{ .op = .less_than, .left = &left, .right = &right } };
-    const v = try evalExpr(allocator, &lt, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &lt, &empty_row, null);
     try std.testing.expect(v.boolean);
 
     const eq = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &left } };
-    const v2 = try evalExpr(allocator, &eq, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &eq, &empty_row, null);
     try std.testing.expect(v2.boolean);
 
     const neq = ast.Expr{ .binary_op = .{ .op = .not_equal, .left = &left, .right = &right } };
-    const v3 = try evalExpr(allocator, &neq, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &neq, &empty_row, null);
     try std.testing.expect(v3.boolean);
 }
 
@@ -14990,11 +15118,11 @@ test "evalExpr logical AND/OR" {
     const f = ast.Expr{ .boolean_literal = false };
 
     const and_expr = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &t, .right = &f } };
-    const v = try evalExpr(allocator, &and_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &and_expr, &empty_row, null);
     try std.testing.expect(!v.boolean);
 
     const or_expr = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &t, .right = &f } };
-    const v2 = try evalExpr(allocator, &or_expr, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &or_expr, &empty_row, null);
     try std.testing.expect(v2.boolean);
 }
 
@@ -15008,52 +15136,52 @@ test "evalExpr AND/OR with NULL (three-valued logic)" {
 
     // FALSE AND NULL = FALSE
     const and_fn = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &f, .right = &n } };
-    const v1 = try evalExpr(allocator, &and_fn, &empty_row, null);
+    const v1 = try evalExpr(std.testing.io, allocator, &and_fn, &empty_row, null);
     try std.testing.expect(v1 == .boolean and !v1.boolean);
 
     // NULL AND FALSE = FALSE (commutative)
     const and_nf = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &n, .right = &f } };
-    const v2 = try evalExpr(allocator, &and_nf, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &and_nf, &empty_row, null);
     try std.testing.expect(v2 == .boolean and !v2.boolean);
 
     // TRUE AND NULL = NULL
     const and_tn = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &t, .right = &n } };
-    const v3 = try evalExpr(allocator, &and_tn, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &and_tn, &empty_row, null);
     try std.testing.expect(v3 == .null_value);
 
     // NULL AND TRUE = NULL
     const and_nt = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &n, .right = &t } };
-    const v4 = try evalExpr(allocator, &and_nt, &empty_row, null);
+    const v4 = try evalExpr(std.testing.io, allocator, &and_nt, &empty_row, null);
     try std.testing.expect(v4 == .null_value);
 
     // TRUE OR NULL = TRUE
     const or_tn = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &t, .right = &n } };
-    const v5 = try evalExpr(allocator, &or_tn, &empty_row, null);
+    const v5 = try evalExpr(std.testing.io, allocator, &or_tn, &empty_row, null);
     try std.testing.expect(v5 == .boolean and v5.boolean);
 
     // NULL OR TRUE = TRUE (commutative)
     const or_nt = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &n, .right = &t } };
-    const v6 = try evalExpr(allocator, &or_nt, &empty_row, null);
+    const v6 = try evalExpr(std.testing.io, allocator, &or_nt, &empty_row, null);
     try std.testing.expect(v6 == .boolean and v6.boolean);
 
     // FALSE OR NULL = NULL
     const or_fn = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &f, .right = &n } };
-    const v7 = try evalExpr(allocator, &or_fn, &empty_row, null);
+    const v7 = try evalExpr(std.testing.io, allocator, &or_fn, &empty_row, null);
     try std.testing.expect(v7 == .null_value);
 
     // NULL OR FALSE = NULL
     const or_nf = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &n, .right = &f } };
-    const v8 = try evalExpr(allocator, &or_nf, &empty_row, null);
+    const v8 = try evalExpr(std.testing.io, allocator, &or_nf, &empty_row, null);
     try std.testing.expect(v8 == .null_value);
 
     // NULL AND NULL = NULL
     const and_nn = ast.Expr{ .binary_op = .{ .op = .@"and", .left = &n, .right = &n } };
-    const v9 = try evalExpr(allocator, &and_nn, &empty_row, null);
+    const v9 = try evalExpr(std.testing.io, allocator, &and_nn, &empty_row, null);
     try std.testing.expect(v9 == .null_value);
 
     // NULL OR NULL = NULL
     const or_nn = ast.Expr{ .binary_op = .{ .op = .@"or", .left = &n, .right = &n } };
-    const v10 = try evalExpr(allocator, &or_nn, &empty_row, null);
+    const v10 = try evalExpr(std.testing.io, allocator, &or_nn, &empty_row, null);
     try std.testing.expect(v10 == .null_value);
 }
 
@@ -15063,16 +15191,16 @@ test "evalExpr IS NULL / IS NOT NULL" {
 
     const null_expr = ast.Expr{ .null_literal = {} };
     const is_null = ast.Expr{ .is_null = .{ .expr = &null_expr } };
-    const v = try evalExpr(allocator, &is_null, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &is_null, &empty_row, null);
     try std.testing.expect(v.boolean);
 
     const is_not_null = ast.Expr{ .is_null = .{ .expr = &null_expr, .negated = true } };
-    const v2 = try evalExpr(allocator, &is_not_null, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &is_not_null, &empty_row, null);
     try std.testing.expect(!v2.boolean);
 
     const int_expr = ast.Expr{ .integer_literal = 42 };
     const not_null = ast.Expr{ .is_null = .{ .expr = &int_expr } };
-    const v3 = try evalExpr(allocator, &not_null, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &not_null, &empty_row, null);
     try std.testing.expect(!v3.boolean);
 }
 
@@ -15085,12 +15213,12 @@ test "evalExpr BETWEEN" {
     const high = ast.Expr{ .integer_literal = 10 };
 
     const between = ast.Expr{ .between = .{ .expr = &val, .low = &low, .high = &high } };
-    const v = try evalExpr(allocator, &between, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &between, &empty_row, null);
     try std.testing.expect(v.boolean);
 
     const out = ast.Expr{ .integer_literal = 15 };
     const not_between = ast.Expr{ .between = .{ .expr = &out, .low = &low, .high = &high } };
-    const v2 = try evalExpr(allocator, &not_between, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &not_between, &empty_row, null);
     try std.testing.expect(!v2.boolean);
 }
 
@@ -15105,12 +15233,12 @@ test "evalExpr IN list" {
     const list = [_]*const ast.Expr{ &item1, &item2, &item3 };
 
     const in_expr = ast.Expr{ .in_list = .{ .expr = &val, .list = &list } };
-    const v = try evalExpr(allocator, &in_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &in_expr, &empty_row, null);
     try std.testing.expect(v.boolean);
 
     const val2 = ast.Expr{ .integer_literal = 4 };
     const not_in = ast.Expr{ .in_list = .{ .expr = &val2, .list = &list } };
-    const v2 = try evalExpr(allocator, &not_in, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &not_in, &empty_row, null);
     try std.testing.expect(!v2.boolean);
 }
 
@@ -15121,19 +15249,19 @@ test "evalExpr LIKE" {
     const text = ast.Expr{ .string_literal = "hello world" };
     const pat1 = ast.Expr{ .string_literal = "hello%" };
     const like1 = ast.Expr{ .like = .{ .expr = &text, .pattern = &pat1 } };
-    const v1 = try evalExpr(allocator, &like1, &empty_row, null);
+    const v1 = try evalExpr(std.testing.io, allocator, &like1, &empty_row, null);
     defer v1.free(allocator);
     try std.testing.expect(v1.boolean);
 
     const pat2 = ast.Expr{ .string_literal = "h_llo%" };
     const like2 = ast.Expr{ .like = .{ .expr = &text, .pattern = &pat2 } };
-    const v2 = try evalExpr(allocator, &like2, &empty_row, null);
+    const v2 = try evalExpr(std.testing.io, allocator, &like2, &empty_row, null);
     defer v2.free(allocator);
     try std.testing.expect(v2.boolean);
 
     const pat3 = ast.Expr{ .string_literal = "goodbye%" };
     const like3 = ast.Expr{ .like = .{ .expr = &text, .pattern = &pat3 } };
-    const v3 = try evalExpr(allocator, &like3, &empty_row, null);
+    const v3 = try evalExpr(std.testing.io, allocator, &like3, &empty_row, null);
     defer v3.free(allocator);
     try std.testing.expect(!v3.boolean);
 }
@@ -15144,7 +15272,7 @@ test "evalExpr unary negation" {
 
     const inner = ast.Expr{ .integer_literal = 42 };
     const neg = ast.Expr{ .unary_op = .{ .op = .negate, .operand = &inner } };
-    const v = try evalExpr(allocator, &neg, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &neg, &empty_row, null);
     try std.testing.expectEqual(@as(i64, -42), v.integer);
 }
 
@@ -15154,7 +15282,7 @@ test "evalExpr NOT" {
 
     const inner = ast.Expr{ .boolean_literal = true };
     const not_expr = ast.Expr{ .unary_op = .{ .op = .not, .operand = &inner } };
-    const v = try evalExpr(allocator, &not_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &not_expr, &empty_row, null);
     try std.testing.expect(!v.boolean);
 }
 
@@ -15270,7 +15398,7 @@ test "FilterOp filters rows" {
     const predicate =
         ast.Expr{ .binary_op = .{ .op = .greater_than, .left = &id_ref, .right = &one } };
 
-    var filter = FilterOp.init(allocator, data.iterator(), &predicate);
+    var filter = FilterOp.init(std.testing.io, allocator, data.iterator(), &predicate);
     defer filter.close();
 
     var row1 = (try filter.next()).?;
@@ -15296,7 +15424,7 @@ test "ProjectOp selects columns" {
         .{ .expr = &name_ref, .alias = "user_name" },
     };
 
-    var proj = ProjectOp.init(allocator, data.iterator(), &cols, null);
+    var proj = ProjectOp.init(std.testing.io, allocator, data.iterator(), &cols, null);
     defer proj.close();
 
     var row = (try proj.next()).?;
@@ -15319,7 +15447,7 @@ test "LimitOp with limit and offset" {
     try data.addRow(&.{Value{ .integer = 5 }});
     defer data.deinit();
 
-    var limit = LimitOp.init(allocator, data.iterator(), 2, 1);
+    var limit = LimitOp.init(std.testing.io, allocator, data.iterator(), 2, 1);
     defer limit.close();
 
     var r1 = (try limit.next()).?;
@@ -15347,7 +15475,7 @@ test "SortOp sorts rows" {
         .{ .expr = &val_ref, .direction = .asc },
     };
 
-    var sort = SortOp.init(allocator, data.iterator(), &order);
+    var sort = SortOp.init(std.testing.io, allocator, data.iterator(), &order);
     defer sort.close();
 
     var r1 = (try sort.next()).?;
@@ -15379,7 +15507,7 @@ test "SortOp descending" {
         .{ .expr = &val_ref, .direction = .desc },
     };
 
-    var sort = SortOp.init(allocator, data.iterator(), &order);
+    var sort = SortOp.init(std.testing.io, allocator, data.iterator(), &order);
     defer sort.close();
 
     var r1 = (try sort.next()).?;
@@ -15408,7 +15536,7 @@ test "AggregateOp count_star" {
         .{ .func = .count_star, .alias = "cnt" },
     };
 
-    var agg = AggregateOp.init(allocator, data.iterator(), &.{}, &aggs);
+    var agg = AggregateOp.init(std.testing.io, allocator, data.iterator(), &.{}, &aggs);
     defer agg.close();
 
     var row = (try agg.next()).?;
@@ -15433,7 +15561,7 @@ test "AggregateOp sum and avg" {
         .{ .func = .avg, .arg = &val_ref, .alias = "average" },
     };
 
-    var agg = AggregateOp.init(allocator, data.iterator(), &.{}, &aggs);
+    var agg = AggregateOp.init(std.testing.io, allocator, data.iterator(), &.{}, &aggs);
     defer agg.close();
 
     var row = (try agg.next()).?;
@@ -15457,7 +15585,7 @@ test "AggregateOp min and max" {
         .{ .func = .max, .arg = &val_ref, .alias = "max_val" },
     };
 
-    var agg = AggregateOp.init(allocator, data.iterator(), &.{}, &aggs);
+    var agg = AggregateOp.init(std.testing.io, allocator, data.iterator(), &.{}, &aggs);
     defer agg.close();
 
     var row = (try agg.next()).?;
@@ -15482,7 +15610,7 @@ test "AggregateOp with GROUP BY" {
         .{ .func = .sum, .arg = &salary_ref, .alias = "total" },
     };
 
-    var agg = AggregateOp.init(allocator, data.iterator(), &group_by, &aggs);
+    var agg = AggregateOp.init(std.testing.io, allocator, data.iterator(), &group_by, &aggs);
     defer agg.close();
 
     var r1 = (try agg.next()).?;
@@ -15510,7 +15638,7 @@ test "ValuesOp produces literal rows" {
     const row2 = [_]*const ast.Expr{ &e3, &e4 };
     const rows = [_][]const *const ast.Expr{ &row1, &row2 };
 
-    var values = ValuesOp.init(allocator, &.{ "id", "name" }, &rows);
+    var values = ValuesOp.init(std.testing.io, allocator, &.{ "id", "name" }, &rows);
     defer values.close();
 
     var r1 = (try values.next()).?;
@@ -15545,7 +15673,7 @@ test "NestedLoopJoinOp inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var join = NestedLoopJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var join = NestedLoopJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer join.close();
 
     var r1 = (try join.next()).?;
@@ -15586,7 +15714,7 @@ test "HashJoinOp inner join with equijoin predicate" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, users.iterator(), orders.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Expect 3 matching rows: (1, Alice, 100), (1, Alice, 200), (3, Charlie, 300)
@@ -15627,7 +15755,7 @@ test "HashJoinOp left outer join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, users.iterator(), orders.iterator(), .left, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .left, &cond);
     defer hash_join.close();
 
     // Expect (1, Alice, 100) and (2, Bob, NULL)
@@ -15663,7 +15791,7 @@ test "HashJoinOp builds hash table from right side" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Should find match: (1, 1)
@@ -15692,7 +15820,7 @@ test "HashJoinOp handles hash collisions" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "val" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Only "abc" = "abc" should match
@@ -15720,7 +15848,7 @@ test "HashJoinOp empty build side returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // No matches with empty build side
@@ -15752,7 +15880,7 @@ test "MergeJoinOp inner join with sorted inputs" {
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
     var merge_join =
-        MergeJoinOp.init(allocator, users.iterator(), orders.iterator(), .inner, &cond);
+        MergeJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // Expect 3 matching rows
@@ -15793,7 +15921,7 @@ test "MergeJoinOp left outer join with sorted inputs" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, users.iterator(), orders.iterator(), .left, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .left, &cond);
     defer merge_join.close();
 
     // Expect (1, Alice, 100) and (2, Bob, NULL)
@@ -15831,7 +15959,7 @@ test "MergeJoinOp requires sorted inputs" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // All 3 rows should match
@@ -15864,7 +15992,7 @@ test "MergeJoinOp handles duplicate join keys" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // Cartesian product for matching keys: 2 left × 2 right = 4 rows
@@ -15894,7 +16022,7 @@ test "MergeJoinOp empty left side returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // No rows from empty left side
@@ -15922,7 +16050,7 @@ test "HashJoinOp NULL join keys never match (SQL standard)" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "right" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Only Bob=1 matches right=1; NULL != NULL (SQL standard)
@@ -15951,7 +16079,7 @@ test "HashJoinOp empty left side returns no rows for inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Empty probe side → no results
@@ -15971,7 +16099,7 @@ test "HashJoinOp both sides empty returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
@@ -15998,7 +16126,7 @@ test "HashJoinOp large duplicate group stress test" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Cartesian product: 50 × 50 = 2500 rows
@@ -16038,7 +16166,7 @@ test "MergeJoinOp NULL join keys never match (SQL standard)" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // Only integer 1 matches; NULL != NULL gets filtered by join condition eval
@@ -16062,7 +16190,7 @@ test "MergeJoinOp both sides empty returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     try std.testing.expectEqual(@as(?Row, null), try merge_join.next());
@@ -16089,7 +16217,7 @@ test "MergeJoinOp large duplicate group stress test" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
     defer merge_join.close();
 
     // Cartesian product: 50 × 50 = 2500 rows
@@ -16122,7 +16250,7 @@ test "HashJoinOp left outer join with no matches emits null-padded rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, left.iterator(), right.iterator(), .left, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .left, &cond);
     defer hash_join.close();
 
     // All left rows preserved with NULL padding
@@ -16158,7 +16286,7 @@ test "MergeJoinOp left outer join with no matches emits null-padded rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(allocator, left.iterator(), right.iterator(), .left, &cond);
+    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .left, &cond);
     defer merge_join.close();
 
     // All left rows preserved with NULL padding
@@ -16199,7 +16327,7 @@ test "evalExpr CASE expression" {
     };
     const case_expr =
         ast.Expr{ .case_expr = .{ .when_clauses = &when_clauses, .else_expr = &else_val } };
-    const v = try evalExpr(allocator, &case_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &case_expr, &empty_row, null);
     defer v.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), v.integer);
 }
@@ -16211,7 +16339,7 @@ test "evalExpr NULL arithmetic propagation" {
     const int_val = ast.Expr{ .integer_literal = 5 };
     const null_val = ast.Expr{ .null_literal = {} };
     const add_null = ast.Expr{ .binary_op = .{ .op = .add, .left = &int_val, .right = &null_val } };
-    const v = try evalExpr(allocator, &add_null, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &add_null, &empty_row, null);
     try std.testing.expectEqual(Value.null_value, v);
 }
 
@@ -16227,7 +16355,7 @@ test "AggregateOp empty input no GROUP BY" {
         .{ .func = .sum, .arg = &val_ref, .alias = "total" },
     };
 
-    var agg = AggregateOp.init(allocator, data.iterator(), &.{}, &aggs);
+    var agg = AggregateOp.init(std.testing.io, allocator, data.iterator(), &.{}, &aggs);
     defer agg.close();
 
     // With no GROUP BY and no rows, should emit one row with defaults
@@ -16244,7 +16372,7 @@ test "evalExpr string concatenation" {
     const left = ast.Expr{ .string_literal = "hello" };
     const right = ast.Expr{ .string_literal = " world" };
     const concat = ast.Expr{ .binary_op = .{ .op = .concat, .left = &left, .right = &right } };
-    const v = try evalExpr(allocator, &concat, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &concat, &empty_row, null);
     defer v.free(allocator);
     try std.testing.expectEqualStrings("hello world", v.text);
 }
@@ -16255,7 +16383,7 @@ test "evalExpr CAST" {
 
     const int_val = ast.Expr{ .integer_literal = 42 };
     const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_text } };
-    const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+    const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
     defer v.free(allocator);
     try std.testing.expectEqualStrings("42", v.text);
 }
@@ -16268,7 +16396,7 @@ test "evalExpr CAST to JSON/JSONB" {
     {
         const text_val = ast.Expr{ .string_literal = "{\"key\": \"value\"}" };
         const cast_expr = ast.Expr{ .cast = .{ .expr = &text_val, .target_type = .type_json } };
-        const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.text);
     }
@@ -16277,7 +16405,7 @@ test "evalExpr CAST to JSON/JSONB" {
     {
         const int_val = ast.Expr{ .integer_literal = 42 };
         const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_json } };
-        const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         try std.testing.expectEqualStrings("42", v.text);
     }
@@ -16286,7 +16414,7 @@ test "evalExpr CAST to JSON/JSONB" {
     {
         const real_val = ast.Expr{ .float_literal = 3.14 };
         const cast_expr = ast.Expr{ .cast = .{ .expr = &real_val, .target_type = .type_json } };
-        const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         // Should produce "3.14" or "3.14e0" format
         try std.testing.expect(v == .text);
@@ -16296,7 +16424,7 @@ test "evalExpr CAST to JSON/JSONB" {
     {
         const bool_val = ast.Expr{ .boolean_literal = true };
         const cast_expr = ast.Expr{ .cast = .{ .expr = &bool_val, .target_type = .type_json } };
-        const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         try std.testing.expectEqualStrings("true", v.text);
     }
@@ -16305,7 +16433,7 @@ test "evalExpr CAST to JSON/JSONB" {
     {
         const null_val = ast.Expr{ .null_literal = {} };
         const cast_expr = ast.Expr{ .cast = .{ .expr = &null_val, .target_type = .type_json } };
-        const v = try evalExpr(allocator, &cast_expr, &empty_row, null);
+        const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         try std.testing.expect(v == .null_value);
     }
@@ -16324,7 +16452,7 @@ const InMemorySource = struct {
         return .{
             .allocator = allocator,
             .col_names = col_names,
-            .rows = .{},
+            .rows = .empty,
         };
     }
 
@@ -16717,7 +16845,7 @@ test "DistinctOp eliminates duplicate rows" {
     try data.addRow(&.{ Value{ .integer = 2 }, Value{ .text = "Bob" } }); // duplicate
     defer data.deinit();
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{});
     defer op.close();
 
     var count: usize = 0;
@@ -16738,7 +16866,7 @@ test "DistinctOp all unique rows pass through" {
     try data.addRow(&.{Value{ .integer = 3 }});
     defer data.deinit();
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{});
     defer op.close();
 
     var count: usize = 0;
@@ -16756,7 +16884,7 @@ test "DistinctOp empty input" {
     var data = InMemorySource.init(allocator, &.{"val"});
     defer data.deinit();
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{});
     defer op.close();
 
     try std.testing.expectEqual(@as(?Row, null), try op.next());
@@ -16771,7 +16899,7 @@ test "DistinctOp handles NULL values" {
     try data.addRow(&.{Value.null_value}); // duplicate null
     defer data.deinit();
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{});
     defer op.close();
 
     var count: usize = 0;
@@ -16793,7 +16921,7 @@ test "DistinctOp with mixed types" {
     try data.addRow(&.{ Value{ .integer = 2 }, Value{ .text = "x" } });
     defer data.deinit();
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{});
     defer op.close();
 
     var count: usize = 0;
@@ -16833,7 +16961,7 @@ test "DistinctOp with DISTINCT ON single column keeps first row per group" {
     // DISTINCT ON (dept) — column_ref for "dept"
     const on_expr = ast.Expr{ .column_ref = .{ .name = "dept" } };
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{&on_expr});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{&on_expr});
     defer op.close();
 
     // Should get first row per dept: Alice (eng) and Carol (sales)
@@ -16865,7 +16993,7 @@ test "DistinctOp with DISTINCT ON multiple columns" {
     const expr_a = ast.Expr{ .column_ref = .{ .name = "a" } };
     const expr_b = ast.Expr{ .column_ref = .{ .name = "b" } };
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{ &expr_a, &expr_b });
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{ &expr_a, &expr_b });
     defer op.close();
 
     // Should get 3 rows: (1,10,x), (1,20,z), (2,10,w) — second row (1,10,y) is dup
@@ -16895,7 +17023,7 @@ test "DistinctOp with DISTINCT ON and NULL in dedup key" {
 
     const on_expr = ast.Expr{ .column_ref = .{ .name = "key" } };
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{&on_expr});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{&on_expr});
     defer op.close();
 
     // NULL key group: first row only
@@ -16920,7 +17048,7 @@ test "DistinctOp with DISTINCT ON empty input" {
 
     const on_expr = ast.Expr{ .column_ref = .{ .name = "key" } };
 
-    var op = DistinctOp.init(allocator, data.iterator(), &.{&on_expr});
+    var op = DistinctOp.init(std.testing.io, allocator, data.iterator(), &.{&on_expr});
     defer op.close();
 
     try std.testing.expect(try op.next() == null);
@@ -17519,7 +17647,7 @@ test "evalFunctionCall COALESCE" {
     const args = [_]*const ast.Expr{ &null_expr, &null_expr, &int_expr };
     const fc = .{ .name = "coalesce", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expectEqual(@as(i64, 42), result.integer);
 
@@ -17527,7 +17655,7 @@ test "evalFunctionCall COALESCE" {
     const all_null_args = [_]*const ast.Expr{ &null_expr, &null_expr, &null_expr };
     const fc_all_null = .{ .name = "coalesce", .args = &all_null_args, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_all_null, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_all_null, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expect(result2 == .null_value);
 
@@ -17538,7 +17666,7 @@ test "evalFunctionCall COALESCE" {
     const multi_args = [_]*const ast.Expr{ &one, &two, &three };
     const fc_multi = .{ .name = "coalesce", .args = &multi_args, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_multi, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_multi, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result3.integer);
 
@@ -17548,7 +17676,7 @@ test "evalFunctionCall COALESCE" {
     const text_args = [_]*const ast.Expr{ &text_null, &text_val };
     const fc_text = .{ .name = "coalesce", .args = &text_args, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_text, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_text, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expectEqualStrings("hello", result4.text);
 }
@@ -17563,7 +17691,7 @@ test "evalFunctionCall NULLIF" {
     const args_equal = [_]*const ast.Expr{ &one_a, &one_b };
     const fc_equal = .{ .name = "nullif", .args = &args_equal, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc_equal, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc_equal, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expect(result1 == .null_value);
 
@@ -17573,7 +17701,7 @@ test "evalFunctionCall NULLIF" {
     const args_diff = [_]*const ast.Expr{ &one, &two };
     const fc_diff = .{ .name = "nullif", .args = &args_diff, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_diff, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_diff, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result2.integer);
 
@@ -17583,7 +17711,7 @@ test "evalFunctionCall NULLIF" {
     const args_text = [_]*const ast.Expr{ &hello_a, &hello_b };
     const fc_text = .{ .name = "nullif", .args = &args_text, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_text, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_text, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expect(result3 == .null_value);
 
@@ -17593,7 +17721,7 @@ test "evalFunctionCall NULLIF" {
     const args_text_diff = [_]*const ast.Expr{ &hello, &world };
     const fc_text_diff = .{ .name = "nullif", .args = &args_text_diff, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_text_diff, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_text_diff, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expectEqualStrings("hello", result4.text);
 }
@@ -17609,7 +17737,7 @@ test "evalFunctionCall GREATEST" {
     const args = [_]*const ast.Expr{ &one, &two, &three };
     const fc = .{ .name = "greatest", .args = &args, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expectEqual(@as(i64, 3), result1.integer);
 
@@ -17617,7 +17745,7 @@ test "evalFunctionCall GREATEST" {
     const args_unordered = [_]*const ast.Expr{ &three, &one, &two };
     const fc_unordered = .{ .name = "greatest", .args = &args_unordered, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_unordered, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_unordered, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(i64, 3), result2.integer);
 
@@ -17626,7 +17754,7 @@ test "evalFunctionCall GREATEST" {
     const args_nulls = [_]*const ast.Expr{ &null_expr, &two, &null_expr, &three };
     const fc_nulls = .{ .name = "greatest", .args = &args_nulls, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_nulls, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_nulls, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expectEqual(@as(i64, 3), result3.integer);
 
@@ -17634,7 +17762,7 @@ test "evalFunctionCall GREATEST" {
     const args_all_null = [_]*const ast.Expr{ &null_expr, &null_expr };
     const fc_all_null = .{ .name = "greatest", .args = &args_all_null, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_all_null, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_all_null, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expect(result4 == .null_value);
 
@@ -17645,7 +17773,7 @@ test "evalFunctionCall GREATEST" {
     const args_text = [_]*const ast.Expr{ &apple, &banana, &cherry };
     const fc_text = .{ .name = "greatest", .args = &args_text, .distinct = false };
 
-    const result5 = try evalFunctionCall(allocator, fc_text, &empty_row, null);
+    const result5 = try evalFunctionCall(std.testing.io, allocator, fc_text, &empty_row, null);
     defer result5.free(allocator);
     try std.testing.expectEqualStrings("cherry", result5.text);
 }
@@ -17661,7 +17789,7 @@ test "evalFunctionCall LEAST" {
     const args = [_]*const ast.Expr{ &one, &two, &three };
     const fc = .{ .name = "least", .args = &args, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result1.integer);
 
@@ -17669,7 +17797,7 @@ test "evalFunctionCall LEAST" {
     const args_unordered = [_]*const ast.Expr{ &three, &one, &two };
     const fc_unordered = .{ .name = "least", .args = &args_unordered, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_unordered, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_unordered, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result2.integer);
 
@@ -17678,7 +17806,7 @@ test "evalFunctionCall LEAST" {
     const args_nulls = [_]*const ast.Expr{ &null_expr, &two, &null_expr, &one };
     const fc_nulls = .{ .name = "least", .args = &args_nulls, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_nulls, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_nulls, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result3.integer);
 
@@ -17686,7 +17814,7 @@ test "evalFunctionCall LEAST" {
     const args_all_null = [_]*const ast.Expr{ &null_expr, &null_expr };
     const fc_all_null = .{ .name = "least", .args = &args_all_null, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_all_null, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_all_null, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expect(result4 == .null_value);
 
@@ -17697,7 +17825,7 @@ test "evalFunctionCall LEAST" {
     const args_text = [_]*const ast.Expr{ &apple, &banana, &cherry };
     const fc_text = .{ .name = "least", .args = &args_text, .distinct = false };
 
-    const result5 = try evalFunctionCall(allocator, fc_text, &empty_row, null);
+    const result5 = try evalFunctionCall(std.testing.io, allocator, fc_text, &empty_row, null);
     defer result5.free(allocator);
     try std.testing.expectEqualStrings("apple", result5.text);
 }
@@ -17712,7 +17840,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_null_first = [_]*const ast.Expr{ &null_expr, &one };
     const fc_null_first = .{ .name = "nullif", .args = &args_null_first, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc_null_first, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc_null_first, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expect(result1 == .null_value);
 
@@ -17720,7 +17848,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_null_second = [_]*const ast.Expr{ &one, &null_expr };
     const fc_null_second = .{ .name = "nullif", .args = &args_null_second, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_null_second, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_null_second, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result2.integer);
 
@@ -17728,7 +17856,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_both_null = [_]*const ast.Expr{ &null_expr, &null_expr };
     const fc_both_null = .{ .name = "nullif", .args = &args_both_null, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_both_null, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_both_null, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expect(result3 == .null_value);
 
@@ -17738,7 +17866,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_real_eq = [_]*const ast.Expr{ &real_a, &real_b };
     const fc_real_eq = .{ .name = "nullif", .args = &args_real_eq, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_real_eq, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_real_eq, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expect(result4 == .null_value);
 
@@ -17748,7 +17876,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_real_neq = [_]*const ast.Expr{ &real_c, &real_d };
     const fc_real_neq = .{ .name = "nullif", .args = &args_real_neq, .distinct = false };
 
-    const result5 = try evalFunctionCall(allocator, fc_real_neq, &empty_row, null);
+    const result5 = try evalFunctionCall(std.testing.io, allocator, fc_real_neq, &empty_row, null);
     defer result5.free(allocator);
     try std.testing.expectEqual(@as(f64, 1.5), result5.real);
 
@@ -17758,7 +17886,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_bool_eq = [_]*const ast.Expr{ &bool_a, &bool_b };
     const fc_bool_eq = .{ .name = "nullif", .args = &args_bool_eq, .distinct = false };
 
-    const result6 = try evalFunctionCall(allocator, fc_bool_eq, &empty_row, null);
+    const result6 = try evalFunctionCall(std.testing.io, allocator, fc_bool_eq, &empty_row, null);
     defer result6.free(allocator);
     try std.testing.expect(result6 == .null_value);
 
@@ -17768,7 +17896,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_bool_neq = [_]*const ast.Expr{ &bool_c, &bool_d };
     const fc_bool_neq = .{ .name = "nullif", .args = &args_bool_neq, .distinct = false };
 
-    const result7 = try evalFunctionCall(allocator, fc_bool_neq, &empty_row, null);
+    const result7 = try evalFunctionCall(std.testing.io, allocator, fc_bool_neq, &empty_row, null);
     defer result7.free(allocator);
     try std.testing.expect(result7.boolean == true);
 
@@ -17777,7 +17905,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const fc_zero = .{ .name = "nullif", .args = &args_zero, .distinct = false };
     try std.testing.expectError(
         EvalError.TypeError,
-        evalFunctionCall(allocator, fc_zero, &empty_row, null),
+        evalFunctionCall(std.testing.io, allocator, fc_zero, &empty_row, null),
     );
 
     // NULLIF with wrong arity (1 arg) → TypeError
@@ -17785,7 +17913,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const fc_one = .{ .name = "nullif", .args = &args_one, .distinct = false };
     try std.testing.expectError(
         EvalError.TypeError,
-        evalFunctionCall(allocator, fc_one, &empty_row, null),
+        evalFunctionCall(std.testing.io, allocator, fc_one, &empty_row, null),
     );
 
     // NULLIF with wrong arity (3 args) → TypeError
@@ -17795,7 +17923,7 @@ test "evalFunctionCall NULLIF edge cases" {
     const fc_three = .{ .name = "nullif", .args = &args_three, .distinct = false };
     try std.testing.expectError(
         EvalError.TypeError,
-        evalFunctionCall(allocator, fc_three, &empty_row, null),
+        evalFunctionCall(std.testing.io, allocator, fc_three, &empty_row, null),
     );
 }
 
@@ -17808,7 +17936,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_single = [_]*const ast.Expr{&five};
     const fc_single = .{ .name = "greatest", .args = &args_single, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc_single, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc_single, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expectEqual(@as(i64, 5), result1.integer);
 
@@ -17817,7 +17945,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const fc_zero = .{ .name = "greatest", .args = &args_zero, .distinct = false };
     try std.testing.expectError(
         EvalError.TypeError,
-        evalFunctionCall(allocator, fc_zero, &empty_row, null),
+        evalFunctionCall(std.testing.io, allocator, fc_zero, &empty_row, null),
     );
 
     // GREATEST with real values
@@ -17827,7 +17955,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_real = [_]*const ast.Expr{ &real_a, &real_b, &real_c };
     const fc_real = .{ .name = "greatest", .args = &args_real, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_real, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_real, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(f64, 2.7), result2.real);
 
@@ -17837,7 +17965,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_bool = [_]*const ast.Expr{ &bool_false, &bool_true, &bool_false };
     const fc_bool = .{ .name = "greatest", .args = &args_bool, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_bool, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_bool, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expect(result3.boolean == true);
 
@@ -17848,7 +17976,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_neg = [_]*const ast.Expr{ &neg_ten, &neg_five, &zero };
     const fc_neg = .{ .name = "greatest", .args = &args_neg, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_neg, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_neg, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expectEqual(@as(i64, 0), result4.integer);
 
@@ -17858,7 +17986,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_large = [_]*const ast.Expr{ &max_val, &near_max };
     const fc_large = .{ .name = "greatest", .args = &args_large, .distinct = false };
 
-    const result5 = try evalFunctionCall(allocator, fc_large, &empty_row, null);
+    const result5 = try evalFunctionCall(std.testing.io, allocator, fc_large, &empty_row, null);
     defer result5.free(allocator);
     try std.testing.expectEqual(std.math.maxInt(i64), result5.integer);
 
@@ -17868,7 +17996,7 @@ test "evalFunctionCall GREATEST edge cases" {
     const args_str = [_]*const ast.Expr{ &empty_str, &nonempty_str };
     const fc_str = .{ .name = "greatest", .args = &args_str, .distinct = false };
 
-    const result6 = try evalFunctionCall(allocator, fc_str, &empty_row, null);
+    const result6 = try evalFunctionCall(std.testing.io, allocator, fc_str, &empty_row, null);
     defer result6.free(allocator);
     try std.testing.expectEqualStrings("hello", result6.text);
 }
@@ -17882,7 +18010,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_single = [_]*const ast.Expr{&five};
     const fc_single = .{ .name = "least", .args = &args_single, .distinct = false };
 
-    const result1 = try evalFunctionCall(allocator, fc_single, &empty_row, null);
+    const result1 = try evalFunctionCall(std.testing.io, allocator, fc_single, &empty_row, null);
     defer result1.free(allocator);
     try std.testing.expectEqual(@as(i64, 5), result1.integer);
 
@@ -17891,7 +18019,7 @@ test "evalFunctionCall LEAST edge cases" {
     const fc_zero = .{ .name = "least", .args = &args_zero, .distinct = false };
     try std.testing.expectError(
         EvalError.TypeError,
-        evalFunctionCall(allocator, fc_zero, &empty_row, null),
+        evalFunctionCall(std.testing.io, allocator, fc_zero, &empty_row, null),
     );
 
     // LEAST with real values
@@ -17901,7 +18029,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_real = [_]*const ast.Expr{ &real_a, &real_b, &real_c };
     const fc_real = .{ .name = "least", .args = &args_real, .distinct = false };
 
-    const result2 = try evalFunctionCall(allocator, fc_real, &empty_row, null);
+    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_real, &empty_row, null);
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(f64, 0.9), result2.real);
 
@@ -17911,7 +18039,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_bool = [_]*const ast.Expr{ &bool_false, &bool_true, &bool_true };
     const fc_bool = .{ .name = "least", .args = &args_bool, .distinct = false };
 
-    const result3 = try evalFunctionCall(allocator, fc_bool, &empty_row, null);
+    const result3 = try evalFunctionCall(std.testing.io, allocator, fc_bool, &empty_row, null);
     defer result3.free(allocator);
     try std.testing.expect(result3.boolean == false);
 
@@ -17922,7 +18050,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_neg = [_]*const ast.Expr{ &neg_ten, &neg_five, &zero };
     const fc_neg = .{ .name = "least", .args = &args_neg, .distinct = false };
 
-    const result4 = try evalFunctionCall(allocator, fc_neg, &empty_row, null);
+    const result4 = try evalFunctionCall(std.testing.io, allocator, fc_neg, &empty_row, null);
     defer result4.free(allocator);
     try std.testing.expectEqual(@as(i64, -10), result4.integer);
 
@@ -17932,7 +18060,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_small = [_]*const ast.Expr{ &min_val, &near_min };
     const fc_small = .{ .name = "least", .args = &args_small, .distinct = false };
 
-    const result5 = try evalFunctionCall(allocator, fc_small, &empty_row, null);
+    const result5 = try evalFunctionCall(std.testing.io, allocator, fc_small, &empty_row, null);
     defer result5.free(allocator);
     try std.testing.expectEqual(std.math.minInt(i64), result5.integer);
 
@@ -17942,7 +18070,7 @@ test "evalFunctionCall LEAST edge cases" {
     const args_str = [_]*const ast.Expr{ &empty_str, &nonempty_str };
     const fc_str = .{ .name = "least", .args = &args_str, .distinct = false };
 
-    const result6 = try evalFunctionCall(allocator, fc_str, &empty_row, null);
+    const result6 = try evalFunctionCall(std.testing.io, allocator, fc_str, &empty_row, null);
     defer result6.free(allocator);
     try std.testing.expectEqualStrings("", result6.text);
 }
@@ -17955,7 +18083,7 @@ test "evalFunctionCall unknown function without catalog" {
     const args = [_]*const ast.Expr{&int_expr};
     const fc = .{ .name = "unknown_function", .args = &args, .distinct = false };
 
-    const result = evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     try std.testing.expectError(EvalError.UnsupportedExpression, result);
 
     // Note: Full user-defined function tests (parameters, NULL args, multiple params,
@@ -18085,7 +18213,7 @@ test "UUID formatUuid roundtrip" {
 }
 
 test "UUID generateUuidV4 version and variant" {
-    const uuid = generateUuidV4();
+    const uuid = generateUuidV4(std.testing.io);
     // Version 4: byte 6 high nibble must be 0x4
     try std.testing.expectEqual(@as(u8, 0x40), uuid[6] & 0xf0);
     // Variant 2: byte 8 top 2 bits must be 10
@@ -18445,7 +18573,7 @@ test "evalExpr array_constructor simple" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .array);
@@ -18493,7 +18621,7 @@ test "evalExpr array_subscript valid 1-based index" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -18529,7 +18657,7 @@ test "evalExpr array_subscript index 1 returns first element" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expectEqual(@as(i64, 100), result.integer);
@@ -18564,7 +18692,7 @@ test "evalExpr array_subscript out of bounds returns null" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -18599,7 +18727,7 @@ test "evalExpr array_subscript zero index returns null" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value); // index 0 is invalid (1-based)
@@ -18634,7 +18762,7 @@ test "evalExpr array_subscript negative index returns null" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -18665,7 +18793,7 @@ test "evalExpr array_subscript on non-array returns null" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &subscript_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -18775,7 +18903,7 @@ test "evalExpr ANY operator with array" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &any_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &any_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .boolean);
@@ -18817,7 +18945,7 @@ test "evalExpr ALL operator with array" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &all_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &all_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .boolean);
@@ -18859,7 +18987,7 @@ test "evalExpr ANY returns false when no match" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &any_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &any_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .boolean);
@@ -18895,7 +19023,7 @@ test "evalExpr ANY with empty array returns false" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &any_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &any_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .boolean);
@@ -18931,7 +19059,7 @@ test "evalExpr ALL with empty array returns true" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(allocator, &all_expr, &empty_row, null);
+    const result = try evalExpr(std.testing.io, allocator, &all_expr, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .boolean);
@@ -20297,13 +20425,12 @@ test "ts_rank: very long vector" {
 
     // Create a long vector with 100 tokens
     var buf: [1500]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const writer = fbs.writer();
+    var writer: std.Io.Writer = .fixed(&buf);
     for (0..100) |i| {
         if (i > 0) _ = writer.write(" ") catch unreachable;
         writer.print("word{d}", .{i}) catch unreachable;
     }
-    const long_vec = fbs.getWritten();
+    const long_vec = writer.buffered();
 
     // Query for word50
     const rank = try calculateRank(allocator, long_vec, "word50", 0);
@@ -20481,13 +20608,12 @@ test "to_tsvector: very long text" {
 
     // Create text with 200 words
     var buf: [2000]u8 = undefined;
-    var fbs = std.io.fixedBufferStream(&buf);
-    const writer = fbs.writer();
+    var writer: std.Io.Writer = .fixed(&buf);
     for (0..200) |i| {
         if (i > 0) try writer.writeByte(' ');
         try writer.print("word{d}", .{i});
     }
-    const long_text = fbs.getWritten();
+    const long_text = writer.buffered();
 
     const result = try textToTsvector(allocator, long_text);
     defer allocator.free(result);
@@ -20644,7 +20770,7 @@ test "extractJoinKeys handles qualified column names with ambiguous columns" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "t2" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(allocator, t1.iterator(), t2.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(std.testing.io, allocator, t1.iterator(), t2.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Should successfully match rows: (1, A, 100) and (2, B, 200)
@@ -20697,7 +20823,7 @@ test "extractJoinKeys handles mixed qualified and unqualified column names" {
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
     var hash_join =
-        HashJoinOp.init(allocator, employees.iterator(), departments.iterator(), .inner, &cond);
+        HashJoinOp.init(std.testing.io, allocator, employees.iterator(), departments.iterator(), .inner, &cond);
     defer hash_join.close();
 
     // Should match: (1, 10, Alice, 10, Engineering) and (2, 20, Bob, 20, Sales)
@@ -20775,7 +20901,7 @@ test "extractJoinKeys handles multiple qualified columns in AND condition" {
         ast.Expr{ .binary_op = .{ .op = .@"and", .left = &order_id_eq, .right = &customer_id_eq } };
 
     var hash_join =
-        HashJoinOp.init(allocator, orders.iterator(), shipments.iterator(), .inner, &and_cond);
+        HashJoinOp.init(std.testing.io, allocator, orders.iterator(), shipments.iterator(), .inner, &and_cond);
     defer hash_join.close();
 
     // Should match only order 1 (both order_id AND customer_id match)
@@ -20814,7 +20940,7 @@ pub const ActivityTracker = struct {
 
     pub fn init(allocator: Allocator) ActivityTracker {
         return .{
-            .activities = .{},
+            .activities = .empty,
             .allocator = allocator,
         };
     }
@@ -21033,7 +21159,7 @@ pub const LocksScanOp = struct {
     pub fn init(allocator: Allocator) LocksScanOp {
         return .{
             .allocator = allocator,
-            .locks = .{},
+            .locks = .empty,
         };
     }
 
@@ -21338,7 +21464,7 @@ test "ActivityTracker updates connection activity" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
 
     const activities = tracker.getAllActivities();
@@ -21352,7 +21478,7 @@ test "ActivityTracker tracks multiple connections" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "alice", "app1", "192.168.1.1", null, "idle", null, now);
     try tracker.updateActivity(1002, "bob", "app2", "192.168.1.2", null, "idle", null, now);
     try tracker.updateActivity(
@@ -21374,7 +21500,7 @@ test "ActivityTracker updates existing activity by PID" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
     try tracker.updateActivity(
         1001,
@@ -21398,7 +21524,7 @@ test "ActivityTracker removes activity by PID" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "alice", "app1", "192.168.1.1", null, "idle", null, now);
     try tracker.updateActivity(1002, "bob", "app2", "192.168.1.2", null, "idle", null, now);
 
@@ -21413,7 +21539,7 @@ test "ActivityTracker countActive returns correct count" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "alice", "app1", "192.168.1.1", null, "idle", null, now);
     try tracker.updateActivity(1002, "bob", "app2", "192.168.1.2", "SELECT 1", "active", now, now);
     try tracker.updateActivity(
@@ -21435,7 +21561,7 @@ test "StatActivityScanOp returns correct column count" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
 
     var op = StatActivityScanOp.init(allocator);
@@ -21469,7 +21595,7 @@ test "StatActivityScanOp populates pid column correctly" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
 
     var op = StatActivityScanOp.init(allocator);
@@ -21490,7 +21616,7 @@ test "StatActivityScanOp populates usename column correctly" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "alice", "psql", "127.0.0.1", null, "idle", null, now);
 
     var op = StatActivityScanOp.init(allocator);
@@ -21511,7 +21637,7 @@ test "StatActivityScanOp populates state column correctly" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(
         1001,
         "postgres",
@@ -21542,7 +21668,7 @@ test "StatActivityScanOp query column is NULL when idle" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
 
     var op = StatActivityScanOp.init(allocator);
@@ -21564,7 +21690,7 @@ test "StatActivityScanOp query_start column is NULL when idle" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "postgres", "psql", "127.0.0.1", null, "idle", null, now);
 
     var op = StatActivityScanOp.init(allocator);
@@ -21586,7 +21712,7 @@ test "StatActivityScanOp iterates through multiple activities" {
     var tracker = ActivityTracker.init(allocator);
     defer tracker.deinit();
 
-    const now = std.time.microTimestamp();
+    const now = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try tracker.updateActivity(1001, "alice", "app1", "192.168.1.1", null, "idle", null, now);
     try tracker.updateActivity(1002, "bob", "app2", "192.168.1.2", null, "idle", null, now);
     try tracker.updateActivity(
@@ -21630,7 +21756,7 @@ test "StatActivityScanOp next without open returns error" {
 test "LocksScanOp returns empty result when no locks held" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     var op = LocksScanOp.init(allocator);
@@ -21645,7 +21771,7 @@ test "LocksScanOp returns empty result when no locks held" {
 test "LocksScanOp shows table lock from AccessShareLock" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     // Acquire a table-level AccessShareLock (like SELECT does)
@@ -21678,7 +21804,7 @@ test "LocksScanOp shows table lock from AccessShareLock" {
 test "LocksScanOp shows row lock from ExclusiveLock" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     // Acquire a row-level exclusive lock (like UPDATE does)
@@ -21714,7 +21840,7 @@ test "LocksScanOp shows row lock from ExclusiveLock" {
 test "LocksScanOp shows multiple locks from same transaction" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 100;
@@ -21749,7 +21875,7 @@ test "LocksScanOp column filtering works correctly" {
     // Full integration with ProjectOp requires AST setup
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 123;
@@ -21779,7 +21905,7 @@ test "LocksScanOp WHERE clause filters lock types" {
     // Full integration with FilterOp requires AST setup
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 100;
@@ -21824,7 +21950,7 @@ test "LocksScanOp ORDER BY sorts by pid" {
     // Full integration with SortOp requires AST setup
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     // Create locks with different XIDs
@@ -21865,7 +21991,7 @@ test "LocksScanOp LIMIT restricts result count" {
     // Full integration with LimitOp requires proper operator setup
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     // Create multiple locks
@@ -21902,7 +22028,7 @@ test "LocksScanOp lock mode text formatting correct" {
     // .exclusive (row lock) -> "RowExclusiveLock"
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 100;
@@ -21959,7 +22085,7 @@ test "LocksScanOp lock mode text formatting correct" {
 test "LocksScanOp row lock shows tuple field, table lock has NULL tuple" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 100;
@@ -22011,7 +22137,7 @@ test "LocksScanOp returns correct column count" {
     // Every row should have 6 values
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     const xid: u32 = 100;
@@ -22033,7 +22159,7 @@ test "LocksScanOp returns correct column count" {
 test "LocksScanOp next without open returns error" {
     const allocator = std.testing.allocator;
 
-    var lock_manager = lock_mod.LockManager.init(allocator);
+    var lock_manager = lock_mod.LockManager.init(std.testing.io, allocator);
     defer lock_manager.deinit();
 
     var op = LocksScanOp.init(allocator);
@@ -22529,7 +22655,7 @@ test "json_key_exists function returns true when key exists in object" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -22545,7 +22671,7 @@ test "json_key_exists function returns false when key does not exist" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == false);
@@ -22561,7 +22687,7 @@ test "json_key_exists function returns false for empty object" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == false);
@@ -22577,7 +22703,7 @@ test "json_key_exists function returns NULL when json is NULL" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22592,7 +22718,7 @@ test "json_key_exists function returns NULL when key is NULL" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22607,7 +22733,7 @@ test "jsonb_exists function (alias) returns true when key exists" {
     const args = [_]*const ast.Expr{ &json_expr, &key_expr };
     const fc = .{ .name = "jsonb_exists", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -22622,7 +22748,7 @@ test "json_typeof function returns 'object' for JSON object" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("object", result.text);
@@ -22637,7 +22763,7 @@ test "json_typeof function returns 'array' for JSON array" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("array", result.text);
@@ -22652,7 +22778,7 @@ test "json_typeof function returns 'string' for JSON string" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("string", result.text);
@@ -22667,7 +22793,7 @@ test "json_typeof function returns 'number' for JSON number" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("number", result.text);
@@ -22682,7 +22808,7 @@ test "json_typeof function returns 'boolean' for JSON true" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("boolean", result.text);
@@ -22697,7 +22823,7 @@ test "json_typeof function returns 'null' for JSON null" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("null", result.text);
@@ -22712,7 +22838,7 @@ test "json_typeof function returns NULL when input is NULL" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22726,7 +22852,7 @@ test "json_object_keys function returns array of keys from object" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -22745,7 +22871,7 @@ test "json_object_keys function returns empty array for empty object" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 0), result.array.len);
@@ -22760,7 +22886,7 @@ test "json_object_keys function returns NULL when input is NULL" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22774,7 +22900,7 @@ test "jsonb_object_keys function (alias) returns array of keys" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "jsonb_object_keys", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -22794,7 +22920,7 @@ test "json_array_length returns 3 for array with three elements" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 3), result.integer);
@@ -22809,7 +22935,7 @@ test "json_array_length returns 0 for empty array" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -22824,7 +22950,7 @@ test "json_array_length returns NULL for NULL input" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22838,7 +22964,7 @@ test "json_array_length returns NULL for object input (not array)" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -22852,7 +22978,7 @@ test "jsonb_array_length alias works" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "jsonb_array_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 2), result.integer);
@@ -22868,7 +22994,7 @@ test "json_build_object with two args builds single-key object" {
     const args = [_]*const ast.Expr{ &key_expr, &val_expr };
     const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -22885,7 +23011,7 @@ test "json_build_object with four args builds two-key object" {
     const args = [_]*const ast.Expr{ &key1_expr, &val1_expr, &key2_expr, &val2_expr };
     const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -22898,7 +23024,7 @@ test "json_build_object with zero args builds empty object" {
     const args = [_]*const ast.Expr{};
     const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("{}", result.text);
@@ -22914,7 +23040,7 @@ test "json_build_object with NULL value includes null in result" {
     const args = [_]*const ast.Expr{ &key_expr, &val_expr };
     const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -22929,7 +23055,7 @@ test "jsonb_build_object alias works" {
     const args = [_]*const ast.Expr{ &key_expr, &val_expr };
     const fc = .{ .name = "jsonb_build_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -22945,7 +23071,7 @@ test "json_build_object with odd args returns error" {
     const args = [_]*const ast.Expr{ &key1_expr, &val1_expr, &key2_expr };
     const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
 
-    const result = evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     try std.testing.expectError(EvalError.TypeError, result);
 }
 
@@ -22957,7 +23083,7 @@ test "json_build_array with no args builds empty array" {
     const args = [_]*const ast.Expr{};
     const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("[]", result.text);
@@ -22972,7 +23098,7 @@ test "json_build_array with one integer arg builds single-element array" {
     const args = [_]*const ast.Expr{&elem_expr};
     const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -22988,7 +23114,7 @@ test "json_build_array with mixed type args builds array" {
     const args = [_]*const ast.Expr{ &elem1_expr, &elem2_expr, &elem3_expr };
     const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23004,7 +23130,7 @@ test "jsonb_build_array alias works" {
     const args = [_]*const ast.Expr{ &elem1_expr, &elem2_expr, &elem3_expr };
     const fc = .{ .name = "jsonb_build_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23018,7 +23144,7 @@ test "json_strip_nulls removes object fields with null value" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23032,7 +23158,7 @@ test "json_strip_nulls leaves non-null object unchanged" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23046,7 +23172,7 @@ test "json_strip_nulls leaves null elements in array unchanged" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23060,7 +23186,7 @@ test "json_strip_nulls returns NULL for NULL input" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23074,7 +23200,7 @@ test "jsonb_strip_nulls alias works" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "jsonb_strip_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23090,7 +23216,7 @@ test "json_set returns NULL for NULL json input" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "json_set", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23106,7 +23232,7 @@ test "json_set returns NULL for NULL path" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "json_set", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23122,7 +23248,7 @@ test "jsonb_set alias accepts NULL json" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "jsonb_set", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23138,7 +23264,7 @@ test "json_insert returns NULL for NULL json input" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "json_insert", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23154,7 +23280,7 @@ test "json_insert returns NULL for NULL path" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "json_insert", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23170,7 +23296,7 @@ test "jsonb_insert alias accepts NULL json" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
     const fc = .{ .name = "jsonb_insert", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23336,7 +23462,7 @@ test "json_extract_path single key" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23352,7 +23478,7 @@ test "json_extract_path nested two-level" {
     const args = [_]*const ast.Expr{ &json_expr, &path1_expr, &path2_expr };
     const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23367,7 +23493,7 @@ test "json_extract_path array index" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23382,7 +23508,7 @@ test "json_extract_path missing key returns null" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23397,7 +23523,7 @@ test "json_extract_path null json returns null" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23412,7 +23538,7 @@ test "jsonb_extract_path alias works" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "jsonb_extract_path", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23427,7 +23553,7 @@ test "json_extract_path_text returns unquoted string" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23442,7 +23568,7 @@ test "json_extract_path_text returns number as text" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23457,7 +23583,7 @@ test "json_extract_path_text null propagation" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23471,7 +23597,7 @@ test "to_json integer" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("42", result.text);
@@ -23486,7 +23612,7 @@ test "to_json real" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23500,7 +23626,7 @@ test "to_json boolean true" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("true", result.text);
@@ -23515,7 +23641,7 @@ test "to_json boolean false" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("false", result.text);
@@ -23530,7 +23656,7 @@ test "to_json text" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -23544,7 +23670,7 @@ test "to_json null" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("null", result.text);
@@ -23559,7 +23685,7 @@ test "to_jsonb alias works" {
     const args = [_]*const ast.Expr{&arg_expr};
     const fc = .{ .name = "to_jsonb", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("100", result.text);
@@ -23597,7 +23723,7 @@ test "json_agg basic aggregation collects integers" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -23654,7 +23780,7 @@ test "json_agg skips NULL values" {
 
     var rows = [_]Row{ row1, row2, row3, row4, row5 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -23694,7 +23820,7 @@ test "json_agg returns NULL when all values are NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
 
     // Result should be NULL
@@ -23730,7 +23856,7 @@ test "json_agg with text values" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -23774,7 +23900,7 @@ test "array_agg basic aggregation collects integers" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -23819,7 +23945,7 @@ test "array_agg skips NULL values" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -23852,7 +23978,7 @@ test "array_agg returns NULL when all values are NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
 
     // Result should be NULL
@@ -23872,7 +23998,7 @@ test "jsonb_pretty formats simple object with indentation" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "jsonb_pretty", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Pretty-printed JSON should contain newline characters
@@ -23891,7 +24017,7 @@ test "json_pretty formats array with indentation" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Pretty-printed array should contain newline
@@ -23907,7 +24033,7 @@ test "jsonb_pretty returns NULL for NULL input" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "jsonb_pretty", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23921,7 +24047,7 @@ test "json_pretty returns NULL for invalid JSON" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23935,7 +24061,7 @@ test "json_pretty formats nested object" {
     const args = [_]*const ast.Expr{&json_expr};
     const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
@@ -23950,7 +24076,7 @@ test "json_object with single array creates object from alternating keys/values"
     const args = [_]*const ast.Expr{&arr_expr};
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Result should be valid JSON containing both keys and values
@@ -23968,7 +24094,7 @@ test "json_object with two arrays creates object from key and value arrays" {
     const args = [_]*const ast.Expr{ &keys_expr, &vals_expr };
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expect(std.mem.find(u8, result.text, "\"x\"") != null);
@@ -23984,7 +24110,7 @@ test "json_object returns NULL when first argument is NULL" {
     const args = [_]*const ast.Expr{&arr_expr};
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -23998,7 +24124,7 @@ test "json_object returns NULL for odd-length single array" {
     const args = [_]*const ast.Expr{&arr_expr};
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -24012,7 +24138,7 @@ test "json_object with empty single array creates empty object" {
     const args = [_]*const ast.Expr{&arr_expr};
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("{}", result.text);
@@ -24028,7 +24154,7 @@ test "json_object with mismatched array lengths returns NULL" {
     const args = [_]*const ast.Expr{ &keys_expr, &vals_expr };
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -24042,7 +24168,7 @@ test "json_object with invalid array JSON returns NULL" {
     const args = [_]*const ast.Expr{&arr_expr};
     const fc = .{ .name = "json_object", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -24062,7 +24188,7 @@ test "substring extracts substring with from_pos and length" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &len_expr };
     const fc = .{ .name = "substring", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("ell", result.text);
@@ -24078,7 +24204,7 @@ test "substring with only from_pos extracts to end" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr };
     const fc = .{ .name = "substring", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("llo", result.text);
@@ -24095,7 +24221,7 @@ test "substring with NULL input returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &len_expr };
     const fc = .{ .name = "substring", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -24111,7 +24237,7 @@ test "substr is alias for substring with from_pos and length" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &len_expr };
     const fc = .{ .name = "substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("ab", result.text);
@@ -24126,7 +24252,7 @@ test "trim removes leading and trailing whitespace" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "trim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24141,7 +24267,7 @@ test "trim with no whitespace returns original string" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "trim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24156,7 +24282,7 @@ test "ltrim removes leading whitespace" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "ltrim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24172,7 +24298,7 @@ test "ltrim with chars removes specified characters from left" {
     const args = [_]*const ast.Expr{ &str_expr, &chars_expr };
     const fc = .{ .name = "ltrim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24187,7 +24313,7 @@ test "rtrim removes trailing whitespace" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "rtrim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24203,7 +24329,7 @@ test "rtrim with chars removes specified characters from right" {
     const args = [_]*const ast.Expr{ &str_expr, &chars_expr };
     const fc = .{ .name = "rtrim", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24220,7 +24346,7 @@ test "replace replaces all occurrences of substring" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hella warld", result.text);
@@ -24237,7 +24363,7 @@ test "replace returns original when substring not found" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -24253,7 +24379,7 @@ test "strpos finds 1-based position of first occurrence" {
     const args = [_]*const ast.Expr{ &str_expr, &substr_expr };
     const fc = .{ .name = "strpos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 3), result.integer);
@@ -24269,7 +24395,7 @@ test "strpos returns 0 when substring not found" {
     const args = [_]*const ast.Expr{ &str_expr, &substr_expr };
     const fc = .{ .name = "strpos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -24285,7 +24411,7 @@ test "lpad pads string to length with spaces" {
     const args = [_]*const ast.Expr{ &str_expr, &len_expr };
     const fc = .{ .name = "lpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("   hi", result.text);
@@ -24302,7 +24428,7 @@ test "lpad with fill character pads with specified character" {
     const args = [_]*const ast.Expr{ &str_expr, &len_expr, &fill_expr };
     const fc = .{ .name = "lpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("xxxhi", result.text);
@@ -24318,7 +24444,7 @@ test "rpad pads string to length with spaces on right" {
     const args = [_]*const ast.Expr{ &str_expr, &len_expr };
     const fc = .{ .name = "rpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hi   ", result.text);
@@ -24335,7 +24461,7 @@ test "rpad with fill character pads right with specified character" {
     const args = [_]*const ast.Expr{ &str_expr, &len_expr, &fill_expr };
     const fc = .{ .name = "rpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hixxx", result.text);
@@ -24351,7 +24477,7 @@ test "repeat repeats string N times" {
     const args = [_]*const ast.Expr{ &str_expr, &count_expr };
     const fc = .{ .name = "repeat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("ababab", result.text);
@@ -24367,7 +24493,7 @@ test "repeat with zero count returns empty string" {
     const args = [_]*const ast.Expr{ &str_expr, &count_expr };
     const fc = .{ .name = "repeat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -24384,7 +24510,7 @@ test "split_part splits string by delimiter and returns field" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr, &field_expr };
     const fc = .{ .name = "split_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("b", result.text);
@@ -24401,7 +24527,7 @@ test "split_part with out-of-range field returns empty string" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr, &field_expr };
     const fc = .{ .name = "split_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -24417,7 +24543,7 @@ test "left returns first N characters" {
     const args = [_]*const ast.Expr{ &str_expr, &n_expr };
     const fc = .{ .name = "left", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hel", result.text);
@@ -24433,7 +24559,7 @@ test "left with N greater than length returns whole string" {
     const args = [_]*const ast.Expr{ &str_expr, &n_expr };
     const fc = .{ .name = "left", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hi", result.text);
@@ -24449,7 +24575,7 @@ test "right returns last N characters" {
     const args = [_]*const ast.Expr{ &str_expr, &n_expr };
     const fc = .{ .name = "right", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("llo", result.text);
@@ -24465,7 +24591,7 @@ test "right with N greater than length returns whole string" {
     const args = [_]*const ast.Expr{ &str_expr, &n_expr };
     const fc = .{ .name = "right", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hi", result.text);
@@ -24480,7 +24606,7 @@ test "reverse reverses string characters" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "reverse", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("olleh", result.text);
@@ -24495,7 +24621,7 @@ test "reverse on empty string returns empty string" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "reverse", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -24512,7 +24638,7 @@ test "concat concatenates multiple non-NULL strings" {
     const args = [_]*const ast.Expr{ &s1_expr, &s2_expr, &s3_expr };
     const fc = .{ .name = "concat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello world", result.text);
@@ -24529,7 +24655,7 @@ test "concat with NULL silently ignores the NULL value" {
     const args = [_]*const ast.Expr{ &s1_expr, &null_expr, &s3_expr };
     const fc = .{ .name = "concat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("helloworld", result.text);
@@ -24544,7 +24670,7 @@ test "initcap capitalizes first letter of each word" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "initcap", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Hello World", result.text);
@@ -24559,7 +24685,7 @@ test "initcap with single word capitalizes first letter only" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "initcap", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Hello", result.text);
@@ -24578,7 +24704,7 @@ test "round rounds to nearest integer by default" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "round", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 4.0), result.real, 1e-9);
@@ -24594,7 +24720,7 @@ test "round with scale rounds to specified decimal places" {
     const args = [_]*const ast.Expr{ &num_expr, &scale_expr };
     const fc = .{ .name = "round", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3.14), result.real, 1e-9);
@@ -24610,7 +24736,7 @@ test "round with negative scale rounds to nearest power of 10" {
     const args = [_]*const ast.Expr{ &num_expr, &scale_expr };
     const fc = .{ .name = "round", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3500.0), result.real, 1e-9);
@@ -24625,7 +24751,7 @@ test "floor rounds down to nearest integer" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "floor", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), result.real, 1e-9);
@@ -24640,7 +24766,7 @@ test "floor with negative number rounds down" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "floor", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, -4.0), result.real, 1e-9);
@@ -24655,7 +24781,7 @@ test "ceil rounds up to nearest integer" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ceil", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 4.0), result.real, 1e-9);
@@ -24670,7 +24796,7 @@ test "ceiling is alias for ceil" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ceiling", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 4.0), result.real, 1e-9);
@@ -24685,7 +24811,7 @@ test "sqrt computes square root" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sqrt", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 4.0), result.real, 1e-9);
@@ -24700,7 +24826,7 @@ test "sqrt of zero returns zero" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sqrt", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -24716,7 +24842,7 @@ test "pow computes base raised to exponent" {
     const args = [_]*const ast.Expr{ &base_expr, &exp_expr };
     const fc = .{ .name = "pow", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 8.0), result.real, 1e-9);
@@ -24732,7 +24858,7 @@ test "power is alias for pow" {
     const args = [_]*const ast.Expr{ &base_expr, &exp_expr };
     const fc = .{ .name = "power", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 9.0), result.real, 1e-9);
@@ -24748,7 +24874,7 @@ test "pow with zero exponent returns 1" {
     const args = [_]*const ast.Expr{ &base_expr, &exp_expr };
     const fc = .{ .name = "pow", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-9);
@@ -24764,7 +24890,7 @@ test "mod returns modulus (a % b)" {
     const args = [_]*const ast.Expr{ &a_expr, &b_expr };
     const fc = .{ .name = "mod", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -24780,7 +24906,7 @@ test "mod with exact division returns zero" {
     const args = [_]*const ast.Expr{ &a_expr, &b_expr };
     const fc = .{ .name = "mod", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -24795,7 +24921,7 @@ test "sign returns -1 for negative numbers" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sign", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, -1), result.integer);
@@ -24810,7 +24936,7 @@ test "sign returns 0 for zero" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sign", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -24825,7 +24951,7 @@ test "sign returns 1 for positive numbers" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sign", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -24839,7 +24965,7 @@ test "pi returns π constant" {
     const args = [_]*const ast.Expr{};
     const fc = .{ .name = "pi", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(std.math.pi, result.real, 1e-9);
@@ -24856,7 +24982,7 @@ test "floor with integer input returns integer unchanged" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "floor", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -24871,7 +24997,7 @@ test "ceil with integer input returns integer unchanged" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ceil", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 7), result.integer);
@@ -24886,7 +25012,7 @@ test "sign with float input returns float" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sign", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, -1.0), result.real, 1e-9);
@@ -24902,7 +25028,7 @@ test "mod by zero returns NULL" {
     const args = [_]*const ast.Expr{ &a_expr, &b_expr };
     const fc = .{ .name = "mod", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -24917,7 +25043,7 @@ test "lpad truncates string longer than target width" {
     const args = [_]*const ast.Expr{ &str_expr, &width_expr };
     const fc = .{ .name = "lpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hel", result.text);
@@ -24933,7 +25059,7 @@ test "rpad truncates string longer than target width" {
     const args = [_]*const ast.Expr{ &str_expr, &width_expr };
     const fc = .{ .name = "rpad", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hel", result.text);
@@ -24949,7 +25075,7 @@ test "repeat with negative count returns empty string" {
     const args = [_]*const ast.Expr{ &str_expr, &count_expr };
     const fc = .{ .name = "repeat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "", result.text);
@@ -24966,7 +25092,7 @@ test "substring with position zero treated as position one" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &len_expr };
     const fc = .{ .name = "substring", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hel", result.text);
@@ -24981,7 +25107,7 @@ test "initcap normalizes uppercase input to title case" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "initcap", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "Hello World", result.text);
@@ -24998,7 +25124,7 @@ test "date_part extracts year from date string" {
     const args = [_]*const ast.Expr{ &field_expr, &date_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 2023.0), result.real);
@@ -25014,7 +25140,7 @@ test "date_part extracts month from date string" {
     const args = [_]*const ast.Expr{ &field_expr, &date_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 6.0), result.real);
@@ -25030,7 +25156,7 @@ test "date_part extracts day from date string" {
     const args = [_]*const ast.Expr{ &field_expr, &date_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 15.0), result.real);
@@ -25046,7 +25172,7 @@ test "date_part extracts hour from timestamp string" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 14.0), result.real);
@@ -25062,7 +25188,7 @@ test "date_part extracts minute from timestamp string" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 30.0), result.real);
@@ -25078,7 +25204,7 @@ test "date_part extracts second from timestamp string" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectEqual(@as(f64, 45.0), result.real);
@@ -25094,7 +25220,7 @@ test "date_part with NULL source returns NULL" {
     const args = [_]*const ast.Expr{ &field_expr, &null_expr };
     const fc = .{ .name = "date_part", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25110,7 +25236,7 @@ test "date_trunc truncates timestamp to day" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .timestamp);
     // Expected: 2023-06-15 00:00:00
@@ -25129,7 +25255,7 @@ test "date_trunc truncates timestamp to hour" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .timestamp);
     const days: i32 = dateToDays(2023, 6, 15);
@@ -25147,7 +25273,7 @@ test "date_trunc truncates timestamp to minute" {
     const args = [_]*const ast.Expr{ &field_expr, &ts_expr };
     const fc = .{ .name = "date_trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .timestamp);
     const days: i32 = dateToDays(2023, 6, 15);
@@ -25166,7 +25292,7 @@ test "date_trunc with NULL source returns NULL" {
     const args = [_]*const ast.Expr{ &field_expr, &null_expr };
     const fc = .{ .name = "date_trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25181,7 +25307,7 @@ test "chr returns character from ASCII code" {
     const args = [_]*const ast.Expr{&code_expr};
     const fc = .{ .name = "chr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "A", result.text);
@@ -25196,7 +25322,7 @@ test "chr with code 0 returns NULL" {
     const args = [_]*const ast.Expr{&code_expr};
     const fc = .{ .name = "chr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25210,7 +25336,7 @@ test "chr with negative code returns NULL" {
     const args = [_]*const ast.Expr{&code_expr};
     const fc = .{ .name = "chr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25224,7 +25350,7 @@ test "chr with NULL code returns NULL" {
     const args = [_]*const ast.Expr{&code_expr};
     const fc = .{ .name = "chr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25239,7 +25365,7 @@ test "ascii returns code of first character" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "ascii", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 65), result.integer);
@@ -25254,7 +25380,7 @@ test "ascii with empty string returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "ascii", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25268,7 +25394,7 @@ test "ascii with NULL string returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "ascii", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25283,7 +25409,7 @@ test "octet_length returns byte count" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "octet_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -25298,7 +25424,7 @@ test "octet_length with empty string returns 0" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "octet_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -25313,7 +25439,7 @@ test "octet_length with NULL returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "octet_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25328,7 +25454,7 @@ test "char_length returns character count" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "char_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -25343,7 +25469,7 @@ test "character_length is alias for char_length" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "character_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -25358,7 +25484,7 @@ test "char_length with empty string returns 0" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "char_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -25373,7 +25499,7 @@ test "char_length with NULL returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "char_length", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25390,7 +25516,7 @@ test "translate replaces characters with mapping" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "translate", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hippo", result.text);
@@ -25407,7 +25533,7 @@ test "translate deletes characters with no mapping" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "translate", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hll", result.text);
@@ -25424,7 +25550,7 @@ test "translate with no matching characters returns original" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "translate", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "hello", result.text);
@@ -25441,7 +25567,7 @@ test "translate with NULL string returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "translate", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25457,7 +25583,7 @@ test "translate with NULL from returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &from_expr, &to_expr };
     const fc = .{ .name = "translate", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25471,7 +25597,7 @@ test "md5 empty string" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "md5", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "d41d8cd98f00b204e9800998ecf8427e", result.text);
@@ -25485,7 +25611,7 @@ test "md5 basic hash" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "md5", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "5eb63bbbe01eeed093cb22bb8f5acdc3", result.text);
@@ -25499,7 +25625,7 @@ test "md5 NULL input returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "md5", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25514,7 +25640,7 @@ test "encode hex abc" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "encode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "616263", result.text);
@@ -25529,7 +25655,7 @@ test "encode hex empty string" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "encode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "", result.text);
@@ -25544,7 +25670,7 @@ test "encode base64 abc" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "encode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "YWJj", result.text);
@@ -25559,7 +25685,7 @@ test "encode NULL data returns NULL" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "encode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25574,7 +25700,7 @@ test "decode hex 616263" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "decode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "abc", result.text);
@@ -25589,7 +25715,7 @@ test "decode base64 YWJj" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "decode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "abc", result.text);
@@ -25604,7 +25730,7 @@ test "decode NULL data returns NULL" {
     const args = [_]*const ast.Expr{ &data_expr, &format_expr };
     const fc = .{ .name = "decode", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25618,7 +25744,7 @@ test "quote_ident simple identifier" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_ident", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "\"hello\"", result.text);
@@ -25632,7 +25758,7 @@ test "quote_ident with space" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_ident", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "\"hello world\"", result.text);
@@ -25646,7 +25772,7 @@ test "quote_ident with internal quotes" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_ident", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "\"say \"\"hi\"\"\"", result.text);
@@ -25660,7 +25786,7 @@ test "quote_ident NULL returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_ident", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25674,7 +25800,7 @@ test "quote_literal simple string" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_literal", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "'hello'", result.text);
@@ -25688,7 +25814,7 @@ test "quote_literal with apostrophe" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_literal", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "'it''s'", result.text);
@@ -25702,7 +25828,7 @@ test "quote_literal NULL returns NULL" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "quote_literal", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25720,7 +25846,7 @@ test "overlay with for clause" {
     const args = [_]*const ast.Expr{ &str_expr, &placing_expr, &from_expr, &for_expr };
     const fc = .{ .name = "overlay", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "Thomas", result.text);
@@ -25737,7 +25863,7 @@ test "overlay without for clause" {
     const args = [_]*const ast.Expr{ &str_expr, &placing_expr, &from_expr };
     const fc = .{ .name = "overlay", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "heXYo", result.text);
@@ -25755,7 +25881,7 @@ test "overlay with for zero" {
     const args = [_]*const ast.Expr{ &str_expr, &placing_expr, &from_expr, &for_expr };
     const fc = .{ .name = "overlay", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "aZbcde", result.text);
@@ -25771,7 +25897,7 @@ test "overlay NULL string returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &placing_expr, &from_expr };
     const fc = .{ .name = "overlay", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25786,7 +25912,7 @@ test "overlay NULL placing returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &placing_expr, &from_expr };
     const fc = .{ .name = "overlay", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25807,7 +25933,7 @@ test "concat_ws basic concatenation with separator" {
     const args = [_]*const ast.Expr{ &sep_expr, &a_expr, &b_expr, &c_expr };
     const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("a-b-c", result.text);
@@ -25825,7 +25951,7 @@ test "concat_ws skips NULL values in arguments" {
     const args = [_]*const ast.Expr{ &sep_expr, &foo_expr, &null_expr, &bar_expr };
     const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("foo, bar", result.text);
@@ -25842,7 +25968,7 @@ test "concat_ws with NULL separator returns NULL" {
     const args = [_]*const ast.Expr{ &sep_expr, &a_expr, &b_expr };
     const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -25858,7 +25984,7 @@ test "concat_ws with all NULL values returns empty string" {
     const args = [_]*const ast.Expr{ &sep_expr, &null1_expr, &null2_expr };
     const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -25873,7 +25999,7 @@ test "concat_ws with no value arguments returns empty string" {
     const args = [_]*const ast.Expr{&sep_expr};
     const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -25893,7 +26019,7 @@ test "format with %s replaces with text argument" {
     const args = [_]*const ast.Expr{ &fmt_expr, &arg_expr };
     const fc = .{ .name = "format", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Hello world", result.text);
@@ -25910,7 +26036,7 @@ test "format with %I wraps identifier in double quotes" {
     const args = [_]*const ast.Expr{ &fmt_expr, &id_expr, &lit_expr };
     const fc = .{ .name = "format", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("\"name\" is 'Alice'", result.text);
@@ -25925,7 +26051,7 @@ test "format with %% escapes to single percent" {
     const args = [_]*const ast.Expr{&fmt_expr};
     const fc = .{ .name = "format", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("100%", result.text);
@@ -25942,7 +26068,7 @@ test "format with positional argument references" {
     const args = [_]*const ast.Expr{ &fmt_expr, &arg1_expr, &arg2_expr };
     const fc = .{ .name = "format", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Hello world", result.text);
@@ -25958,7 +26084,7 @@ test "format with NULL format string returns NULL" {
     const args = [_]*const ast.Expr{ &fmt_expr, &arg_expr };
     const fc = .{ .name = "format", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26001,7 +26127,7 @@ test "string_agg basic concatenation with delimiter" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26044,7 +26170,7 @@ test "string_agg skips NULL values" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26081,7 +26207,7 @@ test "string_agg returns NULL when all values are NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26103,7 +26229,7 @@ test "string_agg returns NULL for empty group" {
 
     var rows = [_]Row{};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26124,7 +26250,7 @@ test "exp(1) computes e to the power of 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "exp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 2.718281828), result.real, 1e-6);
@@ -26139,7 +26265,7 @@ test "exp(0) returns 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "exp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-9);
@@ -26154,7 +26280,7 @@ test "ln(1) computes natural logarithm" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ln", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26169,7 +26295,7 @@ test "ln(e) returns approximately 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ln", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-6);
@@ -26184,7 +26310,7 @@ test "log(1) computes base-10 logarithm" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26199,7 +26325,7 @@ test "log(100) returns 2" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), result.real, 1e-9);
@@ -26215,7 +26341,7 @@ test "log(base, x) computes logarithm with arbitrary base" {
     const args = [_]*const ast.Expr{ &base_expr, &num_expr };
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), result.real, 1e-9);
@@ -26230,7 +26356,7 @@ test "trunc truncates toward zero" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3.0), result.real, 1e-9);
@@ -26245,7 +26371,7 @@ test "trunc with negative number truncates toward zero" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, -3.0), result.real, 1e-9);
@@ -26261,7 +26387,7 @@ test "trunc(x, scale) truncates to decimal places" {
     const args = [_]*const ast.Expr{ &num_expr, &scale_expr };
     const fc = .{ .name = "trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 3.78), result.real, 1e-9);
@@ -26275,7 +26401,7 @@ test "random returns value in [0, 1)" {
     const args = [_]*const ast.Expr{};
     const fc = .{ .name = "random", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expect(result.real >= 0.0 and result.real < 1.0);
@@ -26290,7 +26416,7 @@ test "sin(0) returns 0" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sin", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26306,7 +26432,7 @@ test "sin(π/2) returns approximately 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "sin", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-6);
@@ -26321,7 +26447,7 @@ test "cos(0) returns 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "cos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-9);
@@ -26336,7 +26462,7 @@ test "cos(π) returns approximately -1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "cos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, -1.0), result.real, 1e-6);
@@ -26351,7 +26477,7 @@ test "tan(0) returns 0" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "tan", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26366,7 +26492,7 @@ test "asin(0) returns 0" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "asin", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26381,7 +26507,7 @@ test "asin(1) returns approximately π/2" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "asin", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, std.math.pi / 2.0), result.real, 1e-6);
@@ -26396,7 +26522,7 @@ test "acos(1) returns 0" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "acos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26411,7 +26537,7 @@ test "atan(0) returns 0" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "atan", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.real, 1e-9);
@@ -26427,7 +26553,7 @@ test "atan2(1, 1) returns approximately π/4" {
     const args = [_]*const ast.Expr{ &y_expr, &x_expr };
     const fc = .{ .name = "atan2", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, std.math.pi / 4.0), result.real, 1e-6);
@@ -26442,7 +26568,7 @@ test "degrees(π) returns approximately 180" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "degrees", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 180.0), result.real, 1e-6);
@@ -26457,7 +26583,7 @@ test "radians(180) returns approximately π" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "radians", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, std.math.pi), result.real, 1e-6);
@@ -26473,7 +26599,7 @@ test "cot(π/4) returns approximately 1" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "cot", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), result.real, 1e-6);
@@ -26515,7 +26641,7 @@ test "bool_and all true rows returns true" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26556,7 +26682,7 @@ test "bool_and one false row returns false" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26591,7 +26717,7 @@ test "bool_and all null returns NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26631,7 +26757,7 @@ test "bool_or any true row returns true" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26672,7 +26798,7 @@ test "bool_or all false rows returns false" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26707,7 +26833,7 @@ test "bool_or all null returns NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26747,7 +26873,7 @@ test "bit_and performs bitwise AND of integers" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26788,7 +26914,7 @@ test "bit_or performs bitwise OR of integers" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -26807,7 +26933,7 @@ test "ln(0) returns NULL (domain error)" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ln", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26820,7 +26946,7 @@ test "ln(-5) returns NULL (domain error)" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "ln", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26833,7 +26959,7 @@ test "log(0) returns NULL (domain error, base-10)" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26846,7 +26972,7 @@ test "log(-1) returns NULL (domain error, base-10)" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26860,7 +26986,7 @@ test "log(1, 8) returns NULL (invalid base=1)" {
     const args = [_]*const ast.Expr{ &base_expr, &num_expr };
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26874,7 +27000,7 @@ test "log(0, 8) returns NULL (invalid base=0)" {
     const args = [_]*const ast.Expr{ &base_expr, &num_expr };
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26888,7 +27014,7 @@ test "log(2, 0) returns NULL (x<=0)" {
     const args = [_]*const ast.Expr{ &base_expr, &num_expr };
     const fc = .{ .name = "log", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26901,7 +27027,7 @@ test "asin(2.0) returns NULL (out of domain [-1, 1])" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "asin", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26914,7 +27040,7 @@ test "acos(-2.0) returns NULL (out of domain [-1, 1])" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "acos", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26927,7 +27053,7 @@ test "cot(0) returns NULL (tan(0)=0)" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "cot", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -26942,7 +27068,7 @@ test "trunc(1234.567, -2) truncates to hundreds place" {
     const args = [_]*const ast.Expr{ &num_expr, &scale_expr };
     const fc = .{ .name = "trunc", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 1200.0), result.real, 1e-9);
@@ -26957,7 +27083,7 @@ test "exp(-1) returns approximately 0.3679" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "exp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, 0.36788), result.real, 1e-4);
@@ -27001,7 +27127,7 @@ test "bool_and with mixed NULLs and all-true non-NULLs returns true" {
 
     var rows = [_]Row{ row1, row2, row3, row4 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27048,7 +27174,7 @@ test "bool_or with mixed NULLs and all-false non-NULLs returns false" {
 
     var rows = [_]Row{ row1, row2, row3, row4 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27089,7 +27215,7 @@ test "bit_and with NULL values skips NULLs" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27130,7 +27256,7 @@ test "bit_or with NULL values skips NULLs" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27159,7 +27285,7 @@ test "bit_and single row returns that row's value" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27194,7 +27320,7 @@ test "bit_or all null returns NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -27213,7 +27339,7 @@ test "to_char formats timestamp as ISO datetime" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "2024-01-15 10:30:00", result.text);
@@ -27229,7 +27355,7 @@ test "to_char formats timestamp with day and month name" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "15 Jan 2024", result.text);
@@ -27245,7 +27371,7 @@ test "to_char formats timestamp as 12-hour time with AM/PM" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "02:30:45 PM", result.text);
@@ -27261,7 +27387,7 @@ test "to_char formats timestamp with quarter" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "1", result.text);
@@ -27277,7 +27403,7 @@ test "to_char formats timestamp with ISO week" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "2024-W03-2", result.text);
@@ -27293,7 +27419,7 @@ test "to_char formats timestamp with full month name" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "January 15, 2024", result.text);
@@ -27310,7 +27436,7 @@ test "to_char formats timestamp with abbreviated weekday and month" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "MON, 15 JAN 2024", result.text);
@@ -27326,7 +27452,7 @@ test "to_char with NULL timestamp returns NULL" {
     const args = [_]*const ast.Expr{ &ts_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27341,7 +27467,7 @@ test "to_char formats date as ISO date" {
     const args = [_]*const ast.Expr{ &date_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "2024-01-15", result.text);
@@ -27359,7 +27485,7 @@ test "to_timestamp parses ISO datetime string" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .timestamp);
     // Verify it matches the expected timestamp
@@ -27377,7 +27503,7 @@ test "to_timestamp parses date with different format" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .timestamp);
     // Expected timestamp for 2024-01-15 00:00:00
@@ -27395,7 +27521,7 @@ test "to_timestamp with NULL text returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27411,7 +27537,7 @@ test "to_date parses ISO date string" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .date);
     const expected_date = parseDateString("2024-01-15").?;
@@ -27428,7 +27554,7 @@ test "to_date parses date with month name" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .date);
     const expected_date = parseDateString("2024-01-15").?;
@@ -27445,7 +27571,7 @@ test "to_date with NULL text returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27461,7 +27587,7 @@ test "to_char formats decimal number with two decimal places" {
     const args = [_]*const ast.Expr{ &num_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "1234.57", result.text);
@@ -27477,7 +27603,7 @@ test "to_char formats integer with zero padding" {
     const args = [_]*const ast.Expr{ &num_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "0042", result.text);
@@ -27493,7 +27619,7 @@ test "to_char formats negative number with trailing minus" {
     const args = [_]*const ast.Expr{ &num_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "  42-", result.text);
@@ -27509,7 +27635,7 @@ test "to_char formats large number with thousands separator" {
     const args = [_]*const ast.Expr{ &num_expr, &fmt_expr };
     const fc = .{ .name = "to_char", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualSlices(u8, "1,234,567.89", result.text);
@@ -27526,7 +27652,7 @@ test "to_number parses simple decimal" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 1234.56, 0.001);
@@ -27542,7 +27668,7 @@ test "to_number parses integer without decimal" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 42.0, 0.001);
@@ -27558,7 +27684,7 @@ test "to_number parses with thousands separator" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 1234567.89, 0.001);
@@ -27574,7 +27700,7 @@ test "to_number parses trailing minus (MI)" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, -42.0, 0.001);
@@ -27590,7 +27716,7 @@ test "to_number parses angle bracket negative (PR)" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, -42.0, 0.001);
@@ -27606,7 +27732,7 @@ test "to_number parses leading sign (S)" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 1234.0, 0.001);
@@ -27622,7 +27748,7 @@ test "to_number parses leading minus sign (S)" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, -5678.0, 0.001);
@@ -27638,7 +27764,7 @@ test "to_number with NULL text returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27653,7 +27779,7 @@ test "to_number with NULL format returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27668,7 +27794,7 @@ test "to_number parses large number with comma and decimal" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_number", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 999999.99, 0.001);
@@ -27688,7 +27814,7 @@ test "string_to_array splits by delimiter" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -27707,7 +27833,7 @@ test "string_to_array with empty delimiter splits into characters" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 5), result.array.len);
@@ -27728,7 +27854,7 @@ test "string_to_array with NULL text returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27743,7 +27869,7 @@ test "string_to_array preserves empty string elements" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -27762,7 +27888,7 @@ test "string_to_array with NULL delimiter splits into characters" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -27796,7 +27922,7 @@ test "array_to_string joins array with delimiter" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("a,b,c", result.text);
@@ -27827,7 +27953,7 @@ test "array_to_string with integer array" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("1-2-3", result.text);
@@ -27843,7 +27969,7 @@ test "array_to_string with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27870,7 +27996,7 @@ test "array_to_string with NULL delimiter returns NULL" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27884,7 +28010,7 @@ test "to_hex of zero" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("0", result.text);
@@ -27899,7 +28025,7 @@ test "to_hex of 255" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("ff", result.text);
@@ -27914,7 +28040,7 @@ test "to_hex of 256" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("100", result.text);
@@ -27929,7 +28055,7 @@ test "to_hex with NULL returns NULL" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -27948,7 +28074,7 @@ test "width_bucket basic bucketing" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 3), result.integer);
@@ -27966,7 +28092,7 @@ test "width_bucket below range returns 0" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -27984,7 +28110,7 @@ test "width_bucket at or above high returns count+1" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 6), result.integer);
@@ -28002,7 +28128,7 @@ test "width_bucket with NULL operand returns NULL" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28017,7 +28143,7 @@ test "atan2 of zero and one" {
     const args = [_]*const ast.Expr{ &y_expr, &x_expr };
     const fc = .{ .name = "atan2", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, 0.0, 0.0001);
@@ -28033,7 +28159,7 @@ test "atan2 of one and zero" {
     const args = [_]*const ast.Expr{ &y_expr, &x_expr };
     const fc = .{ .name = "atan2", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, std.math.pi / 2.0, 0.0001);
@@ -28049,7 +28175,7 @@ test "atan2 of zero and negative one" {
     const args = [_]*const ast.Expr{ &y_expr, &x_expr };
     const fc = .{ .name = "atan2", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(result.real, std.math.pi, 0.0001);
@@ -28065,7 +28191,7 @@ test "atan2 with NULL y returns NULL" {
     const args = [_]*const ast.Expr{ &y_expr, &x_expr };
     const fc = .{ .name = "atan2", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28099,7 +28225,7 @@ test "array_append with integer array and element" {
     const args = [_]*const ast.Expr{ array_expr, &elem_expr };
     const fc = .{ .name = "array_append", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 4), result.array.len);
@@ -28131,7 +28257,7 @@ test "array_append with text array" {
     const args = [_]*const ast.Expr{ array_expr, &elem_expr };
     const fc = .{ .name = "array_append", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28150,7 +28276,7 @@ test "array_append with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &elem_expr };
     const fc = .{ .name = "array_append", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28177,7 +28303,7 @@ test "array_append with NULL element appends NULL" {
     const args = [_]*const ast.Expr{ array_expr, &elem_expr };
     const fc = .{ .name = "array_append", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28211,7 +28337,7 @@ test "array_prepend with element at front" {
     const args = [_]*const ast.Expr{ &elem_expr, array_expr };
     const fc = .{ .name = "array_prepend", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 4), result.array.len);
@@ -28243,7 +28369,7 @@ test "array_prepend with NULL element" {
     const args = [_]*const ast.Expr{ &elem_expr, array_expr };
     const fc = .{ .name = "array_prepend", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28262,7 +28388,7 @@ test "array_prepend with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &elem_expr, &array_expr };
     const fc = .{ .name = "array_prepend", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28298,7 +28424,7 @@ test "array_cat concatenates two integer arrays" {
     const args = [_]*const ast.Expr{ array_expr1, array_expr2 };
     const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 4), result.array.len);
@@ -28336,7 +28462,7 @@ test "array_cat concatenates two text arrays" {
     const args = [_]*const ast.Expr{ array_expr1, array_expr2 };
     const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28367,7 +28493,7 @@ test "array_cat with NULL first array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr1, array_expr2 };
     const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28394,7 +28520,7 @@ test "array_cat with NULL second array returns NULL" {
     const args = [_]*const ast.Expr{ array_expr1, &array_expr2 };
     const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28427,7 +28553,7 @@ test "array_position finds element in array" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 2), result.integer);
@@ -28458,7 +28584,7 @@ test "array_position returns NULL when element not found" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28488,7 +28614,7 @@ test "array_position finds text element" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 2), result.integer);
@@ -28523,7 +28649,7 @@ test "array_position with start index" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &start_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 4), result.integer);
@@ -28539,7 +28665,7 @@ test "array_position with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &search_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28575,7 +28701,7 @@ test "array_remove removes all occurrences" {
     const args = [_]*const ast.Expr{ array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28609,7 +28735,7 @@ test "array_remove with text elements" {
     const args = [_]*const ast.Expr{ array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -28641,7 +28767,7 @@ test "array_remove when element not found returns unchanged array" {
     const args = [_]*const ast.Expr{ array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28660,7 +28786,7 @@ test "array_remove with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28684,7 +28810,7 @@ test "array_to_string with empty array returns empty string" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("", result.text);
@@ -28716,7 +28842,7 @@ test "array_to_string with NULL elements replaces with null_text parameter" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr, &null_text_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // Verify it contains the elements with delimiter
@@ -28743,7 +28869,7 @@ test "array_to_string with single element" {
     const args = [_]*const ast.Expr{ array_expr, &delim_expr };
     const fc = .{ .name = "array_to_string", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("single", result.text);
@@ -28759,7 +28885,7 @@ test "string_to_array with empty string input" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -28776,7 +28902,7 @@ test "string_to_array with multi-character delimiter" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28795,7 +28921,7 @@ test "string_to_array with trailing delimiter" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28814,7 +28940,7 @@ test "string_to_array with leading delimiter" {
     const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
     const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -28832,7 +28958,7 @@ test "to_hex with negative number" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // PostgreSQL returns 'ffffffffffffffff' for -1 in 64-bit
@@ -28848,7 +28974,7 @@ test "to_hex with large positive number" {
     const args = [_]*const ast.Expr{&num_expr};
     const fc = .{ .name = "to_hex", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("f4240", result.text);
@@ -28866,7 +28992,7 @@ test "width_bucket at exact low boundary" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -28886,7 +29012,7 @@ test "width_bucket with negative range" {
     const args = [_]*const ast.Expr{ &operand_expr, &low_expr, &high_expr, &count_expr };
     const fc = .{ .name = "width_bucket", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 3), result.integer);
@@ -28917,7 +29043,7 @@ test "array_position with NULL element in array matches NULL search" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 2), result.integer);
@@ -28949,7 +29075,7 @@ test "array_position with start index at array length" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &start_expr };
     const fc = .{ .name = "array_position", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -28979,7 +29105,7 @@ test "array_remove removes NULL elements when NULL is search element" {
     const args = [_]*const ast.Expr{ array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -29012,7 +29138,7 @@ test "array_remove all elements removes all occurrences" {
     const args = [_]*const ast.Expr{ array_expr, &remove_expr };
     const fc = .{ .name = "array_remove", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 0), result.array.len);
@@ -29032,7 +29158,7 @@ test "to_date leap year Feb 29 in year 2000 (divisible by 400)" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .date);
 }
@@ -29047,7 +29173,7 @@ test "to_date non-leap year 1900 rejects Feb 29" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29061,7 +29187,7 @@ test "to_date leap year 2024 accepts Feb 29" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .date);
 }
@@ -29075,7 +29201,7 @@ test "to_date common year 2023 rejects Feb 29" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29089,7 +29215,7 @@ test "to_date invalid month 13 returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29103,7 +29229,7 @@ test "to_date Feb 30 returns NULL" {
     const args = [_]*const ast.Expr{ &text_expr, &fmt_expr };
     const fc = .{ .name = "to_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29130,7 +29256,7 @@ test "array_append with NULL element adds null_value to array" {
     const args = [_]*const ast.Expr{ array_expr, &null_elem };
     const fc = .{ .name = "array_append", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29161,7 +29287,7 @@ test "array_prepend with NULL element adds null_value at front" {
     const args = [_]*const ast.Expr{ &null_elem, array_expr };
     const fc = .{ .name = "array_prepend", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29198,7 +29324,7 @@ test "array_dims returns dimension subscripts for 3-element array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_dims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("[1:3]", result.text);
@@ -29222,7 +29348,7 @@ test "array_dims returns dimension subscripts for 1-element array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_dims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("[1:1]", result.text);
@@ -29242,7 +29368,7 @@ test "array_dims returns NULL for empty array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_dims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29256,7 +29382,7 @@ test "array_dims with NULL array returns NULL" {
     const args = [_]*const ast.Expr{&array_expr};
     const fc = .{ .name = "array_dims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29285,7 +29411,7 @@ test "array_ndims returns 1 for 3-element integer array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_ndims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -29312,7 +29438,7 @@ test "array_ndims returns 1 for text array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_ndims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -29332,7 +29458,7 @@ test "array_ndims returns NULL for empty array" {
     const args = [_]*const ast.Expr{array_expr};
     const fc = .{ .name = "array_ndims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29346,7 +29472,7 @@ test "array_ndims with NULL array returns NULL" {
     const args = [_]*const ast.Expr{&array_expr};
     const fc = .{ .name = "array_ndims", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29370,7 +29496,7 @@ test "array_fill fills with integer value" {
     const args = [_]*const ast.Expr{ &value_expr, dim_expr };
     const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29398,7 +29524,7 @@ test "array_fill fills with text value" {
     const args = [_]*const ast.Expr{ &value_expr, dim_expr };
     const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -29425,7 +29551,7 @@ test "array_fill with NULL value creates array of NULLs" {
     const args = [_]*const ast.Expr{ &value_expr, dim_expr };
     const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -29452,7 +29578,7 @@ test "array_fill with zero length creates empty array" {
     const args = [_]*const ast.Expr{ &value_expr, dim_expr };
     const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 0), result.array.len);
@@ -29469,7 +29595,7 @@ test "array_fill with NULL dimensions returns NULL" {
     const args = [_]*const ast.Expr{ &value_expr, &dim_expr };
     const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29505,7 +29631,7 @@ test "array_positions finds all positions of element" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_positions", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -29538,7 +29664,7 @@ test "array_positions returns empty array when element not found" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_positions", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 0), result.array.len);
@@ -29569,7 +29695,7 @@ test "array_positions finds text element positions" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_positions", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -29587,7 +29713,7 @@ test "array_positions with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &search_expr };
     const fc = .{ .name = "array_positions", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29617,7 +29743,7 @@ test "array_positions matches NULL elements in array" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr };
     const fc = .{ .name = "array_positions", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -29653,7 +29779,7 @@ test "array_replace replaces all occurrences of element" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &replace_expr };
     const fc = .{ .name = "array_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 4), result.array.len);
@@ -29689,7 +29815,7 @@ test "array_replace with text elements" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &replace_expr };
     const fc = .{ .name = "array_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29724,7 +29850,7 @@ test "array_replace when element not found returns unchanged array" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &replace_expr };
     const fc = .{ .name = "array_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29744,7 +29870,7 @@ test "array_replace with NULL array returns NULL" {
     const args = [_]*const ast.Expr{ &array_expr, &search_expr, &replace_expr };
     const fc = .{ .name = "array_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29775,7 +29901,7 @@ test "array_replace replaces NULL elements with value" {
     const args = [_]*const ast.Expr{ array_expr, &search_expr, &replace_expr };
     const fc = .{ .name = "array_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -29800,7 +29926,7 @@ test "regexp_like matches substring" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -29816,7 +29942,7 @@ test "regexp_like does not match" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == false);
@@ -29832,7 +29958,7 @@ test "regexp_like with . wildcard" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -29848,7 +29974,7 @@ test "regexp_like with ^ anchor" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -29864,7 +29990,7 @@ test "regexp_like with $ anchor" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -29880,7 +30006,7 @@ test "regexp_like with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29895,7 +30021,7 @@ test "regexp_like with NULL pattern" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29911,7 +30037,7 @@ test "regexp_like case-insensitive flag" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &flags_expr };
     const fc = .{ .name = "regexp_like", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
@@ -29929,7 +30055,7 @@ test "regexp_match simple match with whole string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -29946,7 +30072,7 @@ test "regexp_match single capture group" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -29963,7 +30089,7 @@ test "regexp_match no match returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29978,7 +30104,7 @@ test "regexp_match with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -29993,7 +30119,7 @@ test "regexp_match with NULL pattern" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30008,7 +30134,7 @@ test "regexp_match multiple capture groups" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
@@ -30026,7 +30152,7 @@ test "regexp_match first match only" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_match", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 1), result.array.len);
@@ -30046,7 +30172,7 @@ test "regexp_replace simple replace first" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello there", result.text);
@@ -30063,7 +30189,7 @@ test "regexp_replace with empty replacement" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello ", result.text);
@@ -30081,7 +30207,7 @@ test "regexp_replace all occurrences with g flag" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr, &flags_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("dog bat dog", result.text);
@@ -30098,7 +30224,7 @@ test "regexp_replace no match returns original" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -30115,7 +30241,7 @@ test "regexp_replace with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30131,7 +30257,7 @@ test "regexp_replace with NULL pattern" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30148,7 +30274,7 @@ test "regexp_replace case-insensitive flag" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &repl_expr, &flags_expr };
     const fc = .{ .name = "regexp_replace", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hi world", result.text);
@@ -30166,7 +30292,7 @@ test "regexp_count counts non-overlapping matches" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 2), result.integer);
@@ -30182,7 +30308,7 @@ test "regexp_count with greedy quantifier" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -30198,7 +30324,7 @@ test "regexp_count single character pattern" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 4), result.integer);
@@ -30214,7 +30340,7 @@ test "regexp_count no match returns zero" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -30230,7 +30356,7 @@ test "regexp_count with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30247,7 +30373,7 @@ test "regexp_count case-insensitive flag" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &flags_expr };
     const fc = .{ .name = "regexp_count", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 3), result.integer);
@@ -30265,7 +30391,7 @@ test "regexp_substr returns matching text" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("world", result.text);
@@ -30283,7 +30409,7 @@ test "regexp_substr second occurrence" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &occ_expr };
     const fc = .{ .name = "regexp_substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("two", result.text);
@@ -30299,7 +30425,7 @@ test "regexp_substr no match returns NULL" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30314,7 +30440,7 @@ test "regexp_substr with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30332,7 +30458,7 @@ test "regexp_substr case-insensitive flag" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &occ_expr, &flags_expr };
     const fc = .{ .name = "regexp_substr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -30350,7 +30476,7 @@ test "regexp_instr returns 1-indexed position of match" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 7), result.integer);
@@ -30366,7 +30492,7 @@ test "regexp_instr no match returns zero" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 0), result.integer);
@@ -30382,7 +30508,7 @@ test "regexp_instr with NULL string" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -30399,7 +30525,7 @@ test "regexp_instr second occurrence" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &occ_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 13), result.integer);
@@ -30418,7 +30544,7 @@ test "regexp_instr with end_option 1 returns position after match end" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &occ_expr, &end_opt_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 12), result.integer);
@@ -30437,7 +30563,7 @@ test "regexp_instr with end_option 0 returns position of match start" {
     const args = [_]*const ast.Expr{ &str_expr, &pat_expr, &start_expr, &occ_expr, &end_opt_expr };
     const fc = .{ .name = "regexp_instr", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 7), result.integer);
@@ -30481,7 +30607,7 @@ test "var_pop calculates population variance for numeric values" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30509,7 +30635,7 @@ test "var_pop with single row returns 0.0" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30544,7 +30670,7 @@ test "var_pop with all NULL values returns NULL" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30584,7 +30710,7 @@ test "var_pop with mixed NULL and numeric values skips NULLs" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30626,7 +30752,7 @@ test "var_samp calculates sample variance" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30654,7 +30780,7 @@ test "var_samp with single row returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30688,7 +30814,7 @@ test "var_samp with two rows calculates correctly" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30722,7 +30848,7 @@ test "variance is alias for var_samp" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30763,7 +30889,7 @@ test "stddev_pop calculates population standard deviation" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30791,7 +30917,7 @@ test "stddev_pop with single row returns 0.0" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30833,7 +30959,7 @@ test "stddev_samp calculates sample standard deviation" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30861,7 +30987,7 @@ test "stddev_samp with single row returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30900,7 +31026,7 @@ test "stddev is alias for stddev_samp" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30940,7 +31066,7 @@ test "every is alias for bool_and" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -30980,7 +31106,7 @@ test "every returns false when one flag is false" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31003,7 +31129,7 @@ test "make_date constructs valid date from year, month, day" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("2023-06-15", result.text);
@@ -31020,7 +31146,7 @@ test "make_date with invalid month (>12) returns NULL" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31036,7 +31162,7 @@ test "make_date with invalid day (>31) returns NULL" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31052,7 +31178,7 @@ test "make_date with NULL month returns NULL" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31068,7 +31194,7 @@ test "make_date with NULL day returns NULL" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31084,7 +31210,7 @@ test "make_time constructs valid time from hour, minute, second" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("14:30:45", result.text);
@@ -31101,7 +31227,7 @@ test "make_time with fractional seconds" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
 }
@@ -31117,7 +31243,7 @@ test "make_time with invalid hour (>23) returns NULL" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31133,7 +31259,7 @@ test "make_time with NULL hour returns NULL" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31153,7 +31279,7 @@ test "make_timestamp constructs valid timestamp" {
         [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr, &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("2023-06-15 14:30:45", result.text);
@@ -31174,7 +31300,7 @@ test "make_timestamp with invalid month returns NULL" {
         [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr, &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31194,7 +31320,7 @@ test "make_timestamp with invalid hour returns NULL" {
         [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr, &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31214,7 +31340,7 @@ test "make_timestamp with NULL day returns NULL" {
         [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr, &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_timestamp", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31229,7 +31355,7 @@ test "age(timestamp1, timestamp2) calculates interval between two timestamps" {
     const args = [_]*const ast.Expr{ &ts1_expr, &ts2_expr };
     const fc = .{ .name = "age", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     // Result is an interval representing the difference
     try std.testing.expect(result != .null_value);
@@ -31244,7 +31370,7 @@ test "age(timestamp) calculates interval from timestamp to now" {
     const args = [_]*const ast.Expr{&ts_expr};
     const fc = .{ .name = "age", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     // Result should be an interval
     try std.testing.expect(result != .null_value);
@@ -31259,7 +31385,7 @@ test "age with NULL timestamp returns NULL" {
     const args = [_]*const ast.Expr{&ts_expr};
     const fc = .{ .name = "age", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31274,7 +31400,7 @@ test "age with NULL second timestamp returns NULL" {
     const args = [_]*const ast.Expr{ &ts1_expr, &ts2_expr };
     const fc = .{ .name = "age", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31289,7 +31415,7 @@ test "age(timestamp1, timestamp2) validates interval fields" {
     const args = [_]*const ast.Expr{ &ts1_expr, &ts2_expr };
     const fc = .{ .name = "age", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .interval);
@@ -31310,7 +31436,7 @@ test "make_date with leap year Feb 29 returns valid date" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -31328,7 +31454,7 @@ test "make_date with non-leap year Feb 29 returns NULL" {
     const args = [_]*const ast.Expr{ &year_expr, &month_expr, &day_expr };
     const fc = .{ .name = "make_date", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -31345,7 +31471,7 @@ test "make_time with seconds boundary (sec=59) returns valid time" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -31363,7 +31489,7 @@ test "make_time with seconds >= 60 returns NULL" {
     const args = [_]*const ast.Expr{ &hour_expr, &min_expr, &sec_expr };
     const fc = .{ .name = "make_time", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -31389,7 +31515,7 @@ test "variance with single row returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31416,7 +31542,7 @@ test "stddev with single row returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31435,7 +31561,7 @@ test "coalesce returns first non-NULL value" {
     const args = [_]*const ast.Expr{ &null_expr, &int_expr, &int2_expr };
     const fc = .{ .name = "coalesce", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 42), result.integer);
@@ -31450,7 +31576,7 @@ test "coalesce with all NULL values returns NULL" {
     const args = [_]*const ast.Expr{ &n1, &n2 };
     const fc = .{ .name = "coalesce", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31464,7 +31590,7 @@ test "coalesce with first value non-NULL skips rest" {
     const args = [_]*const ast.Expr{ &str_expr, &int_expr };
     const fc = .{ .name = "coalesce", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("hello", result.text);
@@ -31479,7 +31605,7 @@ test "nullif returns NULL when values are equal" {
     const args = [_]*const ast.Expr{ &val1, &val2 };
     const fc = .{ .name = "nullif", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31493,7 +31619,7 @@ test "nullif returns first value when values differ" {
     const args = [_]*const ast.Expr{ &val1, &val2 };
     const fc = .{ .name = "nullif", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -31508,7 +31634,7 @@ test "nullif with string equality returns NULL" {
     const args = [_]*const ast.Expr{ &val1, &val2 };
     const fc = .{ .name = "nullif", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31523,7 +31649,7 @@ test "greatest returns maximum of integer arguments" {
     const args = [_]*const ast.Expr{ &a, &b, &c };
     const fc = .{ .name = "greatest", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 7), result.integer);
@@ -31538,7 +31664,7 @@ test "greatest skips NULL values" {
     const args = [_]*const ast.Expr{ &n, &a };
     const fc = .{ .name = "greatest", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -31553,7 +31679,7 @@ test "greatest with all NULL values returns NULL" {
     const args = [_]*const ast.Expr{ &n1, &n2 };
     const fc = .{ .name = "greatest", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31568,7 +31694,7 @@ test "least returns minimum of integer arguments" {
     const args = [_]*const ast.Expr{ &a, &b, &c };
     const fc = .{ .name = "least", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 1), result.integer);
@@ -31583,7 +31709,7 @@ test "least skips NULL values" {
     const args = [_]*const ast.Expr{ &a, &n };
     const fc = .{ .name = "least", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 5), result.integer);
@@ -31597,7 +31723,7 @@ test "least with all NULL values returns NULL" {
     const args = [_]*const ast.Expr{&n};
     const fc = .{ .name = "least", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -31610,7 +31736,7 @@ test "typeof returns 'integer' for integer value" {
     const args = [_]*const ast.Expr{&int_expr};
     const fc = .{ .name = "typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("integer", result.text);
@@ -31624,7 +31750,7 @@ test "typeof returns 'text' for string value" {
     const args = [_]*const ast.Expr{&str_expr};
     const fc = .{ .name = "typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("text", result.text);
@@ -31638,7 +31764,7 @@ test "typeof returns 'null' for NULL value" {
     const args = [_]*const ast.Expr{&null_expr};
     const fc = .{ .name = "typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("null", result.text);
@@ -31652,7 +31778,7 @@ test "typeof returns 'real' for float value" {
     const args = [_]*const ast.Expr{&float_expr};
     const fc = .{ .name = "typeof", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("real", result.text);
@@ -31699,7 +31825,7 @@ test "corr calculates pearson correlation for perfect positive linear data" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31729,7 +31855,7 @@ test "corr with less than 2 rows returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31784,7 +31910,7 @@ test "corr skips rows where either Y or X is NULL" {
 
     var rows = [_]Row{ row1, row2, row3, row4, row5 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31829,7 +31955,7 @@ test "covar_pop calculates population covariance" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31851,7 +31977,7 @@ test "covar_pop with empty rows returns NULL" {
 
     var rows = [_]Row{};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31895,7 +32021,7 @@ test "covar_samp calculates sample covariance" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31925,7 +32051,7 @@ test "covar_samp with single row returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31968,7 +32094,7 @@ test "regr_slope calculates linear regression slope" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -31998,7 +32124,7 @@ test "regr_slope with less than 2 rows returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32040,7 +32166,7 @@ test "regr_slope when var_samp(X) is zero returns NULL" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32084,7 +32210,7 @@ test "regr_intercept calculates y-intercept of regression line" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32114,7 +32240,7 @@ test "regr_intercept with less than 2 rows returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32157,7 +32283,7 @@ test "regr_r2 calculates R-squared (coefficient of determination)" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32187,7 +32313,7 @@ test "regr_r2 when corr is NULL returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32242,7 +32368,7 @@ test "regr_count returns count of non-NULL (Y,X) pairs" {
 
     var rows = [_]Row{ row1, row2, row3, row4, row5 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32280,7 +32406,7 @@ test "regr_count with no valid pairs returns 0" {
 
     var rows = [_]Row{ row1, row2 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32336,7 +32462,7 @@ test "regr_avgx returns average of X over non-NULL pairs" {
 
     var rows = [_]Row{ row1, row2, row3, row4, row5 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32366,7 +32492,7 @@ test "regr_avgx with no valid pairs returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32421,7 +32547,7 @@ test "regr_avgy returns average of Y over non-NULL pairs" {
 
     var rows = [_]Row{ row1, row2, row3, row4, row5 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32451,7 +32577,7 @@ test "regr_avgy with no valid pairs returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32494,7 +32620,7 @@ test "regr_sxx calculates sum of squared X deviations" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32524,7 +32650,7 @@ test "regr_sxx with no valid pairs returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32567,7 +32693,7 @@ test "regr_syy calculates sum of squared Y deviations" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32597,7 +32723,7 @@ test "regr_syy with no valid pairs returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32641,7 +32767,7 @@ test "regr_sxy calculates sum of cross products of deviations" {
 
     var rows = [_]Row{ row1, row2, row3 };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32671,7 +32797,7 @@ test "regr_sxy with no valid pairs returns NULL" {
 
     var rows = [_]Row{row1};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -32697,7 +32823,7 @@ test "row_to_json basic two columns converts to JSON object" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return text (JSON string)
@@ -32726,7 +32852,7 @@ test "row_to_json with NULL value converts to null in JSON" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return text
@@ -32754,7 +32880,7 @@ test "row_to_json with no matching prefix returns NULL" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return NULL
@@ -32778,7 +32904,7 @@ test "row_to_json with single real-valued column" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return text (JSON)
@@ -32811,7 +32937,7 @@ test "row_to_json with pretty=false produces compact JSON" {
     const args = [_]*const ast.Expr{ &arg, &pretty_arg };
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return text
@@ -32845,7 +32971,7 @@ test "row_to_json with pretty=true produces formatted JSON" {
     const args = [_]*const ast.Expr{ &arg, &pretty_arg };
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return text
@@ -32868,7 +32994,7 @@ test "row_to_json with NULL argument returns NULL" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     // Should return NULL
@@ -32892,7 +33018,7 @@ test "row_to_json with unqualified column names" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return NULL (prefix doesn't match unqualified names)
@@ -32922,7 +33048,7 @@ test "row_to_json with mixed data types" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "row_to_json", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
     // Should return valid JSON with all fields
@@ -32945,7 +33071,7 @@ test "version() returns text starting with 'Silica'" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "version", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -32960,7 +33086,7 @@ test "version() with arguments should fail" {
     const args = [_]*const ast.Expr{&arg};
     const fc = .{ .name = "version", .args = &args, .distinct = false };
 
-    const result = evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     try std.testing.expect(result == error.TypeError);
 }
 
@@ -32969,7 +33095,7 @@ test "current_user() returns 'silica'" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "current_user", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -32981,7 +33107,7 @@ test "current_schema() returns 'public'" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "current_schema", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -32993,7 +33119,7 @@ test "current_database() returns 'silica'" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "current_database", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
@@ -33005,7 +33131,7 @@ test "clock_timestamp() returns timestamp value (not null)" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "clock_timestamp", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .timestamp);
@@ -33017,7 +33143,7 @@ test "txid_current() with null catalog returns fallback stub value 1" {
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
 
     const fc = .{ .name = "txid_current", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33038,7 +33164,7 @@ test "num_nulls counts NULL arguments correctly" {
     const args = [_]*const ast.Expr{ &lit1, &null1, &lit2, &null2 };
     const fc = .{ .name = "num_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33055,7 +33181,7 @@ test "num_nulls with zero NULL values" {
     const args = [_]*const ast.Expr{ &lit1, &lit2, &lit3 };
     const fc = .{ .name = "num_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33071,7 +33197,7 @@ test "num_nulls with all NULL values" {
     const args = [_]*const ast.Expr{ &null1, &null2 };
     const fc = .{ .name = "num_nulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33089,7 +33215,7 @@ test "num_nonnulls counts non-NULL arguments correctly" {
     const args = [_]*const ast.Expr{ &lit1, &null1, &lit2, &null2 };
     const fc = .{ .name = "num_nonnulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33105,7 +33231,7 @@ test "num_nonnulls with all NULL values" {
     const args = [_]*const ast.Expr{ &null1, &null2 };
     const fc = .{ .name = "num_nonnulls", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .integer);
@@ -33120,7 +33246,7 @@ test "setseed accepts valid seed value and returns NULL" {
     const args = [_]*const ast.Expr{&seed};
     const fc = .{ .name = "setseed", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -33134,7 +33260,7 @@ test "setseed accepts seed in range [-1.0, 1.0]" {
     const args = [_]*const ast.Expr{&seed};
     const fc = .{ .name = "setseed", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
     try std.testing.expect(result == .null_value);
@@ -33148,7 +33274,7 @@ test "setseed rejects seed outside valid range" {
     const args = [_]*const ast.Expr{&seed};
     const fc = .{ .name = "setseed", .args = &args, .distinct = false };
 
-    const result = evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     try std.testing.expect(result == error.TypeError);
 }
 
@@ -33160,7 +33286,7 @@ test "setseed rejects negative seed outside valid range" {
     const args = [_]*const ast.Expr{&seed};
     const fc = .{ .name = "setseed", .args = &args, .distinct = false };
 
-    const result = evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     try std.testing.expect(result == error.TypeError);
 }
 
@@ -33185,7 +33311,7 @@ test "json_object_agg basic text key integer value" {
         .{ .columns = &.{ "k", "v" }, .values = &row2_vals, .allocator = allocator },
     };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -33214,7 +33340,7 @@ test "json_object_agg NULL key row is skipped" {
         .{ .columns = &.{ "k", "v" }, .values = &row2_vals, .allocator = allocator },
     };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -33239,7 +33365,7 @@ test "json_object_agg NULL value included as JSON null" {
         .{ .columns = &.{ "k", "v" }, .values = &row_vals, .allocator = allocator },
     };
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
     defer result.free(allocator);
 
@@ -33260,7 +33386,7 @@ test "json_object_agg empty group returns NULL" {
 
     var rows = [_]Row{};
 
-    var agg_op = AggregateOp.init(allocator, undefined, &.{}, &.{agg_expr});
+    var agg_op = AggregateOp.init(std.testing.io, allocator, undefined, &.{}, &.{agg_expr});
     const result = agg_op.computeAggregate(agg_expr, &rows);
 
     try std.testing.expect(result == .null_value);
@@ -33418,7 +33544,7 @@ test "JSON_VALUE extract string scalar from $.name" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Alice", result.text);
@@ -33434,7 +33560,7 @@ test "JSON_VALUE extract integer from $.age" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("30", result.text);
@@ -33450,7 +33576,7 @@ test "JSON_VALUE extract nested value from $.address.city" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("NYC", result.text);
@@ -33466,7 +33592,7 @@ test "JSON_VALUE extract from array element $.tags[0]" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("red", result.text);
@@ -33482,7 +33608,7 @@ test "JSON_VALUE returns NULL when path does not exist" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -33497,7 +33623,7 @@ test "JSON_VALUE returns NULL when JSON input is NULL" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_VALUE", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
 }
@@ -33512,7 +33638,7 @@ test "JSON_QUERY extract JSON array $.tags" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_QUERY", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // JSON_QUERY returns the array as a JSON text string
@@ -33532,7 +33658,7 @@ test "JSON_QUERY extract JSON object $.address" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_QUERY", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     // JSON_QUERY returns the object as a JSON text string
@@ -33550,7 +33676,7 @@ test "JSON_EXISTS returns true when path exists" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_EXISTS", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expectEqual(true, result.boolean);
@@ -33566,7 +33692,7 @@ test "JSON_EXISTS returns false when path does not exist" {
     const args = [_]*const ast.Expr{ &json_expr, &path_expr };
     const fc = .{ .name = "JSON_EXISTS", .args = &args, .distinct = false };
 
-    const result = try evalFunctionCall(allocator, fc, &empty_row, null);
+    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .boolean);
     try std.testing.expectEqual(false, result.boolean);
@@ -33587,7 +33713,7 @@ test "step 5: IndexScanOp.covering fast path decodes covering entry and returns 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -33595,7 +33721,7 @@ test "step 5: IndexScanOp.covering fast path decodes covering entry and returns 
         try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_covering.db", .{dir_path});
 
     // Create a test pager and buffer pool
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate and initialize the root page
@@ -33674,14 +33800,14 @@ test "step 5: IndexScanOp.covering with column reordering/subset returns correct
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_reorder.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -33758,13 +33884,13 @@ test "step 5: IndexScanOp.covering MVCC filters invisible tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_mvcc.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -33820,6 +33946,7 @@ test "step 5: IndexScanOp.covering MVCC filters invisible tuples" {
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed (none active)
     const mvcc_ctx = MvccContext{
+        .io = std.testing.io,
         .enabled = true,
         .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
         .current_xid = 30,
@@ -33839,14 +33966,14 @@ test "step 5: IndexScanOp.covering with missing index entry returns null" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_missing.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -33886,14 +34013,14 @@ test "step 5: IndexOnlyScanOp iterates covering index B+Tree returning all rows"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_scan_iterate.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34010,13 +34137,13 @@ test "step 5: IndexOnlyScanOp MVCC filters invisible rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_mvcc.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34093,6 +34220,7 @@ test "step 5: IndexOnlyScanOp MVCC filters invisible rows" {
 
     // Set MVCC context: snapshot sees xids < 31 as committed (none active)
     const mvcc_ctx = MvccContext{
+        .io = std.testing.io,
         .enabled = true,
         .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
         .current_xid = 30,
@@ -34128,13 +34256,13 @@ test "step 5: IndexOnlyScanOp returns empty result on empty index" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34182,14 +34310,14 @@ test "step 5b: IndexOnlyScanOp with composite_key decodes indexed column correct
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_step5b_index_only_composite.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34343,7 +34471,7 @@ test "phase 0c: IndexScanOp.composite_key multi-row returns all rows under same 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34351,7 +34479,7 @@ test "phase 0c: IndexScanOp.composite_key multi-row returns all rows under same 
         try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_multi_row.db", .{dir_path});
 
     // Setup: create index and data B+Trees
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34442,14 +34570,14 @@ test "phase 0c: IndexScanOp.composite_key MVCC filters but continues to next row
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_mvcc_filter.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34516,6 +34644,7 @@ test "phase 0c: IndexScanOp.composite_key MVCC filters but continues to next row
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
     const mvcc_ctx = MvccContext{
+        .io = std.testing.io,
         .enabled = true,
         .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
         .current_xid = 30,
@@ -34542,14 +34671,14 @@ test "phase 0c: IndexScanOp.composite_key orphaned entry doesn't terminate scan"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_orphan.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34623,14 +34752,14 @@ test "phase 0c: IndexScanOp.composite_key=false (legacy) single-row point lookup
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_legacy_single_row.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34697,14 +34826,14 @@ test "phase 0c: IndexScanOp.composite_key empty match returns null immediately" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -34756,14 +34885,14 @@ test "BitmapIndexScanOp point lookup single match (composite_key=false)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page for the index
@@ -34802,14 +34931,14 @@ test "BitmapIndexScanOp point lookup no match (composite_key=false)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_no_match.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page for the index
@@ -34845,14 +34974,14 @@ test "BitmapIndexScanOp composite-key lookup multiple matches" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_composite.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page for the index
@@ -34909,7 +35038,7 @@ test "BitmapIndexScanOp composite-key lookup no match" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -34919,7 +35048,7 @@ test "BitmapIndexScanOp composite-key lookup no match" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page for the index
@@ -34958,14 +35087,14 @@ test "BitmapIndexScanOp memory cleanup" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path =
         try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_memory.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page
@@ -35006,13 +35135,13 @@ test "BitmapAndOp with two inputs partial overlap" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_overlap_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35036,7 +35165,7 @@ test "BitmapAndOp with two inputs partial overlap" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_overlap_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35085,13 +35214,13 @@ test "BitmapOrOp with two inputs partial overlap" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_overlap_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35114,7 +35243,7 @@ test "BitmapOrOp with two inputs partial overlap" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_overlap_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35163,13 +35292,13 @@ test "BitmapAndOp with three inputs all common" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_three_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35191,7 +35320,7 @@ test "BitmapAndOp with three inputs all common" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_three_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35213,7 +35342,7 @@ test "BitmapAndOp with three inputs all common" {
     var path3_buf: [512]u8 = undefined;
     const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_and_three_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(allocator, path3, .{});
+    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
     defer pager3.deinit();
 
     const index_root3 = try pager3.allocPage();
@@ -35260,13 +35389,13 @@ test "BitmapOrOp with three disjoint sets" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_disjoint_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35287,7 +35416,7 @@ test "BitmapOrOp with three disjoint sets" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_disjoint_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35308,7 +35437,7 @@ test "BitmapOrOp with three disjoint sets" {
     var path3_buf: [512]u8 = undefined;
     const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_or_disjoint_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(allocator, path3, .{});
+    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
     defer pager3.deinit();
 
     const index_root3 = try pager3.allocPage();
@@ -35353,13 +35482,13 @@ test "BitmapAndOp with single input returns input unchanged" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_and_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -35397,13 +35526,13 @@ test "BitmapOrOp with single input returns input unchanged" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_or_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const index_root = try pager.allocPage();
@@ -35441,14 +35570,14 @@ test "BitmapAndOp with disjoint sets returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 =
         try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_disjoint_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35470,7 +35599,7 @@ test "BitmapAndOp with disjoint sets returns empty" {
     const path2 =
         try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_disjoint_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35510,14 +35639,14 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 =
         try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_disjoint_pair_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35539,7 +35668,7 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     const path2 =
         try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_disjoint_pair_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35581,13 +35710,13 @@ test "BitmapAndOp with one empty input returns empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_empty_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35607,7 +35736,7 @@ test "BitmapAndOp with one empty input returns empty" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_empty_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35646,13 +35775,13 @@ test "BitmapOrOp with one empty input returns non-empty" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_empty_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35672,7 +35801,7 @@ test "BitmapOrOp with one empty input returns non-empty" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_empty_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35713,13 +35842,13 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_nest_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35740,7 +35869,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_nest_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35761,7 +35890,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     var path3_buf: [512]u8 = undefined;
     const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_nest_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(allocator, path3, .{});
+    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
     defer pager3.deinit();
 
     const index_root3 = try pager3.allocPage();
@@ -35813,14 +35942,14 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 =
         try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_reusable_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35841,7 +35970,7 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     const path2 =
         try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_reusable_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35888,13 +36017,13 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path1_buf: [512]u8 = undefined;
     const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_reusable_1.db", .{dir_path});
 
-    var pager1 = try Pager.init(allocator, path1, .{});
+    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
     defer pager1.deinit();
 
     const index_root1 = try pager1.allocPage();
@@ -35914,7 +36043,7 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_reusable_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(allocator, path2, .{});
+    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
     defer pager2.deinit();
 
     const index_root2 = try pager2.allocPage();
@@ -35963,7 +36092,7 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -35974,10 +36103,10 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     const index_path =
         try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_basic_index.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     // Allocate data B+Tree root
@@ -36051,7 +36180,7 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36066,13 +36195,13 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     const index2_path =
         try std.fmt.bufPrint(&index2_path_buf, "{s}/test_bitmap_heap_and_idx2.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index1_pager = try Pager.init(allocator, index1_path, .{});
+    var index1_pager = try Pager.init(std.testing.io, allocator, index1_path, .{});
     defer index1_pager.deinit();
 
-    var index2_pager = try Pager.init(allocator, index2_path, .{});
+    var index2_pager = try Pager.init(std.testing.io, allocator, index2_path, .{});
     defer index2_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36168,7 +36297,7 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36183,13 +36312,13 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
     const index2_path =
         try std.fmt.bufPrint(&index2_path_buf, "{s}/test_bitmap_heap_or_idx2.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index1_pager = try Pager.init(allocator, index1_path, .{});
+    var index1_pager = try Pager.init(std.testing.io, allocator, index1_path, .{});
     defer index1_pager.deinit();
 
-    var index2_pager = try Pager.init(allocator, index2_path, .{});
+    var index2_pager = try Pager.init(std.testing.io, allocator, index2_path, .{});
     defer index2_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36280,7 +36409,7 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36297,10 +36426,10 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
         .{dir_path},
     );
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36354,6 +36483,7 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
     const mvcc_ctx = MvccContext{
+        .io = std.testing.io,
         .enabled = true,
         .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
         .current_xid = 30,
@@ -36373,7 +36503,7 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36390,10 +36520,10 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
         .{dir_path},
     );
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36447,6 +36577,7 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
     const mvcc_ctx = MvccContext{
+        .io = std.testing.io,
         .enabled = true,
         .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
         .current_xid = 30,
@@ -36473,7 +36604,7 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36484,10 +36615,10 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
     const index_path =
         try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_orphan_idx.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36573,7 +36704,7 @@ test "BitmapHeapScanOp with empty RowKeySet returns null immediately" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36584,10 +36715,10 @@ test "BitmapHeapScanOp with empty RowKeySet returns null immediately" {
     const index_path =
         try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_empty_idx.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36633,7 +36764,7 @@ test "BitmapHeapScanOp memory cleanup with close()" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36644,10 +36775,10 @@ test "BitmapHeapScanOp memory cleanup with close()" {
     const index_path =
         try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_cleanup_idx.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36709,7 +36840,7 @@ test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var data_path_buf: [512]u8 = undefined;
@@ -36720,10 +36851,10 @@ test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (
     const index_path =
         try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_padrow_idx.db", .{dir_path});
 
-    var data_pager = try Pager.init(allocator, data_path, .{});
+    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
     defer data_pager.deinit();
 
-    var index_pager = try Pager.init(allocator, index_path, .{});
+    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
     defer index_pager.deinit();
 
     const data_root = try data_pager.allocPage();
@@ -36873,7 +37004,7 @@ test "MatchRecognizeOp ONE ROW PER MATCH basic case: V-shape pattern" {
     };
 
     // Construct MatchRecognizeOp (will fail to compile until implemented)
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Expect one output row (ONE ROW PER MATCH)
@@ -36930,7 +37061,7 @@ test "MatchRecognizeOp ALL ROWS PER MATCH basic case: each matched row becomes o
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // With ALL ROWS PER MATCH, expect 5 output rows (one per matched input row)
@@ -36979,7 +37110,7 @@ test "MatchRecognizeOp multi-partition correctness: matches don't cross partitio
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Expect 2 matches (one per partition)
@@ -37025,7 +37156,7 @@ test "MatchRecognizeOp AFTER MATCH SKIP TO NEXT ROW: overlapping matches" {
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Count matches with SKIP TO NEXT ROW (expect more matches due to overlap)
@@ -37069,7 +37200,7 @@ test "MatchRecognizeOp AFTER MATCH SKIP PAST LAST ROW: non-overlapping matches" 
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Count matches with SKIP PAST LAST ROW (expect fewer matches)
@@ -37126,7 +37257,7 @@ test "MatchRecognizeOp PREV/FIRST/LAST navigation in DEFINE: correct row access"
         .define = &define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Should produce at least one match where PREV correctly references prior values
@@ -37176,7 +37307,7 @@ test "MatchRecognizeOp no match found: pattern never matches input" {
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Expect zero output rows (no matches)
@@ -37206,7 +37337,7 @@ test "MatchRecognizeOp empty input: zero input rows produces zero output rows" {
         .define = define_items,
     };
 
-    var match_op = MatchRecognizeOp.init(allocator, data.iterator(), spec, null);
+    var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // First next() should return null immediately

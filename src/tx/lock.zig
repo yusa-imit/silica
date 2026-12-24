@@ -14,6 +14,7 @@
 //! Currently single-threaded but designed for future multi-threaded use.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zuda = @import("zuda");
 
@@ -105,7 +106,7 @@ pub const RowLockInfo = struct {
     pub fn init() RowLockInfo {
         return .{
             .mode = .shared,
-            .holders = .{},
+            .holders = .empty,
         };
     }
 
@@ -179,7 +180,7 @@ pub const WaitForGraph = struct {
     pub fn addEdge(self: *WaitForGraph, allocator: Allocator, waiter: u32, blocker: u32) !void {
         const gop = try self.edges.getOrPut(allocator, waiter);
         if (!gop.found_existing) {
-            gop.value_ptr.* = .{};
+            gop.value_ptr.* = .empty;
         }
 
         // Don't add duplicate edges
@@ -333,11 +334,15 @@ pub const LockManager = struct {
     table_locks: std.AutoHashMapUnmanaged(u32, TableLockList),
     /// Wait-for graph for deadlock detection.
     wait_for: WaitForGraph,
-    /// Mutex protecting all mutable fields (row_locks, table_locks, wait_for).
-    mutex: std.Thread.Mutex = .{},
+    /// Used for `mutex` only. Must outlive the manager.
+    io: Io,
+    /// Mutex protecting all mutable fields (row_locks, table_locks, wait_for). Locked uncancelably:
+    /// the critical sections are short, do no I/O, and some callers cannot return an error.
+    mutex: Io.Mutex = .init,
 
-    pub fn init(allocator: Allocator) LockManager {
+    pub fn init(io: Io, allocator: Allocator) LockManager {
         return .{
+            .io = io,
             .allocator = allocator,
             .row_locks = .{},
             .table_locks = .{},
@@ -373,8 +378,8 @@ pub const LockManager = struct {
         target: LockTarget,
         mode: LockMode,
     ) LockError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Check for existing lock
         if (self.row_locks.getPtr(target)) |existing| {
@@ -412,8 +417,8 @@ pub const LockManager = struct {
 
     /// Release a specific row-level lock.
     pub fn releaseRowLock(self: *LockManager, xid: u32, target: LockTarget) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.row_locks.getPtr(target)) |info| {
             const is_empty = info.removeHolder(xid);
@@ -427,8 +432,8 @@ pub const LockManager = struct {
     /// Check if a row has a conflicting lock for the given mode.
     /// Returns true if acquiring the lock would conflict.
     pub fn hasConflict(self: *LockManager, xid: u32, target: LockTarget, mode: LockMode) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const existing = self.row_locks.get(target) orelse return false;
 
@@ -450,8 +455,8 @@ pub const LockManager = struct {
     /// Get the first lock holder for a row (for conflict reporting).
     /// Returns null if no lock exists.
     pub fn getRowLockHolder(self: *LockManager, target: LockTarget) ?u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const info = self.row_locks.get(target) orelse return null;
         if (info.holders.items.len == 0) return null;
@@ -467,12 +472,12 @@ pub const LockManager = struct {
         table_page_id: u32,
         mode: TableLockMode,
     ) LockError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const gop = try self.table_locks.getOrPut(self.allocator, table_page_id);
         if (!gop.found_existing) {
-            gop.value_ptr.* = .{};
+            gop.value_ptr.* = .empty;
         }
 
         const list = gop.value_ptr;
@@ -501,8 +506,8 @@ pub const LockManager = struct {
 
     /// Release a table-level lock.
     pub fn releaseTableLock(self: *LockManager, xid: u32, table_page_id: u32) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.table_locks.getPtr(table_page_id)) |list| {
             var idx: usize = 0;
@@ -527,8 +532,8 @@ pub const LockManager = struct {
 
     /// Release ALL locks held by a transaction (called on commit/rollback).
     pub fn releaseAllLocks(self: *LockManager, xid: u32) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Remove from wait-for graph
         self.wait_for.removeNode(self.allocator, xid);
@@ -586,8 +591,8 @@ pub const LockManager = struct {
     /// Record that `waiter_xid` is waiting for a lock held by `blocker_xid`.
     /// Then check for deadlock cycles. Returns DeadlockDetected if a cycle exists.
     pub fn addWaitEdge(self: *LockManager, waiter_xid: u32, blocker_xid: u32) LockError!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         try self.wait_for.addEdge(self.allocator, waiter_xid, blocker_xid);
         if (self.wait_for.hasCycle(self.allocator, waiter_xid)) {
@@ -599,8 +604,8 @@ pub const LockManager = struct {
 
     /// Remove all wait-for edges for a transaction (called on commit/abort).
     pub fn removeWaiter(self: *LockManager, xid: u32) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         self.wait_for.removeNode(self.allocator, xid);
     }
@@ -608,8 +613,8 @@ pub const LockManager = struct {
     /// Check if acquiring a row lock would cause a deadlock.
     /// Returns the blocker XID if deadlock would occur, null otherwise.
     pub fn wouldDeadlock(self: *LockManager, waiter_xid: u32, target: LockTarget) ?u32 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         const existing = self.row_locks.get(target) orelse return null;
 
@@ -629,16 +634,16 @@ pub const LockManager = struct {
 
     /// Count total active row locks.
     pub fn activeRowLockCount(self: *LockManager) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         return self.row_locks.count();
     }
 
     /// Count total active table locks.
     pub fn activeTableLockCount(self: *LockManager) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         var count: usize = 0;
         var it = self.table_locks.iterator();
@@ -650,8 +655,8 @@ pub const LockManager = struct {
 
     /// Return the number of active wait-for edges.
     pub fn activeWaitEdgeCount(self: *LockManager) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         return self.wait_for.edgeCount();
     }
@@ -744,7 +749,7 @@ test "RowLockInfo — basic operations" {
 
 test "LockManager — init and deinit" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), lm.activeRowLockCount());
@@ -753,7 +758,7 @@ test "LockManager — init and deinit" {
 
 test "LockManager — acquire and release row lock" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -768,7 +773,7 @@ test "LockManager — acquire and release row lock" {
 
 test "LockManager — shared row locks multiple holders" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -795,7 +800,7 @@ test "LockManager — shared row locks multiple holders" {
 
 test "LockManager — exclusive row lock conflict" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -816,7 +821,7 @@ test "LockManager — exclusive row lock conflict" {
 
 test "LockManager — shared + exclusive conflict" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -833,7 +838,7 @@ test "LockManager — shared + exclusive conflict" {
 
 test "LockManager — lock upgrade shared to exclusive" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -853,7 +858,7 @@ test "LockManager — lock upgrade shared to exclusive" {
 
 test "LockManager — lock upgrade fails with multiple holders" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -870,7 +875,7 @@ test "LockManager — lock upgrade fails with multiple holders" {
 
 test "LockManager — release all locks for transaction" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const t1 = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -898,7 +903,7 @@ test "LockManager — release all locks for transaction" {
 
 test "LockManager — table lock acquire and release" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.acquireTableLock(1, 5, .row_exclusive);
@@ -910,7 +915,7 @@ test "LockManager — table lock acquire and release" {
 
 test "LockManager — table lock conflict" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.acquireTableLock(1, 5, .row_exclusive);
@@ -930,7 +935,7 @@ test "LockManager — table lock conflict" {
 
 test "LockManager — table lock compatible modes" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.acquireTableLock(1, 5, .access_share);
@@ -948,7 +953,7 @@ test "LockManager — table lock compatible modes" {
 
 test "LockManager — hasConflict returns correct results" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -980,7 +985,7 @@ test "LockManager — hasConflict returns correct results" {
 
 test "LockManager — getRowLockHolder" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1005,7 +1010,7 @@ test "LockManager — getRowLockHolder" {
 
 test "LockManager — acquire after release no stale locks" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1022,7 +1027,7 @@ test "LockManager — acquire after release no stale locks" {
 
 test "LockManager — multiple rows locked by same transaction" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const t1 = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1045,7 +1050,7 @@ test "LockManager — multiple rows locked by same transaction" {
 
 test "LockManager — different tables same row key no conflict" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const t1 = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1063,7 +1068,7 @@ test "LockManager — different tables same row key no conflict" {
 
 test "LockManager — activeRowLockCount and activeTableLockCount" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const r1 = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1088,7 +1093,7 @@ test "LockManager — activeRowLockCount and activeTableLockCount" {
 
 test "LockManager — hasConflict upgrade scenario with multiple holders" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1149,7 +1154,7 @@ test "TableLockMode conflictsWith — SHARE ROW EXCLUSIVE mode" {
 
 test "LockManager — release non-existent lock is no-op" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1165,7 +1170,7 @@ test "LockManager — release non-existent lock is no-op" {
 
 test "LockManager — releaseAllLocks for non-existent txn is no-op" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Lock some rows with txn 1
@@ -1184,7 +1189,7 @@ test "LockManager — releaseAllLocks for non-existent txn is no-op" {
 
 test "LockManager — exclusive then re-acquire same mode is idempotent" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1203,7 +1208,7 @@ test "LockManager — exclusive then re-acquire same mode is idempotent" {
 
 test "LockManager — release exclusive allows other txn to acquire" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1226,7 +1231,7 @@ test "LockManager — release exclusive allows other txn to acquire" {
 
 test "LockManager — table lock ACCESS EXCLUSIVE blocks everything" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.acquireTableLock(1, 5, .access_exclusive);
@@ -1248,7 +1253,7 @@ test "LockManager — table lock ACCESS EXCLUSIVE blocks everything" {
 
 test "LockManager — three shared holders then upgrade attempt fails" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1424,7 +1429,7 @@ test "WaitForGraph — no cycle with disconnected components" {
 
 test "LockManager — addWaitEdge detects deadlock" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Set up: txn 1 waits for txn 2
@@ -1439,7 +1444,7 @@ test "LockManager — addWaitEdge detects deadlock" {
 
 test "LockManager — addWaitEdge no deadlock for chain" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.addWaitEdge(1, 2);
@@ -1451,7 +1456,7 @@ test "LockManager — addWaitEdge no deadlock for chain" {
 
 test "LockManager — addWaitEdge 3-way deadlock" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     try lm.addWaitEdge(1, 2);
@@ -1466,7 +1471,7 @@ test "LockManager — addWaitEdge 3-way deadlock" {
 
 test "LockManager — releaseAllLocks clears wait-for edges" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1483,7 +1488,7 @@ test "LockManager — releaseAllLocks clears wait-for edges" {
 
 test "LockManager — wouldDeadlock detection" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target_a = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1509,7 +1514,7 @@ test "LockManager — wouldDeadlock detection" {
 
 test "LockManager — wouldDeadlock returns null when safe" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 5, .row_key = 100 };
@@ -1526,7 +1531,7 @@ test "LockManager — wouldDeadlock returns null when safe" {
 
 test "LockManager stress — many sequential row locks" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Simulate 100 transactions each acquiring and releasing locks on different rows
@@ -1552,7 +1557,7 @@ test "LockManager stress — many sequential row locks" {
 
 test "LockManager stress — many shared locks on same row" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 1, .row_key = 42 };
@@ -1580,7 +1585,7 @@ test "LockManager stress — many shared locks on same row" {
 
 test "LockManager stress — table lock acquisition under load" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const num_txns = 50;
@@ -1608,7 +1613,7 @@ test "LockManager stress — table lock acquisition under load" {
 
 test "LockManager stress — deadlock detection with wait edges" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Create a scenario with multiple transactions waiting on each other
@@ -1642,7 +1647,7 @@ test "LockManager stress — deadlock detection with wait edges" {
 
 test "LockManager stress — interleaved shared and exclusive lock requests" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 1, .row_key = 100 };
@@ -1676,7 +1681,7 @@ test "LockManager stress — interleaved shared and exclusive lock requests" {
 
 test "LockManager stress — many different rows and tables" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Simulate multiple transactions accessing different tables and rows
@@ -1706,7 +1711,7 @@ test "LockManager stress — many different rows and tables" {
 
 test "LockManager stress — lock upgrade (shared to exclusive, sole holder)" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 1, .row_key = 50 };
@@ -1727,7 +1732,7 @@ test "LockManager stress — lock upgrade (shared to exclusive, sole holder)" {
 
 test "LockManager stress — lock upgrade blocked by other holders" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     const target = LockTarget{ .table_page_id = 1, .row_key = 50 };
@@ -1745,7 +1750,7 @@ test "LockManager stress — lock upgrade blocked by other holders" {
 
 test "LockManager stress — memory cleanup with many allocations" {
     const allocator = std.testing.allocator;
-    var lm = LockManager.init(allocator);
+    var lm = LockManager.init(std.testing.io, allocator);
     defer lm.deinit();
 
     // Acquire and release locks repeatedly to stress allocator

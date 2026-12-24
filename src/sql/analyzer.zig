@@ -106,8 +106,8 @@ pub const Analyzer = struct {
         return .{
             .allocator = allocator,
             .schema = schema,
-            .errors = .{},
-            .scope_tables = .{},
+            .errors = .empty,
+            .scope_tables = .empty,
             .arena = std.heap.ArenaAllocator.init(allocator),
             .cte_columns = .{},
         };

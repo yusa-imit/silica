@@ -5,6 +5,7 @@
 //! with simplifications for Silica's architecture.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 /// Log Sequence Number (LSN) — monotonically increasing WAL position
@@ -144,7 +145,12 @@ pub const ReplicationSlot = struct {
 
     allocator: Allocator,
 
-    pub fn init(allocator: Allocator, name: []const u8, temporary: bool) !ReplicationSlot {
+    pub fn init(
+        io: Io,
+        allocator: Allocator,
+        name: []const u8,
+        temporary: bool,
+    ) !ReplicationSlot {
         const name_copy = try allocator.dupe(u8, name);
         return .{
             .name = name_copy,
@@ -152,7 +158,7 @@ pub const ReplicationSlot = struct {
             .restart_lsn = 0,
             .confirmed_flush_lsn = 0,
             .temporary = temporary,
-            .created_at = std.time.microTimestamp(),
+            .created_at = Io.Clock.real.now(io).toMicroseconds(),
             .active_since = null,
             .allocator = allocator,
         };
@@ -183,11 +189,15 @@ pub const MessageTag = enum(u8) {
 };
 
 /// Serialize frontend message to bytes
-pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) error{OutOfMemory}![]u8 {
+    var buf: Io.Writer.Allocating = .init(allocator);
+    errdefer buf.deinit();
+    // An Allocating writer can only fail for lack of memory.
+    writeFrontendMessage(&buf.writer, msg) catch return error.OutOfMemory;
+    return buf.toOwnedSlice();
+}
 
+fn writeFrontendMessage(writer: *Io.Writer, msg: FrontendMessage) Io.Writer.Error!void {
     switch (msg) {
         .start_replication => |sr| {
             try writer.writeByte(@backingInt(MessageTag.start_replication));
@@ -221,16 +231,18 @@ pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) ![]u
             try writer.writeByte(@backingInt(MessageTag.base_backup));
         },
     }
-
-    return buf.toOwnedSlice(allocator);
 }
 
 /// Serialize backend message to bytes
-pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) ![]u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    const writer = buf.writer(allocator);
+pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) error{OutOfMemory}![]u8 {
+    var buf: Io.Writer.Allocating = .init(allocator);
+    errdefer buf.deinit();
+    // An Allocating writer can only fail for lack of memory.
+    writeBackendMessage(&buf.writer, msg) catch return error.OutOfMemory;
+    return buf.toOwnedSlice();
+}
 
+fn writeBackendMessage(writer: *Io.Writer, msg: BackendMessage) Io.Writer.Error!void {
     switch (msg) {
         .copyboth_response => {
             try writer.writeByte(@backingInt(MessageTag.copyboth));
@@ -273,8 +285,6 @@ pub fn serializeBackendMessage(allocator: Allocator, msg: BackendMessage) ![]u8 
             try writer.writeByte(if (bd.is_last_chunk) 1 else 0);
         },
     }
-
-    return buf.toOwnedSlice(allocator);
 }
 
 // ── Tests ────────────────────────────
@@ -289,7 +299,7 @@ test "LSN arithmetic" {
 }
 
 test "ReplicationSlot init and deinit" {
-    const slot = try ReplicationSlot.init(testing.allocator, "test_slot", false);
+    const slot = try ReplicationSlot.init(testing.io, testing.allocator, "test_slot", false);
     var mutable_slot = slot;
     defer mutable_slot.deinit();
 
@@ -607,7 +617,7 @@ test "ERROR_RESPONSE with empty message" {
 }
 
 test "ReplicationSlot temporary flag" {
-    const slot = try ReplicationSlot.init(testing.allocator, "temp_slot", true);
+    const slot = try ReplicationSlot.init(testing.io, testing.allocator, "temp_slot", true);
     var mutable_slot = slot;
     defer mutable_slot.deinit();
 
@@ -615,7 +625,7 @@ test "ReplicationSlot temporary flag" {
 }
 
 test "ReplicationSlot LSN updates" {
-    var slot = try ReplicationSlot.init(testing.allocator, "lsn_test", false);
+    var slot = try ReplicationSlot.init(testing.io, testing.allocator, "lsn_test", false);
     defer slot.deinit();
 
     // Update LSNs
@@ -627,13 +637,13 @@ test "ReplicationSlot LSN updates" {
 }
 
 test "ReplicationSlot state transitions" {
-    var slot = try ReplicationSlot.init(testing.allocator, "state_test", false);
+    var slot = try ReplicationSlot.init(testing.io, testing.allocator, "state_test", false);
     defer slot.deinit();
 
     try testing.expectEqual(SlotState.inactive, slot.state);
 
     slot.state = .active;
-    slot.active_since = std.time.microTimestamp();
+    slot.active_since = Io.Clock.real.now(std.testing.io).toMicroseconds();
     try testing.expectEqual(SlotState.active, slot.state);
     try testing.expect(slot.active_since != null);
 

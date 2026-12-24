@@ -4,6 +4,7 @@
 //! minimal downtime and data consistency during role transitions.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const promotion = @import("promotion.zig");
 const sync = @import("sync.zig");
@@ -56,6 +57,8 @@ pub const Config = struct {
 
 /// Controlled switchover coordinator
 pub const SwitchoverCoordinator = struct {
+    /// Used for `mutex` and the wall clock. Must outlive this object.
+    io: Io,
     /// Memory allocator
     allocator: Allocator,
     /// Configuration (duped strings owned by coordinator)
@@ -75,10 +78,10 @@ pub const SwitchoverCoordinator = struct {
     /// Last error message (if failed)
     error_message: ?[]const u8,
     /// Mutex for thread-safe state access
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
 
     /// Initialize switchover coordinator
-    pub fn init(allocator: Allocator, config: Config) !SwitchoverCoordinator {
+    pub fn init(io: Io, allocator: Allocator, config: Config) !SwitchoverCoordinator {
         const old_id = try allocator.dupe(u8, "");
         errdefer allocator.free(old_id);
         const new_id = try allocator.dupe(u8, "");
@@ -90,6 +93,7 @@ pub const SwitchoverCoordinator = struct {
         errdefer allocator.free(new_conninfo);
 
         return .{
+            .io = io,
             .allocator = allocator,
             .old_primary_conninfo = old_conninfo,
             .new_primary_conninfo = new_conninfo,
@@ -100,14 +104,14 @@ pub const SwitchoverCoordinator = struct {
             .start_time = 0,
             .end_time = 0,
             .error_message = null,
-            .mutex = .{},
+            .mutex = .init,
         };
     }
 
     /// Deinitialize coordinator
     pub fn deinit(self: *SwitchoverCoordinator) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         self.allocator.free(self.old_primary_id);
         self.allocator.free(self.new_primary_id);
@@ -124,8 +128,8 @@ pub const SwitchoverCoordinator = struct {
         old_primary_id: []const u8,
         new_primary_id: []const u8,
     ) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.state == .preparing_old_primary or
             self.state == .waiting_for_sync or
@@ -142,7 +146,7 @@ pub const SwitchoverCoordinator = struct {
 
         // Reset and start switchover
         self.state = .preparing_old_primary;
-        self.start_time = std.time.microTimestamp();
+        self.start_time = Io.Clock.real.now(self.io).toMicroseconds();
         self.end_time = 0;
 
         // Update IDs — allocate new strings first, then swap to avoid leaks on error
@@ -158,7 +162,7 @@ pub const SwitchoverCoordinator = struct {
 
         errdefer {
             self.state = .failed;
-            self.end_time = std.time.microTimestamp();
+            self.end_time = Io.Clock.real.now(self.io).toMicroseconds();
         }
 
         // Step 1: Prepare old primary for demotion
@@ -175,37 +179,37 @@ pub const SwitchoverCoordinator = struct {
 
         // Step 5: Switchover complete
         self.state = .completed;
-        self.end_time = std.time.microTimestamp();
+        self.end_time = Io.Clock.real.now(self.io).toMicroseconds();
     }
 
     /// Get current switchover state
     pub fn getState(self: *SwitchoverCoordinator) SwitchoverState {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.state;
     }
 
     /// Check if switchover is complete
     pub fn isComplete(self: *SwitchoverCoordinator) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.state == .completed;
     }
 
     /// Get switchover duration in microseconds
     pub fn getDuration(self: *SwitchoverCoordinator) ?i64 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         if (self.start_time == 0) return null;
-        const end = if (self.end_time > 0) self.end_time else std.time.microTimestamp();
+        const end = if (self.end_time > 0) self.end_time else Io.Clock.real.now(self.io).toMicroseconds();
         return end - self.start_time;
     }
 
     /// Reset switchover state
     pub fn reset(self: *SwitchoverCoordinator) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         self.state = .idle;
         self.start_time = 0;
@@ -233,7 +237,7 @@ test "SwitchoverCoordinator: init and deinit" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expectEqual(SwitchoverState.idle, coord.state);
@@ -247,7 +251,7 @@ test "SwitchoverCoordinator: performSwitchover success" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try coord.performSwitchover("old-system-1", "new-system-2");
@@ -262,7 +266,7 @@ test "SwitchoverCoordinator: getDuration after switchover" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try coord.performSwitchover("old-system-1", "new-system-2");
@@ -278,7 +282,7 @@ test "SwitchoverCoordinator: state transitions through phases" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expectEqual(SwitchoverState.idle, coord.getState());
@@ -294,7 +298,7 @@ test "SwitchoverCoordinator: switchover already in progress" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // Set state to preparing_old_primary manually
@@ -310,7 +314,7 @@ test "SwitchoverCoordinator: empty old primary ID rejected" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     const result = coord.performSwitchover("", "new-id");
@@ -323,7 +327,7 @@ test "SwitchoverCoordinator: empty new primary ID rejected" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     const result = coord.performSwitchover("old-id", "");
@@ -336,7 +340,7 @@ test "SwitchoverCoordinator: reset clears state" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try coord.performSwitchover("old-system-1", "new-system-2");
@@ -354,7 +358,7 @@ test "SwitchoverCoordinator: getDuration returns null before switchover" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expect(coord.getDuration() == null);
@@ -370,12 +374,12 @@ test "SwitchoverCoordinator: switchover after failure resets" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // Set state to failed manually
     coord.state = .failed;
-    coord.start_time = std.time.microTimestamp();
+    coord.start_time = Io.Clock.real.now(std.testing.io).toMicroseconds();
 
     // Should fail because state is neither idle nor safe
     coord.state = .preparing_old_primary;
@@ -389,7 +393,7 @@ test "SwitchoverCoordinator: concurrent state checks" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     const num_threads = 4;
@@ -431,13 +435,13 @@ test "SwitchoverCoordinator: reset after failed switchover" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // Set state to failed manually
     coord.state = .failed;
-    coord.start_time = std.time.microTimestamp();
-    coord.end_time = std.time.microTimestamp() + 1_000_000;
+    coord.start_time = Io.Clock.real.now(std.testing.io).toMicroseconds();
+    coord.end_time = Io.Clock.real.now(std.testing.io).toMicroseconds() + 1_000_000;
 
     coord.reset();
 
@@ -452,7 +456,7 @@ test "SwitchoverCoordinator: isComplete reflects current state" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expect(!coord.isComplete());
@@ -470,12 +474,12 @@ test "SwitchoverCoordinator: getDuration while preparing" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // Manually set to preparing state
     coord.state = .preparing_old_primary;
-    coord.start_time = std.time.microTimestamp();
+    coord.start_time = Io.Clock.real.now(std.testing.io).toMicroseconds();
 
     const duration = coord.getDuration();
     try std.testing.expect(duration != null);
@@ -488,7 +492,7 @@ test "SwitchoverCoordinator: switchover with long system IDs" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     const long_old_id = "old-system-id-0123456789abcdef-very-long";
@@ -504,7 +508,7 @@ test "SwitchoverCoordinator: multiple switchovers with reset" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // First switchover
@@ -525,7 +529,7 @@ test "SwitchoverCoordinator: switchover state machine ordering" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     // Manually step through states to verify ordering is possible
@@ -557,7 +561,7 @@ test "SwitchoverCoordinator: memory leak detection" {
     // Create and destroy multiple times to check for leaks
     var i: usize = 0;
     while (i < 10) : (i += 1) {
-        var coord = try SwitchoverCoordinator.init(allocator, config);
+        var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
         try coord.performSwitchover("old-id", "new-id");
         coord.deinit();
     }
@@ -569,7 +573,7 @@ test "SwitchoverCoordinator: system IDs persisted correctly" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     const old_id = "old-system-12345";
@@ -589,7 +593,7 @@ test "SwitchoverCoordinator: custom timeout configuration" {
         .new_primary_conninfo = "host=new port=5433",
         .timeout_ms = 60_000,
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expectEqual(@as(u64, 60_000), coord.timeout_ms);
@@ -603,7 +607,7 @@ test "SwitchoverCoordinator: connection info preserved" {
         .old_primary_conninfo = old_conninfo,
         .new_primary_conninfo = new_conninfo,
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try std.testing.expectEqualStrings(old_conninfo, coord.old_primary_conninfo);
@@ -619,7 +623,7 @@ test "SwitchoverCoordinator: reset preserves configuration" {
         .new_primary_conninfo = new_conninfo,
         .timeout_ms = 45_000,
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try coord.performSwitchover("old-id", "new-id");
@@ -637,7 +641,7 @@ test "SwitchoverCoordinator: state idempotent after completion" {
         .old_primary_conninfo = "host=old port=5433",
         .new_primary_conninfo = "host=new port=5433",
     };
-    var coord = try SwitchoverCoordinator.init(allocator, config);
+    var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     defer coord.deinit();
 
     try coord.performSwitchover("old-id", "new-id");
@@ -670,7 +674,7 @@ test "SwitchoverCoordinator: concurrent performSwitchover thread safety" {
     //     .old_primary_conninfo = "host=old port=5433",
     //     .new_primary_conninfo = "host=new port=5433",
     // };
-    // var coord = try SwitchoverCoordinator.init(allocator, config);
+    // var coord = try SwitchoverCoordinator.init(std.testing.io, allocator, config);
     // defer coord.deinit();
     //
     // const ThreadContext = struct {

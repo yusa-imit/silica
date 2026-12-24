@@ -8,6 +8,7 @@ const std = @import("std");
 // Utility modules
 pub const checksum = @import("util/checksum.zig");
 pub const varint = @import("util/varint.zig");
+pub const uncancelable = @import("util/uncancelable.zig");
 
 // Build tooling — `zig build tidy` mechanical checks
 pub const tidy = @import("tidy.zig");

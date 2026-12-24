@@ -71,7 +71,6 @@ fn fuzzTokenize(allocator: std.mem.Allocator, input: []const u8) !usize {
     var tokenizer = Tokenizer.init(input);
     const tokens = tokenizer.tokenize(allocator) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return 0, // Other errors are acceptable (syntax errors)
     };
     defer allocator.free(tokens);
     return tokens.len;

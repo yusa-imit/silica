@@ -3138,13 +3138,13 @@ test "GIN init creates valid tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_init.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try BufferPool.init(allocator, &pager, 100);
@@ -3174,13 +3174,13 @@ test "GIN posting list encode/decode round-trip" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_posting_roundtrip.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3325,13 +3325,13 @@ test "appendToPostingList enforces sortedness" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_sortedness.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3372,13 +3372,13 @@ test "appendToPostingList converts to posting tree at MAX_INLINE_TUPLES capacity
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_capacity.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3421,13 +3421,13 @@ test "readInlinePostingList handles empty posting list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_empty_read.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3457,13 +3457,13 @@ test "readInlinePostingList rejects corrupted tuple count" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_corrupted_count.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3492,13 +3492,13 @@ test "insertNewEntry creates valid posting list structure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_structure.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3548,13 +3548,13 @@ test "GIN insert single value with single key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3592,13 +3592,13 @@ test "GIN insert single value with multiple keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_multi_key.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3637,13 +3637,13 @@ test "GIN delete removes tuple from posting list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3668,13 +3668,13 @@ test "GIN search returns matching tuple ids" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_search.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3700,13 +3700,13 @@ test "GIN insert common key in multiple rows" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_common_key.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3757,13 +3757,13 @@ test "GIN posting list compaction after deletes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_compaction.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3789,13 +3789,13 @@ test "GIN search handles empty result set" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_empty_search.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3824,13 +3824,13 @@ test "GIN handles array with many elements" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_many_elements.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3870,13 +3870,13 @@ test "GIN posting tree split when exceeding inline threshold" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_posting_tree_split.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3920,13 +3920,13 @@ test "GIN search with contains strategy checks all keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_contains_all.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3975,13 +3975,13 @@ test "GIN search with overlaps strategy checks any key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4032,13 +4032,13 @@ test "GIN search with overlaps strategy (OR) returns union of posting lists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps_union.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4104,7 +4104,7 @@ test "GIN search with contains strategy (AND) returns intersection (regression g
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4114,7 +4114,7 @@ test "GIN search with contains strategy (AND) returns intersection (regression g
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4179,13 +4179,13 @@ test "GIN search with overlaps strategy deduplicates results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps_dedup.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4239,13 +4239,13 @@ test "GIN readPostingList reads from posting tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_tree_read.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4322,13 +4322,13 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_convert_to_tree.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4383,13 +4383,13 @@ test "GIN appendToPostingList returns InvalidPostingList for empty list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_invalid_posting.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4421,13 +4421,13 @@ test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_not_sorted.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4476,13 +4476,13 @@ test "GIN readInlinePostingList handles corrupted tuple_count gracefully" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_corrupt_count.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4518,7 +4518,7 @@ test "GIN posting tree chains multiple pages for very high-cardinality keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4526,7 +4526,7 @@ test "GIN posting tree chains multiple pages for very high-cardinality keys" {
 
     // Use 512-byte pages to keep posting tree page capacity small
     // With new 24-byte header: (512 - 24) / 8 = 61 tuples per page
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4596,13 +4596,13 @@ test "GIN delete one tuple from inline posting list with multiple tuples" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete_inline_one.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4666,7 +4666,7 @@ test "GIN delete then re-insert tuple in inline posting list maintains consisten
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4676,7 +4676,7 @@ test "GIN delete then re-insert tuple in inline posting list maintains consisten
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4748,13 +4748,13 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete_tree_one.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4824,7 +4824,7 @@ test "GIN delete non-existent tuple_id within existing key's posting list should
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4834,7 +4834,7 @@ test "GIN delete non-existent tuple_id within existing key's posting list should
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4925,13 +4925,13 @@ test "GIN search with zero extracted query keys edge case" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(test_allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", test_allocator);
     defer test_allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_zero_query_keys.db", .{dir_path});
 
-    var pager = try Pager.init(test_allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, test_allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -5002,13 +5002,13 @@ test "GIN search with all empty posting lists for strategy 0" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_all_empty_postings.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();

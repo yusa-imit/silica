@@ -529,13 +529,13 @@ test "GiST init creates valid tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gist_init.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     var pool = try buffer_pool_mod.BufferPool.init(allocator, &pager, 100);

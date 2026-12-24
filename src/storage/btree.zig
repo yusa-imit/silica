@@ -2329,13 +2329,13 @@ test "BTree insert and get single key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     // Allocate a root leaf page
@@ -2368,13 +2368,13 @@ test "BTree insert multiple keys and get" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_multi.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2419,13 +2419,13 @@ test "BTree duplicate key rejected" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_dup.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2451,13 +2451,13 @@ test "BTree delete key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2501,13 +2501,13 @@ test "BTree delete non-existent key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_del_missing.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2533,14 +2533,14 @@ test "BTree leaf split creates valid tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_split.db", .{dir_path});
 
     // Use small page size to force splits quickly
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2586,13 +2586,13 @@ test "BTree many inserts with splits then deletes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_many.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2654,13 +2654,13 @@ test "BTree internal node split with many keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_deep.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2704,13 +2704,13 @@ test "BTree leaf sibling chain after splits" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_chain.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2804,13 +2804,13 @@ test "BTree insert and delete all keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete_all.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2857,13 +2857,13 @@ test "BTree reverse order inserts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_reverse.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2909,13 +2909,13 @@ test "BTree empty key and value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -2954,13 +2954,13 @@ test "BTree single byte keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_single_byte.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3001,13 +3001,13 @@ test "BTree delete first and last keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete_edges.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3058,13 +3058,13 @@ test "BTree insert after deletes reuses correct positions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_reuse_positions.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3130,13 +3130,13 @@ test "BTree leaf merge on heavy deletion with small pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_heavy.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3190,13 +3190,13 @@ test "BTree delete all keys from split tree triggers full merge" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_all.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3256,13 +3256,13 @@ test "BTree interleaved insert and delete" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_interleaved.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3326,13 +3326,13 @@ test "BTree delete reverse order with merges" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_reverse.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3381,13 +3381,13 @@ test "BTree leaf sibling chain intact after merges" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_chain_merge.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3480,13 +3480,13 @@ test "BTree insert-delete-reinsert cycle" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_cycle.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3544,13 +3544,13 @@ test "BTree delete from middle of leaf chain" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_middle.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3603,13 +3603,13 @@ test "Cursor forward scan all keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_forward.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3665,13 +3665,13 @@ test "Cursor backward scan all keys" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_backward.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3727,13 +3727,13 @@ test "Cursor seek to specific key" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_seek.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3810,13 +3810,13 @@ test "Cursor range scan with seek" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_range.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3865,13 +3865,13 @@ test "Cursor on empty tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3905,13 +3905,13 @@ test "Cursor current without advancing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_current.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -3969,13 +3969,13 @@ test "Cursor single key tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_single.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4027,13 +4027,13 @@ test "BTree insert and get large value (overflow)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_basic.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4071,13 +4071,13 @@ test "BTree insert and get very large value (multi-page overflow)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_multi.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4113,13 +4113,13 @@ test "BTree mix of small and large values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_mixed.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4187,13 +4187,13 @@ test "BTree delete large value frees overflow pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_delete.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4244,13 +4244,13 @@ test "BTree cursor with overflow values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_cursor.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4319,14 +4319,14 @@ test "BTree multiple large values with splits" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_splits.db", .{dir_path});
 
     // Use smaller page size to trigger more splits
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4380,13 +4380,13 @@ test "BTree empty value with overflow encoding" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_empty.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4418,7 +4418,7 @@ test "BTree delete single key from root leaf" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4428,7 +4428,7 @@ test "BTree delete single key from root leaf" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4470,7 +4470,7 @@ test "BTree cursor forward scan after partial deletion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4480,7 +4480,7 @@ test "BTree cursor forward scan after partial deletion" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4547,7 +4547,7 @@ test "BTree persistence across reopen with splits" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4561,7 +4561,7 @@ test "BTree persistence across reopen with splits" {
     var final_root_id: u32 = undefined;
     {
         const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(allocator, path, .{ .page_size = 512 });
+        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
 
         const init_root = try pager.allocPage();
         {
@@ -4595,7 +4595,7 @@ test "BTree persistence across reopen with splits" {
     // Phase 2: reopen and verify all keys
     {
         const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(allocator, path, .{ .page_size = 512 });
+        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
         defer {
             pager.deinit();
             allocator.destroy(pager);
@@ -4626,7 +4626,7 @@ test "BTree delete all then reinsert larger dataset" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4636,7 +4636,7 @@ test "BTree delete all then reinsert larger dataset" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4698,7 +4698,7 @@ test "BTree cursor backward scan after heavy deletion" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -4708,7 +4708,7 @@ test "BTree cursor backward scan after heavy deletion" {
         .{dir_path},
     );
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4771,13 +4771,13 @@ test "BTree alternating insert-delete stress" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_alt_stress.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4834,13 +4834,13 @@ test "BTree get on non-existent key in multi-level tree" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_get_missing_deep.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4891,13 +4891,13 @@ test "BTree InvalidNodeType error on get from non-leaf/internal page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_invalid_type.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{});
+    var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
     const root_id = try pager.allocPage();
@@ -4941,13 +4941,13 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_depth_invariant.db", .{dir_path});
 
-    var pager = try Pager.init(allocator, path, .{ .page_size = 512 });
+    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
     const root_id = try pager.allocPage();

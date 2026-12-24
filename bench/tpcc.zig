@@ -400,15 +400,15 @@ pub fn runBenchmark(allocator: Allocator, config: Config, duration_sec: u64) !vo
     std.debug.print("Configuration: {d} warehouses\n", .{config.warehouses});
 
     // Clean up old test database
-    std.fs.cwd().deleteFile("tpcc_bench.db") catch {};
-    std.fs.cwd().deleteFile("tpcc_bench.db-wal") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
+    std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
 
     // Create database and schema
-    var db = try Database.open(allocator, "tpcc_bench.db", .{ .wal_mode = true });
+    var db = try Database.open(io, allocator, "tpcc_bench.db", .{ .wal_mode = true });
     defer {
         db.close();
-        std.fs.cwd().deleteFile("tpcc_bench.db") catch {};
-        std.fs.cwd().deleteFile("tpcc_bench.db-wal") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db") catch {};
+        std.Io.Dir.cwd().deleteFile(io, "tpcc_bench.db-wal") catch {};
     }
 
     std.debug.print("\nCreating TPC-C schema...\n", .{});

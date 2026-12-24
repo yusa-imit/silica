@@ -2,20 +2,26 @@
 //! each one to a `Connection` backed by the shared `Database`.
 
 const std = @import("std");
-const net = std.net;
-const os = std.os;
+const Io = std.Io;
+const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const silica = @import("silica");
 const Database = silica.engine.Database;
+const Uncancelable = silica.uncancelable.Uncancelable;
 const Connection = @import("connection.zig").Connection;
 const wire = @import("wire.zig");
 const auth = @import("auth.zig");
 const log = std.log.scoped(.server);
 
+/// Read buffer of one connection. Larger messages are read straight into their payload.
+const read_buffer_size = 8192;
+
 /// Server represents a TCP server that accepts PostgreSQL wire protocol connections
 pub const Server = struct {
+    /// Used for sockets, clocks, randomness and the database. Must outlive the server.
+    io: Io,
     allocator: Allocator,
-    address: net.Address,
+    address: net.IpAddress,
     listener: net.Server,
     database: *Database,
     running: bool,
@@ -33,20 +39,24 @@ pub const Server = struct {
         max_connections: usize = 100,
         database_path: []const u8,
         auth_method: auth.AuthMethod = .trust, // Default to trust for development
+        /// Passed to `Database.open` to find the per-user config file.
+        environ_map: ?*const std.process.Environ.Map = null,
     };
 
     /// Initialize a new server with the given configuration
-    pub fn init(allocator: Allocator, config: Config) !Self {
+    pub fn init(io: Io, allocator: Allocator, config: Config) !Self {
         // Parse the address
-        const address = try net.Address.parseIp(config.host, config.port);
+        const address = try net.IpAddress.parse(config.host, config.port);
 
         // Open the database
         const database = try allocator.create(Database);
         errdefer allocator.destroy(database);
-        database.* = try Database.open(allocator, config.database_path, .{});
+        database.* = try Database.open(io, allocator, config.database_path, .{
+            .environ_map = config.environ_map,
+        });
 
         // Create the TCP listener
-        const listener = try address.listen(.{
+        const listener = try address.listen(io, .{
             .reuse_address = true,
         });
 
@@ -59,12 +69,13 @@ pub const Server = struct {
             defer allocator.free(hash);
             try credentials.addUser("postgres", hash);
         } else if (config.auth_method == .scram_sha_256) {
-            const hash = try auth.storePasswordScram(allocator, "postgres", .{});
+            const hash = try auth.storePasswordScram(io, allocator, "postgres", .{});
             defer allocator.free(hash);
             try credentials.addUser("postgres", hash);
         }
 
         return Self{
+            .io = io,
             .allocator = allocator,
             .address = address,
             .listener = listener,
@@ -80,7 +91,7 @@ pub const Server = struct {
     /// Deinitialize the server and clean up resources
     pub fn deinit(self: *Self) void {
         self.credentials.deinit();
-        self.listener.deinit();
+        self.listener.deinit(self.io);
         self.database.close();
         self.allocator.destroy(self.database);
     }
@@ -88,19 +99,20 @@ pub const Server = struct {
     /// Start the server and begin accepting connections
     pub fn start(self: *Self) !void {
         self.running = true;
-        log.info("Silica server listening on {any}", .{self.address});
+        log.info("Silica server listening on {f}", .{self.address});
 
         while (self.running) {
             // Check connection limit
             const current_connections = self.active_connections.load(.acquire);
             if (current_connections >= self.max_connections) {
                 // Wait a bit before checking again
-                std.Thread.sleep(10 * std.time.ns_per_ms);
+                try self.io.sleep(.fromMilliseconds(10), .awake);
                 continue;
             }
 
             // Accept a new connection
-            const client = self.listener.accept() catch |err| {
+            const client = self.listener.accept(self.io) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
                 log.warn("Error accepting connection: {any}", .{err});
                 continue;
             };
@@ -124,21 +136,23 @@ pub const Server = struct {
     /// timeout_ms: maximum time to wait in milliseconds (0 = wait indefinitely)
     /// Returns true if all connections finished, false if timeout expired
     pub fn waitForConnections(self: *Self, timeout_ms: u64) bool {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         if (timeout_ms == 0) {
             // Wait indefinitely
             while (self.active_connections.load(.acquire) > 0) {
-                std.Thread.sleep(100 * std.time.ns_per_ms);
+                self.io.sleep(.fromMilliseconds(100), .awake) catch {}; // Not cancelable here.
             }
             return true;
         } else {
             // Wait with timeout
-            const start_time = std.time.milliTimestamp();
+            const start_time = Io.Clock.awake.now(self.io);
             while (self.active_connections.load(.acquire) > 0) {
-                const elapsed = std.time.milliTimestamp() - start_time;
+                const elapsed = start_time.untilNow(self.io, .awake).toMilliseconds();
                 if (elapsed >= timeout_ms) {
                     return false; // Timeout
                 }
-                std.Thread.sleep(100 * std.time.ns_per_ms);
+                self.io.sleep(.fromMilliseconds(100), .awake) catch {}; // Not cancelable here.
             }
             return true;
         }
@@ -167,15 +181,20 @@ pub const Server = struct {
     }
 
     /// Handle a single client connection
-    fn handleConnection(self: *Self, client: net.Server.Connection) void {
+    fn handleConnection(self: *Self, client: net.Stream) void {
         defer {
             _ = self.active_connections.fetchSub(1, .release);
-            client.stream.close();
+            client.close(self.io);
         }
 
+        // One reader for the whole connection: it may read ahead, so the bytes after the startup
+        // message would be lost with a second one.
+        var read_buf: [read_buffer_size]u8 = undefined;
+        var stream_reader = client.reader(self.io, &read_buf);
+
         // Perform startup handshake and authentication
-        const startup_info = self.performStartup(client.stream) catch |err| {
-            log.warn("Startup handshake failed: {any}", .{err});
+        const startup_info = self.performStartup(client, &stream_reader.interface) catch |err| {
+            log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
             return;
         };
         defer self.allocator.free(startup_info.user);
@@ -194,23 +213,30 @@ pub const Server = struct {
         defer conn.deinit();
 
         // Process messages from the client
-        self.processMessages(&conn, client.stream) catch |err| {
-            log.warn("Connection error: {any}", .{err});
+        self.processMessages(&conn, client, &stream_reader.interface) catch |err| {
+            log.warn("Connection error: {any}", .{readCause(&stream_reader, err)});
         };
+    }
+
+    /// The socket error behind the generic `error.ReadFailed`, or `err` itself.
+    fn readCause(stream_reader: *const net.Stream.Reader, err: anyerror) anyerror {
+        if (err != error.ReadFailed) return err;
+        return stream_reader.err orelse err;
+    }
+
+    /// Send all buffered response bytes and empty the buffer.
+    fn flushResponse(self: *Self, stream: net.Stream, response: *Io.Writer.Allocating) !void {
+        var writer = stream.writer(self.io, &.{});
+        writer.interface.writeAll(response.written()) catch return writer.err.?;
+        response.clearRetainingCapacity();
     }
 
     /// Perform startup handshake and authentication
     fn performStartup(
         self: *Self,
         stream: net.Stream,
+        reader: *Io.Reader,
     ) !struct { user: []const u8, database: []const u8 } {
-        const StreamReader = std.io.GenericReader(net.Stream, net.Stream.ReadError, struct {
-            fn read(s: net.Stream, buffer: []u8) net.Stream.ReadError!usize {
-                return s.read(buffer);
-            }
-        }.read);
-        const reader = StreamReader{ .context = stream };
-
         // Read startup message (untagged)
         const startup_payload = try wire.readStartupMessage(reader, self.allocator);
         defer self.allocator.free(startup_payload);
@@ -225,26 +251,27 @@ pub const Server = struct {
                 try auth.authenticateTrust(startup.user);
 
                 // Send AuthenticationOk
-                var write_buf = std.ArrayListUnmanaged(u8).empty;
-                defer write_buf.deinit(self.allocator);
-                const writer = write_buf.writer(self.allocator);
+                var write_buf: Io.Writer.Allocating = .init(self.allocator);
+                defer write_buf.deinit();
+                const writer = &write_buf.writer;
 
                 const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
                 try auth_ok.write(writer);
-                try stream.writeAll(write_buf.items);
+                try self.flushResponse(stream, &write_buf);
             },
             .md5 => {
                 // MD5: send salt, wait for password response
-                const salt = auth.generateMd5Salt(std.crypto.random);
+                const random: std.Random.IoSource = .{ .io = self.io };
+                const salt = auth.generateMd5Salt(random.interface());
 
                 // Send AuthenticationMD5Password
-                var write_buf = std.ArrayListUnmanaged(u8).empty;
-                defer write_buf.deinit(self.allocator);
-                var writer = write_buf.writer(self.allocator);
+                var write_buf: Io.Writer.Allocating = .init(self.allocator);
+                defer write_buf.deinit();
+                const writer = &write_buf.writer;
 
                 const auth_md5 = wire.Authentication{ .auth_type = .md5_password, .salt = salt };
                 try auth_md5.write(writer);
-                try stream.writeAll(write_buf.items);
+                try self.flushResponse(stream, &write_buf);
 
                 // Read password response
                 const msg = try wire.readMessage(reader, self.allocator);
@@ -266,25 +293,23 @@ pub const Server = struct {
                 if (!verified) return error.AuthenticationFailed;
 
                 // Send AuthenticationOk
-                write_buf.clearRetainingCapacity();
-                writer = write_buf.writer(self.allocator);
                 const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
                 try auth_ok.write(writer);
-                try stream.writeAll(write_buf.items);
+                try self.flushResponse(stream, &write_buf);
             },
             .scram_sha_256 => {
                 // SCRAM-SHA-256: send challenge (simplified - full SASL exchange TBD)
                 // For now, fall back to AuthenticationCleartextPassword
-                var write_buf = std.ArrayListUnmanaged(u8).empty;
-                defer write_buf.deinit(self.allocator);
-                var writer = write_buf.writer(self.allocator);
+                var write_buf: Io.Writer.Allocating = .init(self.allocator);
+                defer write_buf.deinit();
+                const writer = &write_buf.writer;
 
                 const auth_cleartext = wire.Authentication{
                     .auth_type = .cleartext_password,
                     .salt = null,
                 };
                 try auth_cleartext.write(writer);
-                try stream.writeAll(write_buf.items);
+                try self.flushResponse(stream, &write_buf);
 
                 // Read password response
                 const msg = try wire.readMessage(reader, self.allocator);
@@ -300,23 +325,21 @@ pub const Server = struct {
                 if (!verified) return error.AuthenticationFailed;
 
                 // Send AuthenticationOk
-                write_buf.clearRetainingCapacity();
-                writer = write_buf.writer(self.allocator);
                 const auth_ok = wire.Authentication{ .auth_type = .ok, .salt = null };
                 try auth_ok.write(writer);
-                try stream.writeAll(write_buf.items);
+                try self.flushResponse(stream, &write_buf);
             },
         }
 
         // Send ParameterStatus messages
         {
-            var write_buf = std.ArrayListUnmanaged(u8).empty;
-            defer write_buf.deinit(self.allocator);
-            const writer = write_buf.writer(self.allocator);
+            var write_buf: Io.Writer.Allocating = .init(self.allocator);
+            defer write_buf.deinit();
+            const writer = &write_buf.writer;
 
             const params = wire.ParameterStatus{ .name = "server_version", .value = "14.0" };
             try params.write(writer);
-            try stream.writeAll(write_buf.items);
+            try self.flushResponse(stream, &write_buf);
 
             write_buf.clearRetainingCapacity();
             const encoding_params = wire.ParameterStatus{
@@ -324,18 +347,18 @@ pub const Server = struct {
                 .value = "UTF8",
             };
             try encoding_params.write(writer);
-            try stream.writeAll(write_buf.items);
+            try self.flushResponse(stream, &write_buf);
         }
 
         // Send ReadyForQuery
         {
-            var write_buf = std.ArrayListUnmanaged(u8).empty;
-            defer write_buf.deinit(self.allocator);
-            const writer = write_buf.writer(self.allocator);
+            var write_buf: Io.Writer.Allocating = .init(self.allocator);
+            defer write_buf.deinit();
+            const writer = &write_buf.writer;
 
             const ready = wire.ReadyForQuery{ .status = .idle };
             try ready.write(writer);
-            try stream.writeAll(write_buf.items);
+            try self.flushResponse(stream, &write_buf);
         }
 
         // Return user and database (must dupe for caller)
@@ -346,17 +369,14 @@ pub const Server = struct {
     }
 
     /// Process wire protocol messages from a client stream
-    fn processMessages(self: *Self, conn: *Connection, stream: net.Stream) !void {
-        // Create a GenericReader that wraps the stream
-        const StreamReader = std.io.GenericReader(net.Stream, net.Stream.ReadError, struct {
-            fn read(s: net.Stream, buffer: []u8) net.Stream.ReadError!usize {
-                return s.read(buffer);
-            }
-        }.read);
-        const reader = StreamReader{ .context = stream };
-
-        var write_buf = std.ArrayListUnmanaged(u8).empty;
-        defer write_buf.deinit(self.allocator);
+    fn processMessages(
+        self: *Self,
+        conn: *Connection,
+        stream: net.Stream,
+        reader: *Io.Reader,
+    ) !void {
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
 
         // Main message loop (startup handshake already completed)
         while (true) {
@@ -372,7 +392,7 @@ pub const Server = struct {
 
             // Clear write buffer for next response
             write_buf.clearRetainingCapacity();
-            const writer = write_buf.writer(self.allocator);
+            const writer = &write_buf.writer;
 
             // Handle message based on type
             switch (msg.msg_type) {
@@ -422,8 +442,8 @@ pub const Server = struct {
             }
 
             // Send buffered response to client
-            if (write_buf.items.len > 0) {
-                try stream.writeAll(write_buf.items);
+            if (write_buf.written().len > 0) {
+                try self.flushResponse(stream, &write_buf);
             }
         }
     }
@@ -437,14 +457,14 @@ test "Server.init and deinit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server.db", .{dir_path});
 
     // Initialize server
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .host = "127.0.0.1",
         .port = 15433, // Use a non-standard port for testing
         .database_path = db_path,
@@ -462,13 +482,13 @@ test "Server.init with custom config" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_custom.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .host = "127.0.0.1",
         .port = 15434,
         .max_connections = 50,
@@ -486,13 +506,13 @@ test "Server.stop sets running flag" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_stop.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -508,13 +528,13 @@ test "Server.waitForConnections returns immediately when no active connections" 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_wait_none.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -530,13 +550,13 @@ test "Server.waitForConnections waits for active connections" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_wait_active.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -547,7 +567,7 @@ test "Server.waitForConnections waits for active connections" {
     // Spawn thread to decrement after 200ms
     const thread = try std.Thread.spawn(.{}, struct {
         fn decrementAfterDelay(s: *Server) void {
-            std.Thread.sleep(200 * std.time.ns_per_ms);
+            std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake) catch {};
             _ = s.active_connections.fetchSub(1, .release);
         }
     }.decrementAfterDelay, .{&server});
@@ -565,13 +585,13 @@ test "Server.waitForConnections times out when connections don't finish" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_wait_timeout.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -592,7 +612,7 @@ test "Server.shutdown with no active connections" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -600,7 +620,7 @@ test "Server.shutdown with no active connections" {
         dir_path,
     });
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -619,7 +639,7 @@ test "Server.shutdown with timeout on active connections" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -627,7 +647,7 @@ test "Server.shutdown with timeout on active connections" {
         dir_path,
     });
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -650,13 +670,13 @@ test "Server.active_connections - atomicity of increment/decrement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_atomicity.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
     });
     defer server.deinit();
@@ -692,13 +712,13 @@ test "Server.max_connections - enforce connection limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
     const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_server_max_conn.db", .{dir_path});
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
         .max_connections = 5,
     });
@@ -734,7 +754,7 @@ test "Server.active_connections - stress test with many concurrent threads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -742,7 +762,7 @@ test "Server.active_connections - stress test with many concurrent threads" {
         dir_path,
     });
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
         .max_connections = 1000, // High limit for stress test
     });
@@ -763,7 +783,7 @@ test "Server.active_connections - stress test with many concurrent threads" {
                     _ = s.active_connections.fetchAdd(1, .acquire);
 
                     // Simulate some work
-                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                    std.testing.io.sleep(.fromNanoseconds(1 * std.time.ns_per_ms), .awake) catch {};
 
                     // Decrement (connection ends)
                     _ = s.active_connections.fetchSub(1, .release);
@@ -788,7 +808,7 @@ test "Server.shutdown - stress test with rapid connections" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -796,7 +816,7 @@ test "Server.shutdown - stress test with rapid connections" {
         dir_path,
     });
 
-    var server = try Server.init(allocator, .{
+    var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
         .max_connections = 500,
     });
@@ -815,7 +835,7 @@ test "Server.shutdown - stress test with rapid connections" {
         fn closeConnections(s: *Server) void {
             var j: usize = 0;
             while (j < 100) : (j += 1) {
-                std.Thread.sleep(2 * std.time.ns_per_ms);
+                std.testing.io.sleep(.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
                 _ = s.active_connections.fetchSub(1, .release);
             }
         }

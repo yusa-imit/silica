@@ -187,11 +187,13 @@ pub fn generateScramSalt(random: std.Random) [16]u8 {
 /// Store SCRAM-SHA-256 password hash
 /// Format: SCRAM-SHA-256$<iterations>:<salt_base64>$<stored_key_base64>:<server_key_base64>
 pub fn storePasswordScram(
+    io: std.Io,
     allocator: Allocator,
     password: []const u8,
     config: ScramConfig,
 ) ![]const u8 {
-    const salt = generateScramSalt(std.crypto.random);
+    const random: std.Random.IoSource = .{ .io = io };
+    const salt = generateScramSalt(random.interface());
 
     // Compute salted password: Hi(password, salt, iterations)
     var salted_password: [32]u8 = undefined;
@@ -228,7 +230,7 @@ pub fn storePasswordScram(
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     try buf.appendSlice(allocator, "SCRAM-SHA-256$");
-    try std.fmt.format(buf.writer(allocator), "{d}:", .{config.iterations});
+    try buf.print(allocator, "{d}:", .{config.iterations});
     try buf.appendSlice(allocator, &salt_b64);
     try buf.append(allocator, '$');
     try buf.appendSlice(allocator, &stored_key_b64);
@@ -350,7 +352,7 @@ test "MD5 - store and verify password" {
 test "SCRAM-SHA-256 - store password" {
     const allocator = std.testing.allocator;
 
-    const stored = try storePasswordScram(allocator, "secret", .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, "secret", .{});
     defer allocator.free(stored);
 
     // Should start with SCRAM-SHA-256$
@@ -369,7 +371,7 @@ test "SCRAM-SHA-256 - store password" {
 test "SCRAM-SHA-256 - verify password" {
     const allocator = std.testing.allocator;
 
-    const stored = try storePasswordScram(allocator, "secret", .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, "secret", .{});
     defer allocator.free(stored);
 
     // Correct password
@@ -411,7 +413,7 @@ test "SCRAM-SHA-256 - different iterations" {
     const allocator = std.testing.allocator;
 
     const config = ScramConfig{ .iterations = 8192 };
-    const stored = try storePasswordScram(allocator, "secret", config);
+    const stored = try storePasswordScram(std.testing.io, allocator, "secret", config);
     defer allocator.free(stored);
 
     // Should contain "8192:"
@@ -424,7 +426,7 @@ test "SCRAM-SHA-256 - different iterations" {
 test "SCRAM-SHA-256 - empty password" {
     const allocator = std.testing.allocator;
 
-    const stored = try storePasswordScram(allocator, "", .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, "", .{});
     defer allocator.free(stored);
 
     // Empty password should work (though not recommended)
@@ -497,7 +499,7 @@ test "SCRAM-SHA-256 - very long password" {
         long_password[i] = @as(u8, @intCast((i % 26) + 'a'));
     }
 
-    const stored = try storePasswordScram(allocator, &long_password, .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, &long_password, .{});
     defer allocator.free(stored);
 
     // Verify with same long password
@@ -514,7 +516,7 @@ test "SCRAM-SHA-256 - special characters in password" {
     const allocator = std.testing.allocator;
 
     const special_password = "αβγδε!@#$%^&*(){}[]<>?/\\|\"':;,.~`\n\t\r";
-    const stored = try storePasswordScram(allocator, special_password, .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, special_password, .{});
     defer allocator.free(stored);
 
     const verified = try verifyPasswordScram(stored, special_password);
@@ -544,7 +546,7 @@ test "SCRAM-SHA-256 - password with embedded nulls" {
     const allocator = std.testing.allocator;
 
     const password_with_null = "pass\x00word\x00test";
-    const stored = try storePasswordScram(allocator, password_with_null, .{});
+    const stored = try storePasswordScram(std.testing.io, allocator, password_with_null, .{});
     defer allocator.free(stored);
 
     // Should handle null bytes correctly

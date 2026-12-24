@@ -52,7 +52,7 @@ pub const Parser = struct {
             .pos = 0,
             .arena = arena,
             .infra_alloc = infra_alloc,
-            .errors = .{},
+            .errors = .empty,
             .bind_param_index = 0,
             .uses_numbered_params = false,
         };

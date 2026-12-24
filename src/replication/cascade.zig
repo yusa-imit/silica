@@ -4,6 +4,7 @@
 //! creating a replication hierarchy: primary → intermediate → downstream.
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
 const sender = @import("sender.zig");
@@ -45,6 +46,8 @@ pub const CascadeRole = enum {
 
 /// Cascading replication coordinator
 pub const CascadeCoordinator = struct {
+    /// Used for `mutex`. Must outlive this object.
+    io: Io,
     allocator: Allocator,
     config: Config,
     /// Upstream server connection info (null if primary)
@@ -58,12 +61,13 @@ pub const CascadeCoordinator = struct {
     /// WAL receiver for upstream (null if primary)
     wal_receiver: ?*receiver.WalReceiver,
     /// Mutex for thread-safe downstream sender management
-    mutex: std.Thread.Mutex,
+    mutex: Io.Mutex,
     /// Last forwarded LSN to downstream
     last_forwarded_lsn: LSN,
 
     /// Initialize cascade coordinator
     pub fn init(
+        io: Io,
         allocator: Allocator,
         config: Config,
         upstream_conninfo: ?[]const u8,
@@ -79,22 +83,23 @@ pub const CascadeCoordinator = struct {
         }
 
         return .{
+            .io = io,
             .allocator = allocator,
             .config = config,
             .upstream_conninfo = upstream_copy,
             .cascade_depth = cascade_depth,
-            .downstream_senders = .{},
+            .downstream_senders = .empty,
             .standby_coordinator = null,
             .wal_receiver = null,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
             .last_forwarded_lsn = 0,
         };
     }
 
     /// Clean up resources
     pub fn deinit(self: *CascadeCoordinator) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         self.downstream_senders.deinit(self.allocator);
         if (self.upstream_conninfo) |conn| {
@@ -138,16 +143,16 @@ pub const CascadeCoordinator = struct {
 
     /// Register a downstream WAL sender
     pub fn registerDownstream(self: *CascadeCoordinator, wal_sender: *sender.WalSender) Error!void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         try self.downstream_senders.append(self.allocator, wal_sender);
     }
 
     /// Unregister a downstream WAL sender
     pub fn unregisterDownstream(self: *CascadeCoordinator, wal_sender: *sender.WalSender) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         for (self.downstream_senders.items, 0..) |sender_ptr, i| {
             if (sender_ptr == wal_sender) {
@@ -175,8 +180,8 @@ pub const CascadeCoordinator = struct {
             return;
         }
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
 
         // Update last forwarded LSN
         self.last_forwarded_lsn = end_lsn;
@@ -212,8 +217,8 @@ pub const CascadeCoordinator = struct {
 
     /// Get number of downstream replicas
     pub fn getDownstreamCount(self: *CascadeCoordinator) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.downstream_senders.items.len;
     }
 
@@ -247,6 +252,7 @@ const test_allocator = testing.allocator;
 
 test "CascadeCoordinator: init primary (depth 0)" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 4 },
         null, // no upstream
@@ -262,6 +268,7 @@ test "CascadeCoordinator: init primary (depth 0)" {
 
 test "CascadeCoordinator: init intermediate replica (depth 1)" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 4, .enable_forwarding = true },
         "host=upstream port=5433",
@@ -276,6 +283,7 @@ test "CascadeCoordinator: init intermediate replica (depth 1)" {
 
 test "CascadeCoordinator: max depth exceeded" {
     const result = CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 4 },
         "host=upstream",
@@ -286,18 +294,19 @@ test "CascadeCoordinator: max depth exceeded" {
 
 test "CascadeCoordinator: role detection" {
     // Primary: no upstream, no downstream
-    var primary = try CascadeCoordinator.init(test_allocator, .{}, null, 0);
+    var primary = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, null, 0);
     defer primary.deinit();
     try testing.expectEqual(CascadeRole.primary, primary.getRole());
 
     // Leaf: has upstream, no downstream
-    var leaf = try CascadeCoordinator.init(test_allocator, .{}, "host=primary", 1);
+    var leaf = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, "host=primary", 1);
     defer leaf.deinit();
     try testing.expectEqual(CascadeRole.leaf, leaf.getRole());
 }
 
 test "CascadeCoordinator: topology info" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         "host=primary",
@@ -314,6 +323,7 @@ test "CascadeCoordinator: topology info" {
 
 test "CascadeCoordinator: validate downstream connection depth limit" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 2 },
         "host=primary",
@@ -327,6 +337,7 @@ test "CascadeCoordinator: validate downstream connection depth limit" {
 
 test "CascadeCoordinator: forwarding disabled" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = false },
         "host=primary",
@@ -343,7 +354,7 @@ test "CascadeCoordinator: forwarding disabled" {
 }
 
 test "CascadeCoordinator: getDownstreamCount empty" {
-    var coordinator = try CascadeCoordinator.init(test_allocator, .{}, null, 0);
+    var coordinator = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, null, 0);
     defer coordinator.deinit();
 
     try testing.expectEqual(@as(usize, 0), coordinator.getDownstreamCount());
@@ -352,6 +363,7 @@ test "CascadeCoordinator: getDownstreamCount empty" {
 test "CascadeCoordinator: upstream_conninfo ownership" {
     const conninfo = "host=upstream port=5433";
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{},
         conninfo,
@@ -365,15 +377,15 @@ test "CascadeCoordinator: upstream_conninfo ownership" {
 }
 
 test "CascadeCoordinator: cascade depth progression" {
-    var primary = try CascadeCoordinator.init(test_allocator, .{}, null, 0);
+    var primary = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, null, 0);
     defer primary.deinit();
     try testing.expectEqual(@as(u32, 1), primary.getDownstreamCascadeDepth());
 
-    var intermediate = try CascadeCoordinator.init(test_allocator, .{}, "host=primary", 1);
+    var intermediate = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, "host=primary", 1);
     defer intermediate.deinit();
     try testing.expectEqual(@as(u32, 2), intermediate.getDownstreamCascadeDepth());
 
-    var leaf = try CascadeCoordinator.init(test_allocator, .{}, "host=intermediate", 2);
+    var leaf = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, "host=intermediate", 2);
     defer leaf.deinit();
     try testing.expectEqual(@as(u32, 3), leaf.getDownstreamCascadeDepth());
 }
@@ -384,6 +396,7 @@ test "CascadeCoordinator: cascade depth progression" {
 
 test "CascadeCoordinator: forwardWalData on primary (no-op)" {
     var primary = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         null,
@@ -401,6 +414,7 @@ test "CascadeCoordinator: forwardWalData on primary (no-op)" {
 
 test "CascadeCoordinator: forwardWalData on leaf (no-op)" {
     var leaf = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         "host=upstream",
@@ -418,6 +432,7 @@ test "CascadeCoordinator: forwardWalData on leaf (no-op)" {
 
 test "CascadeCoordinator: role transition from leaf to intermediate" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{},
         "host=primary",
@@ -443,7 +458,7 @@ test "CascadeCoordinator: role transition from leaf to intermediate" {
 }
 
 test "CascadeCoordinator: unregister non-existent downstream (no-op)" {
-    var coordinator = try CascadeCoordinator.init(test_allocator, .{}, null, 0);
+    var coordinator = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, null, 0);
     defer coordinator.deinit();
 
     var dummy_sender: sender.WalSender = undefined;
@@ -456,17 +471,18 @@ test "CascadeCoordinator: max depth boundary" {
     const config = Config{ .max_cascade_depth = 3 };
 
     // Depth 3 (at max) should succeed
-    var at_max = try CascadeCoordinator.init(test_allocator, config, "host=up", 3);
+    var at_max = try CascadeCoordinator.init(std.testing.io, test_allocator, config, "host=up", 3);
     defer at_max.deinit();
     try testing.expectEqual(@as(u32, 3), at_max.cascade_depth);
 
     // Depth 4 (exceeds max) should fail
-    const over_max = CascadeCoordinator.init(test_allocator, config, "host=up", 4);
+    const over_max = CascadeCoordinator.init(std.testing.io, test_allocator, config, "host=up", 4);
     try testing.expectError(Error.MaxCascadeDepthExceeded, over_max);
 }
 
 test "CascadeCoordinator: validateDownstreamConnection at max depth" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 2 },
         "host=primary",
@@ -481,6 +497,7 @@ test "CascadeCoordinator: validateDownstreamConnection at max depth" {
 
 test "CascadeCoordinator: validateDownstreamConnection below max" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .max_cascade_depth = 4 },
         "host=primary",
@@ -493,7 +510,7 @@ test "CascadeCoordinator: validateDownstreamConnection below max" {
 }
 
 test "CascadeCoordinator: empty upstream_conninfo for primary" {
-    var primary = try CascadeCoordinator.init(test_allocator, .{}, null, 0);
+    var primary = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, null, 0);
     defer primary.deinit();
 
     try testing.expect(primary.upstream_conninfo == null);
@@ -502,6 +519,7 @@ test "CascadeCoordinator: empty upstream_conninfo for primary" {
 
 test "CascadeCoordinator: topology info for intermediate with multiple downstream" {
     var intermediate = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         "host=primary",
@@ -526,6 +544,7 @@ test "CascadeCoordinator: topology info for intermediate with multiple downstrea
 
 test "CascadeCoordinator: forwardWalData updates last_forwarded_lsn" {
     var intermediate = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         "host=primary",
@@ -554,6 +573,7 @@ test "CascadeCoordinator: forwardWalData updates last_forwarded_lsn" {
 
 test "CascadeCoordinator: concurrent downstream register/unregister stress" {
     var coordinator = try CascadeCoordinator.init(
+        std.testing.io,
         test_allocator,
         .{ .enable_forwarding = true },
         "host=primary",

@@ -34,7 +34,7 @@ const TestTree = struct {
         pool_size: u32,
     ) !TestTree {
         const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(allocator, path, .{ .page_size = page_size });
+        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = page_size });
 
         const root_id = try pager.allocPage();
         {
@@ -62,7 +62,7 @@ const TestTree = struct {
         self.pager.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.destroy(self.pager);
-        std.fs.cwd().deleteFile(self.path) catch {};
+        std.Io.Dir.cwd().deleteFile(std.testing.io, self.path) catch {};
     }
 };
 
@@ -147,7 +147,7 @@ test "fuzz: random insert-delete sequences" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -222,7 +222,7 @@ test "fuzz: random operations with 512-byte pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -291,7 +291,7 @@ test "fuzz: mixed overflow and inline values" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -368,7 +368,7 @@ test "fuzz: insert all, delete all, reinsert all" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -441,7 +441,7 @@ test "fuzz: cursor scan matches point lookups after random ops" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -537,7 +537,7 @@ test "fuzz: cursor seek finds correct positions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -606,7 +606,7 @@ test "fuzz: correctness across page sizes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     for (page_sizes) |ps| {
@@ -675,7 +675,7 @@ test "fuzz: sequential insert, random delete pattern" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -747,7 +747,7 @@ test "fuzz: reverse order inserts with small pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -797,7 +797,7 @@ test "fuzz: overflow values with 512-byte pages" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -868,7 +868,7 @@ test "fuzz: grow-shrink cycles" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;
@@ -942,7 +942,7 @@ test "fuzz: duplicate key rejection is consistent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     var path_buf: [512]u8 = undefined;

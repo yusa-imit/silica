@@ -109,10 +109,9 @@ test "Fuzz readMessage with random streams" {
         random.bytes(data);
 
         // Try to read message from stream
-        var fbs = std.io.fixedBufferStream(data);
-        const reader = fbs.reader();
+        var reader: std.Io.Reader = .fixed(data);
 
-        const result = wire.readMessage(reader, allocator) catch continue;
+        const result = wire.readMessage(&reader, allocator) catch continue;
         allocator.free(result.payload);
     }
 }
@@ -125,10 +124,9 @@ test "Fuzz readMessage with truncated messages" {
 
     var i: usize = 0;
     while (i < valid_query.len) : (i += 1) {
-        var fbs = std.io.fixedBufferStream(valid_query[0..i]);
-        const reader = fbs.reader();
+        var reader: std.Io.Reader = .fixed(valid_query[0..i]);
 
-        const result = wire.readMessage(reader, allocator) catch continue;
+        const result = wire.readMessage(&reader, allocator) catch continue;
         allocator.free(result.payload);
     }
 }
@@ -170,17 +168,17 @@ test "Fuzz Parse.parse with malformed lengths" {
     var i: usize = 0;
     while (i < 50) : (i += 1) {
         // Generate payload with random length fields
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
 
         // Statement name length
         const stmt_len = random.int(i16);
-        try buf.writer(allocator).writeInt(i16, stmt_len, .big);
+        try buf.writer.writeInt(i16, stmt_len, .big);
         if (stmt_len > 0) {
             const name = try allocator.alloc(u8, @abs(stmt_len));
             defer allocator.free(name);
             random.bytes(name);
-            try buf.appendSlice(allocator, name);
+            try buf.writer.writeAll(name);
         }
 
         // Query string length (allocation bounded — an i32 length field can
@@ -189,19 +187,19 @@ test "Fuzz Parse.parse with malformed lengths" {
         // stall; capping keeps the declared-vs-actual mismatch coverage
         // without the resource blowup)
         const query_len = random.int(i32);
-        try buf.writer(allocator).writeInt(i32, query_len, .big);
+        try buf.writer.writeInt(i32, query_len, .big);
         if (query_len > 0 and query_len < 4096) {
             const query = try allocator.alloc(u8, @intCast(query_len));
             defer allocator.free(query);
             random.bytes(query);
-            try buf.appendSlice(allocator, query);
+            try buf.writer.writeAll(query);
         }
 
         // Param count
         const param_count = random.int(i16);
-        try buf.writer(allocator).writeInt(i16, param_count, .big);
+        try buf.writer.writeInt(i16, param_count, .big);
 
-        const result = wire.Parse.parse(buf.items, allocator) catch continue;
+        const result = wire.Parse.parse(buf.written(), allocator) catch continue;
         result.deinit(allocator);
     }
 }
@@ -213,61 +211,61 @@ test "Fuzz Bind.parse with parameter variations" {
 
     var i: usize = 0;
     while (i < 50) : (i += 1) {
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
 
         // Portal name
         const portal_len = random.uintLessThan(u16, 64);
-        try buf.writer(allocator).writeInt(i16, @intCast(portal_len), .big);
+        try buf.writer.writeInt(i16, @intCast(portal_len), .big);
         {
             const name = try allocator.alloc(u8, portal_len);
             defer allocator.free(name);
             random.bytes(name);
-            try buf.appendSlice(allocator, name);
+            try buf.writer.writeAll(name);
         }
 
         // Statement name
         const stmt_len = random.uintLessThan(u16, 64);
-        try buf.writer(allocator).writeInt(i16, @intCast(stmt_len), .big);
+        try buf.writer.writeInt(i16, @intCast(stmt_len), .big);
         {
             const name = try allocator.alloc(u8, stmt_len);
             defer allocator.free(name);
             random.bytes(name);
-            try buf.appendSlice(allocator, name);
+            try buf.writer.writeAll(name);
         }
 
         // Format codes
         const format_count = random.uintLessThan(u16, 10);
-        try buf.writer(allocator).writeInt(i16, @intCast(format_count), .big);
+        try buf.writer.writeInt(i16, @intCast(format_count), .big);
         var j: usize = 0;
         while (j < format_count) : (j += 1) {
-            try buf.writer(allocator).writeInt(i16, random.int(i16), .big);
+            try buf.writer.writeInt(i16, random.int(i16), .big);
         }
 
         // Parameter values
         const param_count = random.uintLessThan(u16, 10);
-        try buf.writer(allocator).writeInt(i16, @intCast(param_count), .big);
+        try buf.writer.writeInt(i16, @intCast(param_count), .big);
         j = 0;
         while (j < param_count) : (j += 1) {
             const len = random.int(i32);
-            try buf.writer(allocator).writeInt(i32, len, .big);
+            try buf.writer.writeInt(i32, len, .big);
             if (len > 0 and len < 1024) {
                 const value = try allocator.alloc(u8, @intCast(len));
                 defer allocator.free(value);
                 random.bytes(value);
-                try buf.appendSlice(allocator, value);
+                try buf.writer.writeAll(value);
             }
         }
 
         // Result format codes
         const result_format_count = random.uintLessThan(u16, 10);
-        try buf.writer(allocator).writeInt(i16, @intCast(result_format_count), .big);
+        try buf.writer.writeInt(i16, @intCast(result_format_count), .big);
         j = 0;
         while (j < result_format_count) : (j += 1) {
-            try buf.writer(allocator).writeInt(i16, random.int(i16), .big);
+            try buf.writer.writeInt(i16, random.int(i16), .big);
         }
 
-        const result = wire.Bind.parse(buf.items, allocator) catch continue;
+        const result = wire.Bind.parse(buf.written(), allocator) catch continue;
         result.deinit(allocator);
     }
 }
@@ -279,21 +277,21 @@ test "Fuzz Execute.parse with name variations" {
 
     var i: usize = 0;
     while (i < 50) : (i += 1) {
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        defer buf.deinit();
 
         // Portal name
         const portal_len = random.uintLessThan(usize, 64);
         const portal = try allocator.alloc(u8, portal_len);
         defer allocator.free(portal);
         random.bytes(portal);
-        try buf.appendSlice(allocator, portal);
-        try buf.append(allocator, 0); // null terminator
+        try buf.writer.writeAll(portal);
+        try buf.writer.writeByte(0); // null terminator
 
         // Max rows
-        try buf.writer(allocator).writeInt(i32, random.int(i32), .big);
+        try buf.writer.writeInt(i32, random.int(i32), .big);
 
-        _ = wire.Execute.parse(buf.items) catch continue;
+        _ = wire.Execute.parse(buf.written()) catch continue;
     }
 }
 

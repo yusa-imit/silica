@@ -37,7 +37,7 @@ const StringBuilder = struct {
 
     fn init(allocator: std.mem.Allocator) StringBuilder {
         return .{
-            .buf = .{},
+            .buf = .empty,
             .allocator = allocator,
         };
     }
@@ -51,7 +51,7 @@ const StringBuilder = struct {
     }
 
     fn appendFmt(self: *StringBuilder, comptime fmt: []const u8, args: anytype) !void {
-        try self.buf.writer(self.allocator).print(fmt, args);
+        try self.buf.print(self.allocator, fmt, args);
     }
 
     fn toOwned(self: *StringBuilder) ![]const u8 {
