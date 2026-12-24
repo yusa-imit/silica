@@ -154,6 +154,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **REINDEX emptied the index** (#193): `REINDEX TABLE` and `REINDEX DATABASE` skipped every row
+  written by a transaction, so UNIQUE was no longer enforced and lookups by the index missed rows.
+  The indexes behind PRIMARY KEY and UNIQUE of one table also ended up on the same page.
+  `REINDEX INDEX` read freed memory and did nothing. All three now rebuild every index type; run
+  one of them to repair an index that an earlier REINDEX emptied. If the table holds duplicates,
+  REINDEX fails with `UniqueConstraintViolation` and keeps the old index. A hot standby refuses it.
+- **Index root page during a statement**: a DELETE that shrank an index left the catalog pointing at
+  a freed page, after which INSERTs into the table failed. An INSERT of 200 rows in one statement
+  could lose index entries.
 - **FileWatcher Platform Compatibility** (Session 283-284)
   - Fixed FileWatcher tests to work correctly on all platforms
   - Tests now skip gracefully on unsupported platforms (Windows)

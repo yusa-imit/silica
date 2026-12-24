@@ -2393,7 +2393,12 @@ pub const Database = struct {
 
             // If after_data exists (this was an insert/update), remove current index entries first
             if (after_result) |ar| {
-                self.deleteIndexEntries(&table_info, ar.values, record.row_key);
+                self.deleteIndexEntries(
+                    record.table_name,
+                    &table_info,
+                    ar.values,
+                    record.row_key,
+                );
             }
 
             // Apply the before state
@@ -6561,7 +6566,12 @@ pub const Database = struct {
                             }
 
                             // Remove old index entries, update the row, re-insert index entries.
-                            self.deleteIndexEntries(&table_info, existing_vals, conflicting_key);
+                            self.deleteIndexEntries(
+                                actual_table,
+                                &table_info,
+                                existing_vals,
+                                conflicting_key,
+                            );
                             tree.delete(conflicting_key) catch return EngineError.StorageError;
 
                             // Compute MVCC header for the updated row
@@ -6942,237 +6952,274 @@ pub const Database = struct {
     // ── Index Maintenance ──────────────────────
 
     /// Insert index entries for all indexed columns of a newly inserted row.
+    /// `table_info` is updated when an index gets a new root page.
     fn insertIndexEntries(
         self: *Database,
         table_name: []const u8,
-        table_info: *const catalog_mod.TableInfo,
+        table_info: *catalog_mod.TableInfo,
         vals: []const Value,
         row_key: []const u8,
         header: TupleHeader,
     ) !void {
-        for (table_info.indexes) |idx| {
-            if (idx.column_index >= vals.len) continue;
-            const idx_key = valueToIndexKey(self.allocator, vals[idx.column_index]) catch continue;
-            defer self.allocator.free(idx_key);
-
-            // Dispatch based on index type
-            switch (idx.index_type) {
-                .btree => {
-                    // Non-unique indexes opted into composite-key storage embed the row_key
-                    // into the B+Tree key itself (idx_key ++ row_key, length-prefixed) so that
-                    // multiple rows can share the same indexed-column value without colliding
-                    // in the B+Tree's key space. See buildCompositeIndexKey.
-                    const btree_key = if (idx.composite_key)
-                        try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key)
-                    else
-                        idx_key;
-                    defer if (idx.composite_key) self.allocator.free(btree_key);
-
-                    // Determine the value to insert: covering entry or plain row_key
-                    const idx_val = if (idx.covering_storage) blk: {
-                        // Resolve included_columns to their values
-                        var included_vals_list = std.ArrayListUnmanaged(Value).empty;
-                        defer included_vals_list.deinit(self.allocator);
-
-                        for (idx.included_columns) |included_name| {
-                            // Linear search for the column in table_info.columns
-                            for (table_info.columns, 0..) |col, col_idx| {
-                                if (std.mem.eql(u8, col.name, included_name)) {
-                                    if (col_idx < vals.len) {
-                                        try included_vals_list.append(
-                                            self.allocator,
-                                            vals[col_idx],
-                                        );
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-
-                        // Encode covering entry
-                        const covering_entry = try index_entry_mod.encodeIndexEntry(
-                            self.allocator,
-                            row_key,
-                            header,
-                            included_vals_list.items,
-                        );
-                        break :blk covering_entry;
-                    } else blk: {
-                        // Plain row_key dupe (backward compat)
-                        break :blk try self.allocator.dupe(u8, row_key);
-                    };
-                    defer self.allocator.free(idx_val);
-
-                    var idx_tree = BTree.init(self.pool, idx.root_page_id);
-
-                    // Check UNIQUE constraint before inserting
-                    if (idx.is_unique) {
-                        const existing = idx_tree.get(self.allocator, idx_key) catch null;
-                        if (existing) |val| {
-                            self.allocator.free(val);
-                            return error.UniqueConstraintViolation;
-                        }
-                    }
-
-                    try idx_tree.insert(btree_key, idx_val);
-
-                    if (idx_tree.root_page_id != idx.root_page_id) {
-                        self.updateIndexRootPage(
-                            table_name,
-                            idx.column_name,
-                            idx_tree.root_page_id,
-                        ) catch {};
-                    }
-                },
-                .hash => {
-                    // Hash index always stores plain row_key
-                    const idx_val = try self.allocator.dupe(u8, row_key);
-                    defer self.allocator.free(idx_val);
-
-                    var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-
-                    // Check UNIQUE constraint before inserting
-                    if (idx.is_unique) {
-                        if (try idx_hash.get(self.allocator, idx_key)) |existing| {
-                            self.allocator.free(existing);
-                            return error.UniqueConstraintViolation;
-                        }
-                    }
-
-                    try idx_hash.insert(idx_key, idx_val);
-                    // Hash index root page ID doesn't change (no rebalancing like B+Tree)
-                },
-                .gist => {
-                    // GiST pages are initialized as B+Tree leaf pages at CREATE INDEX time.
-                    // GiST always stores plain row_key (no covering storage support)
-                    const idx_val = try self.allocator.dupe(u8, row_key);
-                    defer self.allocator.free(idx_val);
-
-                    var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                    if (idx.is_unique) {
-                        const existing = idx_tree.get(self.allocator, idx_key) catch null;
-                        if (existing) |val| {
-                            self.allocator.free(val);
-                            return error.UniqueConstraintViolation;
-                        }
-                    }
-                    try idx_tree.insert(idx_key, idx_val);
-                    if (idx_tree.root_page_id != idx.root_page_id) {
-                        self.updateIndexRootPage(
-                            table_name,
-                            idx.column_name,
-                            idx_tree.root_page_id,
-                        ) catch {};
-                    }
-                },
-                .gin => {
-                    // Native GIN posting lists key on an 8-byte ItemPointer, so restrict
-                    // native routing to rowid tables (row_key.len == 8); any other row_key
-                    // width falls back to B+Tree semantics like a scalar-column GIN index.
-                    if (idx.gin_opclass != .none and row_key.len == 8) {
-                        var gin = gin_index_mod.GIN.init(
-                            self.allocator,
-                            self.pool,
-                            idx.root_page_id,
-                            ginOpClassImpl(idx.gin_opclass),
-                        ) catch return error.StorageError;
-                        const col_bytes = executor_mod.serializeValueBytes(
-                            self.allocator,
-                            vals[idx.column_index],
-                        ) catch return error.OutOfMemory;
-                        defer self.allocator.free(col_bytes);
-                        const row_key_u64 = std.mem.readInt(u64, row_key[0..8], .big);
-                        const tid = gin_index_mod.ItemPointer.fromU64(row_key_u64);
-                        gin.insert(col_bytes, tid) catch return error.StorageError;
-                    } else {
-                        // Fallback: GIN on a column type without a native opclass behaves
-                        // as a plain B+Tree index (pre-existing behavior, e.g. GIN on INTEGER).
-                        // GIN fallback always stores plain row_key (no covering storage support)
-                        const idx_val = try self.allocator.dupe(u8, row_key);
-                        defer self.allocator.free(idx_val);
-
-                        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                        if (idx.is_unique) {
-                            const existing = idx_tree.get(self.allocator, idx_key) catch null;
-                            if (existing) |val| {
-                                self.allocator.free(val);
-                                return error.UniqueConstraintViolation;
-                            }
-                        }
-                        try idx_tree.insert(idx_key, idx_val);
-                        if (idx_tree.root_page_id != idx.root_page_id) {
-                            self.updateIndexRootPage(
-                                table_name,
-                                idx.column_name,
-                                idx_tree.root_page_id,
-                            ) catch {};
-                        }
-                    }
-                },
+        for (table_info.indexes, 0..) |idx, i| {
+            const new_root = try self.insertIndexEntry(table_info, idx, vals, row_key, header);
+            if (new_root != idx.root_page_id) {
+                try self.moveIndexRootPage(table_name, table_info, i, new_root);
             }
         }
     }
 
-    /// Remove index entries for all indexed columns of a row being deleted.
-    fn deleteIndexEntries(
+    /// Record that `table_info.indexes[index_position]` has a new root page after a B+Tree
+    /// split or merge, in the catalog and in `table_info`. A statement reads the table once
+    /// and then changes many rows: with a stale root, the next row would go to a page that is
+    /// now only a part of the index, or that was freed.
+    fn moveIndexRootPage(
+        self: *Database,
+        table_name: []const u8,
+        table_info: *catalog_mod.TableInfo,
+        index_position: usize,
+        new_root: u32,
+    ) !void {
+        assert(index_position < table_info.indexes.len);
+
+        // The slice is const for readers only: `getTable` allocated it for this caller.
+        const indexes: []catalog_mod.IndexInfo = @constCast(table_info.indexes);
+        const idx = &indexes[index_position];
+        assert(new_root != idx.root_page_id);
+        idx.root_page_id = new_root;
+        try self.updateIndexRootPage(table_name, idx.column_name, new_root);
+    }
+
+    /// Insert one row's entry into a single index, in the storage format the index was
+    /// created with. Every writer of index entries goes through here (INSERT, UPDATE, undo
+    /// and REINDEX), so a rebuilt index cannot differ from a maintained one.
+    ///
+    /// Returns the root page after the insert: a B+Tree split moves it, and the caller must
+    /// then store the new root in the catalog. Returns `error.UniqueConstraintViolation` when
+    /// a unique index already holds the value.
+    fn insertIndexEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
+        idx: catalog_mod.IndexInfo,
+        vals: []const Value,
+        row_key: []const u8,
+        header: TupleHeader,
+    ) !u32 {
+        // A row written before ALTER TABLE ADD COLUMN has no value for the column.
+        if (idx.column_index >= vals.len) return idx.root_page_id;
+
+        const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
+        defer self.allocator.free(idx_key);
+
+        switch (idx.index_type) {
+            .btree => {
+                // Non-unique indexes opted into composite-key storage embed the row_key
+                // into the B+Tree key itself (idx_key ++ row_key, length-prefixed) so that
+                // multiple rows can share the same indexed-column value without colliding
+                // in the B+Tree's key space. See buildCompositeIndexKey.
+                const btree_key = if (idx.composite_key)
+                    try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key)
+                else
+                    idx_key;
+                defer if (idx.composite_key) self.allocator.free(btree_key);
+
+                if (!idx.covering_storage) {
+                    return self.insertIndexTreeEntry(idx, idx_key, btree_key, row_key);
+                }
+                const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
+                defer self.allocator.free(entry);
+
+                return self.insertIndexTreeEntry(idx, idx_key, btree_key, entry);
+            },
+            .hash => {
+                var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
+
+                // Check UNIQUE constraint before inserting
+                if (idx.is_unique) {
+                    if (try idx_hash.get(self.allocator, idx_key)) |existing| {
+                        self.allocator.free(existing);
+                        return error.UniqueConstraintViolation;
+                    }
+                }
+
+                // Hash index always stores plain row_key, and its root page ID doesn't
+                // change (no rebalancing like B+Tree).
+                try idx_hash.insert(idx_key, row_key);
+                return idx.root_page_id;
+            },
+            // GiST pages are initialized as B+Tree leaf pages at CREATE INDEX time.
+            // GiST always stores plain row_key (no covering storage support).
+            .gist => return self.insertIndexTreeEntry(idx, idx_key, idx_key, row_key),
+            .gin => {
+                // Native GIN posting lists key on an 8-byte ItemPointer, so restrict
+                // native routing to rowid tables (row_key.len == 8); any other row_key
+                // width falls back to B+Tree semantics like a scalar-column GIN index.
+                if (idx.gin_opclass != .none and row_key.len == 8) {
+                    try self.insertGinEntry(idx, vals[idx.column_index], row_key[0..8]);
+                    return idx.root_page_id;
+                }
+                // Fallback: GIN on a column type without a native opclass behaves
+                // as a plain B+Tree index (pre-existing behavior, e.g. GIN on INTEGER).
+                // GIN fallback always stores plain row_key (no covering storage support).
+                return self.insertIndexTreeEntry(idx, idx_key, idx_key, row_key);
+            },
+        }
+    }
+
+    /// Insert into an index stored as a B+Tree and return its root page after the insert.
+    /// `idx_key` is the encoded column value that UNIQUE is checked on; `btree_key` is the
+    /// key to store, which differs from it for composite-key indexes.
+    fn insertIndexTreeEntry(
+        self: *Database,
+        idx: catalog_mod.IndexInfo,
+        idx_key: []const u8,
+        btree_key: []const u8,
+        entry: []const u8,
+    ) !u32 {
+        var idx_tree = BTree.init(self.pool, idx.root_page_id);
+
+        // Check UNIQUE constraint before inserting
+        if (idx.is_unique) {
+            const existing = idx_tree.get(self.allocator, idx_key) catch null;
+            if (existing) |val| {
+                self.allocator.free(val);
+                return error.UniqueConstraintViolation;
+            }
+        }
+
+        try idx_tree.insert(btree_key, entry);
+        return idx_tree.root_page_id;
+    }
+
+    /// Encode the leaf value of a covering index: row_key, tuple header and INCLUDE columns.
+    /// Caller owns the returned slice.
+    fn encodeCoveringEntry(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        idx: catalog_mod.IndexInfo,
+        vals: []const Value,
+        row_key: []const u8,
+        header: TupleHeader,
+    ) ![]u8 {
+        assert(idx.covering_storage);
+
+        // Resolve included_columns to their values
+        var included_vals_list = std.ArrayListUnmanaged(Value).empty;
+        defer included_vals_list.deinit(self.allocator);
+
+        for (idx.included_columns) |included_name| {
+            // Linear search for the column in table_info.columns
+            for (table_info.columns, 0..) |col, col_idx| {
+                if (std.mem.eql(u8, col.name, included_name)) {
+                    if (col_idx < vals.len) {
+                        try included_vals_list.append(self.allocator, vals[col_idx]);
+                    }
+                    break;
+                }
+            }
+        }
+
+        return index_entry_mod.encodeIndexEntry(
+            self.allocator,
+            row_key,
+            header,
+            included_vals_list.items,
+        );
+    }
+
+    /// Add a row to a native GIN index (`gin_opclass` is not `.none`).
+    fn insertGinEntry(
+        self: *Database,
+        idx: catalog_mod.IndexInfo,
+        val: Value,
+        row_key: *const [8]u8,
+    ) !void {
+        assert(idx.index_type == .gin);
+        assert(idx.gin_opclass != .none);
+
+        var gin = gin_index_mod.GIN.init(
+            self.allocator,
+            self.pool,
+            idx.root_page_id,
+            ginOpClassImpl(idx.gin_opclass),
+        ) catch return error.StorageError;
+        const col_bytes = executor_mod.serializeValueBytes(
+            self.allocator,
+            val,
+        ) catch return error.OutOfMemory;
+        defer self.allocator.free(col_bytes);
+
+        const tid = gin_index_mod.ItemPointer.fromU64(std.mem.readInt(u64, row_key, .big));
+        gin.insert(col_bytes, tid) catch return error.StorageError;
+    }
+
+    /// Remove index entries for all indexed columns of a row being deleted.
+    /// `table_info` is updated when an index gets a new root page.
+    fn deleteIndexEntries(
+        self: *Database,
+        table_name: []const u8,
+        table_info: *catalog_mod.TableInfo,
         vals: []const Value,
         row_key: []const u8,
     ) void {
-        for (table_info.indexes) |idx| {
-            if (idx.column_index >= vals.len) continue;
-            const idx_key = valueToIndexKey(self.allocator, vals[idx.column_index]) catch continue;
-            defer self.allocator.free(idx_key);
-
-            // Dispatch based on index type
-            switch (idx.index_type) {
-                .btree => {
-                    var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                    if (idx.composite_key) {
-                        const btree_key = executor_mod.buildCompositeIndexKey(
-                            self.allocator,
-                            idx_key,
-                            row_key,
-                        ) catch continue;
-                        defer self.allocator.free(btree_key);
-                        idx_tree.delete(btree_key) catch {};
-                    } else {
-                        idx_tree.delete(idx_key) catch {};
-                    }
-                },
-                .hash => {
-                    var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-                    idx_hash.delete(idx_key) catch {};
-                },
-                .gist => {
-                    var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                    idx_tree.delete(idx_key) catch {};
-                },
-                .gin => {
-                    // See insertIndexEntries: native GIN only applies to 8-byte rowid keys.
-                    if (idx.gin_opclass != .none and row_key.len == 8) {
-                        var gin = gin_index_mod.GIN.init(
-                            self.allocator,
-                            self.pool,
-                            idx.root_page_id,
-                            ginOpClassImpl(idx.gin_opclass),
-                        ) catch return;
-                        const col_bytes = executor_mod.serializeValueBytes(
-                            self.allocator,
-                            vals[idx.column_index],
-                        ) catch return;
-                        defer self.allocator.free(col_bytes);
-                        const row_key_u64 = std.mem.readInt(u64, row_key[0..8], .big);
-                        const tid = gin_index_mod.ItemPointer.fromU64(row_key_u64);
-                        gin.delete(col_bytes, tid) catch {};
-                    } else {
-                        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                        idx_tree.delete(idx_key) catch {};
-                    }
-                },
+        for (table_info.indexes, 0..) |idx, i| {
+            // An entry that is missing already is no reason to keep the others.
+            const new_root = self.deleteIndexEntry(idx, vals, row_key) catch continue;
+            if (new_root != idx.root_page_id) {
+                // Best effort: callers cannot take back a delete that is half done.
+                self.moveIndexRootPage(table_name, table_info, i, new_root) catch {};
             }
         }
+    }
+
+    /// Remove one row's entry from a single index. Returns the index's root page after the
+    /// delete, which a B+Tree merge moves; see `insertIndexEntry`.
+    fn deleteIndexEntry(
+        self: *Database,
+        idx: catalog_mod.IndexInfo,
+        vals: []const Value,
+        row_key: []const u8,
+    ) !u32 {
+        if (idx.column_index >= vals.len) return idx.root_page_id;
+
+        const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
+        defer self.allocator.free(idx_key);
+
+        if (idx.index_type == .hash) {
+            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
+            try idx_hash.delete(idx_key);
+            return idx.root_page_id;
+        }
+        // See insertIndexEntry: native GIN only applies to 8-byte rowid keys.
+        if (idx.gin_opclass != .none and row_key.len == 8) {
+            assert(idx.index_type == .gin);
+            var gin = try gin_index_mod.GIN.init(
+                self.allocator,
+                self.pool,
+                idx.root_page_id,
+                ginOpClassImpl(idx.gin_opclass),
+            );
+            const col_bytes =
+                try executor_mod.serializeValueBytes(self.allocator, vals[idx.column_index]);
+            defer self.allocator.free(col_bytes);
+
+            const row_key_u64 = std.mem.readInt(u64, row_key[0..8], .big);
+            try gin.delete(col_bytes, gin_index_mod.ItemPointer.fromU64(row_key_u64));
+            return idx.root_page_id;
+        }
+
+        var idx_tree = BTree.init(self.pool, idx.root_page_id);
+        if (idx.composite_key) {
+            assert(idx.index_type == .btree);
+            const btree_key =
+                try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key);
+            defer self.allocator.free(btree_key);
+
+            try idx_tree.delete(btree_key);
+        } else {
+            try idx_tree.delete(idx_key);
+        }
+        return idx_tree.root_page_id;
     }
 
     const TriggerRowContext = struct {
@@ -8021,7 +8068,7 @@ pub const Database = struct {
             ) catch return EngineError.OutOfMemory;
 
             // Remove old index entries
-            self.deleteIndexEntries(&table_info, item.old_values, item.key);
+            self.deleteIndexEntries(actual_table, &table_info, item.old_values, item.key);
 
             tree.delete(item.key) catch {};
             tree.insert(item.key, item.value) catch {};
@@ -8558,7 +8605,7 @@ pub const Database = struct {
             ) catch return EngineError.OutOfMemory;
 
             // Remove index entries before deleting the row
-            self.deleteIndexEntries(&table_info, d.values, d.key);
+            self.deleteIndexEntries(actual_table, &table_info, d.values, d.key);
             tree.delete(d.key) catch {};
         }
 
@@ -10281,7 +10328,7 @@ pub const Database = struct {
                         else
                             entry.value;
                         if (deserializeRow(self.allocator, raw)) |vals| {
-                            self.deleteIndexEntries(&table_info, vals, entry.key);
+                            self.deleteIndexEntries(tbl_name, &table_info, vals, entry.key);
                             for (vals) |v| v.free(self.allocator);
                             self.allocator.free(vals);
                         } else |_| {}
@@ -10821,39 +10868,7 @@ pub const Database = struct {
                     gin_opclass = resolveGinOpClass(table_info.columns[col_idx].column_type);
                 }
 
-                // Allocate a new index page (B+Tree or Hash based on index type)
-                const idx_root_id = self.catalog.pool.pager.allocPage() catch {
-                    return EngineError.StorageError;
-                };
-                {
-                    const raw = self.catalog.pool.pager.allocPageBuf() catch {
-                        return EngineError.StorageError;
-                    };
-                    defer self.catalog.pool.pager.freePageBuf(raw);
-
-                    // Initialize page based on index type
-                    if (idx_type == .hash) {
-                        // Hash index initialization is handled by HashIndex.init
-                        // Just write an empty FSM page as placeholder (HashIndex will initialize on
-                        // first use)
-                        @memset(raw, 0);
-                        raw[0] = 0x05; // FSM page type marker
-                    } else if (idx_type == .gin and gin_opclass != .none) {
-                        // Native GIN storage: initialize as GIN entry tree leaf
-                        gin_index_mod.initEntryTreeLeafPage(
-                            raw,
-                            self.catalog.pool.pager.page_size,
-                            idx_root_id,
-                        );
-                    } else {
-                        // B+Tree index (default fallback for GIN on scalar columns)
-                        btree_mod.initLeafPage(raw, self.catalog.pool.pager.page_size, idx_root_id);
-                    }
-
-                    self.catalog.pool.pager.writePage(idx_root_id, raw) catch {
-                        return EngineError.StorageError;
-                    };
-                }
+                const idx_root_id = try self.createIndexRootPage(idx_type, gin_opclass);
 
                 // Build a new indexes array with the new index added
                 const new_indexes = self.allocator.alloc(
@@ -11140,6 +11155,17 @@ pub const Database = struct {
                 return .{ .message = "DROP INDEX" };
             },
             .reindex => |r| {
+                // Check if write operations are allowed (standby mode check)
+                self.standby_coordinator.checkWriteAllowed() catch |err| {
+                    arena.?.deinit();
+                    self.allocator.destroy(arena.?);
+                    arena = null; // Prevent errdefer from double-freeing
+                    return switch (err) {
+                        error.WriteOperationNotAllowed => EngineError.TransactionError,
+                        else => EngineError.ExecutionError,
+                    };
+                };
+
                 const result = self.executeReindex(r);
                 if (result) |_| {
                     arena.?.deinit();
@@ -11581,207 +11607,227 @@ pub const Database = struct {
 
     fn executeReindex(self: *Database, stmt: ast_mod.ReindexStmt) EngineError!QueryResult {
         switch (stmt) {
-            .index => |index_name| {
-                // Find which table contains this index
-                const tables = self.catalog.listTables(
-                    self.allocator,
-                ) catch return EngineError.StorageError;
-                defer {
-                    for (tables) |t| self.allocator.free(t);
-                    self.allocator.free(tables);
-                }
-
-                var found_table: ?[]const u8 = null;
-                var found_index: ?catalog_mod.IndexInfo = null;
-
-                for (tables) |tbl_name| {
-                    var table_info = self.catalog.getTable(tbl_name) catch continue;
-                    defer table_info.deinit(self.allocator);
-
-                    for (table_info.indexes) |idx| {
-                        if (std.mem.eql(u8, idx.index_name, index_name)) {
-                            found_table = tbl_name;
-                            found_index = idx;
-                            break;
-                        }
-                    }
-
-                    if (found_table != null) break;
-                }
-
-                if (found_table == null) {
-                    return EngineError.IndexNotFound;
-                }
-
-                // Rebuild the index
-                try self.rebuildIndex(found_table.?, found_index.?);
-                self.commitWal() catch {};
-
-                return .{ .message = "REINDEX" };
-            },
+            .index => |index_name| try self.reindexIndex(index_name),
             .table => |table_name| {
-                // Get table info
                 var table_info = self.catalog.getTable(
                     table_name,
                 ) catch return EngineError.TableNotFound;
                 defer table_info.deinit(self.allocator);
 
-                // Rebuild all indexes on the table
-                for (table_info.indexes) |idx| {
-                    try self.rebuildIndex(table_name, idx);
-                }
-                self.commitWal() catch {};
-
-                return .{ .message = "REINDEX" };
+                try self.reindexTable(&table_info);
             },
-            .database => {
-                // Rebuild all indexes in the database
-                const tables = self.catalog.listTables(
-                    self.allocator,
-                ) catch return EngineError.StorageError;
-                defer {
-                    for (tables) |t| self.allocator.free(t);
-                    self.allocator.free(tables);
-                }
-
-                for (tables) |tbl_name| {
-                    var table_info = self.catalog.getTable(tbl_name) catch continue;
-                    defer table_info.deinit(self.allocator);
-
-                    for (table_info.indexes) |idx| {
-                        self.rebuildIndex(tbl_name, idx) catch continue;
-                    }
-                }
-                self.commitWal() catch {};
-
-                return .{ .message = "REINDEX" };
-            },
+            .database => try self.reindexDatabase(),
         }
+        self.commitWal() catch {};
+
+        return .{ .message = "REINDEX" };
+    }
+
+    /// Find the table that holds the named index and rebuild that index.
+    fn reindexIndex(self: *Database, index_name: []const u8) EngineError!void {
+        const tables = self.catalog.listTables(
+            self.allocator,
+        ) catch return EngineError.StorageError;
+        defer {
+            for (tables) |t| self.allocator.free(t);
+            self.allocator.free(tables);
+        }
+
+        for (tables) |table_name| {
+            var table_info = self.catalog.getTable(table_name) catch continue;
+            // `idx` borrows from `table_info`, so the rebuild has to finish before this runs.
+            defer table_info.deinit(self.allocator);
+
+            for (table_info.indexes) |idx| {
+                if (std.mem.eql(u8, idx.index_name, index_name)) {
+                    return self.rebuildIndex(&table_info, idx);
+                }
+            }
+        }
+        return EngineError.IndexNotFound;
+    }
+
+    /// Rebuild every index of a table. An index that cannot be rebuilt does not keep the
+    /// others from being repaired: all are tried, then the first error is returned.
+    fn reindexTable(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+    ) EngineError!void {
+        var first_error: ?EngineError = null;
+        for (table_info.indexes) |idx| {
+            self.rebuildIndex(table_info, idx) catch |err| {
+                if (first_error == null) first_error = err;
+            };
+        }
+        if (first_error) |err| return err;
+    }
+
+    /// Rebuild every index of every table, with the same error handling as `reindexTable`.
+    fn reindexDatabase(self: *Database) EngineError!void {
+        const tables = self.catalog.listTables(
+            self.allocator,
+        ) catch return EngineError.StorageError;
+        defer {
+            for (tables) |t| self.allocator.free(t);
+            self.allocator.free(tables);
+        }
+
+        var first_error: ?EngineError = null;
+        for (tables) |table_name| {
+            var table_info = self.catalog.getTable(table_name) catch continue;
+            defer table_info.deinit(self.allocator);
+
+            self.reindexTable(&table_info) catch |err| {
+                if (first_error == null) first_error = err;
+            };
+        }
+        if (first_error) |err| return err;
     }
 
     /// Rebuild a single index from scratch.
+    ///
+    /// The new index is built beside the old one, and the catalog switches to it only once
+    /// it is complete. If the rebuild fails, the old index stays in use unchanged.
     fn rebuildIndex(
         self: *Database,
-        table_name: []const u8,
-        index_info: catalog_mod.IndexInfo,
+        table_info: *const catalog_mod.TableInfo,
+        old_index: catalog_mod.IndexInfo,
     ) EngineError!void {
-        // Get table info
-        var table_info = self.catalog.getTable(table_name) catch return EngineError.TableNotFound;
-        defer table_info.deinit(self.allocator);
+        var new_index = old_index;
+        new_index.root_page_id = try self.createIndexRootPage(
+            old_index.index_type,
+            old_index.gin_opclass,
+        );
+        new_index.root_page_id = try self.fillIndex(table_info, new_index);
+        new_index.state = .valid;
+        try self.storeRebuiltIndex(table_info.name, new_index);
+    }
 
-        // Clear the old index structure (allocate a new root page)
-        const new_root_page_id =
-            self.catalog.pool.pager.allocPage() catch return EngineError.StorageError;
+    /// Allocate a root page for an index and initialize it as an empty index.
+    ///
+    /// The page is initialized in the buffer pool and not on disk: `allocPage` can return a
+    /// page that was freed earlier, and the pool or the WAL may still hold its old contents.
+    fn createIndexRootPage(
+        self: *Database,
+        index_type: catalog_mod.IndexType,
+        gin_opclass: catalog_mod.GinOpClass,
+    ) EngineError!u32 {
+        const page_id = self.pool.pager.allocPage() catch return EngineError.StorageError;
+        const frame = self.pool.fetchNewPage(page_id) catch return EngineError.StorageError;
+        defer self.pool.unpinPage(page_id, true);
 
-        // Initialize the new root page based on index type
-        {
-            const raw =
-                self.catalog.pool.pager.allocPageBuf() catch return EngineError.StorageError;
-            defer self.catalog.pool.pager.freePageBuf(raw);
-
-            if (index_info.index_type == .hash) {
-                // Hash index initialization
-                @memset(raw, 0);
-                raw[0] = 0x05; // FSM page type marker
-            } else {
-                // B+Tree index
-                btree_mod.initLeafPage(raw, self.catalog.pool.pager.page_size, new_root_page_id);
-            }
-
-            self.catalog.pool.pager.writePage(
-                new_root_page_id,
-                raw,
-            ) catch return EngineError.StorageError;
+        const page_size = self.pool.pager.page_size;
+        switch (index_type) {
+            .hash => hash_index_mod.initRootPage(frame.data, page_size, page_id),
+            // B+Tree page: also the format of GiST and of GIN without a native opclass.
+            .btree, .gist => btree_mod.initLeafPage(frame.data, page_size, page_id),
+            .gin => if (gin_opclass == .none)
+                btree_mod.initLeafPage(frame.data, page_size, page_id)
+            else
+                gin_index_mod.initEntryTreeLeafPage(frame.data, page_size, page_id),
         }
+        return page_id;
+    }
 
-        // Scan the table and rebuild the index
+    /// Add an entry for every row of the table to `index` and return the index's root page.
+    ///
+    /// Rows of running transactions get their entry too, as in the write path: index scans
+    /// check visibility themselves. Dead rows get none. A rejected INSERT leaves its row in the
+    /// table until VACUUM removes it, and in a unique index that row would clash with the one
+    /// it was rejected for.
+    fn fillIndex(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        index: catalog_mod.IndexInfo,
+    ) EngineError!u32 {
         var tree = BTree.init(self.pool, table_info.data_root_page_id);
         var cursor = Cursor.init(self.allocator, &tree);
         defer cursor.deinit();
 
-        cursor.seekFirst() catch {}; // Empty table is ok
+        cursor.seekFirst() catch return EngineError.StorageError;
 
-        // Create new index tree
-        var index_tree = BTree.init(self.pool, new_root_page_id);
-
-        while (true) {
-            const maybe_entry = cursor.next() catch break;
-            if (maybe_entry == null) break;
-            const entry = maybe_entry.?;
+        const vacuum_horizon = self.tm.getVacuumHorizon(self.io);
+        var target = index;
+        while (cursor.next() catch return EngineError.StorageError) |entry| {
             defer {
                 self.allocator.free(entry.key);
                 self.allocator.free(entry.value);
             }
 
-            // Deserialize the row
-            const values = executor_mod.deserializeRow(self.allocator, entry.value) catch continue;
+            // Rows written outside a transaction have no MVCC header.
+            const is_versioned = isVersionedRowData(entry.value);
+            const header = if (is_versioned)
+                TupleHeader.deserialize(entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE])
+            else
+                TupleHeader.forInsert(0, 0);
+            if (is_versioned) {
+                if (vacuum_mod.isDeadTuple(self.io, header, self.tm, vacuum_horizon)) continue;
+            }
+            const row_bytes = if (is_versioned)
+                entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
+            else
+                entry.value;
+
+            const values = executor_mod.deserializeRow(
+                self.allocator,
+                row_bytes,
+            ) catch return EngineError.StorageError;
             defer {
                 for (values) |v| v.free(self.allocator);
                 self.allocator.free(values);
             }
 
-            // Get the indexed column value
-            if (index_info.column_index >= values.len) continue;
-            const col_value = values[index_info.column_index];
-
-            // Serialize the index key (column value)
-            const index_key = self.serializeIndexKey(col_value) catch continue;
-            defer self.allocator.free(index_key);
-
-            // Index value is the row key (primary key)
-            const index_value = self.allocator.dupe(u8, entry.key) catch continue;
-            defer self.allocator.free(index_value);
-
-            // Insert into the new index tree (BTree does NOT take ownership, it copies)
-            index_tree.insert(index_key, index_value) catch continue;
+            target.root_page_id = self.insertIndexEntry(
+                table_info,
+                target,
+                values,
+                entry.key,
+                header,
+            ) catch |err| return switch (err) {
+                error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
+                // Indexes that keep one row per value, like the one of a PRIMARY KEY.
+                error.DuplicateKey => EngineError.UniqueConstraintViolation,
+                error.OutOfMemory => EngineError.OutOfMemory,
+                else => EngineError.StorageError,
+            };
         }
-
-        // Update the catalog with the new root page ID and state in a single operation
-        try self.updateIndexProperties(table_name, index_info.index_name, new_root_page_id, .valid);
+        return target.root_page_id;
     }
 
-    /// Serialize an index key from a column value.
-    fn serializeIndexKey(self: *Database, val: Value) EngineError![]const u8 {
-        return self.serializeValueForStats(val);
-    }
-
-    /// Update index properties (root page and state) in a single catalog update.
-    fn updateIndexProperties(
+    /// Store the root page and state of a rebuilt index in the catalog.
+    ///
+    /// The index is looked up by column, because a table has at most one index per column.
+    /// Its name does not identify it: the indexes behind PRIMARY KEY and UNIQUE have none.
+    fn storeRebuiltIndex(
         self: *Database,
         table_name: []const u8,
-        index_name: []const u8,
-        new_root_page_id: u32,
-        new_state: catalog_mod.IndexState,
+        rebuilt: catalog_mod.IndexInfo,
     ) EngineError!void {
-        // Get current table info
         var table_info = self.catalog.getTable(table_name) catch return EngineError.TableNotFound;
         defer table_info.deinit(self.allocator);
 
-        // Create a new indexes array with the updated index
-        var new_indexes = std.ArrayList(catalog_mod.IndexInfo).empty;
-        defer new_indexes.deinit(self.allocator);
+        const new_indexes = try self.allocator.dupe(catalog_mod.IndexInfo, table_info.indexes);
+        defer self.allocator.free(new_indexes);
 
-        for (table_info.indexes) |idx| {
-            if (std.mem.eql(u8, idx.index_name, index_name)) {
-                // Update this index's root page and state (preserve all other properties)
-                var updated_idx = idx;
-                updated_idx.root_page_id = new_root_page_id;
-                updated_idx.state = new_state;
-                try new_indexes.append(self.allocator, updated_idx);
-            } else {
-                try new_indexes.append(self.allocator, idx);
+        for (new_indexes) |*idx| {
+            if (idx.column_index == rebuilt.column_index) {
+                idx.root_page_id = rebuilt.root_page_id;
+                idx.state = rebuilt.state;
+                break;
             }
-        }
+        } else return EngineError.IndexNotFound;
 
-        // Update the catalog (drop and recreate)
-        self.catalog.dropTable(table_name, false) catch {};
-        self.catalog.createTableWithIndexes(
-            table_name,
+        const value = catalog_mod.serializeTableFull(
+            self.allocator,
             table_info.columns,
             table_info.table_constraints,
-            new_indexes.items,
+            new_indexes,
             table_info.data_root_page_id,
-        ) catch return EngineError.StorageError;
+        ) catch return EngineError.OutOfMemory;
+        defer self.allocator.free(value);
+
+        self.catalog.tree.delete(table_name) catch return EngineError.StorageError;
+        self.catalog.tree.insert(table_name, value) catch return EngineError.StorageError;
     }
 
     /// Serialize a value to bytes for statistics collection.
@@ -32709,6 +32755,445 @@ test "REINDEX INDEX on invalid index state" {
     try testing.expectEqualStrings("REINDEX", r3.message);
 }
 
+/// A database in its own temporary directory, with checks for REINDEX tests.
+const ReindexFixture = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+    options: OpenOptions,
+    db: Database,
+
+    fn init(target: *ReindexFixture, options: OpenOptions) !void {
+        target.tmp = std.testing.tmpDir(.{});
+        errdefer target.tmp.cleanup();
+
+        const dir_path =
+            try target.tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
+        defer testing.allocator.free(dir_path);
+
+        target.path = try std.fmt.allocPrint(testing.allocator, "{s}/reindex.db", .{dir_path});
+        errdefer testing.allocator.free(target.path);
+
+        target.options = options;
+        target.db = try Database.open(std.testing.io, testing.allocator, target.path, options);
+    }
+
+    fn deinit(self: *ReindexFixture) void {
+        self.db.close();
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn reopen(self: *ReindexFixture) !void {
+        self.db.close();
+        self.db =
+            try Database.open(std.testing.io, testing.allocator, self.path, self.options);
+    }
+
+    fn exec(self: *ReindexFixture, sql: []const u8) !void {
+        var result = try self.db.execSQL(sql);
+        result.close(testing.allocator);
+    }
+
+    /// Insert rows [first, last) of `items`, a table made by `createItems`.
+    fn insertItems(self: *ReindexFixture, first: u32, last: u32) !void {
+        var sql_buf: [256]u8 = undefined;
+        for (first..last) |i| {
+            try self.exec(try std.fmt.bufPrint(
+                &sql_buf,
+                "INSERT INTO items VALUES ({d}, 'mail{d:0>6}@example.com', 'group{d}', " ++
+                    "'code{d:0>6}', {d}, ARRAY[{d}, {d}])",
+                .{ i, i, i % 7, i, i, i % 5, 100 + i % 3 },
+            ));
+        }
+    }
+
+    /// Create `items` with one index of every storage format: B+Tree with bare keys
+    /// (PRIMARY KEY, UNIQUE), with composite keys and INCLUDE columns, hash, GiST and GIN.
+    fn createItems(self: *ReindexFixture) !void {
+        try self.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, email TEXT UNIQUE, " ++
+            "team TEXT, code TEXT, score INTEGER, tags INTEGER[])");
+        try self.exec("CREATE INDEX idx_team ON items (team) INCLUDE (code)");
+        try self.exec("CREATE INDEX idx_code ON items (code) USING HASH");
+        try self.exec("CREATE INDEX idx_score ON items (score) USING GIST");
+        try self.exec("CREATE INDEX idx_tags ON items (tags) USING GIN");
+    }
+
+    /// Check that every index of the table has an entry for each stored row and, where the
+    /// format can be scanned, no other entries. Returns the number of rows.
+    fn expectIndexesMatchTable(self: *ReindexFixture, table_name: []const u8) !u32 {
+        var table_info = try self.db.catalog.getTable(table_name);
+        defer table_info.deinit(testing.allocator);
+
+        const row_count = try self.countEntries(table_info.data_root_page_id);
+        for (table_info.indexes) |idx| {
+            const is_tree = idx.index_type != .hash and idx.gin_opclass == .none;
+            if (is_tree) {
+                try testing.expectEqual(row_count, try self.countEntries(idx.root_page_id));
+            }
+
+            var tree = BTree.init(self.db.pool, table_info.data_root_page_id);
+            var cursor = Cursor.init(testing.allocator, &tree);
+            defer cursor.deinit();
+            try cursor.seekFirst();
+
+            while (try cursor.next()) |entry| {
+                defer testing.allocator.free(entry.key);
+                defer testing.allocator.free(entry.value);
+                const row = try mvcc_mod.deserializeVersionedRow(testing.allocator, entry.value);
+                defer {
+                    for (row.values) |v| v.free(testing.allocator);
+                    testing.allocator.free(row.values);
+                }
+                try self.expectIndexPointsAt(idx, row.values[idx.column_index], entry.key);
+            }
+        }
+        return row_count;
+    }
+
+    fn countEntries(self: *ReindexFixture, root_page_id: u32) !u32 {
+        var tree = BTree.init(self.db.pool, root_page_id);
+        var cursor = Cursor.init(testing.allocator, &tree);
+        defer cursor.deinit();
+        try cursor.seekFirst();
+
+        var count: u32 = 0;
+        while (try cursor.next()) |entry| {
+            testing.allocator.free(entry.key);
+            testing.allocator.free(entry.value);
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Look `value` up in the index and check that the entry leads to `row_key`.
+    fn expectIndexPointsAt(
+        self: *ReindexFixture,
+        idx: catalog_mod.IndexInfo,
+        value: Value,
+        row_key: []const u8,
+    ) !void {
+        if (idx.gin_opclass != .none) {
+            const query = try executor_mod.serializeValueBytes(testing.allocator, value);
+            defer testing.allocator.free(query);
+            var gin = try gin_index_mod.GIN.init(
+                testing.allocator,
+                self.db.pool,
+                idx.root_page_id,
+                ginOpClassImpl(idx.gin_opclass),
+            );
+            const found = try gin.search(query, 0);
+            defer testing.allocator.free(found);
+            const wanted = std.mem.readInt(u64, row_key[0..8], .big);
+            for (found) |tid| {
+                if (tid.toU64() == wanted) return;
+            }
+            return error.TestIndexEntryMissing;
+        }
+
+        const idx_key = try valueToIndexKey(testing.allocator, value);
+        defer testing.allocator.free(idx_key);
+
+        var entry: ?[]u8 = null;
+        if (idx.index_type == .hash) {
+            var hash = HashIndex.init(self.db.pool, idx.root_page_id);
+            entry = try hash.get(testing.allocator, idx_key);
+        } else {
+            var tree = BTree.init(self.db.pool, idx.root_page_id);
+            if (idx.composite_key) {
+                const key =
+                    try executor_mod.buildCompositeIndexKey(testing.allocator, idx_key, row_key);
+                defer testing.allocator.free(key);
+                entry = try tree.get(testing.allocator, key);
+            } else {
+                entry = try tree.get(testing.allocator, idx_key);
+            }
+        }
+        const found = entry orelse return error.TestIndexEntryMissing;
+        defer testing.allocator.free(found);
+
+        if (!idx.covering_storage) return testing.expectEqualSlices(u8, row_key, found);
+
+        const decoded = try index_entry_mod.decodeIndexEntry(testing.allocator, found);
+        defer {
+            testing.allocator.free(decoded.row_key);
+            for (decoded.values) |v| v.free(testing.allocator);
+            testing.allocator.free(decoded.values);
+        }
+        try testing.expectEqualSlices(u8, row_key, decoded.row_key);
+        try testing.expectEqual(idx.included_columns.len, decoded.values.len);
+    }
+};
+
+test "REINDEX TABLE keeps every row in every index format" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    // Enough rows to split the root page of each B+Tree index several times.
+    const rows = 400;
+    try fixture.createItems();
+    try fixture.insertItems(0, rows);
+    try testing.expectEqual(rows, try fixture.expectIndexesMatchTable("items"));
+
+    try fixture.exec("REINDEX TABLE items");
+    try testing.expectEqual(rows, try fixture.expectIndexesMatchTable("items"));
+
+    // The rebuilt indexes are maintained like the old ones.
+    try fixture.insertItems(rows, rows + 50);
+    try fixture.exec("DELETE FROM items WHERE id < 25");
+    try testing.expectEqual(rows + 25, try fixture.expectIndexesMatchTable("items"));
+}
+
+test "REINDEX keeps UNIQUE enforced" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    inline for (.{ "REINDEX TABLE users", "REINDEX DATABASE", "REINDEX INDEX idx_nick" }) |sql| {
+        var fixture: ReindexFixture = undefined;
+        try fixture.init(.{});
+        defer fixture.deinit();
+
+        try fixture.exec(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE, nick TEXT)",
+        );
+        try fixture.exec("CREATE UNIQUE INDEX idx_nick ON users (nick)");
+        try fixture.exec("INSERT INTO users VALUES (1, 'a@x', 'ann'), (2, 'b@x', 'bob')");
+
+        try fixture.exec(sql);
+
+        try testing.expectError(
+            EngineError.UniqueConstraintViolation,
+            fixture.db.execSQL("INSERT INTO users VALUES (3, 'a@x', 'cho')"),
+        );
+        try testing.expectError(
+            EngineError.UniqueConstraintViolation,
+            fixture.db.execSQL("INSERT INTO users VALUES (4, 'c@x', 'bob')"),
+        );
+    }
+}
+
+test "REINDEX skips the row that a rejected INSERT left behind" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)");
+    try fixture.exec("INSERT INTO users VALUES (1, 'a@x')");
+    try testing.expectError(
+        EngineError.UniqueConstraintViolation,
+        fixture.db.execSQL("INSERT INTO users VALUES (2, 'a@x')"),
+    );
+
+    try fixture.exec("REINDEX TABLE users");
+
+    // The entry leads to the row that is there, not to the rejected one.
+    var table_info = try fixture.db.catalog.getTable("users");
+    defer table_info.deinit(testing.allocator);
+    for (table_info.indexes) |idx| {
+        try testing.expectEqual(1, try fixture.countEntries(idx.root_page_id));
+    }
+    const mail_index = table_info.findIndex("mail").?;
+    try fixture.expectIndexPointsAt(mail_index, .{ .text = "a@x" }, &@as([8]u8, @splat(0)));
+}
+
+test "REINDEX INDEX builds a new index and leaves the others alone" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.createItems();
+    try fixture.insertItems(0, 20);
+
+    var before = try fixture.db.catalog.getTable("items");
+    defer before.deinit(testing.allocator);
+    try fixture.exec("REINDEX INDEX idx_team");
+    var after = try fixture.db.catalog.getTable("items");
+    defer after.deinit(testing.allocator);
+
+    try testing.expectEqual(before.indexes.len, after.indexes.len);
+    for (before.indexes, after.indexes) |old, new| {
+        const is_rebuilt = std.mem.eql(u8, old.index_name, "idx_team");
+        try testing.expectEqual(is_rebuilt, old.root_page_id != new.root_page_id);
+        try testing.expectEqualStrings(old.index_name, new.index_name);
+        try testing.expectEqual(old.column_index, new.column_index);
+    }
+    try testing.expectEqual(20, try fixture.expectIndexesMatchTable("items"));
+}
+
+test "REINDEX DATABASE keeps every row and survives reopening" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    inline for (.{ false, true }) |wal_mode| {
+        var fixture: ReindexFixture = undefined;
+        try fixture.init(.{ .wal_mode = wal_mode });
+        defer fixture.deinit();
+
+        // No hash index here: it does not survive reopening, with or without REINDEX.
+        try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)");
+        try fixture.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, topic TEXT)");
+        try fixture.exec("CREATE INDEX idx_topic ON notes (topic)");
+        var sql_buf: [128]u8 = undefined;
+        for (0..200) |i| {
+            try fixture.exec(try std.fmt.bufPrint(
+                &sql_buf,
+                "INSERT INTO users VALUES ({d}, 'mail{d}@example.com')",
+                .{ i, i },
+            ));
+            try fixture.exec(try std.fmt.bufPrint(
+                &sql_buf,
+                "INSERT INTO notes VALUES ({d}, 'topic{d}')",
+                .{ i, i % 3 },
+            ));
+        }
+
+        try fixture.exec("REINDEX DATABASE");
+        try testing.expectEqual(200, try fixture.expectIndexesMatchTable("users"));
+        try testing.expectEqual(200, try fixture.expectIndexesMatchTable("notes"));
+
+        try fixture.reopen();
+        try testing.expectEqual(200, try fixture.expectIndexesMatchTable("users"));
+        try testing.expectEqual(200, try fixture.expectIndexesMatchTable("notes"));
+    }
+}
+
+test "REINDEX TABLE after most rows were deleted" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    inline for (.{ false, true }) |wal_mode| {
+        var fixture: ReindexFixture = undefined;
+        try fixture.init(.{ .wal_mode = wal_mode });
+        defer fixture.deinit();
+
+        // Merging pages puts them on the free list while the buffer pool still caches them,
+        // so the rebuild gets its pages from there.
+        try fixture.createItems();
+        try fixture.insertItems(0, 400);
+        try fixture.exec("DELETE FROM items WHERE id >= 20 AND id < 380");
+        try testing.expect(fixture.db.pool.pager.freelist_head != 0);
+
+        try fixture.exec("REINDEX TABLE items");
+        try testing.expectEqual(40, try fixture.expectIndexesMatchTable("items"));
+
+        try fixture.insertItems(400, 600);
+        try testing.expectEqual(240, try fixture.expectIndexesMatchTable("items"));
+    }
+}
+
+test "REINDEX covers rows of an open transaction" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)");
+    try fixture.exec("INSERT INTO users VALUES (1, 'a@x')");
+
+    try fixture.exec("BEGIN");
+    try fixture.exec("INSERT INTO users VALUES (2, 'b@x')");
+    try fixture.exec("REINDEX TABLE users");
+    try testing.expectEqual(2, try fixture.expectIndexesMatchTable("users"));
+    try fixture.exec("ROLLBACK");
+
+    // The rolled back row takes its entries out of the rebuilt indexes.
+    try testing.expectEqual(1, try fixture.expectIndexesMatchTable("users"));
+    try fixture.exec("INSERT INTO users VALUES (2, 'b@x')");
+}
+
+test "REINDEX reports duplicates and keeps the old unique index" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE, nick TEXT)");
+    try fixture.exec("CREATE INDEX idx_nick ON users (nick)");
+    try fixture.exec("INSERT INTO users VALUES (1, 'a@x', 'ann')");
+
+    // Store a copy of the row behind the indexes' back.
+    {
+        var table_info = try fixture.db.catalog.getTable("users");
+        defer table_info.deinit(testing.allocator);
+        var tree = BTree.init(fixture.db.pool, table_info.data_root_page_id);
+        const row_key: [8]u8 = @splat(0);
+        const row = (try tree.get(testing.allocator, &row_key)).?;
+        defer testing.allocator.free(row);
+        try tree.insert(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 1 }, row);
+    }
+
+    var before = try fixture.db.catalog.getTable("users");
+    defer before.deinit(testing.allocator);
+    inline for (.{ "REINDEX TABLE users", "REINDEX DATABASE" }) |sql| {
+        try testing.expectError(
+            EngineError.UniqueConstraintViolation,
+            fixture.db.execSQL(sql),
+        );
+    }
+    var after = try fixture.db.catalog.getTable("users");
+    defer after.deinit(testing.allocator);
+
+    // The indexes that allow one row per value stay as they were; the other is rebuilt.
+    for (before.indexes, after.indexes) |old, new| {
+        const is_rebuilt = std.mem.eql(u8, old.index_name, "idx_nick");
+        try testing.expectEqual(is_rebuilt, old.root_page_id != new.root_page_id);
+        const entries: u32 = if (is_rebuilt) 2 else 1;
+        try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
+    }
+}
+
+test "REINDEX is refused on a hot standby" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
+
+    fixture.options.standby_mode = .hot;
+    try fixture.reopen();
+
+    try testing.expectError(
+        EngineError.TransactionError,
+        fixture.db.execSQL("REINDEX TABLE users"),
+    );
+}
+
+// ── Index root pages during a statement ─────────────────
+
+test "INSERT of many rows in one statement indexes every row" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(testing.allocator);
+    try sql.appendSlice(testing.allocator, "INSERT INTO users VALUES (0, 'mail0@example.com')");
+    const rows = 1000; // Splits the root page of the index on `mail` more than once.
+    for (1..rows) |i| {
+        try sql.print(testing.allocator, ", ({d}, 'mail{d}@example.com')", .{ i, i });
+    }
+
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)");
+    try fixture.exec(sql.items);
+    try testing.expectEqual(rows, try fixture.expectIndexesMatchTable("users"));
+}
+
+test "DELETE of most rows keeps the indexes of the rest" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.createItems();
+    try fixture.insertItems(0, 400);
+
+    // The indexes shrink back to a single page, so each gets another root page.
+    try fixture.exec("DELETE FROM items WHERE id >= 20 AND id < 380");
+    try testing.expectEqual(40, try fixture.expectIndexesMatchTable("items"));
+
+    // The table stays usable: these rows get the pages that the DELETE freed.
+    try fixture.insertItems(400, 800);
+    try testing.expectEqual(440, try fixture.expectIndexesMatchTable("items"));
+}
+
 // ── Column-level UNIQUE Constraint Tests ─────────────────
 // GitHub issue #126: Column-level UNIQUE constraints should auto-create an index
 
@@ -49747,7 +50232,7 @@ test "phase 0b: deleteIndexEntries with composite_key=true removes only the spec
     try db.insertIndexEntries("items", &composite_table_info, &vals_2, &row_key_2_buf, header_2);
 
     // Delete the first row by calling deleteIndexEntries with its row_key and values
-    db.deleteIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf);
+    db.deleteIndexEntries("items", &composite_table_info, &vals_1, &row_key_1_buf);
 
     // Verify exactly one entry remains for "fruit"
     const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;

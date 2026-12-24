@@ -146,19 +146,9 @@ fn fetchOrInitRootPage(self: *HashIndex) !*BufferFrame {
     }
 
     // Page not in pool yet. Initialize it on disk before fetching to avoid enum errors
-    const bucket_count = try calculateBucketCount(self.pool.pager.page_size);
     const buf = try self.pool.pager.allocPageBuf();
     defer self.pool.pager.freePageBuf(buf);
-    @memset(buf, 0);
-
-    const header = PageHeader{
-        .page_type = .fsm, // Reuse FSM type for hash index root
-        .page_id = self.root_page_id,
-    };
-    header.serialize(buf[0..PAGE_HEADER_SIZE]);
-    std.mem.writeInt(u32, buf[PAGE_HEADER_SIZE..][0..4], bucket_count, .little);
-    // Zero out bucket array
-    @memset(buf[ROOT_HEADER_SIZE..][0 .. bucket_count * BUCKET_SIZE], 0);
+    initRootPage(buf, self.pool.pager.page_size, self.root_page_id);
 
     try self.pool.pager.writePage(self.root_page_id, buf);
 
@@ -166,7 +156,23 @@ fn fetchOrInitRootPage(self: *HashIndex) !*BufferFrame {
     return try self.pool.fetchPage(self.root_page_id);
 }
 
-fn calculateBucketCount(page_size: u32) !u32 {
+/// Initialize a page buffer as the root of an empty hash index.
+pub fn initRootPage(data: []u8, page_size: u32, page_id: u32) void {
+    @memset(data[0..page_size], 0); // Bucket array: all buckets empty.
+    const header = PageHeader{
+        .page_type = .fsm, // Reuse FSM type for hash index root
+        .page_id = page_id,
+    };
+    header.serialize(data[0..PAGE_HEADER_SIZE]);
+    std.mem.writeInt(
+        u32,
+        data[PAGE_HEADER_SIZE..][0..4],
+        calculateBucketCount(page_size),
+        .little,
+    );
+}
+
+fn calculateBucketCount(page_size: u32) u32 {
     const available = page_size - ROOT_HEADER_SIZE;
     return available / BUCKET_SIZE;
 }
