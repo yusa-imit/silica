@@ -216,7 +216,12 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
 
     // ── Setup: Create primary Wal + Pager ──
 
-    var primary_pager = try Pager.init(std.testing.io, allocator, primary_path, .{ .page_size = 4096 });
+    var primary_pager = try Pager.init(
+        std.testing.io,
+        allocator,
+        primary_path,
+        .{ .page_size = 4096 },
+    );
     defer primary_pager.deinit();
 
     var primary_wal = try Wal.init(std.testing.io, allocator, primary_path, 4096);
@@ -224,7 +229,12 @@ test "Phase 5: end-to-end WAL replication over real loopback socket" {
 
     // ── Setup: Create replica Wal + Pager ──
 
-    var replica_pager = try Pager.init(std.testing.io, allocator, replica_path, .{ .page_size = 4096 });
+    var replica_pager = try Pager.init(
+        std.testing.io,
+        allocator,
+        replica_path,
+        .{ .page_size = 4096 },
+    );
     defer replica_pager.deinit();
 
     var replica_wal = try Wal.init(std.testing.io, allocator, replica_path, 4096);

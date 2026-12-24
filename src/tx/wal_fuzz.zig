@@ -101,7 +101,11 @@ test "fuzz: WAL header with random magic bytes rejects invalid magic" {
     for (0..50) |_| {
         // Create WAL file with random magic
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             var header = WalHeader{
@@ -152,7 +156,11 @@ test "fuzz: WAL header with random version numbers rejects unsupported versions"
 
         // Create WAL with invalid version
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             var buf: [WAL_HEADER_SIZE]u8 = undefined;
@@ -201,7 +209,11 @@ test "fuzz: WAL header with corrupted checksum is rejected" {
     for (0..50) |_| {
         // Create valid WAL header then corrupt checksum
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             var buf: [WAL_HEADER_SIZE]u8 = undefined;
@@ -245,7 +257,11 @@ test "fuzz: WAL header with mismatched page sizes is rejected" {
     for (mismatched_sizes) |wrong_size| {
         // Create WAL with wrong page_size
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             const header = WalHeader{
@@ -285,7 +301,11 @@ test "fuzz: WAL header with random salts is accepted (salts are opaque)" {
     for (0..50) |_| {
         // Create WAL with random salts
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             const header = WalHeader{
@@ -473,7 +493,11 @@ test "fuzz: WAL with partial frames at end is truncated gracefully" {
     for (0..20) |_| {
         // Create WAL with committed frames + partial trailing frame
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             const header = WalHeader{
@@ -809,7 +833,11 @@ test "fuzz: WAL recovery with mixed valid and corrupt frames" {
 
         // Create WAL with good frames then corrupt frame
         {
-            const file = try std.Io.Dir.cwd().createFile(std.testing.io, wal_path, .{ .read = true });
+            const file = try std.Io.Dir.cwd().createFile(
+                std.testing.io,
+                wal_path,
+                .{ .read = true },
+            );
             defer file.close(std.testing.io);
 
             const header = WalHeader{

@@ -923,7 +923,14 @@ test "ReplicationMonitor: setWalSender and setWalReceiver" {
     var slot_manager = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_manager.deinit();
 
-    var wal_sender = try sender.WalSender.init(std.testing.io, allocator, &slot_manager, "test-system-id", 1, .{});
+    var wal_sender = try sender.WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_manager,
+        "test-system-id",
+        1,
+        .{},
+    );
     defer wal_sender.deinit();
 
     monitor.setWalSender(&wal_sender);

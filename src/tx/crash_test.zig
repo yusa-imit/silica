@@ -87,8 +87,13 @@ test "crash: commit before WAL flush" {
         var db = try openTestDb(allocator, db_path);
         try execSql(&db, "INSERT INTO t VALUES (2)"); // auto-commit: WAL gets commit frame
         // Crash simulation: truncate WAL to just the header (WAL write didn't persist)
-        const wal_file = try std.Io.Dir.cwd().openFile(std.testing.io, wal_path, .{ .mode = .write_only });
-        try wal_file.setLength(std.testing.io, wal_mod.WAL_HEADER_SIZE); // simulate failed fsync/write
+        const wal_file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .write_only },
+        );
+        // simulate failed fsync/write
+        try wal_file.setLength(std.testing.io, wal_mod.WAL_HEADER_SIZE);
         wal_file.close(std.testing.io);
         simulateCrash(&db);
     }
@@ -189,7 +194,11 @@ test "crash: torn page during write" {
     // power failure occurred while writing a new (uncommitted) frame header.
     // Recovery stops at the first salt mismatch, leaving TX1 committed.
     {
-        const wal_file = try std.Io.Dir.cwd().openFile(std.testing.io, wal_path, .{ .mode = .read_write });
+        const wal_file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .read_write },
+        );
         defer wal_file.close(std.testing.io);
         const end_pos = try wal_file.length(std.testing.io);
         // Write a frame header full of 0xFF — wrong salts → recovery stops here

@@ -6,7 +6,7 @@ Silica is a full-featured RDBMS inspired by SQLite and PostgreSQL, offering both
 
 [![CI](https://github.com/yusa-imit/silica/workflows/CI/badge.svg)](https://github.com/yusa-imit/silica/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.15.x-orange.svg)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/zig-0.17.x-orange.svg)](https://ziglang.org)
 
 ---
 
@@ -57,13 +57,11 @@ Silica is a full-featured RDBMS inspired by SQLite and PostgreSQL, offering both
 const std = @import("std");
 const silica = @import("silica");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     // Open database (creates if not exists)
-    var db = try silica.Database.open(allocator, "myapp.db", .{});
+    var db = try silica.Database.open(init.io, allocator, "myapp.db", .{});
     defer db.close();
 
     // Execute SQL
@@ -127,7 +125,7 @@ PQfinish(conn);
 
 ## 📦 Installation
 
-### From Source (Zig 0.15.x required)
+### From Source (Zig 0.17.1 or later 0.17.x required)
 
 ```bash
 git clone https://github.com/yusa-imit/silica.git
@@ -338,7 +336,7 @@ Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for gui
 
 ### Development Setup
 
-1. Install Zig 0.15.x from [ziglang.org](https://ziglang.org/download/)
+1. Install Zig 0.17.1 or later 0.17.x from [ziglang.org](https://ziglang.org/download/)
 2. Clone the repository: `git clone https://github.com/yusa-imit/silica.git`
 3. Build and test: `zig build && zig build test`
 4. Ensure all tests pass before submitting a PR

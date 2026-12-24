@@ -708,7 +708,12 @@ test "Phase 4: receiver applies real WAL frames to local Wal and Pager" {
     try std.testing.expect(read_result.bytes_read > 0);
 
     // Destination side: create Pager and Wal
-    var dst_pager = try page_mod.Pager.init(std.testing.io, allocator, dst_path, .{ .page_size = 4096 });
+    var dst_pager = try page_mod.Pager.init(
+        std.testing.io,
+        allocator,
+        dst_path,
+        .{ .page_size = 4096 },
+    );
     defer dst_pager.deinit();
 
     var dst_wal = try wal_mod.Wal.init(std.testing.io, allocator, dst_path, 4096);
@@ -794,7 +799,12 @@ test "Phase 4: receiver with non-commit frame does not checkpoint yet" {
     const first_frame = frame_buf[0..frame_size];
 
     // Destination side
-    var dst_pager = try page_mod.Pager.init(std.testing.io, allocator, dst_path, .{ .page_size = 4096 });
+    var dst_pager = try page_mod.Pager.init(
+        std.testing.io,
+        allocator,
+        dst_path,
+        .{ .page_size = 4096 },
+    );
     defer dst_pager.deinit();
 
     var dst_wal = try wal_mod.Wal.init(std.testing.io, allocator, dst_path, 4096);

@@ -1958,7 +1958,6 @@ pub fn evalExpr(
         .string_literal => |v| return .{ .text = try allocator.dupe(u8, v) },
         .boolean_literal => |v| return .{ .boolean = v },
         .null_literal => return .null_value,
-
         .column_ref => |ref| {
             if (ref.prefix) |table| {
                 const found = row.getQualifiedColumn(table, ref.name) orelse
@@ -4690,7 +4689,7 @@ fn evalFunctionCall(
     // System information functions
     if (std.ascii.eqlIgnoreCase(fc.name, "version")) {
         if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, "Silica 1.0.1 on Zig 0.15") };
+        return Value{ .text = try allocator.dupe(u8, "Silica 1.0.1 on Zig 0.17") };
     }
 
     if (std.ascii.eqlIgnoreCase(fc.name, "current_user")) {
@@ -5333,11 +5332,8 @@ fn evalFunctionCall(
         // Serialize within the arena scope
         var buf = std.ArrayListUnmanaged(u8).empty;
         defer buf.deinit(arena.allocator());
-        buf.print(
-            arena.allocator(),
-            "{f}",
-            .{std.json.fmt(stripped, .{})},
-        ) catch return EvalError.OutOfMemory;
+        buf.print(arena.allocator(), "{f}", .{std.json.fmt(stripped, .{})}) catch
+            return EvalError.OutOfMemory;
 
         // Copy result to main allocator before arena deinit
         const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
@@ -7196,8 +7192,7 @@ fn evalFunctionCall(
     // random() — random float in [0, 1)
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
-        const source: std.Random.IoSource = .{ .io = io };
-        return .{ .real = source.interface().float(f64) };
+        return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };
     }
 
     // sin(x) — sine
@@ -10086,7 +10081,12 @@ pub const FilterOp = struct {
     catalog: ?*Catalog = null,
     outer_row: ?*const Row = null,
 
-    pub fn init(io: Io, allocator: Allocator, input: RowIterator, predicate: *const ast.Expr) FilterOp {
+    pub fn init(
+        io: Io,
+        allocator: Allocator,
+        input: RowIterator,
+        predicate: *const ast.Expr,
+    ) FilterOp {
         return .{
             .io = io,
             .allocator = allocator,
@@ -10107,7 +10107,13 @@ pub const FilterOp = struct {
             else
                 row;
             const val =
-                evalExpr(self.io, self.allocator, self.predicate, &eval_row, self.catalog) catch |err| {
+                evalExpr(
+                    self.io,
+                    self.allocator,
+                    self.predicate,
+                    &eval_row,
+                    self.catalog,
+                ) catch |err| {
                     if (self.outer_row != null) eval_row.deinit();
                     row.deinit();
                     return switch (err) {
@@ -10460,9 +10466,11 @@ pub const SortOp = struct {
 
         fn lessThan(ctx: SortContext, a: Row, b: Row) bool {
             for (ctx.order_by) |ob| {
-                const av = evalExpr(ctx.io, ctx.allocator, ob.expr, &a, ctx.catalog) catch Value.null_value;
+                const av = evalExpr(ctx.io, ctx.allocator, ob.expr, &a, ctx.catalog) catch
+                    Value.null_value;
                 defer av.free(ctx.allocator);
-                const bv = evalExpr(ctx.io, ctx.allocator, ob.expr, &b, ctx.catalog) catch Value.null_value;
+                const bv = evalExpr(ctx.io, ctx.allocator, ob.expr, &b, ctx.catalog) catch
+                    Value.null_value;
                 defer bv.free(ctx.allocator);
 
                 // Handle NULL ordering
@@ -12093,7 +12101,7 @@ pub const AggregateOp = struct {
         // Group by columns from first row in group
         for (self.group_by, 0..) |gb_expr, i| {
             if (group.len > 0) {
-                vals[i] = evalExpr(self.io, self.allocator, gb_expr, &group[0], null) catch .null_value;
+                vals[i] = self.evalArg(gb_expr, &group[0]) catch .null_value;
             } else {
                 vals[i] = .null_value;
             }
@@ -12139,7 +12147,7 @@ pub const AggregateOp = struct {
         for (self.group_by, 0..) |gb_expr, i| {
             const in_active = exprInGroupingSet(gb_expr, active_set);
             if (in_active and group.len > 0) {
-                vals[i] = evalExpr(self.io, self.allocator, gb_expr, &group[0], null) catch .null_value;
+                vals[i] = self.evalArg(gb_expr, &group[0]) catch .null_value;
             } else {
                 vals[i] = .null_value;
             }
@@ -12221,7 +12229,7 @@ pub const AggregateOp = struct {
                 if (agg.filter_expr) |filter| {
                     var count: i64 = 0;
                     for (group) |*row| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv == .boolean and fv.boolean) count += 1;
                     }
@@ -12240,13 +12248,13 @@ pub const AggregateOp = struct {
                     var count: i64 = 0;
                     for (group) |*row| {
                         if (agg.filter_expr) |filter| {
-                            const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                            const fv = self.evalArg(filter, row) catch continue;
                             defer fv.free(self.allocator);
                             if (fv != .boolean or !fv.boolean) continue;
                         }
                         if (agg.arg) |arg_expr| {
                             const val =
-                                evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                                self.evalArg(arg_expr, row) catch continue;
                             defer val.free(self.allocator);
                             if (val == .null_value) continue;
                             const key = serializeRow(self.allocator, &.{val}) catch continue;
@@ -12267,12 +12275,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val != .null_value) count += 1;
                     }
@@ -12287,12 +12295,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         switch (val) {
                             .integer => |v| {
@@ -12318,12 +12326,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12339,12 +12347,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12375,12 +12383,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12428,12 +12436,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
+                        const fv = self.evalArg(filter, &row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
+                        const val = self.evalArg(arg_expr, &row) catch continue;
                         if (val != .null_value) {
                             values.append(self.allocator, val) catch return .null_value;
                         } else {
@@ -12536,12 +12544,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
+                        const fv = self.evalArg(filter, &row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
+                        const val = self.evalArg(arg_expr, &row) catch continue;
                         if (val != .null_value) {
                             values.append(self.allocator, val) catch return .null_value;
                         } else {
@@ -12644,12 +12652,12 @@ pub const AggregateOp = struct {
                     var row: Row = @constCast(&group[row_idx]).*;
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, &row, null) catch continue;
+                        const fv = self.evalArg(filter, &row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, &row, null) catch continue;
+                        const val = self.evalArg(arg_expr, &row) catch continue;
                         if (val == .null_value) {
                             val.free(self.allocator);
                             continue;
@@ -12679,12 +12687,9 @@ pub const AggregateOp = struct {
                 var should_free_sep = false;
                 if (agg.separator) |sep_expr| {
                     if (group.len > 0) {
-                        const sep_val = evalExpr(
-                            self.io,
-                            self.allocator,
+                        const sep_val = self.evalArg(
                             sep_expr,
                             &group[0],
-                            null,
                         ) catch return .null_value;
                         defer sep_val.free(self.allocator);
                         switch (sep_val) {
@@ -12724,18 +12729,18 @@ pub const AggregateOp = struct {
 
                 for (group) |*row| {
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     const key_expr = agg.arg orelse continue;
                     const val_expr = agg.arg2 orelse continue;
 
-                    const key_val = evalExpr(self.io, self.allocator, key_expr, row, null) catch continue;
+                    const key_val = self.evalArg(key_expr, row) catch continue;
                     defer key_val.free(self.allocator);
                     if (key_val == .null_value) continue;
 
-                    const val = evalExpr(self.io, self.allocator, val_expr, row, null) catch continue;
+                    const val = self.evalArg(val_expr, row) catch continue;
                     defer val.free(self.allocator);
 
                     if (!first) out.appendSlice(self.allocator, ",") catch return .null_value;
@@ -12851,13 +12856,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
+                        const fv = self.evalArg(filter, row_iter) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
+                            self.evalArg(arg_expr, row_iter) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -12881,13 +12886,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
+                        const fv = self.evalArg(filter, row_iter) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
+                            self.evalArg(arg_expr, row_iter) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -12911,13 +12916,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
+                        const fv = self.evalArg(filter, row_iter) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
+                            self.evalArg(arg_expr, row_iter) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const n: i64 = switch (val) {
@@ -12940,13 +12945,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
+                        const fv = self.evalArg(filter, row_iter) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
+                            self.evalArg(arg_expr, row_iter) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const n: i64 = switch (val) {
@@ -12971,12 +12976,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -12990,12 +12995,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -13012,12 +13017,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -13031,12 +13036,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -13054,12 +13059,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -13073,12 +13078,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -13095,12 +13100,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             sum += v;
@@ -13114,12 +13119,12 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
-                        const val = evalExpr(self.io, self.allocator, arg_expr, row, null) catch continue;
+                        const val = self.evalArg(arg_expr, row) catch continue;
                         defer val.free(self.allocator);
                         if (val.toReal()) |v| {
                             const diff = v - mean;
@@ -13135,13 +13140,13 @@ pub const AggregateOp = struct {
                 for (group) |*row_iter| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row_iter, null) catch continue;
+                        const fv = self.evalArg(filter, row_iter) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |arg_expr| {
                         const val =
-                            evalExpr(self.io, self.allocator, arg_expr, row_iter, null) catch continue;
+                            self.evalArg(arg_expr, row_iter) catch continue;
                         defer val.free(self.allocator);
                         if (val == .null_value) continue;
                         const b = switch (val) {
@@ -13188,17 +13193,17 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.arg) |y_expr| {
                         if (agg.arg2) |x_expr| {
                             const y_val =
-                                evalExpr(self.io, self.allocator, y_expr, row, null) catch continue;
+                                self.evalArg(y_expr, row) catch continue;
                             defer y_val.free(self.allocator);
                             const x_val =
-                                evalExpr(self.io, self.allocator, x_expr, row, null) catch continue;
+                                self.evalArg(x_expr, row) catch continue;
                             defer x_val.free(self.allocator);
 
                             if (y_val.toReal()) |y| {
@@ -13284,7 +13289,7 @@ pub const AggregateOp = struct {
                 // Evaluate the fraction argument (should be constant but may be expression)
                 if (agg.arg == null) return .null_value;
                 const frac_val =
-                    evalExpr(self.io, self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
+                    self.evalArg(agg.arg.?, &group[0]) catch return .null_value;
                 defer frac_val.free(self.allocator);
 
                 const fraction = frac_val.toReal() orelse return .null_value;
@@ -13300,13 +13305,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            self.evalArg(agg.order_exprs[0], row) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13355,7 +13360,7 @@ pub const AggregateOp = struct {
 
                 if (agg.arg == null) return .null_value;
                 const frac_val =
-                    evalExpr(self.io, self.allocator, agg.arg.?, &group[0], null) catch return .null_value;
+                    self.evalArg(agg.arg.?, &group[0]) catch return .null_value;
                 defer frac_val.free(self.allocator);
 
                 const fraction = frac_val.toReal() orelse return .null_value;
@@ -13371,13 +13376,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            self.evalArg(agg.order_exprs[0], row) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13428,13 +13433,13 @@ pub const AggregateOp = struct {
                 for (group) |*row| {
                     // Check FILTER clause
                     if (agg.filter_expr) |filter| {
-                        const fv = evalExpr(self.io, self.allocator, filter, row, null) catch continue;
+                        const fv = self.evalArg(filter, row) catch continue;
                         defer fv.free(self.allocator);
                         if (fv != .boolean or !fv.boolean) continue;
                     }
                     if (agg.order_exprs.len > 0) {
                         const val =
-                            evalExpr(self.io, self.allocator, agg.order_exprs[0], row, null) catch continue;
+                            self.evalArg(agg.order_exprs[0], row) catch continue;
                         if (val != .null_value) {
                             vals.append(self.allocator, val) catch {
                                 val.free(self.allocator);
@@ -13483,6 +13488,11 @@ pub const AggregateOp = struct {
             },
             .grouping => return .{ .integer = 0 },
         }
+    }
+
+    /// Evaluate an aggregate argument, filter or key for one row; there is no catalog here.
+    fn evalArg(self: *AggregateOp, expr: *const ast.Expr, row: *const Row) EvalError!Value {
+        return evalExpr(self.io, self.allocator, expr, row, null);
     }
 
     pub fn next(self: *AggregateOp) ExecError!?Row {
@@ -14631,7 +14641,8 @@ pub const DistinctOp = struct {
             vals.deinit(self.allocator);
         }
         for (self.on_exprs) |expr| {
-            const v = evalExpr(self.io, self.allocator, expr, row, null) catch return ExecError.OutOfMemory;
+            const v = evalExpr(self.io, self.allocator, expr, row, null) catch
+                return ExecError.OutOfMemory;
             vals.append(self.allocator, v) catch {
                 v.free(self.allocator);
                 return ExecError.OutOfMemory;
@@ -15673,7 +15684,14 @@ test "NestedLoopJoinOp inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var join = NestedLoopJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var join = NestedLoopJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer join.close();
 
     var r1 = (try join.next()).?;
@@ -15714,7 +15732,14 @@ test "HashJoinOp inner join with equijoin predicate" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        users.iterator(),
+        orders.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Expect 3 matching rows: (1, Alice, 100), (1, Alice, 200), (3, Charlie, 300)
@@ -15755,7 +15780,14 @@ test "HashJoinOp left outer join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .left, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        users.iterator(),
+        orders.iterator(),
+        .left,
+        &cond,
+    );
     defer hash_join.close();
 
     // Expect (1, Alice, 100) and (2, Bob, NULL)
@@ -15791,7 +15823,14 @@ test "HashJoinOp builds hash table from right side" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Should find match: (1, 1)
@@ -15820,7 +15859,14 @@ test "HashJoinOp handles hash collisions" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "val" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Only "abc" = "abc" should match
@@ -15848,7 +15894,14 @@ test "HashJoinOp empty build side returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // No matches with empty build side
@@ -15880,7 +15933,14 @@ test "MergeJoinOp inner join with sorted inputs" {
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
     var merge_join =
-        MergeJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .inner, &cond);
+        MergeJoinOp.init(
+            std.testing.io,
+            allocator,
+            users.iterator(),
+            orders.iterator(),
+            .inner,
+            &cond,
+        );
     defer merge_join.close();
 
     // Expect 3 matching rows
@@ -15921,7 +15981,14 @@ test "MergeJoinOp left outer join with sorted inputs" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, users.iterator(), orders.iterator(), .left, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        users.iterator(),
+        orders.iterator(),
+        .left,
+        &cond,
+    );
     defer merge_join.close();
 
     // Expect (1, Alice, 100) and (2, Bob, NULL)
@@ -15959,7 +16026,14 @@ test "MergeJoinOp requires sorted inputs" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     // All 3 rows should match
@@ -15992,7 +16066,14 @@ test "MergeJoinOp handles duplicate join keys" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     // Cartesian product for matching keys: 2 left × 2 right = 4 rows
@@ -16022,7 +16103,14 @@ test "MergeJoinOp empty left side returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     // No rows from empty left side
@@ -16050,7 +16138,14 @@ test "HashJoinOp NULL join keys never match (SQL standard)" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "right" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Only Bob=1 matches right=1; NULL != NULL (SQL standard)
@@ -16079,7 +16174,14 @@ test "HashJoinOp empty left side returns no rows for inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Empty probe side → no results
@@ -16099,7 +16201,14 @@ test "HashJoinOp both sides empty returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
@@ -16126,7 +16235,14 @@ test "HashJoinOp large duplicate group stress test" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Cartesian product: 50 × 50 = 2500 rows
@@ -16166,7 +16282,14 @@ test "MergeJoinOp NULL join keys never match (SQL standard)" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     // Only integer 1 matches; NULL != NULL gets filtered by join condition eval
@@ -16190,7 +16313,14 @@ test "MergeJoinOp both sides empty returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     try std.testing.expectEqual(@as(?Row, null), try merge_join.next());
@@ -16217,7 +16347,14 @@ test "MergeJoinOp large duplicate group stress test" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .inner, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .inner,
+        &cond,
+    );
     defer merge_join.close();
 
     // Cartesian product: 50 × 50 = 2500 rows
@@ -16250,7 +16387,14 @@ test "HashJoinOp left outer join with no matches emits null-padded rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .left, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .left,
+        &cond,
+    );
     defer hash_join.close();
 
     // All left rows preserved with NULL padding
@@ -16286,7 +16430,14 @@ test "MergeJoinOp left outer join with no matches emits null-padded rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var merge_join = MergeJoinOp.init(std.testing.io, allocator, left.iterator(), right.iterator(), .left, &cond);
+    var merge_join = MergeJoinOp.init(
+        std.testing.io,
+        allocator,
+        left.iterator(),
+        right.iterator(),
+        .left,
+        &cond,
+    );
     defer merge_join.close();
 
     // All left rows preserved with NULL padding
@@ -17840,7 +17991,13 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_null_first = [_]*const ast.Expr{ &null_expr, &one };
     const fc_null_first = .{ .name = "nullif", .args = &args_null_first, .distinct = false };
 
-    const result1 = try evalFunctionCall(std.testing.io, allocator, fc_null_first, &empty_row, null);
+    const result1 = try evalFunctionCall(
+        std.testing.io,
+        allocator,
+        fc_null_first,
+        &empty_row,
+        null,
+    );
     defer result1.free(allocator);
     try std.testing.expect(result1 == .null_value);
 
@@ -17848,7 +18005,13 @@ test "evalFunctionCall NULLIF edge cases" {
     const args_null_second = [_]*const ast.Expr{ &one, &null_expr };
     const fc_null_second = .{ .name = "nullif", .args = &args_null_second, .distinct = false };
 
-    const result2 = try evalFunctionCall(std.testing.io, allocator, fc_null_second, &empty_row, null);
+    const result2 = try evalFunctionCall(
+        std.testing.io,
+        allocator,
+        fc_null_second,
+        &empty_row,
+        null,
+    );
     defer result2.free(allocator);
     try std.testing.expectEqual(@as(i64, 1), result2.integer);
 
@@ -20770,7 +20933,14 @@ test "extractJoinKeys handles qualified column names with ambiguous columns" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "t2" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(std.testing.io, allocator, t1.iterator(), t2.iterator(), .inner, &cond);
+    var hash_join = HashJoinOp.init(
+        std.testing.io,
+        allocator,
+        t1.iterator(),
+        t2.iterator(),
+        .inner,
+        &cond,
+    );
     defer hash_join.close();
 
     // Should successfully match rows: (1, A, 100) and (2, B, 200)
@@ -20823,7 +20993,14 @@ test "extractJoinKeys handles mixed qualified and unqualified column names" {
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
     var hash_join =
-        HashJoinOp.init(std.testing.io, allocator, employees.iterator(), departments.iterator(), .inner, &cond);
+        HashJoinOp.init(
+            std.testing.io,
+            allocator,
+            employees.iterator(),
+            departments.iterator(),
+            .inner,
+            &cond,
+        );
     defer hash_join.close();
 
     // Should match: (1, 10, Alice, 10, Engineering) and (2, 20, Bob, 20, Sales)
@@ -20901,7 +21078,14 @@ test "extractJoinKeys handles multiple qualified columns in AND condition" {
         ast.Expr{ .binary_op = .{ .op = .@"and", .left = &order_id_eq, .right = &customer_id_eq } };
 
     var hash_join =
-        HashJoinOp.init(std.testing.io, allocator, orders.iterator(), shipments.iterator(), .inner, &and_cond);
+        HashJoinOp.init(
+            std.testing.io,
+            allocator,
+            orders.iterator(),
+            shipments.iterator(),
+            .inner,
+            &and_cond,
+        );
     defer hash_join.close();
 
     // Should match only order 1 (both order_id AND customer_id match)

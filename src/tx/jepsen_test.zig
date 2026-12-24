@@ -990,8 +990,8 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
             // First read
             self.value1.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
 
-            // Wait for writer to commit
-            try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake); // 100ms (increased for reliability)
+            // Wait 100ms for writer to commit (increased for reliability)
+            try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake);
 
             // Second read (should be different under READ COMMITTED, same under REPEATABLE READ)
             self.value2.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
@@ -1254,9 +1254,9 @@ test "auto-commit: aborted UPDATE is invisible" {
     // t db_path = try std.fmt.bufPrint(
     // &path_buf,
     // "test_autocommit_abort_update_{d}.db",
-    // .{std.time.milliTimestamp()},
+    // .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     //
-    // const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    // const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     // defer allocator.free(db_full_path);
     //
     // var full_path_buf: [512]u8 = undefined;
@@ -1298,9 +1298,9 @@ test "auto-commit: aborted DELETE is invisible" {
     // t db_path = try std.fmt.bufPrint(
     // &path_buf,
     // "test_autocommit_abort_delete_{d}.db",
-    // .{std.time.milliTimestamp()},
+    // .{std.Io.Clock.real.now(std.testing.io).toMilliseconds()},
     //
-    // const db_full_path = try tmp.dir.realpathAlloc(allocator, ".");
+    // const db_full_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     // defer allocator.free(db_full_path);
     //
     // var full_path_buf: [512]u8 = undefined;

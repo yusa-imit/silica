@@ -4058,7 +4058,7 @@ test "formatPlan: MATCH_RECOGNIZE node outputs MatchRecognize text" {
         &schema,
     );
 
-    // Collect formatPlan output via fixedBufferStream
+    // Collect formatPlan output in a fixed buffer
     var buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
 

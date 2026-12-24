@@ -391,7 +391,8 @@ test "BaseBackupCoordinator backup identifier is unique" {
     try std.Io.Dir.cwd().createDirPath(std.testing.io, "/tmp/test_backup_130");
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, "/tmp/test_backup_130") catch {};
 
-    try std.testing.io.sleep(.fromNanoseconds(1 * std.time.ns_per_ms), .awake); // Ensure timestamp difference
+    // Ensure timestamp difference
+    try std.testing.io.sleep(.fromNanoseconds(1 * std.time.ns_per_ms), .awake);
 
     const backup2 = try coordinator.startBackup("/tmp/test_backup_130", 3000);
     const id2 = backup2.backup_id;

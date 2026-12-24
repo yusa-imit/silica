@@ -692,7 +692,7 @@ test "Real TCP loopback: FrontendMessage identify_system and BackendMessage keep
     // (e.g., "FrontendMessage round-trip: IDENTIFY_SYSTEM")
     // which exercise the exact same serialize/deserialize paths via protocol.zig.
     //
-    // A full TCP loopback test requires handling Zig's std.net threading model,
+    // A full TCP loopback test requires handling Zig's std.Io.net threading model,
     // which is complex due to socket ownership/borrowing rules. The phase-2 design
     // (architect.md) explicitly states this phase focuses on "real TCP transport, reusing
     // the server's thread-per-connection pattern" — meaning the actual wiring happens

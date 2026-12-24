@@ -2,7 +2,7 @@ Source: silica
 Section: database
 Priority: optional
 Maintainer: Yusa <yusa@example.com>
-Build-Depends: debhelper-compat (= 13), zig (>= 0.15.0)
+Build-Depends: debhelper-compat (= 13), zig (>= 0.17.1)
 Standards-Version: 4.6.0
 Homepage: https://github.com/yusa-imit/silica
 

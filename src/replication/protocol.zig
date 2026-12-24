@@ -189,7 +189,10 @@ pub const MessageTag = enum(u8) {
 };
 
 /// Serialize frontend message to bytes
-pub fn serializeFrontendMessage(allocator: Allocator, msg: FrontendMessage) error{OutOfMemory}![]u8 {
+pub fn serializeFrontendMessage(
+    allocator: Allocator,
+    msg: FrontendMessage,
+) error{OutOfMemory}![]u8 {
     var buf: Io.Writer.Allocating = .init(allocator);
     errdefer buf.deinit();
     // An Allocating writer can only fail for lack of memory.

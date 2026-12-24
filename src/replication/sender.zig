@@ -456,7 +456,14 @@ test "WalSender create system info message" {
     var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "test-system-id", 42, .{});
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "test-system-id",
+        42,
+        .{},
+    );
     defer sender.deinit();
 
     sender.wal_end = 8192;
@@ -989,7 +996,14 @@ test "Phase 3: real single-threaded round-trip — write frames, read via readWa
     var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{ .max_chunk_size = 8192 });
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "system",
+        1,
+        .{ .max_chunk_size = 8192 },
+    );
     defer sender.deinit();
 
     // Wire in the real wal (phase 3: these fields will exist)
@@ -1152,7 +1166,14 @@ test "Phase 3: concurrency — reader and writer threads with mutex" {
     var slot_mgr = slot.SlotManager.init(std.testing.io, allocator);
     defer slot_mgr.deinit();
 
-    var sender = try WalSender.init(std.testing.io, allocator, &slot_mgr, "system", 1, .{ .max_chunk_size = 8192 });
+    var sender = try WalSender.init(
+        std.testing.io,
+        allocator,
+        &slot_mgr,
+        "system",
+        1,
+        .{ .max_chunk_size = 8192 },
+    );
     defer sender.deinit();
 
     sender.wal = &wal;
@@ -1175,7 +1196,8 @@ test "Phase 3: concurrency — reader and writer threads with mutex" {
                 try w.writeFrame(100, &page_data);
             }
 
-            try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake); // Small delay between writes
+            // Small delay between writes
+            try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake);
 
             // Write frame 2 and commit
             {

@@ -85,7 +85,12 @@ pub fn isDeadTuple(io: Io, header: TupleHeader, tm: *TransactionManager, vacuum_
 ///   - It is not deleted (xmax == INVALID_XID)
 ///   - Its xmin < vacuum_horizon (all transactions can see it)
 ///   - It is not already frozen
-pub fn canFreezeTuple(io: Io, header: TupleHeader, tm: *TransactionManager, vacuum_horizon: u32) bool {
+pub fn canFreezeTuple(
+    io: Io,
+    header: TupleHeader,
+    tm: *TransactionManager,
+    vacuum_horizon: u32,
+) bool {
     if (header.isFrozen()) return false;
     if (header.xmax != mvcc_mod.INVALID_XID) return false;
 
@@ -115,7 +120,6 @@ pub fn vacuumTable(
 ) !VacuumResult {
     var result = VacuumResult{};
     const vacuum_horizon = tm.getVacuumHorizon(io);
-
     var tree = BTree.init(pool, table_root_page_id);
 
     // Phase 1: Scan and collect dead tuple keys
@@ -848,7 +852,15 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     };
 
     // Vacuum should remove the aborted row
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_removed);
@@ -917,7 +929,15 @@ test "vacuumTable — removes committed deletes below horizon" {
 
     // Both xid1 and xid2 committed, no active txns → horizon = next_xid
     // xmax (xid2) < horizon → dead
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_removed);
@@ -975,7 +995,15 @@ test "vacuumTable — freezes old committed tuples" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1042,7 +1070,15 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     // Legacy rows should be scanned but not removed or frozen
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
@@ -1084,7 +1120,15 @@ test "vacuumTable — empty table" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 0), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1144,7 +1188,9 @@ test "isDeadTuple — already frozen tuple with xmax" {
 
     // xmin is FROZEN_XID (= BOOTSTRAP_XID = 1), which isCommitted returns true for
     // xmax is committed and < horizon → dead
-    try std.testing.expect(isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)));
+    try std.testing.expect(
+        isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — already frozen returns false" {
@@ -1176,7 +1222,9 @@ test "canFreezeTuple — deleted tuple cannot be frozen" {
         .cid = 0,
         .flags = .{ .xmin_committed = true, .xmax_committed = true },
     };
-    try std.testing.expect(!canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)));
+    try std.testing.expect(
+        !canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — aborted xmin cannot be frozen" {
@@ -1193,7 +1241,9 @@ test "canFreezeTuple — aborted xmin cannot be frozen" {
         .cid = 0,
         .flags = .{ .xmin_aborted = true },
     };
-    try std.testing.expect(!canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)));
+    try std.testing.expect(
+        !canFreezeTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "canFreezeTuple — xmin at horizon cannot be frozen" {
@@ -1229,7 +1279,9 @@ test "isDeadTuple — active xmin means not dead" {
         .cid = 0,
         .flags = .{},
     };
-    try std.testing.expect(!isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)));
+    try std.testing.expect(
+        !isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 
     try tm.commit(std.testing.io, xid1);
 }
@@ -1251,7 +1303,9 @@ test "isDeadTuple — xmax aborted means not dead" {
         .cid = 0,
         .flags = .{ .xmin_committed = true }, // no xmax flags
     };
-    try std.testing.expect(!isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)));
+    try std.testing.expect(
+        !isDeadTuple(std.testing.io, h, &tm, tm.getVacuumHorizon(std.testing.io)),
+    );
 }
 
 test "vacuumTable — all tuples dead" {
@@ -1310,7 +1364,15 @@ test "vacuumTable — all tuples dead" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 3), result.tuples_removed);
@@ -1369,7 +1431,15 @@ test "vacuumTable — all tuples live and freezable" {
         .data_root_page_id = tree.root_page_id,
     };
 
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 3), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1459,7 +1529,15 @@ test "vacuum updates FSM after dead tuple removal" {
         .table_constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, &fsm);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        &fsm,
+    );
 
     // Should have removed 3 aborted rows
     try std.testing.expectEqual(@as(u64, 3), result.tuples_removed);
@@ -1523,7 +1601,15 @@ test "vacuum FSM reflects free space correctly" {
         .table_constraints = &.{},
         .data_root_page_id = tree.root_page_id,
     };
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, &fsm);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        &fsm,
+    );
 
     // No removals, only freezing
     try std.testing.expectEqual(@as(u64, 0), result.tuples_removed);
@@ -1930,7 +2016,15 @@ test "vacuumTable — handles B+Tree errors gracefully" {
 
     // Vacuum should succeed even when tree operations might fail internally
     // (they use catch {} to continue)
-    const result = try vacuumTable(std.testing.io, allocator, pool, tree.root_page_id, &tm, &table_info, null);
+    const result = try vacuumTable(
+        std.testing.io,
+        allocator,
+        pool,
+        tree.root_page_id,
+        &tm,
+        &table_info,
+        null,
+    );
 
     try std.testing.expectEqual(@as(u64, 1), result.tuples_scanned);
     try std.testing.expectEqual(@as(u64, 1), result.tuples_frozen);

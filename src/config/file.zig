@@ -301,11 +301,7 @@ fn watchFileInotify(
     while (!should_stop.load(.acquire)) {
         // Set up poll for inotify fd with timeout
         var poll_fds: [1]std.posix.pollfd = .{
-            .{
-                .fd = inotify_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            },
+            .{ .fd = inotify_fd, .events = std.posix.POLL.IN, .revents = 0 },
         };
 
         // Poll with 50ms timeout to allow periodic checks of should_stop flag
@@ -886,7 +882,11 @@ test "loadConfigFile applies to ConfigManager" {
 }
 
 test "loadConfigFile skips missing files gracefully" {
-    const result = loadConfigFile(std.testing.io, std.testing.allocator, "/nonexistent/path/silica.conf");
+    const result = loadConfigFile(
+        std.testing.io,
+        std.testing.allocator,
+        "/nonexistent/path/silica.conf",
+    );
     try std.testing.expectError(error.FileReadError, result);
 }
 
@@ -895,7 +895,10 @@ test "loadConfigFile handles permission denied" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "test.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "test.conf", .data = "work_mem = 8MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -998,7 +1001,10 @@ test "FileWatcher detects file changes" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1024,7 +1030,10 @@ test "FileWatcher detects file changes" {
     try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Modify file to trigger change detection
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "watch.conf", .data = "work_mem = 8MB\n" },
+    );
 
     // Wait for watcher thread to detect the change
     try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
@@ -1304,7 +1313,10 @@ test "FileWatcher start requires valid file path" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "config.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "config.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1345,7 +1357,10 @@ test "FileWatcher callback invocation on file modification" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch_test.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "watch_test.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1375,7 +1390,10 @@ test "FileWatcher callback invocation on file modification" {
     try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Modify file to trigger change detection
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch_test.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "watch_test.conf", .data = "work_mem = 8MB\n" },
+    );
 
     // Wait for watcher thread to detect the change
     try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
@@ -1391,7 +1409,10 @@ test "FileWatcher handles file deletion gracefully" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "delete_test.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "delete_test.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1430,7 +1451,10 @@ test "FileWatcher thread safety - multiple rapid file changes" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "rapid.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "rapid.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1456,7 +1480,10 @@ test "FileWatcher thread safety - multiple rapid file changes" {
         for (0..5) |i| {
             var buf: [64]u8 = undefined;
             const content = try std.fmt.bufPrint(&buf, "work_mem = {}MB\n", .{i + 1});
-            try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "rapid.conf", .data = content });
+            try tmp_dir.dir.writeFile(
+                std.testing.io,
+                .{ .sub_path = "rapid.conf", .data = content },
+            );
             try std.testing.io.sleep(.fromNanoseconds(10 * std.time.ns_per_ms), .awake);
         }
 
@@ -1478,8 +1505,14 @@ test "FileWatcher does not callback for non-watched files" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" });
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "other.conf", .data = "shared_buffers = 128MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "watch.conf", .data = "work_mem = 4MB\n" },
+    );
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "other.conf", .data = "shared_buffers = 128MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1523,7 +1556,10 @@ test "FileWatcher can be stopped and restarted" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "restart.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1549,7 +1585,10 @@ test "FileWatcher can be stopped and restarted" {
     try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Trigger file change
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 8MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "restart.conf", .data = "work_mem = 8MB\n" },
+    );
     try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Should have detected at least one change
@@ -1571,7 +1610,10 @@ test "FileWatcher can be stopped and restarted" {
     try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Trigger another file change
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "restart.conf", .data = "work_mem = 16MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "restart.conf", .data = "work_mem = 16MB\n" },
+    );
     try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);
 
     // Second watcher should also detect changes
@@ -1585,7 +1627,10 @@ test "FileWatcher callback receives correct file path context" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "context.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "context.conf", .data = "work_mem = 4MB\n" },
+    );
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const tmp_path = path_buf[0..try tmp_dir.dir.realPathFile(std.testing.io, ".", &path_buf)];
@@ -1657,7 +1702,10 @@ test "FileWatcher handles zero-byte file modifications" {
     try std.testing.io.sleep(.fromNanoseconds(50 * std.time.ns_per_ms), .awake);
 
     // Write content to previously empty file
-    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "empty.conf", .data = "work_mem = 4MB\n" });
+    try tmp_dir.dir.writeFile(
+        std.testing.io,
+        .{ .sub_path = "empty.conf", .data = "work_mem = 4MB\n" },
+    );
 
     // Wait for watcher thread to detect the change
     try std.testing.io.sleep(.fromNanoseconds(200 * std.time.ns_per_ms), .awake);

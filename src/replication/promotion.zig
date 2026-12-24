@@ -134,7 +134,9 @@ pub const PromotionCoordinator = struct {
     /// Get promotion duration in microseconds (if completed or failed)
     pub fn getDuration(self: *PromotionCoordinator) ?i64 {
         if (self.start_time == 0) return null;
-        const end = if (self.end_time > 0) self.end_time else Io.Clock.real.now(self.io).toMicroseconds();
+        const end = if (self.end_time > 0) self.end_time else Io.Clock.real.now(
+            self.io,
+        ).toMicroseconds();
         return end - self.start_time;
     }
 

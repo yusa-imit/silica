@@ -55,9 +55,7 @@ const CliFlags = [_]sailor.arg.FlagDef{
 // ── Server Mode ──────────────────────────
 
 fn runServer(
-    io: Io,
-    environ_map: *const std.process.Environ.Map,
-    allocator: std.mem.Allocator,
+    init: std.process.Init,
     stdout: anytype,
     stderr: anytype,
     db_path: []const u8,
@@ -81,12 +79,12 @@ fn runServer(
     };
 
     // Create server
-    var server = server_mod.Server.init(io, allocator, .{
+    var server = server_mod.Server.init(init.io, init.gpa, .{
         .host = host,
         .port = port,
         .max_connections = max_connections,
         .database_path = db_path,
-        .environ_map = environ_map,
+        .environ_map = init.environ_map,
     }) catch {
         printError(stderr, "Failed to initialize server");
         stderr.flush() catch {};
@@ -168,7 +166,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
         const db_path = arg_parser.positional.items[1];
-        return runServer(io, init.environ_map, allocator, stdout, stderr, db_path, &arg_parser);
+        return runServer(init, stdout, stderr, db_path, &arg_parser);
     }
 
     var db_path = first_arg;
@@ -284,7 +282,7 @@ pub fn main(init: std.process.Init) !void {
                 .quit => break,
                 .reopen => |new_path| {
                     defer allocator.free(new_path);
-                    reopenDatabase(io, init.environ_map, allocator, &db, &db_path, new_path, stdout, stderr);
+                    reopenDatabase(init, &db, &db_path, new_path, stdout, stderr);
                 },
                 .ok => {},
             }
@@ -355,9 +353,7 @@ fn initialMode(arg_parser: anytype, stderr: anytype) OutputMode {
 
 /// Replace the open database with `new_path`; on failure reopen `db_path.*`.
 fn reopenDatabase(
-    io: Io,
-    environ_map: *const std.process.Environ.Map,
-    allocator: std.mem.Allocator,
+    init: std.process.Init,
     db: *Database,
     db_path: *[]const u8,
     new_path: []const u8,
@@ -366,14 +362,15 @@ fn reopenDatabase(
 ) void {
     std.debug.assert(new_path.len > 0);
     std.debug.assert(db_path.len > 0);
+    const options: silica.engine.OpenOptions = .{ .environ_map = init.environ_map };
     // Close current database
     db.close();
     // Try to open new database
-    db.* = Database.open(io, allocator, new_path, .{ .environ_map = environ_map }) catch {
+    db.* = Database.open(init.io, init.gpa, new_path, options) catch {
         printError(stderr, "Failed to open database. Reopening original database.");
         stderr.flush() catch {};
         // Reopen original database on failure
-        db.* = Database.open(io, allocator, db_path.*, .{ .environ_map = environ_map }) catch {
+        db.* = Database.open(init.io, init.gpa, db_path.*, options) catch {
             printError(stderr, "Failed to reopen original database. Exiting.");
             stderr.flush() catch {};
             std.process.exit(1);
@@ -1819,7 +1816,6 @@ fn readAndExecuteFile(
     var statement_buf = std.ArrayListUnmanaged(u8).empty;
     defer statement_buf.deinit(allocator);
     var statement_count: usize = 0;
-
     var line_iter = std.mem.splitScalar(u8, content, '\n');
     while (line_iter.next()) |line| {
         // Skip empty and comment-only lines
@@ -1902,7 +1898,12 @@ fn scriptLine(line: []const u8) ?[]const u8 {
 }
 
 /// Open and read a script file; prints an error and returns null on failure.
-fn readScriptFile(io: Io, allocator: std.mem.Allocator, filename: []const u8, stderr: anytype) ?[]u8 {
+fn readScriptFile(
+    io: Io,
+    allocator: std.mem.Allocator,
+    filename: []const u8,
+    stderr: anytype,
+) ?[]u8 {
     std.debug.assert(filename.len > 0);
     // Open file
     const file = Io.Dir.cwd().openFile(io, filename, .{}) catch |err| {
@@ -1920,7 +1921,10 @@ fn readScriptFile(io: Io, allocator: std.mem.Allocator, filename: []const u8, st
     // Read file contents
     const max_size = 100 * 1024 * 1024; // 100 MB limit
     var file_reader = file.reader(io, &.{});
-    const content = file_reader.interface.allocRemaining(allocator, .limited(max_size)) catch |err| {
+    const content = file_reader.interface.allocRemaining(
+        allocator,
+        .limited(max_size),
+    ) catch |err| {
         const msg = switch (err) {
             error.OutOfMemory => "Out of memory.",
             error.StreamTooLong => "File too large (max 100 MB).",
@@ -2109,15 +2113,13 @@ fn saveDatabase(
         );
         return;
     } else |_| {}
-
     // If source is a regular file (not :memory:), just use backup (file copy)
     if (!std.mem.eql(u8, source_path, ":memory:")) {
         backupDatabase(io, source_path, dest_path, stdout, stderr);
         return;
     }
 
-    // For :memory: databases, we need to dump and restore
-    // Create a new database at the destination
+    // For :memory: databases, dump and restore into a new database at the destination
     var dest_db = Database.open(io, allocator, dest_path, .{}) catch |err| {
         const msg = switch (err) {
             error.OutOfMemory => "Out of memory",
@@ -2429,14 +2431,9 @@ fn importCsvFile(
     stdout: anytype,
     stderr: anytype,
 ) void {
-    // Read CSV file (max 100 MB)
-    const max_size = 100 * 1024 * 1024;
-    const csv_content = Io.Dir.cwd().readFileAlloc(
-        io,
-        csv_path,
-        allocator,
-        .limited(max_size + 1), // The limit itself is already an error.
-    ) catch |err| {
+    // Read CSV file (max 100 MB; the limit itself is already an error)
+    const limit: Io.Limit = .limited(100 * 1024 * 1024 + 1);
+    const csv_content = Io.Dir.cwd().readFileAlloc(io, csv_path, allocator, limit) catch |err| {
         printError(stderr, csvReadErrorMessage(err));
         return;
     };
@@ -7781,11 +7778,13 @@ test "handleDotCommand .backup creates backup file" {
     try std.testing.expect(std.mem.find(u8, output, expect_msg) != null);
 
     // Verify backup file exists
-    const backup_file = std.Io.Dir.cwd().openFile(std.testing.io, backup_path, .{}) catch return error.SkipZigTest;
+    const backup_file = std.Io.Dir.cwd().openFile(std.testing.io, backup_path, .{}) catch
+        return error.SkipZigTest;
     backup_file.close(std.testing.io);
 
     // Verify backup can be opened and contains the data
-    var backup_db = Database.open(std.testing.io, allocator, backup_path, .{}) catch return error.SkipZigTest;
+    var backup_db = Database.open(std.testing.io, allocator, backup_path, .{}) catch
+        return error.SkipZigTest;
     defer backup_db.close();
 
     var count_result = backup_db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -7951,7 +7950,8 @@ test "handleDotCommand .backup handles existing file error" {
     defer db.close();
 
     // Create destination file first
-    const dest_file = std.Io.Dir.cwd().createFile(std.testing.io, backup_path, .{}) catch return error.SkipZigTest;
+    const dest_file = std.Io.Dir.cwd().createFile(std.testing.io, backup_path, .{}) catch
+        return error.SkipZigTest;
     dest_file.close(std.testing.io);
 
     var buf: [512]u8 = undefined;
@@ -8144,7 +8144,8 @@ test "handleDotCommand .save creates file from :memory: database" {
     try std.testing.expect(std.mem.find(u8, output, "Database saved to") != null);
 
     // Verify the saved file exists and contains correct data
-    var saved_db = Database.open(std.testing.io, allocator, save_path, .{}) catch return error.SkipZigTest;
+    var saved_db = Database.open(std.testing.io, allocator, save_path, .{}) catch
+        return error.SkipZigTest;
     defer saved_db.close();
 
     var verify_result = saved_db.exec("SELECT COUNT(*) FROM users;") catch return error.SkipZigTest;
@@ -8303,7 +8304,8 @@ test "handleDotCommand .save works with file-based databases (uses backup)" {
         "{s}/test_save_source.db",
         .{dir_path},
     );
-    var db = Database.open(std.testing.io, allocator, source_path, .{}) catch return error.SkipZigTest;
+    var db = Database.open(std.testing.io, allocator, source_path, .{}) catch
+        return error.SkipZigTest;
     defer db.close();
 
     // Create table and insert data
@@ -9522,12 +9524,16 @@ test "readAndExecuteFile with bail_on_error off - continues on error" {
 
     // Create a test SQL file with one valid statement and one error
     const filename = "test_bail_off.sql";
-    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch return error.SkipZigTest;
+    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch
+        return error.SkipZigTest;
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, filename) catch {};
-    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch
+        return error.SkipZigTest;
     // This will fail
-    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch return error.SkipZigTest;
-    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch
+        return error.SkipZigTest;
     file.close(std.testing.io);
 
     var buf: [4096]u8 = undefined;
@@ -9583,12 +9589,16 @@ test "readAndExecuteFile with bail_on_error on - stops on error" {
 
     // Create a test SQL file with one valid statement and one error
     const filename = "test_bail_on.sql";
-    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch return error.SkipZigTest;
+    const file = std.Io.Dir.cwd().createFile(std.testing.io, filename, .{}) catch
+        return error.SkipZigTest;
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, filename) catch {};
-    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "CREATE TABLE test (id INTEGER PRIMARY KEY);\n") catch
+        return error.SkipZigTest;
     // This will fail
-    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch return error.SkipZigTest;
-    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO nonexistent VALUES (1);\n") catch
+        return error.SkipZigTest;
+    file.writeStreamingAll(std.testing.io, "INSERT INTO test VALUES (1);\n") catch
+        return error.SkipZigTest;
     file.close(std.testing.io);
 
     var buf: [4096]u8 = undefined;

@@ -381,11 +381,23 @@ test "CascadeCoordinator: cascade depth progression" {
     defer primary.deinit();
     try testing.expectEqual(@as(u32, 1), primary.getDownstreamCascadeDepth());
 
-    var intermediate = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, "host=primary", 1);
+    var intermediate = try CascadeCoordinator.init(
+        std.testing.io,
+        test_allocator,
+        .{},
+        "host=primary",
+        1,
+    );
     defer intermediate.deinit();
     try testing.expectEqual(@as(u32, 2), intermediate.getDownstreamCascadeDepth());
 
-    var leaf = try CascadeCoordinator.init(std.testing.io, test_allocator, .{}, "host=intermediate", 2);
+    var leaf = try CascadeCoordinator.init(
+        std.testing.io,
+        test_allocator,
+        .{},
+        "host=intermediate",
+        2,
+    );
     defer leaf.deinit();
     try testing.expectEqual(@as(u32, 3), leaf.getDownstreamCascadeDepth());
 }

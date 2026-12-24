@@ -2120,7 +2120,8 @@ pub const Database = struct {
 
         // For REPEATABLE READ / SERIALIZABLE, take snapshot at BEGIN time
         if (isolation != .read_committed) {
-            const snap = self.tm.getSnapshot(self.io, xid) catch return EngineError.TransactionError;
+            const snap = self.tm.getSnapshot(self.io, xid) catch
+                return EngineError.TransactionError;
             self.current_txn.?.snapshot = snap;
         }
     }
@@ -2188,7 +2189,8 @@ pub const Database = struct {
         const alloc = txn.allocator orelse return EngineError.TransactionError;
 
         // Get current CID to save the transaction's command position
-        const cid = self.tm.getCurrentCid(self.io, txn.xid) catch return EngineError.TransactionError;
+        const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
+            return EngineError.TransactionError;
 
         // Duplicate the name for ownership
         const owned_name = alloc.dupe(u8, name) catch return EngineError.OutOfMemory;
@@ -2364,11 +2366,13 @@ pub const Database = struct {
     /// Get MVCC context, optionally storing RC snapshot in OperatorChain.
     fn getMvccContextWithOps(self: *Database, ops: ?*OperatorChain) EngineError!?MvccContext {
         if (self.current_txn) |txn| {
-            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch return EngineError.TransactionError;
+            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
+                return EngineError.TransactionError;
 
             // For READ COMMITTED: fresh snapshot per statement
             if (txn.isolation == .read_committed) {
-                const snap = self.tm.getSnapshot(self.io, txn.xid) catch return EngineError.TransactionError;
+                const snap = self.tm.getSnapshot(self.io, txn.xid) catch
+                    return EngineError.TransactionError;
                 // If we have an OperatorChain, store the snapshot there for cleanup
                 if (ops) |o| {
                     o.rc_snapshot = snap;
@@ -2407,7 +2411,8 @@ pub const Database = struct {
     fn ssiRegisterRead(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
-                self.tm.registerRead(self.io, txn.xid, table_page_id) catch return EngineError.OutOfMemory;
+                self.tm.registerRead(self.io, txn.xid, table_page_id) catch
+                    return EngineError.OutOfMemory;
             }
         }
     }
@@ -2416,7 +2421,8 @@ pub const Database = struct {
     fn ssiRegisterWrite(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
-                self.tm.registerWrite(self.io, txn.xid, table_page_id) catch return EngineError.OutOfMemory;
+                self.tm.registerWrite(self.io, txn.xid, table_page_id) catch
+                    return EngineError.OutOfMemory;
             }
         }
     }
@@ -3421,7 +3427,11 @@ pub const Database = struct {
                                         else => {
                                             var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
+                                            try buf.print(
+                                                self.allocator,
+                                                "{f}",
+                                                .{std.json.fmt(v, .{})},
+                                            );
                                             break :blk executor_mod.Value{
                                                 .text = try self.allocator.dupe(u8, buf.items),
                                             };
@@ -3557,7 +3567,11 @@ pub const Database = struct {
                                         else => {
                                             var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try buf.print(self.allocator, "{f}", .{std.json.fmt(elem, .{})});
+                                            try buf.print(
+                                                self.allocator,
+                                                "{f}",
+                                                .{std.json.fmt(elem, .{})},
+                                            );
                                             break :blk executor_mod.Value{
                                                 .text = try self.allocator.dupe(u8, buf.items),
                                             };
@@ -3566,7 +3580,11 @@ pub const Database = struct {
                                 } else {
                                     var buf = std.ArrayListUnmanaged(u8).empty;
                                     defer buf.deinit(self.allocator);
-                                    try buf.print(self.allocator, "{f}", .{std.json.fmt(elem, .{})});
+                                    try buf.print(
+                                        self.allocator,
+                                        "{f}",
+                                        .{std.json.fmt(elem, .{})},
+                                    );
                                     break :blk executor_mod.Value{
                                         .text = try self.allocator.dupe(u8, buf.items),
                                     };
@@ -3923,7 +3941,11 @@ pub const Database = struct {
                                         else => {
                                             var buf = std.ArrayListUnmanaged(u8).empty;
                                             defer buf.deinit(self.allocator);
-                                            try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
+                                            try buf.print(
+                                                self.allocator,
+                                                "{f}",
+                                                .{std.json.fmt(v, .{})},
+                                            );
                                             break :blk Value{
                                                 .text = try self.allocator.dupe(u8, buf.items),
                                             };
@@ -4051,7 +4073,11 @@ pub const Database = struct {
                                             else => {
                                                 var buf = std.ArrayListUnmanaged(u8).empty;
                                                 defer buf.deinit(self.allocator);
-                                                try buf.print(self.allocator, "{f}", .{std.json.fmt(item, .{})});
+                                                try buf.print(
+                                                    self.allocator,
+                                                    "{f}",
+                                                    .{std.json.fmt(item, .{})},
+                                                );
                                                 break :blk Value{
                                                     .text = try self.allocator.dupe(u8, buf.items),
                                                 };
@@ -4060,7 +4086,11 @@ pub const Database = struct {
                                     } else {
                                         var buf = std.ArrayListUnmanaged(u8).empty;
                                         defer buf.deinit(self.allocator);
-                                        try buf.print(self.allocator, "{f}", .{std.json.fmt(item, .{})});
+                                        try buf.print(
+                                            self.allocator,
+                                            "{f}",
+                                            .{std.json.fmt(item, .{})},
+                                        );
                                         break :blk Value{
                                             .text = try self.allocator.dupe(u8, buf.items),
                                         };
@@ -5380,7 +5410,8 @@ pub const Database = struct {
 
         // RHS must evaluate as a constant (no column references) to serve as a search key.
         const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        const rhs_val = evalExpr(self.io, self.allocator, pred.rhs, &empty_row, null) catch return null;
+        const rhs_val = evalExpr(self.io, self.allocator, pred.rhs, &empty_row, null) catch
+            return null;
         defer rhs_val.free(self.allocator);
         if (rhs_val == .null_value) return null;
         const query_value = executor_mod.serializeValueBytes(
@@ -5674,7 +5705,13 @@ pub const Database = struct {
         }
 
         const project_op = self.allocator.create(ProjectOp) catch return EngineError.OutOfMemory;
-        project_op.* = ProjectOp.init(self.io, self.allocator, input, project.columns, &self.catalog);
+        project_op.* = ProjectOp.init(
+            self.io,
+            self.allocator,
+            input,
+            project.columns,
+            &self.catalog,
+        );
         ops.project = project_op;
         return project_op.iterator();
     }
@@ -5689,12 +5726,14 @@ pub const Database = struct {
         // Evaluate limit/offset expressions (they should be integer literals)
         const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
         const limit_count: ?u64 = if (limit.limit_expr) |expr| blk: {
-            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch break :blk null;
+            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
+                break :blk null;
             defer val.free(self.allocator);
             break :blk if (val.toInteger()) |i| @intCast(i) else null;
         } else null;
         const offset_count: u64 = if (limit.offset_expr) |expr| blk: {
-            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch break :blk 0;
+            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
+                break :blk 0;
             defer val.free(self.allocator);
             break :blk if (val.toInteger()) |i| @intCast(i) else 0;
         } else 0;
@@ -6719,7 +6758,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.io, self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -7773,7 +7818,8 @@ pub const Database = struct {
 
             // Apply assignments
             for (assignments) |assign| {
-                const new_val = evalExpr(self.io, self.allocator, assign.expr, &row, null) catch continue;
+                const new_val = evalExpr(self.io, self.allocator, assign.expr, &row, null) catch
+                    continue;
                 // Find column index by alias (= column name)
                 const col_name = assign.alias orelse {
                     new_val.free(self.allocator);
@@ -8148,7 +8194,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.io, self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -8599,7 +8651,13 @@ pub const Database = struct {
                         },
                         .expr => |e| {
                             // Evaluate the expression
-                            const val = evalExpr(self.io, self.allocator, e.value, &input_row, null) catch
+                            const val = evalExpr(
+                                self.io,
+                                self.allocator,
+                                e.value,
+                                &input_row,
+                                null,
+                            ) catch
                                 return EngineError.ExecutionError;
                             try result_row.append(self.allocator, val);
                         },
@@ -8964,7 +9022,13 @@ pub const Database = struct {
                 };
                 // Do NOT call combined_row.deinit() — memory managed by defers above.
 
-                const on_result = evalExpr(self.io, self.allocator, merge.on, &combined_row, null) catch
+                const on_result = evalExpr(
+                    self.io,
+                    self.allocator,
+                    merge.on,
+                    &combined_row,
+                    null,
+                ) catch
                     return EngineError.ExecutionError;
                 defer on_result.free(self.allocator);
 
@@ -9165,7 +9229,13 @@ pub const Database = struct {
                     if (clause.condition != .not_matched) continue;
 
                     if (clause.extra_cond) |cond| {
-                        const cond_result = evalExpr(self.io, self.allocator, cond, &src_row, null) catch
+                        const cond_result = evalExpr(
+                            self.io,
+                            self.allocator,
+                            cond,
+                            &src_row,
+                            null,
+                        ) catch
                             return EngineError.ExecutionError;
                         defer cond_result.free(self.allocator);
                         if (!cond_result.isTruthy()) continue;
@@ -9213,7 +9283,13 @@ pub const Database = struct {
                             } else {
                                 // No columns specified - assume values are in column order
                                 for (ins.values) |expr| {
-                                    const val = evalExpr(self.io, self.allocator, expr, &src_row, null) catch
+                                    const val = evalExpr(
+                                        self.io,
+                                        self.allocator,
+                                        expr,
+                                        &src_row,
+                                        null,
+                                    ) catch
                                         return EngineError.ExecutionError;
                                     row_vals.append(
                                         self.allocator,
@@ -9332,7 +9408,13 @@ pub const Database = struct {
                             .values = ec_tgt_vals,
                             .allocator = self.allocator,
                         };
-                        const cond_result = evalExpr(self.io, self.allocator, cond, &ec_row, null) catch
+                        const cond_result = evalExpr(
+                            self.io,
+                            self.allocator,
+                            cond,
+                            &ec_row,
+                            null,
+                        ) catch
                             return EngineError.ExecutionError;
                         defer cond_result.free(self.allocator);
                         if (!cond_result.isTruthy()) continue;
@@ -25967,7 +26049,12 @@ test "multi-table INSERT with constrained cache forces evictions" {
     std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     // Use constrained cache (16 frames) and small page size to force splits and evictions.
     // B+Tree splits need 3+ simultaneous pins, so cache_size must be >= 8 for safe operation.
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .cache_size = 16, .page_size = 512 });
+    var db = try Database.open(
+        std.testing.io,
+        testing.allocator,
+        path,
+        .{ .cache_size = 16, .page_size = 512 },
+    );
     defer cleanupTestDb(&db, path);
 
     var r1 = try db.execSQL("CREATE TABLE dept (id INTEGER, name TEXT)");
@@ -35390,7 +35477,9 @@ test "json_each — basic object returns key-value rows" {
     defer r.close(testing.allocator);
 
     // Collect all rows (order may vary for JSON object keys)
-    var rows_collected = std.ArrayListUnmanaged(struct { key: []const u8, value: []const u8 }).empty;
+    var rows_collected = std.ArrayListUnmanaged(
+        struct { key: []const u8, value: []const u8 },
+    ).empty;
     defer {
         for (rows_collected.items) |row| {
             testing.allocator.free(row.key);

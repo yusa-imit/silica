@@ -745,7 +745,7 @@ test "conformance: T611-06 HAVING clause" {
     // const allocator = std.testing.allocator;
     // const path = "test_conformance_22.db";
     //
-    // defer std.fs.cwd().deleteFile(path) catch {};
+    // defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     //
     // var db = try createTestDb(allocator, path);
     // defer db.close();
@@ -767,7 +767,7 @@ test "conformance: E061-01 Scalar subquery" {
     // const allocator = std.testing.allocator;
     // const path = "test_conformance_23.db";
     //
-    // defer std.fs.cwd().deleteFile(path) catch {};
+    // defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     //
     // var db = try createTestDb(allocator, path);
     // defer db.close();
@@ -786,7 +786,7 @@ test "conformance: E061-02 IN subquery" {
     // const allocator = std.testing.allocator;
     // const path = "test_conformance_24.db";
     //
-    // defer std.fs.cwd().deleteFile(path) catch {};
+    // defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     //
     // var db = try createTestDb(allocator, path);
     // defer db.close();
@@ -806,7 +806,7 @@ test "conformance: E061-03 EXISTS subquery" {
     // const allocator = std.testing.allocator;
     // const path = "test_conformance_25.db";
     //
-    // defer std.fs.cwd().deleteFile(path) catch {};
+    // defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
     //
     // var db = try createTestDb(allocator, path);
     // defer db.close();

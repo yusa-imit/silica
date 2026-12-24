@@ -151,7 +151,9 @@ pub const SyncCoordinator = struct {
             // Wait for updates (with timeout). The remaining microseconds are used as nanoseconds,
             // so the state is re-checked long before the deadline: unregisterStandby() can satisfy
             // a quorum without signaling the condition.
-            const poll: Io.Clock.Duration = .{ .raw = .fromNanoseconds(deadline - now), .clock = .awake };
+            const poll: Io.Clock.Duration = .{ .raw = .fromNanoseconds(
+                deadline - now,
+            ), .clock = .awake };
             self.commit_cond.waitTimeout(self.io, &self.mutex, .{ .duration = poll }) catch |err| {
                 switch (err) {
                     error.Timeout => {},
@@ -450,7 +452,12 @@ test "SyncCoordinator: getMinSyncFlushLSN with mixed sync and async standbys" {
 
 test "SyncCoordinator: standby names with whitespace" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "  replica1  ,  replica2  ");
+    var coord = try SyncCoordinator.init(
+        std.testing.io,
+        allocator,
+        .on,
+        "  replica1  ,  replica2  ",
+    );
     defer coord.deinit();
 
     // Should match after trimming whitespace
@@ -505,7 +512,12 @@ test "SyncCoordinator: mode quorum with no sync standbys" {
 
 test "SyncCoordinator: concurrent stress test with multiple threads" {
     const allocator = std.testing.allocator;
-    var coord = try SyncCoordinator.init(std.testing.io, allocator, .on, "replica1,replica2,replica3");
+    var coord = try SyncCoordinator.init(
+        std.testing.io,
+        allocator,
+        .on,
+        "replica1,replica2,replica3",
+    );
     defer coord.deinit();
 
     const num_threads = 8;

@@ -78,11 +78,10 @@ For single-process applications, use Silica as an embedded library:
 ```zig
 const silica = @import("silica");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-
-    var db = try silica.Database.open(gpa.allocator(), "myapp.db");
+pub fn main(init: std.process.Init) !void {
+    var db = try silica.Database.open(init.io, init.gpa, "myapp.db", .{
+        .environ_map = init.environ_map, // Finds ~/.config/silica/silica.conf
+    });
     defer db.close();
 
     // Your application logic

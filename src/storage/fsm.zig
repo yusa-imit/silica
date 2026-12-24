@@ -596,7 +596,12 @@ test "disk persistence with many entries spanning multiple pages" {
     const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_fsm_multi_page.db", .{dir_path});
 
     // Use small page size to force multiple FSM pages
-    var pager = try page_mod.Pager.init(std.testing.io, std.testing.allocator, test_path, .{ .page_size = 512 });
+    var pager = try page_mod.Pager.init(
+        std.testing.io,
+        std.testing.allocator,
+        test_path,
+        .{ .page_size = 512 },
+    );
     defer pager.deinit();
 
     var fsm = FreeSpaceMap.init(std.testing.allocator, pager.page_size);

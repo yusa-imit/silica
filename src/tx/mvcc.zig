@@ -1672,7 +1672,10 @@ test "TransactionManager — XID boundary at MAX_XID" {
     try tm.commit(std.testing.io, xid);
 
     // Now next_xid = MAX_XID + 1, should fail
-    try std.testing.expectError(error.TransactionIdWraparound, tm.begin(std.testing.io, .read_committed));
+    try std.testing.expectError(
+        error.TransactionIdWraparound,
+        tm.begin(std.testing.io, .read_committed),
+    );
 }
 
 test "TransactionManager — CID overflow" {
@@ -2770,13 +2773,17 @@ test "visibility: in-progress delete is invisible to other txns" {
     // T1 should STILL see the tuple (T2's delete is in-progress)
     var snap1 = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1.deinit();
-    try std.testing.expect(isTupleVisibleWithTm(std.testing.io, header_deleting, snap1, xid1, 0, &tm));
+    try std.testing.expect(
+        isTupleVisibleWithTm(std.testing.io, header_deleting, snap1, xid1, 0, &tm),
+    );
 
     // After T2 aborts, tuple should still be visible
     try tm.abort(std.testing.io, xid2);
     var snap1_after = try tm.getSnapshot(std.testing.io, xid1);
     defer snap1_after.deinit();
-    try std.testing.expect(isTupleVisibleWithTm(std.testing.io, header_deleting, snap1_after, xid1, 0, &tm));
+    try std.testing.expect(
+        isTupleVisibleWithTm(std.testing.io, header_deleting, snap1_after, xid1, 0, &tm),
+    );
 
     try tm.commit(std.testing.io, xid1);
 }

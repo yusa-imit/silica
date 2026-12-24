@@ -338,7 +338,11 @@ pub const Wal = struct {
         // Read page data for checksum recomputation
         const page_buf = try self.allocator.alloc(u8, self.page_size);
         defer self.allocator.free(page_buf);
-        const data_read = try file.readPositionalAll(self.io, page_buf, last_offset + WAL_FRAME_HEADER_SIZE);
+        const data_read = try file.readPositionalAll(
+            self.io,
+            page_buf,
+            last_offset + WAL_FRAME_HEADER_SIZE,
+        );
         if (data_read < self.page_size) return error.WalCorrupt;
 
         // Rewrite as commit frame
@@ -624,7 +628,9 @@ pub const Wal = struct {
             var new_header = self.header;
             new_header.checkpoint_seq += 1;
             new_header.frame_count = 0;
-            var rng = std.Random.DefaultPrng.init(@as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())));
+            var rng = std.Random.DefaultPrng.init(
+                @as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())),
+            );
             const random = rng.random();
             new_header.salt_1 = random.int(u32);
             new_header.salt_2 = random.int(u32);
@@ -684,7 +690,11 @@ pub const Wal = struct {
             if (fh.salt_1 != self.header.salt_1 or fh.salt_2 != self.header.salt_2) break;
 
             // Read page data
-            const data_read = try file.readPositionalAll(self.io, page_buf, offset + WAL_FRAME_HEADER_SIZE);
+            const data_read = try file.readPositionalAll(
+                self.io,
+                page_buf,
+                offset + WAL_FRAME_HEADER_SIZE,
+            );
             if (data_read < self.page_size) break; // incomplete frame
 
             // Verify checksum
@@ -738,7 +748,9 @@ pub const Wal = struct {
         self.file = file;
 
         // Generate random salts
-        var rng = std.Random.DefaultPrng.init(@as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())));
+        var rng = std.Random.DefaultPrng.init(
+            @as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())),
+        );
         const random = rng.random();
         self.header.salt_1 = random.int(u32);
         self.header.salt_2 = random.int(u32);
@@ -1541,7 +1553,11 @@ test "Wal WalPageSizeMismatch detected during recovery" {
     var wal_path_buf: [512]u8 = undefined;
     const wal_path = try std.fmt.bufPrint(&wal_path_buf, "{s}-wal", .{path});
     {
-        const file = try std.Io.Dir.cwd().openFile(std.testing.io, wal_path, .{ .mode = .read_write });
+        const file = try std.Io.Dir.cwd().openFile(
+            std.testing.io,
+            wal_path,
+            .{ .mode = .read_write },
+        );
         defer file.close(std.testing.io);
 
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
