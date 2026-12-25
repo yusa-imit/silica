@@ -10219,8 +10219,8 @@ pub const Database = struct {
         }
     }
 
-    fn ensureSubqueryEvaluator(self: *Database) void {
-        if (self.catalog.subquery_evaluator != null) return;
+    /// Has to run for each statement: a `Database` can be moved between two of them.
+    fn setSubqueryEvaluator(self: *Database) void {
         self.subquery_evaluator_vtable = .{
             .ptr = self,
             .eval_scalar_fn = &Database.sqEvalScalar,
@@ -10264,7 +10264,7 @@ pub const Database = struct {
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const executor_mod.Row,
         needle: executor_mod.Value,
-    ) executor_mod.EvalError!bool {
+    ) executor_mod.EvalError!executor_mod.Truth {
         const self: *Database = @ptrCast(@alignCast(ptr));
         return self.runSubqueryContains(
             allocator,
@@ -10352,7 +10352,7 @@ pub const Database = struct {
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const executor_mod.Row,
         needle: executor_mod.Value,
-    ) !bool {
+    ) !executor_mod.Truth {
         var sq_arena = try self.allocator.create(AstArena);
         sq_arena.* = AstArena.init(self.allocator);
         defer {
@@ -10374,16 +10374,17 @@ pub const Database = struct {
         var iter = try self.buildIterator(optimized.root, ops);
         defer iter.close();
 
-        while (try iter.next()) |*rr_ptr| {
-            var rr = rr_ptr.*;
-            defer rr.deinit();
-            if (rr.values.len > 0) {
-                const col_val = rr.values[0].dupe(allocator) catch break;
-                defer col_val.free(allocator);
-                if (needle.eql(col_val)) return true;
-            }
+        var found: executor_mod.Truth = false;
+        while (try iter.next()) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            if (row.values.len == 0) continue;
+            const is_equal =
+                try executor_mod.compareTruth(allocator, .equal, needle, row.values[0]);
+            found = executor_mod.truthOr(found, is_equal);
+            if (found == true) break;
         }
-        return false;
+        return found;
     }
 
     /// Execute a full SQL statement including DDL. This is the primary entry point.
@@ -10406,8 +10407,8 @@ pub const Database = struct {
     fn runSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
         // Reset schema arena from previous exec call
         _ = self.schema_arena.reset(.retain_capacity);
-        // Set up subquery evaluation (lazy self-referential init)
-        self.ensureSubqueryEvaluator();
+        // Set up subquery evaluation
+        self.setSubqueryEvaluator();
         // Reflect the active explicit transaction's xid so txid_current() can
         // return the real value; autocommit statements have no explicit xid.
         self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;

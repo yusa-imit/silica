@@ -181,6 +181,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **NULL in a condition counted as false or as a value.** `NOT`, `BETWEEN`, `IN`, `LIKE`, `ANY`,
+  `ALL` and `CASE x WHEN` answer NULL now where the SQL standard does. `DELETE FROM t WHERE NOT (k =
+  1)` deleted the rows whose `k` is NULL, and `k NOT IN (2, NULL)` took rows that it must not.
+- `x IN (SELECT ...)` with a subquery that fails is an error. It was an empty result.
 - **INSERT put values into the wrong columns.** `INSERT INTO t (b, a) VALUES (1, 2)` stored the values
   in the order of the table instead of the order of the names, without an error, if no column of the
   table was a PRIMARY KEY, NOT NULL, SERIAL, a DEFAULT or generated. A view on top of a table had the

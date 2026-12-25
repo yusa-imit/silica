@@ -54,6 +54,44 @@ const Session = struct {
         try std.testing.expectEqualStrings(answer, output.written());
     }
 
+    /// `answer` has one character for each row of `table`, in the order of `id`: t, f or ? for
+    /// unknown. WHERE takes the rows with t, and WHERE NOT the ones with f.
+    fn expectTruth(
+        self: *Session,
+        table: []const u8,
+        condition: []const u8,
+        answer: []const u8,
+    ) !void {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const format = std.fmt.allocPrint;
+        var values: Writer.Allocating = .init(arena.allocator());
+        var ids_true: Writer.Allocating = .init(arena.allocator());
+        var ids_false: Writer.Allocating = .init(arena.allocator());
+        for (answer, 1..) |truth, id| {
+            if (id > 1) try values.writer.writeByte(';');
+            try values.writer.writeAll(if (truth == '?') "NULL" else &.{truth});
+            const ids = if (truth == 't') &ids_true else if (truth == 'f') &ids_false else continue;
+            if (ids.written().len > 0) try ids.writer.writeByte(';');
+            try ids.writer.print("{d}", .{id});
+        }
+        try self.expect(try format(
+            arena.allocator(),
+            "SELECT {s} FROM {s} ORDER BY id",
+            .{ condition, table },
+        ), values.written());
+        try self.expect(try format(
+            arena.allocator(),
+            "SELECT id FROM {s} WHERE {s} ORDER BY id",
+            .{ table, condition },
+        ), ids_true.written());
+        try self.expect(try format(
+            arena.allocator(),
+            "SELECT id FROM {s} WHERE NOT ({s}) ORDER BY id",
+            .{ table, condition },
+        ), ids_false.written());
+    }
+
     fn expectError(self: *Session, err: anyerror, sql: []const u8) !void {
         errdefer std.log.err("{s}", .{sql});
         var result = self.db.exec(sql) catch |actual| {
@@ -201,4 +239,82 @@ test "INSERT into a view goes to the columns that the view shows" {
         error.ViewNotUpdatable,
         "INSERT INTO computed (older, name) VALUES (1, 'x')",
     );
+}
+
+test "AND, OR and NOT of true, false and NULL" {
+    var session = try Session.init(&.{
+        "CREATE TABLE b (id INTEGER, p BOOLEAN, q BOOLEAN)",
+        "INSERT INTO b VALUES (1, TRUE, TRUE), (2, TRUE, FALSE), (3, TRUE, NULL)",
+        "INSERT INTO b VALUES (4, FALSE, TRUE), (5, FALSE, FALSE), (6, FALSE, NULL)",
+        "INSERT INTO b VALUES (7, NULL, TRUE), (8, NULL, FALSE), (9, NULL, NULL)",
+    });
+    defer session.deinit();
+    try session.expectTruth("b", "p AND q", "tf?fff?f?");
+    try session.expectTruth("b", "p OR q", "ttttf?t??");
+    try session.expectTruth("b", "NOT p", "fffttt???");
+    try session.expectTruth("b", "NOT (p AND q)", "ft?ttt?t?");
+    try session.expectTruth("b", "NOT (p OR q)", "fffft?f??");
+    try session.expectTruth("b", "p AND NOT q", "ft?ffff??");
+    try session.expectTruth("b", "p OR NOT q", "tttft??t?");
+    try session.expectTruth("b", "p = q", "tf?ft????");
+    try session.expectTruth("b", "p <> q", "ft?tf????");
+    try session.expectTruth("b", "NOT (p = q)", "ft?tf????");
+    try session.expectTruth("b", "(p AND q) IS NULL", "fftffftft");
+    try session.expectTruth("b", "p IS NOT DISTINCT FROM q", "tffftffft");
+}
+
+test "comparisons with NULL are unknown" {
+    var session = try Session.init(&.{
+        "CREATE TABLE n (id INTEGER, g INTEGER, h INTEGER, t TEXT)",
+        "INSERT INTO n VALUES (1, 1, 1, 'a1'), (2, 1, NULL, NULL), (3, 2, 1, 'b')",
+        "INSERT INTO n VALUES (4, 5, 2, 'a2'), (5, NULL, 2, 'A1'), (6, NULL, NULL, NULL)",
+    });
+    defer session.deinit();
+    try session.expectTruth("n", "g BETWEEN 2 AND 6", "fftt??");
+    try session.expectTruth("n", "g NOT BETWEEN 2 AND 6", "ttff??");
+    try session.expectTruth("n", "g BETWEEN h AND 3", "t?tf??");
+    try session.expectTruth("n", "g NOT BETWEEN h AND 3", "f?ft??");
+    try session.expectTruth("n", "g BETWEEN 2 AND NULL", "ff????");
+    try session.expectTruth("n", "g NOT BETWEEN 2 AND NULL", "tt????");
+    try session.expectTruth("n", "g IN (1, 2)", "tttf??");
+    try session.expectTruth("n", "g NOT IN (1, 2)", "ffft??");
+    try session.expectTruth("n", "g IN (1, NULL)", "tt????");
+    try session.expectTruth("n", "g NOT IN (1, NULL)", "ff????");
+    try session.expectTruth("n", "g IN (h, 5)", "t?ft??");
+    try session.expectTruth("n", "g NOT IN (h, 5)", "f?tf??");
+    try session.expectTruth("n", "NULL IN (1, 2)", "??????");
+    try session.expectTruth("n", "g IN (SELECT h FROM n)", "ttt???");
+    try session.expectTruth("n", "g NOT IN (SELECT h FROM n)", "fff???");
+    try session.expectTruth("n", "g IN (SELECT h FROM n WHERE h IS NOT NULL)", "tttf??");
+    try session.expectTruth("n", "g NOT IN (SELECT h FROM n WHERE h IS NOT NULL)", "ffft??");
+    try session.expectTruth("n", "g IN (SELECT h FROM n WHERE h > 9)", "ffffff");
+    try session.expectTruth("n", "g NOT IN (SELECT h FROM n WHERE h > 9)", "tttttt");
+    try session.expectTruth("n", "(g, h) IN ((1, 2), (2, NULL))", "f??f??");
+    try session.expectTruth("n", "(g, h) NOT IN ((1, 2), (2, NULL))", "t??t??");
+    try session.expectTruth("n", "g = ANY(ARRAY[1, NULL])", "tt????");
+    try session.expectTruth("n", "g <> ALL(ARRAY[1, NULL])", "ff????");
+    try session.expectTruth("n", "g = ANY(ARRAY[1, 2])", "tttf??");
+    try session.expectTruth("n", "g <> ALL(ARRAY[1, 2])", "ffft??");
+    try session.expectTruth("n", "t LIKE 'a%'", "t?ftf?");
+    try session.expectTruth("n", "t NOT LIKE 'a%'", "f?tft?");
+    try session.expectTruth("n", "t LIKE NULL", "??????");
+    try session.expectTruth("n", "t NOT ILIKE 'a1'", "f?ttf?");
+    try session.expectTruth("n", "t NOT SIMILAR TO 'a1'", "f?ttt?");
+    try session.expectTruth("n", "g > h", "f?tt??");
+    try session.expectTruth("n", "NOT (g > h)", "t?ff??");
+    try session.expectTruth("n", "CASE g WHEN NULL THEN TRUE ELSE FALSE END", "ffffff");
+    try session.expectTruth("n", "CASE g WHEN h THEN TRUE END", "t?????");
+}
+
+test "DELETE and UPDATE leave rows alone whose condition is unknown" {
+    var session = try Session.init(&.{
+        "CREATE TABLE d (k INTEGER)",
+        "INSERT INTO d VALUES (1), (2), (NULL)",
+        "DELETE FROM d WHERE NOT (k = 1)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT k FROM d ORDER BY k", "1;NULL");
+    try session.run("UPDATE d SET k = 9 WHERE k NOT IN (5, NULL)");
+    try session.run("DELETE FROM d WHERE k NOT BETWEEN 5 AND 6 AND k IS NULL");
+    try session.expect("SELECT k FROM d ORDER BY k", "1;NULL");
 }
