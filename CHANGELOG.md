@@ -186,6 +186,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DELETE ... WHERE NOT x IS NULL` deleted the wrong rows. This is in all versions up to 1.0.1. The
   operators bind as in PostgreSQL now. Also: `||`, `&`, `|`, `<<`, `>>` and the JSON operators bind
   less tight than `+`, and `IS DISTINCT FROM` leaves AND and OR alone.
+- **Row level security holds for every query.** The policies of a table counted only in
+  `SELECT * FROM t` with nothing but a WHERE. ORDER BY, `count(*)`, JOIN, GROUP BY, LIMIT, a subquery
+  and a view showed all rows. If a table has policies that keep rows from somebody, check who could
+  read them. Now, as in PostgreSQL:
+  - The policies count wherever a statement names the table. A policy can ask other tables, and the
+    policies of those count too.
+  - A table without a policy for a command allows it for no row. UPDATE and DELETE had a way around.
+  - Rows go through all policies that allow them (one has to hold) and all RESTRICTIVE ones (each has
+    to hold). Before, the first policy won.
+  - UPDATE and DELETE with a WHERE or RETURNING, and ON CONFLICT DO UPDATE, need the SELECT policies
+    for the rows that they read.
+  - CREATE POLICY and ALTER TABLE ... ROW LEVEL SECURITY refuse a table or a column that is not there.
+- **A subquery that stands for a value took the first of many rows.** `WHERE id = (SELECT id FROM t)`
+  is `CardinalityViolation` (SQLSTATE 21000) now. Two columns are an error too.
+- An error in a subquery keeps its name, such as `DivisionByZero`. EXISTS passes over errors in the
+  SELECT list, as in PostgreSQL.
+- **LIMIT and OFFSET took a wrong number for no limit.** `LIMIT 1 / 0` gave all rows and `LIMIT -1`
+  ended the process. Both are errors. `LIMIT (SELECT ...)` works.
+- **A statement with `$1` and no value for it** compared with a column of the row, or with NULL. It is
+  `UnboundParameter`.
+- **Functions in SQL gave NULL or a wrong value for all but simple expressions.** They left out FROM,
+  WHERE and the rest of their query, and every error became NULL. A function runs its whole query now
+  and gives the first row. Its arguments and its result get the declared types. An error in it ends the
+  statement, and so does a function that calls itself without an end. CREATE FUNCTION refuses a body
+  that is not one query with one column.
 - **MERGE goes the way of INSERT, UPDATE and DELETE.** It had a way of its own, which left much out:
   - It took deleted rows for partners, and rows of transactions that were not committed.
   - It wrote rows that NOT NULL, CHECK, a generated column or a policy forbids, and gave columns no

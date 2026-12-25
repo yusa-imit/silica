@@ -15,7 +15,7 @@ function_length:src/sql/executor.zig:evalExpr:237
 function_length:src/sql/executor.zig:evalArithmetic:123
 function_length:src/sql/executor.zig:toCharTimestamp:230
 function_length:src/sql/executor.zig:toCharNumber:109
-function_length:src/sql/executor.zig:evalFunctionCall:3842
+function_length:src/sql/executor.zig:evalBuiltin:3719
 function_length:src/sql/tokenizer.zig:lookupKeyword:262
 function_length:src/sql/planner.zig:deriveOutputSchemaFromNode:181
 function_length:src/tx/jepsen_test.zig:phantomReadTest:132

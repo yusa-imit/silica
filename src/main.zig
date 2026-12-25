@@ -34,9 +34,11 @@ pub const catalog = @import("sql/catalog.zig");
 pub const cast = @import("sql/cast.zig");
 pub const csv = @import("sql/csv.zig");
 pub const merge = @import("sql/merge.zig");
+pub const policy = @import("sql/policy.zig");
 pub const rewrite = @import("sql/rewrite.zig");
 pub const select_plan = @import("sql/select_plan.zig");
 pub const sort_key = @import("sql/sort_key.zig");
+pub const sql_function = @import("sql/sql_function.zig");
 pub const aggregate = @import("sql/aggregate.zig");
 pub const window = @import("sql/window.zig");
 pub const analyzer = @import("sql/analyzer.zig");
@@ -56,6 +58,8 @@ pub const bitmap = @import("sql/bitmap.zig");
 pub const conformance_test = @import("sql/conformance_test.zig");
 pub const open_test = @import("sql/open_test.zig");
 pub const answer_test = @import("sql/answer_test.zig");
+pub const policy_test = @import("sql/policy_test.zig");
+pub const subquery_test = @import("sql/subquery_test.zig");
 
 // Transaction modules
 pub const wal = @import("tx/wal.zig");

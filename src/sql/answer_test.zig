@@ -13,11 +13,11 @@ const Value = executor_mod.Value;
 const allocator = std.testing.allocator;
 const Writer = std.Io.Writer;
 
-const Session = struct {
+pub const Session = struct {
     db: Database,
 
     /// Starts with an empty database in memory and runs `statements`.
-    fn init(statements: []const []const u8) !Session {
+    pub fn init(statements: []const []const u8) !Session {
         var session: Session = .{
             .db = try Database.open(std.testing.io, allocator, ":memory:", .{}),
         };
@@ -26,16 +26,16 @@ const Session = struct {
         return session;
     }
 
-    fn deinit(self: *Session) void {
+    pub fn deinit(self: *Session) void {
         self.db.close();
     }
 
-    fn run(self: *Session, sql: []const u8) !void {
+    pub fn run(self: *Session, sql: []const u8) !void {
         var result = try self.db.exec(sql);
         result.close(allocator);
     }
 
-    fn expect(self: *Session, sql: []const u8, answer: []const u8) !void {
+    pub fn expect(self: *Session, sql: []const u8, answer: []const u8) !void {
         errdefer std.log.err("{s}", .{sql});
         var result = try self.db.exec(sql);
         defer result.close(allocator);
@@ -44,7 +44,7 @@ const Session = struct {
 
     /// Executes `sql` as a prepared statement, twice where it only reads: the first execution must
     /// not leave its values in the plan.
-    fn expectBound(
+    pub fn expectBound(
         self: *Session,
         sql: []const u8,
         parameters: []const Value,
@@ -119,7 +119,7 @@ const Session = struct {
         ), ids_false.written());
     }
 
-    fn expectError(self: *Session, err: anyerror, sql: []const u8) !void {
+    pub fn expectError(self: *Session, err: anyerror, sql: []const u8) !void {
         errdefer std.log.err("{s}", .{sql});
         var result = self.db.exec(sql) catch |actual| {
             return std.testing.expectEqual(err, actual);

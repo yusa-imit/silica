@@ -1376,11 +1376,14 @@ GRANT UPDATE (status) ON orders TO appuser;  -- Column-level
 -- Enable RLS
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 
--- Policy: Users can only see their own orders
-CREATE POLICY user_orders ON orders
+-- Policy: Orders of closed accounts are not visible
+CREATE POLICY open_orders ON orders
     FOR SELECT
-    USING (user_id = current_user_id());
+    USING (account_id IN (SELECT id FROM accounts WHERE is_open));
 ```
+
+The policies hold for everybody, also for whoever made the table. Without a policy for a command, the
+command reaches no row. See "Row Level Security" in the SQL reference.
 
 ### 6. Backup Security
 
