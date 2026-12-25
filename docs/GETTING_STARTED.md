@@ -978,7 +978,8 @@ SET work_mem = '128MB';
 
 **Symptom:** `error.FileLocked` when opening database
 
-**Cause:** Another process has the database open
+**Cause:** Another process has the database open, or the same process has opened it before. A file can
+be open once at a time. To share a database between programs, run the server and connect to it.
 
 **Solution:**
 ```bash

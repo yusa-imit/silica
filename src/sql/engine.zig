@@ -694,6 +694,10 @@ pub const OpenOptions = struct {
     page_size: u32 = 4096,
     cache_size: u32 = 2000,
     wal_mode: bool = false,
+    /// Fail with `error.FileLocked` while another `Database` has the file open, in this process
+    /// or in another. Two of them overwrite each other's rows, because each has its own page cache.
+    /// The lock ends with `close` or with the process, also if it is killed.
+    exclusive: bool = true,
     auto_vacuum: vacuum_mod.AutoVacuumConfig = .{},
     standby_mode: StandbyMode = .disabled,
     /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
@@ -1409,16 +1413,21 @@ pub const Database = struct {
 
         const pager = try allocator.create(Pager);
         errdefer allocator.destroy(pager);
-        pager.* = try Pager.init(io, allocator, path, .{ .page_size = opts.page_size });
+        pager.* = try Pager.init(io, allocator, path, .{
+            .page_size = opts.page_size,
+            .is_exclusive = opts.exclusive,
+        });
         errdefer pager.deinit();
 
         const is_new = pager.page_count <= 1;
+        const real_path = try realPath(io, allocator, pager, path);
+        errdefer allocator.free(real_path);
 
-        // Initialize WAL if requested
-        const wal_ptr: ?*Wal = if (opts.wal_mode) try allocator.create(Wal) else null;
-        errdefer if (wal_ptr) |w| allocator.destroy(w);
-        if (wal_ptr) |w| w.* = try Wal.init(io, allocator, path, pager.page_size);
-        errdefer if (wal_ptr) |w| w.deinit();
+        const wal_ptr = try openWal(allocator, pager, real_path, opts.wal_mode);
+        errdefer if (wal_ptr) |w| {
+            w.deinit();
+            allocator.destroy(w);
+        };
 
         const pool = try allocator.create(BufferPool);
         errdefer allocator.destroy(pool);
@@ -1433,13 +1442,9 @@ pub const Database = struct {
         if (wal_ptr != null) try pool.commit();
 
         // Acquire shared TM for this database file path
-        const tm = try global_tm_registry.acquire(io, path);
-        errdefer _ = global_tm_registry.release(io, path);
+        const tm = try global_tm_registry.acquire(io, real_path);
+        errdefer _ = global_tm_registry.release(io, real_path);
         tm.skipXidsBelow(io, if (pager.next_xid > 0) pager.next_xid else findNextXid(&cat));
-
-        // Own a copy of the path for later release
-        const path_copy = try allocator.dupe(u8, path);
-        errdefer allocator.free(path_copy);
 
         // Initialize ConfigManager with default parameters
         var config = ConfigManager.init(allocator);
@@ -1514,13 +1519,48 @@ pub const Database = struct {
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .wal = wal_ptr,
             .tm = tm,
-            .db_path = path_copy,
+            .db_path = real_path,
             .lock_manager = LockManager.init(io, allocator),
             .fsm = FreeSpaceMap.init(allocator, pager.page_size),
             .auto_vacuum = vacuum_mod.AutoVacuumDaemon.init(allocator, opts.auto_vacuum),
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
+    }
+
+    /// The one name that the open file has for all who use it. The WAL file is next to it: opened
+    /// through a symbolic link, or after the working directory has changed, the database has to
+    /// find the same one. Caller frees it.
+    fn realPath(io: Io, allocator: Allocator, pager: *const Pager, path: []const u8) ![]const u8 {
+        if (pager.backing == .memory) return allocator.dupe(u8, path);
+        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+        const length = Io.Dir.cwd().realPathFile(io, path, &buffer) catch |err| {
+            // Not every system can tell. The name is good as long as nobody uses another one.
+            log.debug("no real path for {s}: {t}", .{ path, err });
+            return allocator.dupe(u8, path);
+        };
+        return allocator.dupe(u8, buffer[0..length]);
+    }
+
+    /// The WAL of the database, or null without `wal_mode`.
+    ///
+    /// An earlier process can have left a WAL file with commits that are not in the main file. They
+    /// belong to the database in any mode.
+    fn openWal(allocator: Allocator, pager: *Pager, path: []const u8, wal_mode: bool) !?*Wal {
+        if (pager.backing == .memory) return null;
+
+        const w = try allocator.create(Wal);
+        errdefer allocator.destroy(w);
+        w.* = try Wal.init(pager.io, allocator, path, pager.page_size);
+        errdefer w.deinit();
+        if (pager.is_new and w.hasCommits()) try w.setAsideOrphan();
+        if (wal_mode) return w;
+
+        try w.checkpoint(pager);
+        w.deleteFile() catch |err| log.warn("cannot delete {s}: {t}", .{ w.wal_path, err });
+        w.deinit();
+        allocator.destroy(w);
+        return null;
     }
 
     /// Close the database, flushing all dirty pages.
@@ -1565,6 +1605,43 @@ pub const Database = struct {
         self.pager.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.destroy(self.pager);
+    }
+
+    // ── Backup ─────────────────────────
+
+    /// Write a copy of the database to a new file at `path`. When this returns, the copy is on the
+    /// disk. It has everything that was committed.
+    ///
+    /// Copying the file by other means misses what is only in memory or in the WAL file.
+    pub fn backup(self: *Database, path: []const u8) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        if (self.current_txn != null) return error.TransactionInProgress;
+        if (self.is_unusable) return error.StorageError;
+
+        if (self.wal) |w| {
+            try self.commitWal();
+            try w.checkpoint(self.pager);
+        } else {
+            try self.pool.flushAll();
+        }
+
+        const cwd = Io.Dir.cwd();
+        const wal_path = try std.fmt.allocPrint(self.allocator, "{s}-wal", .{path});
+        defer self.allocator.free(wal_path);
+        if (cwd.access(self.io, wal_path, .{})) |_| {
+            // It would be applied to the copy.
+            return error.PathAlreadyExists;
+        } else |err| if (err != error.FileNotFound) return err;
+
+        const file = try cwd.createFile(self.io, path, .{ .exclusive = true });
+        errdefer cwd.deleteFile(self.io, path) catch {};
+        defer file.close(self.io);
+        try self.pager.copyTo(file);
+        try file.sync(self.io);
+        try wal_mod.syncDirectoryOf(self.io, path);
     }
 
     // ── Exclusive Use ──────────────────────

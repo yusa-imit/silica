@@ -14,6 +14,7 @@ const Io = std.Io;
 const checksum = @import("../util/checksum.zig");
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
 const assert = std.debug.assert;
+const log = std.log.scoped(.pager);
 
 // ── Constants ──────────────────────────
 
@@ -173,9 +174,14 @@ pub const Pager = struct {
     is_header_changed: bool = false,
     /// With a WAL, the header of the last commit, to go back to if the next one fails.
     committed_header: DatabaseHeader = .{},
+    /// `init` made the file.
+    is_new: bool = false,
 
     pub const InitOptions = struct {
         page_size: u32 = DEFAULT_PAGE_SIZE,
+        /// Fail with `error.FileLocked` while another pager with this option has the file open,
+        /// in this process or in another. The lock ends with the pager or its process.
+        is_exclusive: bool = false,
     };
 
     /// Open or create a database file. If the file is empty, initialize it.
@@ -200,6 +206,7 @@ pub const Pager = struct {
             .truncate = false,
         });
         errdefer file.close(io);
+        if (opts.is_exclusive) try lockFile(io, file, path);
 
         const stat = try file.stat(io);
 
@@ -213,6 +220,7 @@ pub const Pager = struct {
                 .freelist_head = 0,
                 .schema_version = 0,
                 .allocator = allocator,
+                .is_new = true,
             };
             try self.writeHeaderPage();
             try self.writeEmptyPage(SCHEMA_ROOT_PAGE_ID, .leaf);
@@ -238,6 +246,18 @@ pub const Pager = struct {
             .next_xid = db_header.next_xid,
             .allocator = allocator,
         };
+    }
+
+    fn lockFile(io: Io, file: Io.File, path: []const u8) !void {
+        const is_locked = file.tryLock(io, .exclusive) catch |err| switch (err) {
+            // Some network file systems. It worked without a lock before there was one.
+            error.FileLocksUnsupported => {
+                log.warn("{s} cannot be locked: only one process may open it", .{path});
+                return;
+            },
+            else => return err,
+        };
+        if (!is_locked) return error.FileLocked;
     }
 
     /// Take over the header page of a WAL, which is newer than the one in the file.
@@ -511,6 +531,25 @@ pub const Pager = struct {
         switch (self.backing) {
             .file => |f| return f.length(self.io),
             .memory => |*m| return @as(u64, m.items.len),
+        }
+    }
+
+    /// Append everything in the backing store to an empty file. It has to be up to date.
+    pub fn copyTo(self: *Pager, target: Io.File) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const source = switch (self.backing) {
+            .file => |f| f,
+            .memory => |*m| return target.writePositionalAll(self.io, m.items, 0),
+        };
+        const buffer = try self.allocator.alloc(u8, 1024 * 1024);
+        defer self.allocator.free(buffer);
+        var offset: u64 = 0;
+        while (true) {
+            const read_len = try source.readPositionalAll(self.io, buffer, offset);
+            try target.writePositionalAll(self.io, buffer[0..read_len], offset);
+            offset += read_len;
+            if (read_len < buffer.len) return;
         }
     }
 

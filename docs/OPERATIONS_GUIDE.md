@@ -244,16 +244,13 @@ sudo systemctl start silica
 
 **Hot backup (database online):**
 
-```bash
-# Start backup mode (future: pg_start_backup equivalent)
-psql -h localhost -p 5433 -c "SELECT pg_start_backup('daily-backup');"
+Do not copy the files of a running server with `cp` or `rsync`: the copy misses changes and can be
+damaged. A program that embeds Silica makes a copy with `Database.backup(path)`, and the shell with
+`.backup FILENAME`. The server has no command for this yet, and the shell cannot open the file while
+the server has it. Stop the server and use a cold backup.
 
-# Copy database files (rsync for incremental)
-rsync -av --exclude silica.db-wal /var/lib/silica/ /backup/silica-hot/
-
-# Stop backup mode
-psql -h localhost -p 5433 -c "SELECT pg_stop_backup();"
-```
+To put a copy back, delete the `-wal` file next to the old database together with the database. After
+a crash it is still there, and Silica would apply it to the copy.
 
 #### 3. Base Backup (for Replication)
 
