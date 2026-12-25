@@ -533,6 +533,26 @@ CREATE TABLE users (
 );
 ```
 
+A text that is longer than `n` characters is an error. Blanks at its end are cut off to fit.
+
+### How a Value Gets the Type of Its Column
+
+INSERT and UPDATE convert each value to the type of the column, by the rules of PostgreSQL. If that
+is not possible, the statement fails and changes nothing.
+
+```sql
+CREATE TABLE t (id INTEGER, price NUMERIC(6, 2), day DATE, name VARCHAR(3));
+
+INSERT INTO t VALUES ('1', 9.999, '2024-01-31', 'abc');  -- 1, 10.00, 2024-01-31, abc
+INSERT INTO t (id) VALUES ('one');                       -- error: invalid text for the type
+INSERT INTO t (price) VALUES (12345);                    -- error: the value is too big
+INSERT INTO t (day) VALUES (5);                          -- error: the value has the wrong type
+```
+
+A text in a statement also takes the type of what it is compared with: `day < '2024-02-01'` compares
+dates. A comparison of two types without an order, such as `id = TRUE`, is an error. Use `CAST` for
+other conversions; it fails if there is no result.
+
 ### Binary Types
 
 | Type | Description |

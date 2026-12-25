@@ -5,6 +5,7 @@
 //! separated by a semicolon.
 
 const std = @import("std");
+const cast = @import("cast.zig");
 const engine_mod = @import("engine.zig");
 const executor_mod = @import("executor.zig");
 const Database = engine_mod.Database;
@@ -97,7 +98,12 @@ const Session = struct {
         var result = self.db.exec(sql) catch |actual| {
             return std.testing.expectEqual(err, actual);
         };
-        result.close(allocator);
+        defer result.close(allocator);
+        var rows = result.rows orelse return error.MissingError;
+        while (rows.next() catch |actual| return std.testing.expectEqual(err, actual)) |next_row| {
+            var row = next_row;
+            row.deinit();
+        }
         return error.MissingError;
     }
 };
@@ -105,11 +111,12 @@ const Session = struct {
 fn print(value: Value, output: *Writer) !void {
     switch (value) {
         .null_value => try output.writeAll("NULL"),
-        .integer => |number| try output.print("{d}", .{number}),
-        .real => |number| try output.print("{d}", .{number}),
-        .text => |text| try output.writeAll(text),
         .boolean => |is_true| try output.writeAll(if (is_true) "t" else "f"),
-        else => return error.UnexpectedType,
+        else => {
+            const text = try cast.format(allocator, value);
+            defer allocator.free(text);
+            try output.writeAll(text);
+        },
     }
 }
 
@@ -764,4 +771,205 @@ test "UPDATE and DELETE through a view use the names of the view" {
     try session.expect("SELECT id, n, s FROM t ORDER BY id", "3|300|c");
     try session.expectError(error.AnalysisError, "UPDATE v SET n = 1");
     try session.expectError(error.AnalysisError, "DELETE FROM v WHERE id = 1");
+}
+
+test "values are stored with the type of their column" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, b BOOLEAN, d " ++
+            "DATE, ts TIMESTAMP, n NUMERIC(6, 2), v VARCHAR(3), u UUID, a INTEGER[], j JSON)",
+        "INSERT INTO t VALUES (1, '12', 5, 5, 'yes', '2024-1-31', " ++
+            "'2024-01-31T10:20:30.5', 1.005, 'abc', '550E8400E29B41D4A716446655440000', '{1, " ++
+            "2}', '{\"a\":1}')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT id, i, r / 2, s || 'x', b, d, ts FROM t",
+        "1|12|2.5|5x|t|2024-01-31|2024-01-31 10:20:30.5",
+    );
+    try session.expect(
+        "SELECT n, v, u, a, j FROM t",
+        "1.01|abc|550e8400-e29b-41d4-a716-446655440000|{1,2}|{\"a\":1}",
+    );
+    try session.expectError(error.UniqueConstraintViolation, "INSERT INTO t (id) VALUES ('1')");
+    try session.expectError(error.InvalidValue, "INSERT INTO t (id, i) VALUES (2, 'abc')");
+    try session.expectError(
+        error.ValueOutOfRange,
+        "INSERT INTO t (id, d) VALUES (2, '2024-02-30')",
+    );
+    try session.expectError(error.InvalidValue, "INSERT INTO t (id, u) VALUES (2, 'x')");
+    try session.expectError(error.InvalidValue, "INSERT INTO t (id, a) VALUES (2, '{1,x}')");
+    try session.expectError(error.InvalidValue, "INSERT INTO t (id, j) VALUES (2, '{a}')");
+    try session.expectError(error.TypeMismatch, "INSERT INTO t (id, i) VALUES (2, TRUE)");
+    try session.expectError(error.TypeMismatch, "INSERT INTO t (id, b) VALUES (2, 1)");
+    try session.expectError(error.TypeMismatch, "INSERT INTO t (id, d) VALUES (2, 20240131)");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO t (id, n) VALUES (2, 9999.995)");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO t (id, v) VALUES (2, 'ab c')");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO t (id, v) VALUES (2, 1234)");
+    try session.expectError(
+        error.ValueOutOfRange,
+        "INSERT INTO t (id, i) VALUES (2, 9223372036854775808)",
+    );
+    try session.expect(
+        "INSERT INTO t (id, i, v) VALUES (2, 2.5, 'ab   '), (3, -2.5, '한국어'), (4, " ++
+            "-9223372036854775808, 12) RETURNING id, i, v || '.'",
+        "2|3|ab .;3|-3|한국어.;4|-9223372036854775808|12.",
+    );
+    try session.expectError(error.ValueOutOfRange, "UPDATE t SET v = 'abcd' WHERE id = 1");
+    try session.expectError(error.InvalidValue, "UPDATE t SET i = 'x' WHERE id = 1");
+    try session.expect(
+        "UPDATE t SET i = '9', r = 7, n = 3, d = '2025-12-01', s = TRUE WHERE id = 1 " ++
+            "RETURNING i, r / 2, n, d, s",
+        "9|3.5|3.00|2025-12-01|true",
+    );
+    try session.expect(
+        "INSERT INTO t (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = " ++
+            "excluded.n + 0.555, i = '77' RETURNING i, n",
+        "77|1.56",
+    );
+}
+
+test "numbers keep all of their digits" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (n NUMERIC, r REAL)",
+        "INSERT INTO t VALUES (12345678901234567890.123456789, 0.1), " ++
+            "(-0.000000000000000000001, 1e300), (1e3, 'NaN')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT n FROM t ORDER BY n",
+        "-0.000000000000000000001;1000;12345678901234567890.123456789",
+    );
+    try session.expect(
+        "SELECT n FROM t WHERE n = 12345678901234567890.123456789",
+        "12345678901234567890.123456789",
+    );
+    try session.expect(
+        "SELECT n FROM t WHERE n > 12345678901234567890.123456788",
+        "12345678901234567890.123456789",
+    );
+    try session.expect(
+        "SELECT 9223372036854775807, 9223372036854775808, -9223372036854775808",
+        "9223372036854775807|9223372036854775808|-9223372036854775808",
+    );
+    try session.expect("SELECT n FROM t WHERE r = 0.1", "12345678901234567890.123456789");
+    try session.expect("SELECT n FROM t WHERE r > 1e300", "1000");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO t (r) VALUES ('1e999')");
+}
+
+test "a text of the statement takes the type that it is compared with" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, b BOOLEAN, d " ++
+            "DATE, ts TIMESTAMP, n NUMERIC(6, 2), a INTEGER[])",
+        "INSERT INTO t VALUES (1, 10, 5, '5', TRUE, '2024-01-31', '2024-01-31 10:20:30', " ++
+            "5, '{1,2}')",
+        "INSERT INTO t VALUES (2, 9, 0.5, 'b', FALSE, '2023-12-31', '2024-01-31', 0.5, '{}')",
+        "CREATE INDEX ti ON t (i)",
+        "CREATE INDEX tr ON t (r)",
+        "CREATE INDEX td ON t (d)",
+        "CREATE INDEX tn ON t (n)",
+        "CREATE INDEX tts ON t (ts)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM t WHERE id = '1'", "1");
+    try session.expect("SELECT id FROM t WHERE i > '9'", "1");
+    try session.expect("SELECT id FROM t WHERE i = '10'", "1");
+    try session.expect("SELECT id FROM t WHERE id IN ('2', '3', NULL)", "2");
+    try session.expect("SELECT id FROM t WHERE i BETWEEN '10' AND '20'", "1");
+    try session.expect("SELECT id FROM t WHERE i = ANY('{9,11}')", "2");
+    try session.expect("SELECT id FROM t WHERE '2' = ANY(a)", "1");
+    try session.expect("SELECT id FROM t WHERE a = '{1, 2}'", "1");
+    try session.expect("SELECT id FROM t WHERE (id, s) = ('1', '5')", "1");
+    try session.expect(
+        "SELECT CASE i WHEN '10' THEN 'ten' ELSE 'other' END FROM t ORDER BY id",
+        "ten;other",
+    );
+    try session.expect("SELECT id FROM t WHERE id IS DISTINCT FROM '1'", "2");
+    try session.expect("SELECT id FROM t WHERE b = 'yes'", "1");
+    try session.expect("SELECT id FROM t WHERE d = '2024-1-31'", "1");
+    try session.expect("SELECT id FROM t WHERE d > '2024-01-01'", "1");
+    try session.expect("SELECT id FROM t WHERE ts = '2024-01-31'", "2");
+    try session.expect("SELECT id FROM t WHERE ts > d ORDER BY id", "1;2");
+    try session.expect("SELECT id FROM t WHERE r = 5", "1");
+    try session.expect("SELECT id FROM t WHERE r = '0.50'", "2");
+    try session.expect("SELECT id FROM t WHERE n = 5", "1");
+    try session.expect("SELECT id FROM t WHERE n = '0.500'", "2");
+    try session.expect("SELECT id FROM t WHERE n = '0.501'", "");
+    try session.expect("SELECT id FROM t WHERE '2' IN (SELECT id FROM t) ORDER BY id", "1;2");
+    try session.expectError(error.InvalidValue, "SELECT id FROM t WHERE i = 'x'");
+    try session.expectError(error.InvalidValue, "SELECT id FROM t WHERE i = ANY('{9,x}')");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE s = 5");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE i = s");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE b = 1");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE d BETWEEN 1 AND 2");
+    try session.expectError(error.AnalysisError, "SELECT id FROM t WHERE s IN (1, 2)");
+    try session.expectError(
+        error.AnalysisError,
+        "SELECT id FROM t WHERE id IN (SELECT s FROM t)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "SELECT id FROM t WHERE id IN (SELECT id, i FROM t)",
+    );
+    try session.expectError(error.AnalysisError, "SELECT CASE id WHEN s THEN 1 END FROM t");
+    try session.expectError(error.AnalysisError, "DELETE FROM t WHERE s = 5");
+}
+
+test "CAST gives a value of the type or an error" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT CAST('12' AS INTEGER) + 1, CAST(2.5 AS INTEGER)", "13|3");
+    try session.expect(
+        "SELECT CAST(1.005 AS NUMERIC(10, 2)), CAST('abcdef' AS VARCHAR(3)), CAST(5 AS TEXT)",
+        "1.01|abc|5",
+    );
+    try session.expect(
+        "SELECT CAST('2024-01-31 10:20' AS DATE), CAST('10:20' AS TIME), CAST('90 min' " ++
+            "AS INTERVAL)",
+        "2024-01-31|10:20:00|01:30:00",
+    );
+    try session.expect(
+        "SELECT CAST(CAST('2024-01-31' AS DATE) AS TIMESTAMP), CAST('1969-12-31 23:00' " ++
+            "AS TIMESTAMP)",
+        "2024-01-31 00:00:00|1969-12-31 23:00:00",
+    );
+    try session.expectError(error.InvalidValue, "SELECT CAST('abc' AS INTEGER)");
+    try session.expectError(error.InvalidValue, "SELECT CAST('1.5' AS INTEGER)");
+    try session.expectError(error.InvalidValue, "SELECT CAST('x' AS BOOLEAN)");
+    try session.expectError(error.ValueOutOfRange, "SELECT CAST(1000 AS NUMERIC(3, 1))");
+    try session.expectError(error.ValueOutOfRange, "SELECT CAST(1e30 AS INTEGER)");
+    try session.expectError(
+        error.TypeError,
+        "SELECT CAST(CAST('2024-01-31' AS DATE) AS INTEGER)",
+    );
+}
+
+test "ALTER TABLE keeps the length of a type" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, v VARCHAR(2), g TEXT GENERATED ALWAYS AS (id + 1) STORED)",
+        "ALTER TABLE t ADD COLUMN n NUMERIC(4, 1)",
+        "ALTER TABLE t RENAME COLUMN v TO w",
+        "ALTER TABLE t RENAME TO q",
+        "INSERT INTO q (id, w, n) VALUES (1, 'ab', 999.94)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM q", "1|ab|2|999.9");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO q (id, w) VALUES (2, 'abc')");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO q (id, n) VALUES (2, 1000)");
+}
+
+test "a comparison without an order is an error" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, i INTERVAL, s TEXT)",
+        "INSERT INTO t VALUES (10, '1 day', '10'), (20, '24:00:00', 'b'), (30, '1 mon', NULL)",
+    });
+    defer session.deinit();
+    try session.expectError(error.TypeError, "SELECT id FROM t WHERE id > (SELECT '15')");
+    try session.expect("SELECT id FROM t WHERE i = '1 day' ORDER BY id", "10;20");
+    try session.expect("SELECT id FROM t WHERE i > '29 days 23:59:59'", "30");
+    try session.expect("SELECT id FROM t WHERE i < '30 days' ORDER BY id", "10;20");
+    try session.expect("SELECT -i FROM t WHERE id = 10", "-1 days");
+    try session.expect("SELECT -CAST('1.5' AS NUMERIC)", "-1.5");
+    try session.expectError(error.TypeError, "SELECT -s FROM t");
 }

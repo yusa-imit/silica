@@ -247,6 +247,7 @@ pub const Optimizer = struct {
             // Literals and bind parameters — no column refs
             .integer_literal,
             .float_literal,
+            .numeric_literal,
             .string_literal,
             .blob_literal,
             .boolean_literal,
@@ -874,6 +875,7 @@ pub const Optimizer = struct {
                 // Not for a column or NULL: `NULL = NULL` is unknown.
                 .integer_literal,
                 .float_literal,
+                .numeric_literal,
                 .string_literal,
                 .boolean_literal,
                 => op.op == .equal and exprsEqual(op.left, op.right),
@@ -920,6 +922,7 @@ fn exprUsesOnlyTable(expr: *const ast.Expr, table: []const u8) bool {
     return switch (expr.*) {
         .integer_literal,
         .float_literal,
+        .numeric_literal,
         .string_literal,
         .blob_literal,
         .boolean_literal,
@@ -953,6 +956,7 @@ fn exprsEqual(a: *const ast.Expr, b: *const ast.Expr) bool {
     return switch (a.*) {
         .integer_literal => |av| av == b.integer_literal,
         .float_literal => |av| av == b.float_literal,
+        .numeric_literal => |av| std.mem.eql(u8, av, b.numeric_literal),
         .string_literal => |av| std.mem.eql(u8, av, b.string_literal),
         .boolean_literal => |av| av == b.boolean_literal,
         .null_literal => true,

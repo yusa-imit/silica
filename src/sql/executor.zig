@@ -18,6 +18,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const cast = @import("cast.zig");
 const bitmap_mod = @import("bitmap.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
@@ -63,335 +64,23 @@ const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
 const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
 const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 
-fn isLeapYear(year: i32) bool {
-    return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or (@mod(year, 400) == 0);
+const daysInMonth = cast.daysInMonth;
+const dateToDays = cast.dateToDays;
+const daysToDate = cast.daysToDate;
+pub const formatDate = cast.formatDate;
+pub const formatTime = cast.formatTime;
+pub const formatTimestamp = cast.formatTimestamp;
+pub const formatInterval = cast.formatInterval;
+pub const formatNumeric = cast.formatNumeric;
+pub const formatUuid = cast.formatUuid;
+pub const formatArray = cast.formatArray;
+
+fn parseDateString(text: []const u8) ?i32 {
+    return cast.toDate(.{ .text = text }) catch null;
 }
 
-fn daysInMonth(month: u8, year: i32) u8 {
-    const days = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (month == 2 and isLeapYear(year)) return 29;
-    return days[month - 1];
-}
-
-/// Convert year/month/day to days since Unix epoch (1970-01-01).
-/// Uses the civil_from_days algorithm.
-fn dateToDays(year: i32, month: u8, day: u8) i32 {
-    const year_adj: i32 = if (month <= 2) 1 else 0;
-    const y = year - year_adj;
-    const era = @divFloor(y, 400);
-    const yoe: i32 = y - era * 400;
-    const m_adj: i32 = if (month > 2) -3 else 9;
-    const m = @as(i32, month) + m_adj;
-    const doy = @divFloor((153 * m + 2), 5) + @as(i32, day) - 1;
-    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
-    return era * 146097 + doe - 719468;
-}
-
-/// Convert days since epoch to year/month/day.
-fn daysToDate(days: i32) struct { year: i32, month: u8, day: u8 } {
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: i32 = z - era * 146097;
-    const yoe =
-        @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = @as(u8, @intCast(doy - @divFloor((153 * mp + 2), 5) + 1));
-    const m_adj: i32 = if (mp < 10) 3 else -9;
-    const m = @as(u8, @intCast(mp + m_adj));
-    const year_adj: i32 = if (m <= 2) 1 else 0;
-    return .{ .year = y + year_adj, .month = m, .day = d };
-}
-
-/// Parse 'YYYY-MM-DD' format into days since epoch.
-fn parseDateString(s: []const u8) ?i32 {
-    if (s.len < 10) return null;
-    const year = std.fmt.parseInt(i32, s[0..4], 10) catch return null;
-    if (s[4] != '-') return null;
-    const month = std.fmt.parseInt(u8, s[5..7], 10) catch return null;
-    if (s[7] != '-') return null;
-    const day = std.fmt.parseInt(u8, s[8..10], 10) catch return null;
-    if (month < 1 or month > 12) return null;
-    if (day < 1 or day > daysInMonth(month, year)) return null;
-    return dateToDays(year, month, day);
-}
-
-/// Parse 'HH:MM:SS' or 'HH:MM:SS.ffffff' format into microseconds since midnight.
-fn parseTimeString(s: []const u8) ?i64 {
-    if (s.len < 8) return null;
-    const hour = std.fmt.parseInt(u8, s[0..2], 10) catch return null;
-    if (s[2] != ':') return null;
-    const minute = std.fmt.parseInt(u8, s[3..5], 10) catch return null;
-    if (s[5] != ':') return null;
-
-    var second: u8 = 0;
-    var micros: i64 = 0;
-
-    if (s.len >= 8) {
-        second = std.fmt.parseInt(u8, s[6..8], 10) catch return null;
-    }
-
-    if (s.len > 8 and s[8] == '.') {
-        // Parse fractional seconds
-        var frac_str: [6]u8 = @splat('0');
-        const frac_len = @min(s.len - 9, 6);
-        @memcpy(frac_str[0..frac_len], s[9..][0..frac_len]);
-        const frac = std.fmt.parseInt(u32, &frac_str, 10) catch return null;
-        micros = @as(i64, frac);
-    }
-
-    if (hour > 23 or minute > 59 or second > 59) return null;
-
-    return @as(i64, hour) * MICROS_PER_HOUR +
-        @as(i64, minute) * MICROS_PER_MINUTE +
-        @as(i64, second) * MICROS_PER_SECOND + micros;
-}
-
-/// Parse 'YYYY-MM-DD HH:MM:SS' format into microseconds since epoch.
-fn parseTimestampString(s: []const u8) ?i64 {
-    if (s.len < 19) return null;
-    const days = parseDateString(s[0..10]) orelse return null;
-    if (s[10] != ' ') return null;
-    const time_micros = parseTimeString(s[11..]) orelse return null;
-    return @as(i64, days) * MICROS_PER_DAY + time_micros;
-}
-
-/// Format days since epoch as 'YYYY-MM-DD'.
-pub fn formatDate(allocator: Allocator, days: i32) ![]u8 {
-    const date = daysToDate(days);
-    // Handle year carefully - format as signed for negative years, but don't show + for positive
-    if (date.year < 0) {
-        return std.fmt.allocPrint(
-            allocator,
-            "{d:0>5}-{d:0>2}-{d:0>2}",
-            .{ date.year, @as(u32, date.month), @as(u32, date.day) },
-        );
-    } else {
-        return std.fmt.allocPrint(
-            allocator,
-            "{d:0>4}-{d:0>2}-{d:0>2}",
-            .{ @as(u32, @intCast(date.year)), @as(u32, date.month), @as(u32, date.day) },
-        );
-    }
-}
-
-/// Format microseconds since midnight as 'HH:MM:SS'.
-pub fn formatTime(allocator: Allocator, micros: i64) ![]u8 {
-    const total_secs = @divTrunc(micros, MICROS_PER_SECOND);
-    const hour = @as(u32, @intCast(@divTrunc(total_secs, 3600)));
-    const minute = @as(u32, @intCast(@divTrunc(@mod(total_secs, 3600), 60)));
-    const second = @as(u32, @intCast(@mod(total_secs, 60)));
-    return std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ hour, minute, second });
-}
-
-/// Format microseconds since epoch as 'YYYY-MM-DD HH:MM:SS'.
-pub fn formatTimestamp(allocator: Allocator, micros: i64) ![]u8 {
-    const days: i32 = @intCast(@divTrunc(micros, MICROS_PER_DAY));
-    const time_micros = @mod(micros, MICROS_PER_DAY);
-    const date = daysToDate(days);
-    const total_secs = @divTrunc(time_micros, MICROS_PER_SECOND);
-    const hour = @as(u32, @intCast(@divTrunc(total_secs, 3600)));
-    const minute = @as(u32, @intCast(@divTrunc(@mod(total_secs, 3600), 60)));
-    const second = @as(u32, @intCast(@mod(total_secs, 60)));
-    // Handle year carefully - format as unsigned for positive years
-    if (date.year < 0) {
-        return std.fmt.allocPrint(
-            allocator,
-            "{d:0>5}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}",
-            .{ date.year, @as(u32, date.month), @as(u32, date.day), hour, minute, second },
-        );
-    } else {
-        return std.fmt.allocPrint(
-            allocator,
-            "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}",
-            .{
-                @as(u32, @intCast(date.year)),
-                @as(u32, date.month),
-                @as(u32, date.day),
-                hour,
-                minute,
-                second,
-            },
-        );
-    }
-}
-
-/// English plural suffix for an interval unit: "" for +/-1, "s" otherwise.
-fn pluralSuffix(n: i64) []const u8 {
-    return if (n == 1 or n == -1) "" else "s";
-}
-
-/// Rendered pieces of an interval string; at most year, mon, day and time.
-const IntervalParts = struct {
-    bufs: [4][]u8 = undefined,
-    count: usize = 0,
-
-    fn push(
-        self: *IntervalParts,
-        allocator: Allocator,
-        comptime fmt: []const u8,
-        args: anytype,
-    ) !void {
-        std.debug.assert(self.count < self.bufs.len);
-        std.debug.assert(fmt.len > 0);
-        self.bufs[self.count] = try std.fmt.allocPrint(allocator, fmt, args);
-        self.count += 1;
-    }
-};
-
-/// Format an interval as PostgreSQL-compatible string (e.g., "1 year 2 mons 3 days 04:05:06").
-pub fn formatInterval(allocator: Allocator, iv: Value.Interval) ![]u8 {
-    var ps = IntervalParts{};
-
-    const years = @divTrunc(iv.months, 12);
-    const mons = @mod(iv.months, 12);
-
-    if (years != 0) try ps.push(allocator, "{d} year{s}", .{ years, pluralSuffix(years) });
-    if (mons != 0) try ps.push(allocator, "{d} mon{s}", .{ mons, pluralSuffix(mons) });
-    if (iv.days != 0) try ps.push(allocator, "{d} day{s}", .{ iv.days, pluralSuffix(iv.days) });
-
-    const abs_micros = if (iv.micros < 0) -iv.micros else iv.micros;
-    const total_secs = @divTrunc(abs_micros, MICROS_PER_SECOND);
-    const h = @as(u32, @intCast(@divTrunc(total_secs, 3600)));
-    const m = @as(u32, @intCast(@divTrunc(@mod(total_secs, 3600), 60)));
-    const s = @as(u32, @intCast(@mod(total_secs, 60)));
-    if (iv.micros != 0) {
-        if (iv.micros < 0) {
-            try ps.push(allocator, "-{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s });
-        } else {
-            try ps.push(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s });
-        }
-    }
-
-    if (ps.count == 0) {
-        return try std.fmt.allocPrint(allocator, "00:00:00", .{});
-    }
-
-    // Join parts with spaces
-    const parts = ps.bufs[0..ps.count];
-    var total_len: usize = 0;
-    for (parts) |p| total_len += p.len;
-    total_len += ps.count - 1; // spaces
-
-    const result = try allocator.alloc(u8, total_len);
-    var pos: usize = 0;
-    for (parts, 0..) |p, i| {
-        @memcpy(result[pos..][0..p.len], p);
-        pos += p.len;
-        if (i < ps.count - 1) {
-            result[pos] = ' ';
-            pos += 1;
-        }
-    }
-    for (parts) |b| allocator.free(b);
-
-    return result;
-}
-
-/// Parse PostgreSQL-style interval string: "1 year 2 months 3 days 04:05:06"
-/// Also supports short forms: "1 day", "2 hours", "30 minutes", "1 year 6 months"
-fn parseIntervalString(s: []const u8) ?Value.Interval {
-    var acc: Value.Interval = .{ .months = 0, .days = 0, .micros = 0 };
-
-    var i: usize = 0;
-    while (i < s.len) {
-        // Skip whitespace
-        while (i < s.len and s[i] == ' ') i += 1;
-        if (i >= s.len) break;
-
-        // Check for time component (HH:MM:SS)
-        if (isTimeComponent(s[i..])) {
-            acc.micros += parseTimeComponent(s[i..]) orelse return null;
-            break;
-        }
-
-        // Check for negative time component (-HH:MM:SS)
-        if (s[i] == '-' and i + 1 < s.len and isTimeComponent(s[i + 1 ..])) {
-            acc.micros -= parseTimeComponent(s[i + 1 ..]) orelse return null;
-            break;
-        }
-
-        // Parse number
-        const neg = s[i] == '-';
-        if (neg) i += 1;
-        const num_start = i;
-        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
-        if (i == num_start) return null;
-        const num = std.fmt.parseInt(i32, s[num_start..i], 10) catch return null;
-        const value = if (neg) -num else num;
-
-        // Skip whitespace
-        while (i < s.len and s[i] == ' ') i += 1;
-
-        // Parse unit
-        if (i >= s.len) {
-            // Bare number — treat as seconds
-            acc.micros += @as(i64, value) * MICROS_PER_SECOND;
-            break;
-        }
-
-        const unit_start = i;
-        while (i < s.len and s[i] != ' ' and s[i] >= 'a' and s[i] <= 'z') i += 1;
-        // Also handle uppercase
-        if (i == unit_start) {
-            while (i < s.len and s[i] != ' ' and std.ascii.isAlphabetic(s[i])) i += 1;
-        }
-        const unit = s[unit_start..i];
-
-        applyIntervalUnit(&acc, unit, value) orelse return null;
-    }
-
-    return acc;
-}
-
-/// Add `value` units of the named interval unit (prefix match) to `acc`.
-/// Returns null when the unit name is not recognised.
-fn applyIntervalUnit(acc: *Value.Interval, unit: []const u8, value: i32) ?void {
-    if (startsWithI(unit, "year")) {
-        acc.months += value * 12;
-    } else if (startsWithI(unit, "mon")) {
-        acc.months += value;
-    } else if (startsWithI(unit, "week")) {
-        acc.days += value * 7;
-    } else if (startsWithI(unit, "day")) {
-        acc.days += value;
-    } else if (startsWithI(unit, "hour")) {
-        acc.micros += @as(i64, value) * MICROS_PER_HOUR;
-    } else if (startsWithI(unit, "min")) {
-        acc.micros += @as(i64, value) * MICROS_PER_MINUTE;
-    } else if (startsWithI(unit, "sec")) {
-        acc.micros += @as(i64, value) * MICROS_PER_SECOND;
-    } else {
-        return null;
-    }
-}
-
-fn isTimeComponent(s: []const u8) bool {
-    // Check for HH:MM pattern
-    if (s.len < 5) return false;
-    return s[0] >= '0' and s[0] <= '9' and
-        s[1] >= '0' and s[1] <= '9' and s[2] == ':';
-}
-
-fn parseTimeComponent(s: []const u8) ?i64 {
-    if (s.len < 5) return null;
-    const h = std.fmt.parseInt(i64, s[0..2], 10) catch return null;
-    if (s[2] != ':') return null;
-    const m = std.fmt.parseInt(i64, s[3..5], 10) catch return null;
-    var sec: i64 = 0;
-    if (s.len >= 8 and s[5] == ':') {
-        sec = std.fmt.parseInt(i64, s[6..8], 10) catch return null;
-    }
-    return h * MICROS_PER_HOUR + m * MICROS_PER_MINUTE + sec * MICROS_PER_SECOND;
-}
-
-fn startsWithI(s: []const u8, prefix: []const u8) bool {
-    if (s.len < prefix.len) return false;
-    for (s[0..prefix.len], prefix) |a, b| {
-        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
-    }
-    return true;
+fn parseTimestampString(text: []const u8) ?i64 {
+    return cast.toTimestamp(.{ .text = text }) catch null;
 }
 
 /// Add months to a date, clamping day to the last valid day of the resulting month.
@@ -410,7 +99,7 @@ fn addMonthsToDate(date_days: i32, month_delta: i32) i32 {
 /// Add interval to timestamp: months first (calendar), then days, then microseconds.
 fn addIntervalToTimestamp(ts: i64, iv: Value.Interval) i64 {
     // Extract date and time parts
-    const day_part: i32 = @intCast(@divTrunc(ts, MICROS_PER_DAY));
+    const day_part = cast.daysOf(ts);
     const time_part = @mod(ts, MICROS_PER_DAY);
     // Add months (calendar arithmetic)
     const after_months = addMonthsToDate(day_part, iv.months);
@@ -441,13 +130,6 @@ fn intToNumeric(v: i64, scale: u8) Value.Numeric {
     return .{ .value = @as(i128, v) *% powI128(10, scale), .scale = scale };
 }
 
-/// Convert f64 to Numeric with given scale.
-fn realToNumeric(v: f64, scale: u8) Value.Numeric {
-    const factor: f64 = @floatFromInt(powI128(10, scale));
-    const scaled: i128 = @intFromFloat(v * factor);
-    return .{ .value = scaled, .scale = scale };
-}
-
 /// Convert Numeric to f64.
 fn numericToReal(n: Value.Numeric) f64 {
     const factor: f64 = @floatFromInt(powI128(10, n.scale));
@@ -468,143 +150,27 @@ fn alignScale(a: Value.Numeric, b: Value.Numeric) AlignedNumerics {
     }
 }
 
+/// The order of two reals. NaN is equal to itself and greater than all others, as in PostgreSQL.
+fn compareReal(a: f64, b: f64) std.math.Order {
+    if (std.math.isNan(a) or std.math.isNan(b)) {
+        return std.math.order(@intFromBool(std.math.isNan(a)), @intFromBool(std.math.isNan(b)));
+    }
+    return std.math.order(a, b);
+}
+
+/// The length of an interval with months of 30 days and days of 24 hours, as in PostgreSQL.
+fn intervalMicros(interval: Value.Interval) i128 {
+    const days = @as(i128, interval.months) * 30 + interval.days;
+    return days * MICROS_PER_DAY + interval.micros;
+}
+
 /// Compare two Numeric values.
 fn compareNumeric(a: Value.Numeric, b: Value.Numeric) std.math.Order {
     const aligned = alignScale(a, b);
     return std.math.order(aligned.av, aligned.bv);
 }
 
-/// Parse a decimal string like "123.45" into Numeric.
-fn parseNumericString(s: []const u8) ?Value.Numeric {
-    if (s.len == 0) return null;
-
-    var start: usize = 0;
-    var negative = false;
-    if (s[0] == '-') {
-        negative = true;
-        start = 1;
-    } else if (s[0] == '+') {
-        start = 1;
-    }
-    if (start >= s.len) return null;
-
-    var int_part: i128 = 0;
-    var frac_part: i128 = 0;
-    var scale: u8 = 0;
-    var in_frac = false;
-
-    for (s[start..]) |c| {
-        if (c == '.') {
-            if (in_frac) return null; // double dot
-            in_frac = true;
-            continue;
-        }
-        if (c < '0' or c > '9') return null;
-        const digit: i128 = c - '0';
-        if (in_frac) {
-            if (scale >= 38) return null; // max precision
-            frac_part = frac_part * 10 + digit;
-            scale += 1;
-        } else {
-            int_part = int_part * 10 + digit;
-        }
-    }
-
-    var value = int_part * powI128(10, scale) + frac_part;
-    if (negative) value = -value;
-    return .{ .value = value, .scale = scale };
-}
-
-/// Format a Numeric value as a string (e.g., 12345 with scale=2 → "123.45").
-pub fn formatNumeric(allocator: Allocator, n: Value.Numeric) ![]u8 {
-    if (n.scale == 0) {
-        return std.fmt.allocPrint(allocator, "{d}", .{n.value});
-    }
-
-    const is_negative = n.value < 0;
-    const abs_val = if (is_negative) -n.value else n.value;
-    const divisor = powI128(10, n.scale);
-    const int_part = @divTrunc(abs_val, divisor);
-    const frac_part = @mod(abs_val, divisor);
-
-    // Format fractional part with leading zeros
-    const frac_str = try std.fmt.allocPrint(allocator, "{d}", .{frac_part});
-    defer allocator.free(frac_str);
-
-    // Pad with leading zeros if needed
-    const scale_usize: usize = @intCast(n.scale);
-    if (is_negative) {
-        if (frac_str.len >= scale_usize) {
-            return std.fmt.allocPrint(allocator, "-{d}.{s}", .{ int_part, frac_str });
-        } else {
-            const pad = scale_usize - frac_str.len;
-            const padded = try allocator.alloc(u8, scale_usize);
-            defer allocator.free(padded);
-            @memset(padded[0..pad], '0');
-            @memcpy(padded[pad..], frac_str);
-            return std.fmt.allocPrint(allocator, "-{d}.{s}", .{ int_part, padded });
-        }
-    } else {
-        if (frac_str.len >= scale_usize) {
-            return std.fmt.allocPrint(allocator, "{d}.{s}", .{ int_part, frac_str });
-        } else {
-            const pad = scale_usize - frac_str.len;
-            const padded = try allocator.alloc(u8, scale_usize);
-            defer allocator.free(padded);
-            @memset(padded[0..pad], '0');
-            @memcpy(padded[pad..], frac_str);
-            return std.fmt.allocPrint(allocator, "{d}.{s}", .{ int_part, padded });
-        }
-    }
-}
-
 // ── UUID Helpers ─────────────────────────
-
-/// Format a UUID as "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".
-pub fn formatUuid(allocator: Allocator, bytes: [16]u8) ![]u8 {
-    const hex = "0123456789abcdef";
-    const result = try allocator.alloc(u8, 36);
-    var pos: usize = 0;
-    for (bytes, 0..) |byte, i| {
-        result[pos] = hex[byte >> 4];
-        result[pos + 1] = hex[byte & 0x0f];
-        pos += 2;
-        if (i == 3 or i == 5 or i == 7 or i == 9) {
-            result[pos] = '-';
-            pos += 1;
-        }
-    }
-    return result;
-}
-
-/// Parse a UUID string "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" into 16 bytes.
-fn parseUuidString(s: []const u8) ?[16]u8 {
-    // Accept with or without dashes
-    var bytes: [16]u8 = undefined;
-    var bi: usize = 0;
-    var i: usize = 0;
-    while (i < s.len and bi < 16) {
-        if (s[i] == '-') {
-            i += 1;
-            continue;
-        }
-        if (i + 1 >= s.len) return null;
-        const hi: u8 = hexDigit(s[i]) orelse return null;
-        const lo: u8 = hexDigit(s[i + 1]) orelse return null;
-        bytes[bi] = (hi << 4) | lo;
-        bi += 1;
-        i += 2;
-    }
-    if (bi != 16) return null;
-    return bytes;
-}
-
-fn hexDigit(c: u8) ?u4 {
-    if (c >= '0' and c <= '9') return @intCast(c - '0');
-    if (c >= 'a' and c <= 'f') return @intCast(c - 'a' + 10);
-    if (c >= 'A' and c <= 'F') return @intCast(c - 'A' + 10);
-    return null;
-}
 
 /// Generate a random v4 UUID.
 fn generateUuidV4(io: Io) [16]u8 {
@@ -1083,119 +649,6 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
     return try result.toOwnedSlice(allocator);
 }
 
-/// Format an array value as PostgreSQL-compatible text: {elem1,elem2,...}
-pub fn formatArray(allocator: Allocator, elements: []const Value) ![]u8 {
-    var list = std.ArrayListUnmanaged(u8).empty;
-    errdefer list.deinit(allocator);
-    try list.append(allocator, '{');
-    for (elements, 0..) |elem, i| {
-        if (i > 0) try list.append(allocator, ',');
-        switch (elem) {
-            .null_value => try list.appendSlice(allocator, "NULL"),
-            .integer => |v| {
-                const s = try std.fmt.allocPrint(allocator, "{d}", .{v});
-                defer allocator.free(s);
-                try list.appendSlice(allocator, s);
-            },
-            .real => |v| {
-                const s = try std.fmt.allocPrint(allocator, "{d}", .{v});
-                defer allocator.free(s);
-                try list.appendSlice(allocator, s);
-            },
-            .boolean => |v| try list.appendSlice(allocator, if (v) "true" else "false"),
-            .text => |v| {
-                try list.append(allocator, '"');
-                for (v) |c| {
-                    if (c == '"' or c == '\\') try list.append(allocator, '\\');
-                    try list.append(allocator, c);
-                }
-                try list.append(allocator, '"');
-            },
-            .array => |v| {
-                const nested = try formatArray(allocator, v);
-                defer allocator.free(nested);
-                try list.appendSlice(allocator, nested);
-            },
-            else => {
-                try list.appendSlice(allocator, "?");
-            },
-        }
-    }
-    try list.append(allocator, '}');
-    return list.toOwnedSlice(allocator);
-}
-
-/// Parse a PostgreSQL-compatible array string: '{1,2,3}' or '{hello,world}'
-fn parseArrayString(allocator: Allocator, s: []const u8) ?[]Value {
-    if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') return null;
-    const inner = s[1 .. s.len - 1];
-    if (inner.len == 0) {
-        return allocator.alloc(Value, 0) catch return null;
-    }
-
-    var elems = std.ArrayListUnmanaged(Value).empty;
-    defer {
-        for (elems.items) |e| e.free(allocator);
-        elems.deinit(allocator);
-    }
-
-    var i: usize = 0;
-    while (i < inner.len) {
-        // Skip whitespace
-        while (i < inner.len and inner[i] == ' ') i += 1;
-        if (i >= inner.len) break;
-
-        if (inner[i] == '"') {
-            // Quoted string element
-            i += 1; // skip opening quote
-            var str_buf = std.ArrayListUnmanaged(u8).empty;
-            defer str_buf.deinit(allocator);
-            while (i < inner.len and inner[i] != '"') {
-                if (inner[i] == '\\' and i + 1 < inner.len) {
-                    i += 1; // skip escape char
-                }
-                str_buf.append(allocator, inner[i]) catch return null;
-                i += 1;
-            }
-            if (i < inner.len) i += 1; // skip closing quote
-            const owned = str_buf.toOwnedSlice(allocator) catch return null;
-            elems.append(allocator, Value{ .text = owned }) catch {
-                allocator.free(owned);
-                return null;
-            };
-        } else if (inner.len - i >= 4 and std.ascii.eqlIgnoreCase(inner[i..][0..4], "NULL")) {
-            elems.append(allocator, Value.null_value) catch return null;
-            i += 4;
-        } else {
-            // Unquoted element — try integer, then text
-            const start = i;
-            while (i < inner.len and inner[i] != ',') i += 1;
-            const token = std.mem.trimEnd(u8, inner[start..i], " ");
-            if (std.fmt.parseInt(i64, token, 10)) |int_val| {
-                elems.append(allocator, Value{ .integer = int_val }) catch return null;
-            } else |_| {
-                if (std.fmt.parseFloat(f64, token)) |float_val| {
-                    elems.append(allocator, Value{ .real = float_val }) catch return null;
-                } else |_| {
-                    const t = allocator.dupe(u8, token) catch return null;
-                    elems.append(allocator, Value{ .text = t }) catch {
-                        allocator.free(t);
-                        return null;
-                    };
-                }
-            }
-        }
-
-        // Skip comma
-        while (i < inner.len and inner[i] == ' ') i += 1;
-        if (i < inner.len and inner[i] == ',') i += 1;
-    }
-
-    const result = allocator.dupe(Value, elems.items) catch return null;
-    elems.clearAndFree(allocator);
-    return result;
-}
-
 // ── MVCC Context ─────────────────────────
 
 /// MVCC context passed to scan operators for visibility filtering.
@@ -1256,14 +709,14 @@ pub const Value = union(enum) {
         return switch (a) {
             .integer => |av| switch (b) {
                 .integer => |bv| std.math.order(av, bv),
-                .real => |bv| std.math.order(@as(f64, @floatFromInt(av)), bv),
+                .real => |bv| compareReal(@floatFromInt(av), bv),
                 .numeric => |bv| compareNumeric(intToNumeric(av, 0), bv),
                 else => .lt, // integers < text/blob/bool
             },
             .real => |av| switch (b) {
-                .integer => |bv| std.math.order(av, @as(f64, @floatFromInt(bv))),
-                .real => |bv| std.math.order(av, bv),
-                .numeric => |bv| std.math.order(av, numericToReal(bv)),
+                .integer => |bv| compareReal(av, @floatFromInt(bv)),
+                .real => |bv| compareReal(av, bv),
+                .numeric => |bv| compareReal(av, numericToReal(bv)),
                 else => .lt,
             },
             .text => |av| switch (b) {
@@ -1305,20 +758,13 @@ pub const Value = union(enum) {
                 else => .lt, // timestamps < text/blob/bool
             },
             .interval => |av| switch (b) {
-                .interval => |bv| {
-                    // Compare months first, then days, then microseconds
-                    const m = std.math.order(av.months, bv.months);
-                    if (m != .eq) return m;
-                    const d = std.math.order(av.days, bv.days);
-                    if (d != .eq) return d;
-                    return std.math.order(av.micros, bv.micros);
-                },
+                .interval => |bv| std.math.order(intervalMicros(av), intervalMicros(bv)),
                 else => .lt, // intervals < text/blob/bool
             },
             .numeric => |av| switch (b) {
                 .numeric => |bv| compareNumeric(av, bv),
                 .integer => |bv| compareNumeric(av, intToNumeric(bv, 0)),
-                .real => |bv| std.math.order(numericToReal(av), bv), // As in PostgreSQL.
+                .real => |bv| compareReal(numericToReal(av), bv), // As in PostgreSQL.
                 else => .lt,
             },
             .uuid => |av| switch (b) {
@@ -1892,9 +1338,7 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
 
 // ── Expression Evaluator ───────────────────────
 
-pub const EvalError = error{
-    OutOfMemory,
-    TypeError,
+pub const EvalError = cast.Error || error{
     DivisionByZero,
     ColumnNotFound,
     UnsupportedExpression,
@@ -1922,7 +1366,7 @@ pub const SubqueryEvaluator = struct {
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
-        needle: Value,
+        needle: Operand,
     ) EvalError!Truth,
 
     pub fn evalScalar(
@@ -1946,7 +1390,7 @@ pub const SubqueryEvaluator = struct {
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
-        needle: Value,
+        needle: Operand,
     ) EvalError!Truth {
         return self.eval_contains_fn(self.ptr, allocator, stmt, row, needle);
     }
@@ -1994,6 +1438,60 @@ pub fn compareTruth(
     return truthOf(result);
 }
 
+/// One side of a comparison.
+pub const Operand = struct {
+    value: Value,
+    /// The expression that gave the value, if it can be a text of the statement.
+    expr: ?*const ast.Expr = null,
+
+    /// A text that stands in the statement has no type of its own. It takes the type of the value
+    /// that it is compared with: `id = '7'` compares numbers.
+    fn isUntyped(operand: Operand) bool {
+        var expr = operand.expr orelse return false;
+        while (expr.* == .paren) expr = expr.paren;
+        return expr.* == .string_literal and operand.value == .text;
+    }
+
+    /// The value for a comparison with `other`. The caller frees it.
+    fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
+        if (operand.isUntyped() and other != .null_value) {
+            const target: cast.Target = .ofValue(other);
+            return cast.cast(gpa, operand.value, target, .assignment);
+        }
+        const expr = operand.expr orelse return operand.value.dupe(gpa);
+        const is_row = expr.* == .row_constructor and operand.value == .array;
+        if (!is_row or other != .array or other.array.len != operand.value.array.len) {
+            return operand.value.dupe(gpa);
+        }
+        const values = try gpa.alloc(Value, other.array.len);
+        var count: usize = 0;
+        errdefer {
+            for (values[0..count]) |value| value.free(gpa);
+            gpa.free(values);
+        }
+        const fields = expr.row_constructor;
+        for (values, operand.value.array, fields, other.array) |*value, own, field, beside| {
+            value.* = try valueBeside(.{ .value = own, .expr = field }, gpa, beside);
+            count += 1;
+        }
+        return .{ .array = values };
+    }
+};
+
+/// Whether `left op right` holds, for a comparison operator.
+pub fn compareOperands(
+    gpa: Allocator,
+    op: ast.BinaryOp,
+    left: Operand,
+    right: Operand,
+) EvalError!Truth {
+    const left_value = try left.valueBeside(gpa, right.value);
+    defer left_value.free(gpa);
+    const right_value = try right.valueBeside(gpa, left_value);
+    defer right_value.free(gpa);
+    return compareTruth(gpa, op, left_value, right_value);
+}
+
 /// `expr IN (list)`. A list with one subquery stands for the rows of the subquery.
 fn evalInList(
     io: Io,
@@ -2010,38 +1508,71 @@ fn evalInList(
         const evaluator_ptr = if (catalog) |c| c.subquery_evaluator else null;
         const evaluator: *SubqueryEvaluator =
             @ptrCast(@alignCast(evaluator_ptr orelse return EvalError.UnsupportedExpression));
-        return evaluator.evalContains(allocator, list[0].subquery, row, value);
+        const needle: Operand = .{ .value = value, .expr = expr };
+        return evaluator.evalContains(allocator, list[0].subquery, row, needle);
     }
 
     var found: Truth = false;
     for (list) |item_expr| {
         const item = try evalExpr(io, allocator, item_expr, row, catalog);
         defer item.free(allocator);
-        found = truthOr(found, try compareTruth(allocator, .equal, value, item));
+        const is_equal = try compareOperands(
+            allocator,
+            .equal,
+            .{ .value = value, .expr = expr },
+            .{ .value = item, .expr = item_expr },
+        );
+        found = truthOr(found, is_equal);
         if (found == true) break;
     }
     return found;
 }
 
 /// `expr op ANY(array)` and `expr op ALL(array)`: OR and AND over the elements.
-fn evalAnyAll(
+fn evalQuantified(
+    io: Io,
     allocator: Allocator,
     quantifier: enum { any, all },
-    op: ast.BinaryOp,
-    value: Value,
-    elements: []const Value,
-) EvalError!Truth {
+    quantified: anytype,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const value = try evalExpr(io, allocator, quantified.expr, row, catalog);
+    defer value.free(allocator);
+    const operand: Operand = .{ .value = value, .expr = quantified.expr };
+
+    var array = try evalExpr(io, allocator, quantified.array, row, catalog);
+    defer array.free(allocator);
+    const array_operand: Operand = .{ .value = array, .expr = quantified.array };
+    if (array_operand.isUntyped()) {
+        // `'{1,2}'` is an array of the type of the value.
+        const element: cast.Target = .ofValue(value);
+        const elements = try cast.parseArray(allocator, array.text, element);
+        array.free(allocator);
+        array = .{ .array = elements };
+    }
+    if (array == .null_value) return .null_value;
+    if (array != .array) return EvalError.TypeError;
+
     var truth: Truth = quantifier == .all;
-    for (elements) |element| {
-        const result = try evalBinaryOp(allocator, op, value, element);
-        defer result.free(allocator);
+    for (array.array) |element| {
+        if (!isComparable(value, element) and !operand.isUntyped()) return EvalError.TypeError;
+        const right: Operand = .{ .value = element };
+        const is_match = try compareOperands(allocator, quantified.op, operand, right);
         truth = switch (quantifier) {
-            .any => truthOr(truth, truthOf(result)),
-            .all => truthAnd(truth, truthOf(result)),
+            .any => truthOr(truth, is_match),
+            .all => truthAnd(truth, is_match),
         };
         if (truth == (quantifier == .any)) break;
     }
-    return truth;
+    return truthValue(truth);
+}
+
+/// Whether there is an order between the values that PostgreSQL knows too.
+fn isComparable(left: Value, right: Value) bool {
+    if (left == .null_value or right == .null_value) return true;
+    const left_type = cast.typeOf(left);
+    return left_type.isComparableWith(cast.typeOf(right));
 }
 
 /// Evaluates a simple (`CASE x WHEN ...`) or searched (`CASE WHEN cond ...`) CASE expression.
@@ -2060,7 +1591,13 @@ fn evalCaseExpr(
         for (ce.when_clauses) |wc| {
             const when_val = try evalExpr(io, allocator, wc.condition, row, catalog);
             defer when_val.free(allocator);
-            if (try compareTruth(allocator, .equal, op_val, when_val) == true) {
+            const is_equal = try compareOperands(
+                allocator,
+                .equal,
+                .{ .value = op_val, .expr = operand },
+                .{ .value = when_val, .expr = wc.condition },
+            );
+            if (is_equal == true) {
                 return evalExpr(io, allocator, wc.result, row, catalog);
             }
         }
@@ -2090,7 +1627,9 @@ pub fn evalExpr(
     switch (expr.*) {
         .integer_literal => |v| return .{ .integer = v },
         .float_literal => |v| return .{ .real = v },
+        .numeric_literal => |v| return .{ .numeric = try cast.parseNumeric(v) },
         .string_literal => |v| return .{ .text = try allocator.dupe(u8, v) },
+        .blob_literal => |v| return .{ .blob = try allocator.dupe(u8, v) },
         .boolean_literal => |v| return .{ .boolean = v },
         .null_literal => return .null_value,
         .column_ref => |ref| {
@@ -2111,7 +1650,13 @@ pub fn evalExpr(
             defer left.free(allocator);
             const right = try evalExpr(io, allocator, op.right, row, catalog);
             defer right.free(allocator);
-            return evalBinaryOp(allocator, op.op, left, right);
+            if (!isComparisonOp(op.op)) return evalBinaryOp(allocator, op.op, left, right);
+            return truthValue(try compareOperands(
+                allocator,
+                op.op,
+                .{ .value = left, .expr = op.left },
+                .{ .value = right, .expr = op.right },
+            ));
         },
 
         .is_null => |is| {
@@ -2126,18 +1671,16 @@ pub fn evalExpr(
             defer lv.free(allocator);
             const rv = try evalExpr(io, allocator, idf.right, row, catalog);
             defer rv.free(allocator);
-            const l_null = lv == .null_value;
-            const r_null = rv == .null_value;
-            const result: bool = if (l_null and r_null)
-                // both NULL: they ARE NOT distinct (same), so IS DISTINCT FROM = false
-                false
-            else if (l_null or r_null)
-                // one NULL: they ARE distinct, so IS DISTINCT FROM = true
-                true
+            const is_equal = if (lv == .null_value or rv == .null_value)
+                lv == .null_value and rv == .null_value
             else
-                // both non-NULL: distinct if not equal
-                !lv.eql(rv);
-            return .{ .boolean = if (idf.negated) !result else result };
+                try compareOperands(
+                    allocator,
+                    .equal,
+                    .{ .value = lv, .expr = idf.left },
+                    .{ .value = rv, .expr = idf.right },
+                ) orelse false;
+            return .{ .boolean = if (idf.negated) is_equal else !is_equal };
         },
 
         .is_json => |ij| {
@@ -2165,9 +1708,12 @@ pub fn evalExpr(
             defer low.free(allocator);
             const high = try evalExpr(io, allocator, bt.high, row, catalog);
             defer high.free(allocator);
+            const value: Operand = .{ .value = val, .expr = bt.expr };
+            const low_end: Operand = .{ .value = low, .expr = bt.low };
+            const high_end: Operand = .{ .value = high, .expr = bt.high };
             const in_range = truthAnd(
-                try compareTruth(allocator, .greater_than_or_equal, val, low),
-                try compareTruth(allocator, .less_than_or_equal, val, high),
+                try compareOperands(allocator, .greater_than_or_equal, value, low_end),
+                try compareOperands(allocator, .less_than_or_equal, value, high_end),
             );
             return truthValue(if (bt.negated) truthNot(in_range) else in_range);
         },
@@ -2205,7 +1751,7 @@ pub fn evalExpr(
         .cast => |c| {
             const val = try evalExpr(io, allocator, c.expr, row, catalog);
             defer val.free(allocator);
-            return evalCast(allocator, val, c.target_type);
+            return cast.cast(allocator, val, .fromAst(c.target_type, c.modifier), .explicit);
         },
 
         .function_call => |fc| {
@@ -2246,32 +1792,12 @@ pub fn evalExpr(
             return arr[@intCast(idx - 1)].dupe(allocator) catch return EvalError.OutOfMemory;
         },
 
-        .any => |any_expr| {
-            const lhs = try evalExpr(io, allocator, any_expr.expr, row, catalog);
-            defer lhs.free(allocator);
-            const arr_val = try evalExpr(io, allocator, any_expr.array, row, catalog);
-            defer arr_val.free(allocator);
-
-            const arr = switch (arr_val) {
-                .array => |a| a,
-                else => return .null_value, // ANY on non-array returns NULL
-            };
-
-            return truthValue(try evalAnyAll(allocator, .any, any_expr.op, lhs, arr));
+        .any => |quantified| {
+            return evalQuantified(io, allocator, .any, quantified, row, catalog);
         },
 
-        .all => |all_expr| {
-            const lhs = try evalExpr(io, allocator, all_expr.expr, row, catalog);
-            defer lhs.free(allocator);
-            const arr_val = try evalExpr(io, allocator, all_expr.array, row, catalog);
-            defer arr_val.free(allocator);
-
-            const arr = switch (arr_val) {
-                .array => |a| a,
-                else => return .null_value, // ALL on non-array returns NULL
-            };
-
-            return truthValue(try evalAnyAll(allocator, .all, all_expr.op, lhs, arr));
+        .all => |quantified| {
+            return evalQuantified(io, allocator, .all, quantified, row, catalog);
         },
 
         .subquery => |sel| {
@@ -2324,9 +1850,7 @@ pub fn evalExpr(
         },
 
         // Unsupported in row-level evaluation (aggregates handled in AggregateExecutor)
-        .blob_literal,
-        .ordered_set_agg,
-        => return EvalError.UnsupportedExpression,
+        .ordered_set_agg => return EvalError.UnsupportedExpression,
     }
 }
 
@@ -2401,18 +1925,19 @@ fn evalRowComparison(op: ast.BinaryOp, left: []const Value, right: []const Value
     }
 }
 
-fn evalUnaryOp(op: ast.UnaryOp, operand: Value) Value {
-    return switch (op) {
-        .negate => switch (operand) {
-            .integer => |v| .{ .integer = -v },
-            .real => |v| .{ .real = -v },
-            else => .null_value,
-        },
-        .not => truthValue(truthNot(truthOf(operand))),
-        .bitwise_not => switch (operand) {
-            .integer => |v| .{ .integer = ~v },
-            else => .null_value,
-        },
+fn evalUnaryOp(op: ast.UnaryOp, operand: Value) EvalError!Value {
+    if (op == .not) return truthValue(truthNot(truthOf(operand)));
+    if (operand == .null_value) return .null_value;
+    if (op == .bitwise_not) {
+        return if (operand == .integer) .{ .integer = ~operand.integer } else EvalError.TypeError;
+    }
+    std.debug.assert(op == .negate);
+    return switch (operand) {
+        .integer => |v| .{ .integer = std.math.negate(v) catch return EvalError.ValueOutOfRange },
+        .real => |v| .{ .real = -v },
+        .numeric => |v| .{ .numeric = .{ .value = -v.value, .scale = v.scale } },
+        .interval => |v| .{ .interval = negateInterval(v) },
+        else => EvalError.TypeError,
     };
 }
 
@@ -3549,6 +3074,7 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
 fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
     std.debug.assert(left != .null_value);
     std.debug.assert(right != .null_value);
+    if (isComparisonOp(op) and !isComparable(left, right)) return EvalError.TypeError;
     return switch (op) {
         // Arithmetic
         .add => evalArithmetic(left, right, .add),
@@ -3773,142 +3299,6 @@ fn evalArithmetic(left: Value, right: Value, op: ArithOp) Value {
         .mul => a * b,
         .div => a / b,
     } };
-}
-
-/// CAST(val AS TEXT/VARCHAR); NULL and blob inputs yield NULL.
-fn castToText(allocator: Allocator, val: Value) EvalError!Value {
-    std.debug.assert(@backingInt(val) >= 0);
-    const s = switch (val) {
-        .integer => |v| try printAlloc(allocator, "{d}", .{v}),
-        .real => |v| try printAlloc(allocator, "{d}", .{v}),
-        .boolean => |v| try dupeOom(allocator, if (v) "true" else "false"),
-        .text => |v| try dupeOom(allocator, v),
-        .date => |v| formatDate(allocator, v) catch return EvalError.OutOfMemory,
-        .time => |v| formatTime(allocator, v) catch return EvalError.OutOfMemory,
-        .timestamp => |v| formatTimestamp(allocator, v) catch return EvalError.OutOfMemory,
-        .interval => |v| formatInterval(allocator, v) catch return EvalError.OutOfMemory,
-        .numeric => |v| formatNumeric(allocator, v) catch return EvalError.OutOfMemory,
-        .uuid => |v| formatUuid(allocator, v) catch return EvalError.OutOfMemory,
-        .array => |v| formatArray(allocator, v) catch return EvalError.OutOfMemory,
-        .tsvector => |v| try dupeOom(allocator, v),
-        .tsquery => |v| try dupeOom(allocator, v),
-        .null_value => return .null_value,
-        .blob => return .null_value,
-    };
-    return Value{ .text = s };
-}
-
-fn evalCast(allocator: Allocator, val: Value, target: ast.DataType) EvalError!Value {
-    return switch (target) {
-        .type_integer,
-        .type_int,
-        .type_serial,
-        .type_bigserial,
-        => .{ .integer = val.toInteger() orelse return .null_value },
-        .type_real => .{ .real = val.toReal() orelse return .null_value },
-        .type_text, .type_varchar => try castToText(allocator, val),
-        .type_boolean => .{ .boolean = val.isTruthy() },
-        .type_blob => .null_value,
-        .type_date => blk: {
-            const days = switch (val) {
-                .text => |v| parseDateString(v) orelse return .null_value,
-                .timestamp => |v| @as(i32, @intCast(@divTrunc(v, MICROS_PER_DAY))),
-                .date => |v| v,
-                else => return .null_value,
-            };
-            break :blk Value{ .date = days };
-        },
-        .type_time => blk: {
-            const micros = switch (val) {
-                .text => |v| parseTimeString(v) orelse return .null_value,
-                .time => |v| v,
-                else => return .null_value,
-            };
-            break :blk Value{ .time = micros };
-        },
-        .type_timestamp => blk: {
-            const ts = switch (val) {
-                .text => |v| parseTimestampString(v) orelse return .null_value,
-                .date => |v| @as(i64, v) * MICROS_PER_DAY, // date at midnight
-                .timestamp => |v| v,
-                else => return .null_value,
-            };
-            break :blk Value{ .timestamp = ts };
-        },
-        .type_interval => blk: {
-            const iv = switch (val) {
-                .text => |v| parseIntervalString(v) orelse return .null_value,
-                .interval => |v| v,
-                .integer => |v| Value.Interval{
-                    .months = 0,
-                    .days = 0,
-                    .micros = v * MICROS_PER_SECOND,
-                },
-                else => return .null_value,
-            };
-            break :blk Value{ .interval = iv };
-        },
-        .type_numeric, .type_decimal => blk: {
-            const n = switch (val) {
-                .text => |v| parseNumericString(v) orelse return .null_value,
-                .integer => |v| Value.Numeric{ .value = @as(i128, v), .scale = 0 },
-                .real => |v| realToNumeric(v, 6), // default 6 decimal places for float→numeric
-                .numeric => |v| v,
-                else => return .null_value,
-            };
-            break :blk Value{ .numeric = n };
-        },
-        .type_uuid => blk: {
-            const bytes = switch (val) {
-                .text => |v| parseUuidString(v) orelse return .null_value,
-                .uuid => |v| v,
-                else => return .null_value,
-            };
-            break :blk Value{ .uuid = bytes };
-        },
-        .type_array => switch (val) {
-            .array => val,
-            .text => |v| blk: {
-                // Parse text like '{1,2,3}' into an array
-                const arr = parseArrayString(allocator, v) orelse return .null_value;
-                break :blk Value{ .array = arr };
-            },
-            else => .null_value,
-        },
-        .type_json, .type_jsonb => blk: {
-            // For now, treat JSON/JSONB as text.
-            // TODO: Add JSON validation and JSONB binary format in later commits.
-            const json_text = switch (val) {
-                .text => |v| try dupeOom(allocator, v),
-                .integer => |v| try printAlloc(allocator, "{d}", .{v}),
-                .real => |v| try printAlloc(allocator, "{d}", .{v}),
-                .boolean => |v| try dupeOom(allocator, if (v) "true" else "false"),
-                .null_value => return .null_value,
-                else => return .null_value,
-            };
-            break :blk Value{ .text = json_text };
-        },
-        .type_tsvector => blk: {
-            // For now, TSVECTOR accepts text input (will tokenize later)
-            const text = switch (val) {
-                .text => |v| allocator.dupe(u8, v) catch return EvalError.OutOfMemory,
-                .tsvector => |v| allocator.dupe(u8, v) catch return EvalError.OutOfMemory,
-                .null_value => return .null_value,
-                else => return .null_value,
-            };
-            break :blk Value{ .tsvector = text };
-        },
-        .type_tsquery => blk: {
-            // For now, TSQUERY accepts text input (will parse later)
-            const text = switch (val) {
-                .text => |v| allocator.dupe(u8, v) catch return EvalError.OutOfMemory,
-                .tsquery => |v| allocator.dupe(u8, v) catch return EvalError.OutOfMemory,
-                .null_value => return .null_value,
-                else => return .null_value,
-            };
-            break :blk Value{ .tsquery = text };
-        },
-    };
 }
 
 const month_short_names = [12][]const u8{
@@ -8747,18 +8137,12 @@ fn sampleAccept(state: *u64, percent: f64) bool {
 // ── Executor Interface ───────────────────────
 
 /// Error type for executor operations.
-pub const ExecError = error{
-    OutOfMemory,
-    TypeError,
-    DivisionByZero,
-    ColumnNotFound,
-    UnsupportedExpression,
+pub const ExecError = EvalError || error{
     TableNotFound,
     InvalidRowData,
     StorageError,
     ExecutionError,
     LockConflict,
-    InvalidPattern,
 };
 
 /// The Volcano-model iterator interface.
@@ -14421,16 +13805,7 @@ pub const ValuesOp = struct {
         }
 
         for (exprs, 0..) |expr, i| {
-            vals[i] = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => ExecError.OutOfMemory,
-                    error.TypeError => ExecError.TypeError,
-                    error.DivisionByZero => ExecError.DivisionByZero,
-                    error.ColumnNotFound => ExecError.ColumnNotFound,
-                    error.UnsupportedExpression => ExecError.UnsupportedExpression,
-                    error.InvalidPattern => ExecError.InvalidPattern,
-                };
-            };
+            vals[i] = try evalExpr(self.io, self.allocator, expr, &empty_row, null);
             inited += 1;
         }
 
@@ -17444,67 +16819,6 @@ test "Row.get finds a column without a table" {
     try std.testing.expectEqual(@as(i64, 5), val.?.integer);
 }
 
-test "Date parsing and formatting" {
-    const allocator = std.testing.allocator;
-
-    // Parse valid date
-    const days1 = parseDateString("2024-03-15");
-    try std.testing.expect(days1 != null);
-
-    // Format it back
-    const s1 = try formatDate(allocator, days1.?);
-    defer allocator.free(s1);
-    try std.testing.expectEqualStrings("2024-03-15", s1);
-
-    // Test epoch
-    const epoch = parseDateString("1970-01-01");
-    try std.testing.expect(epoch != null);
-    try std.testing.expectEqual(@as(i32, 0), epoch.?);
-
-    // Test invalid dates
-    try std.testing.expect(parseDateString("2024-13-01") == null); // invalid month
-    try std.testing.expect(parseDateString("2024-02-30") == null); // invalid day
-    try std.testing.expect(parseDateString("not-a-date") == null);
-}
-
-test "Time parsing and formatting" {
-    const allocator = std.testing.allocator;
-
-    // Parse valid time
-    const micros1 = parseTimeString("14:30:45");
-    try std.testing.expect(micros1 != null);
-
-    // Format it back
-    const s1 = try formatTime(allocator, micros1.?);
-    defer allocator.free(s1);
-    try std.testing.expectEqualStrings("14:30:45", s1);
-
-    // Test midnight
-    const midnight = parseTimeString("00:00:00");
-    try std.testing.expect(midnight != null);
-    try std.testing.expectEqual(@as(i64, 0), midnight.?);
-
-    // Test with fractional seconds
-    const with_frac = parseTimeString("12:34:56.123456");
-    try std.testing.expect(with_frac != null);
-    const expected =
-        12 * MICROS_PER_HOUR + 34 * MICROS_PER_MINUTE + 56 * MICROS_PER_SECOND + 123456;
-    try std.testing.expectEqual(expected, with_frac.?);
-}
-
-test "Timestamp parsing and formatting" {
-    const allocator = std.testing.allocator;
-
-    // Parse valid timestamp
-    const micros1 = parseTimestampString("2024-03-15 14:30:45");
-    try std.testing.expect(micros1 != null);
-
-    // Format it back
-    const s1 = try formatTimestamp(allocator, micros1.?);
-    defer allocator.free(s1);
-    try std.testing.expectEqualStrings("2024-03-15 14:30:45", s1);
-}
-
 test "Date arithmetic" {
     // date + integer
     const base = Value{ .date = 100 };
@@ -17527,23 +16841,43 @@ test "CAST with temporal types" {
 
     // CAST text to date
     const text_date = Value{ .text = "2024-03-15" };
-    const date_val = try evalCast(allocator, text_date, .type_date);
+    const date_val = try cast.cast(
+        allocator,
+        text_date,
+        .{ .column_type = .date },
+        .explicit,
+    );
     try std.testing.expect(date_val == .date);
 
     // CAST date to text
     const date_val2 = Value{ .date = parseDateString("2024-03-15").? };
-    const text_val = try evalCast(allocator, date_val2, .type_text);
+    const text_val = try cast.cast(
+        allocator,
+        date_val2,
+        .{ .column_type = .text },
+        .explicit,
+    );
     defer text_val.free(allocator);
     try std.testing.expectEqualStrings("2024-03-15", text_val.text);
 
     // CAST timestamp to date
     const ts = parseTimestampString("2024-03-15 14:30:45").?;
     const ts_val = Value{ .timestamp = ts };
-    const date_from_ts = try evalCast(allocator, ts_val, .type_date);
+    const date_from_ts = try cast.cast(
+        allocator,
+        ts_val,
+        .{ .column_type = .date },
+        .explicit,
+    );
     try std.testing.expect(date_from_ts == .date);
 
     // CAST date to timestamp
-    const date_to_ts = try evalCast(allocator, date_val2, .type_timestamp);
+    const date_to_ts = try cast.cast(
+        allocator,
+        date_val2,
+        .{ .column_type = .timestamp },
+        .explicit,
+    );
     try std.testing.expect(date_to_ts == .timestamp);
 }
 
@@ -17598,73 +16932,6 @@ test "Value comparison with temporal types" {
 }
 
 // ── NUMERIC Unit Tests ───────────────────────
-
-test "parseNumericString basic" {
-    // Integer-like
-    const n1 = parseNumericString("123").?;
-    try std.testing.expectEqual(@as(i128, 123), n1.value);
-    try std.testing.expectEqual(@as(u8, 0), n1.scale);
-
-    // Decimal
-    const n2 = parseNumericString("123.45").?;
-    try std.testing.expectEqual(@as(i128, 12345), n2.value);
-    try std.testing.expectEqual(@as(u8, 2), n2.scale);
-
-    // Negative
-    const n3 = parseNumericString("-99.9").?;
-    try std.testing.expectEqual(@as(i128, -999), n3.value);
-    try std.testing.expectEqual(@as(u8, 1), n3.scale);
-
-    // Zero
-    const n4 = parseNumericString("0.00").?;
-    try std.testing.expectEqual(@as(i128, 0), n4.value);
-    try std.testing.expectEqual(@as(u8, 2), n4.scale);
-
-    // Leading zeros in fractional part
-    const n5 = parseNumericString("1.05").?;
-    try std.testing.expectEqual(@as(i128, 105), n5.value);
-    try std.testing.expectEqual(@as(u8, 2), n5.scale);
-
-    // Invalid
-    try std.testing.expect(parseNumericString("") == null);
-    try std.testing.expect(parseNumericString("abc") == null);
-    try std.testing.expect(parseNumericString("1.2.3") == null);
-    try std.testing.expect(parseNumericString("-") == null);
-}
-
-test "formatNumeric basic" {
-    const allocator = std.testing.allocator;
-
-    // Integer (scale 0)
-    const s1 = try formatNumeric(allocator, .{ .value = 42, .scale = 0 });
-    defer allocator.free(s1);
-    try std.testing.expectEqualStrings("42", s1);
-
-    // Decimal
-    const s2 = try formatNumeric(allocator, .{ .value = 12345, .scale = 2 });
-    defer allocator.free(s2);
-    try std.testing.expectEqualStrings("123.45", s2);
-
-    // Negative decimal
-    const s3 = try formatNumeric(allocator, .{ .value = -999, .scale = 1 });
-    defer allocator.free(s3);
-    try std.testing.expectEqualStrings("-99.9", s3);
-
-    // Leading zeros in fraction
-    const s4 = try formatNumeric(allocator, .{ .value = 105, .scale = 2 });
-    defer allocator.free(s4);
-    try std.testing.expectEqualStrings("1.05", s4);
-
-    // Zero with scale
-    const s5 = try formatNumeric(allocator, .{ .value = 0, .scale = 3 });
-    defer allocator.free(s5);
-    try std.testing.expectEqualStrings("0.000", s5);
-
-    // Small value with leading zeros
-    const s6 = try formatNumeric(allocator, .{ .value = 1, .scale = 3 });
-    defer allocator.free(s6);
-    try std.testing.expectEqualStrings("0.001", s6);
-}
 
 test "Numeric comparison" {
     const a = Value{ .numeric = .{ .value = 100, .scale = 2 } }; // 1.00
@@ -18269,14 +17536,24 @@ test "Numeric isTruthy" {
 
 test "Numeric CAST from text" {
     const allocator = std.testing.allocator;
-    const result = try evalCast(allocator, Value{ .text = "123.45" }, .type_numeric);
+    const result = try cast.cast(
+        allocator,
+        Value{ .text = "123.45" },
+        .{ .column_type = .numeric },
+        .explicit,
+    );
     try std.testing.expectEqual(@as(i128, 12345), result.numeric.value);
     try std.testing.expectEqual(@as(u8, 2), result.numeric.scale);
 }
 
 test "Numeric CAST from integer" {
     const allocator = std.testing.allocator;
-    const result = try evalCast(allocator, Value{ .integer = 42 }, .type_numeric);
+    const result = try cast.cast(
+        allocator,
+        Value{ .integer = 42 },
+        .{ .column_type = .numeric },
+        .explicit,
+    );
     try std.testing.expectEqual(@as(i128, 42), result.numeric.value);
     try std.testing.expectEqual(@as(u8, 0), result.numeric.scale);
 }
@@ -18284,16 +17561,14 @@ test "Numeric CAST from integer" {
 test "Numeric CAST to text" {
     const allocator = std.testing.allocator;
     const result =
-        try evalCast(allocator, Value{ .numeric = .{ .value = 12345, .scale = 2 } }, .type_text);
+        try cast.cast(
+            allocator,
+            Value{ .numeric = .{ .value = 12345, .scale = 2 } },
+            .{ .column_type = .text },
+            .explicit,
+        );
     defer result.free(allocator);
     try std.testing.expectEqualStrings("123.45", result.text);
-}
-
-test "Numeric CAST to integer (truncates)" {
-    const allocator = std.testing.allocator;
-    const result =
-        try evalCast(allocator, Value{ .numeric = .{ .value = 12345, .scale = 2 } }, .type_integer);
-    try std.testing.expectEqual(@as(i64, 123), result.integer);
 }
 
 test "powI128" {
@@ -18306,54 +17581,6 @@ test "powI128" {
 
 // ── UUID Unit Tests ────────────────────────
 
-test "UUID parseUuidString with dashes" {
-    const result = parseUuidString("550e8400-e29b-41d4-a716-446655440000");
-    try std.testing.expect(result != null);
-    const bytes = result.?;
-    try std.testing.expectEqual(@as(u8, 0x55), bytes[0]);
-    try std.testing.expectEqual(@as(u8, 0x0e), bytes[1]);
-    try std.testing.expectEqual(@as(u8, 0x84), bytes[2]);
-    try std.testing.expectEqual(@as(u8, 0x00), bytes[3]);
-    try std.testing.expectEqual(@as(u8, 0xe2), bytes[4]);
-    try std.testing.expectEqual(@as(u8, 0x9b), bytes[5]);
-}
-
-test "UUID parseUuidString without dashes" {
-    const result = parseUuidString("550e8400e29b41d4a716446655440000");
-    try std.testing.expect(result != null);
-    const bytes = result.?;
-    try std.testing.expectEqual(@as(u8, 0x55), bytes[0]);
-    try std.testing.expectEqual(@as(u8, 0x00), bytes[15]);
-}
-
-test "UUID parseUuidString uppercase" {
-    const result = parseUuidString("550E8400-E29B-41D4-A716-446655440000");
-    try std.testing.expect(result != null);
-    const bytes = result.?;
-    try std.testing.expectEqual(@as(u8, 0x55), bytes[0]);
-    try std.testing.expectEqual(@as(u8, 0x0e), bytes[1]);
-    try std.testing.expectEqual(@as(u8, 0x84), bytes[2]);
-    try std.testing.expectEqual(@as(u8, 0x00), bytes[3]);
-    try std.testing.expectEqual(@as(u8, 0x44), bytes[13]);
-    try std.testing.expectEqual(@as(u8, 0x00), bytes[15]);
-}
-
-test "UUID parseUuidString invalid" {
-    try std.testing.expect(parseUuidString("not-a-uuid") == null);
-    try std.testing.expect(parseUuidString("550e8400-e29b-41d4-a716") == null); // too short
-    // invalid hex
-    try std.testing.expect(parseUuidString("zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz") == null);
-}
-
-test "UUID formatUuid roundtrip" {
-    const allocator = std.testing.allocator;
-    const input = "550e8400-e29b-41d4-a716-446655440000";
-    const bytes = parseUuidString(input).?;
-    const formatted = try formatUuid(allocator, bytes);
-    defer allocator.free(formatted);
-    try std.testing.expectEqualStrings(input, formatted);
-}
-
 test "UUID generateUuidV4 version and variant" {
     const uuid = generateUuidV4(std.testing.io);
     // Version 4: byte 6 high nibble must be 0x4
@@ -18363,9 +17590,9 @@ test "UUID generateUuidV4 version and variant" {
 }
 
 test "UUID comparison" {
-    const a = Value{ .uuid = parseUuidString("00000000-0000-0000-0000-000000000001").? };
-    const b = Value{ .uuid = parseUuidString("00000000-0000-0000-0000-000000000002").? };
-    const c = Value{ .uuid = parseUuidString("00000000-0000-0000-0000-000000000001").? };
+    const a = Value{ .uuid = (try cast.parseUuid("00000000-0000-0000-0000-000000000001")) };
+    const b = Value{ .uuid = (try cast.parseUuid("00000000-0000-0000-0000-000000000002")) };
+    const c = Value{ .uuid = (try cast.parseUuid("00000000-0000-0000-0000-000000000001")) };
     try std.testing.expectEqual(std.math.Order.lt, a.compare(b));
     try std.testing.expectEqual(std.math.Order.gt, b.compare(a));
     try std.testing.expectEqual(std.math.Order.eq, a.compare(c));
@@ -18373,7 +17600,7 @@ test "UUID comparison" {
 
 test "UUID serialization roundtrip" {
     const allocator = std.testing.allocator;
-    const original = parseUuidString("550e8400-e29b-41d4-a716-446655440000").?;
+    const original = (try cast.parseUuid("550e8400-e29b-41d4-a716-446655440000"));
     const row = [_]Value{Value{ .uuid = original }};
     const data = try serializeRow(allocator, &row);
     defer allocator.free(data);
@@ -18383,7 +17610,7 @@ test "UUID serialization roundtrip" {
 }
 
 test "UUID isTruthy" {
-    const v = Value{ .uuid = parseUuidString("550e8400-e29b-41d4-a716-446655440000").? };
+    const v = Value{ .uuid = (try cast.parseUuid("550e8400-e29b-41d4-a716-446655440000")) };
     try std.testing.expect(v.isTruthy());
 }
 
@@ -18535,158 +17762,6 @@ test "ARRAY comparison vs scalar" {
 
     // arrays > all scalar types
     try std.testing.expectEqual(std.math.Order.gt, a.compare(b));
-}
-
-test "formatArray simple integers" {
-    const allocator = std.testing.allocator;
-    const elems = [_]Value{
-        Value{ .integer = 1 },
-        Value{ .integer = 2 },
-        Value{ .integer = 3 },
-    };
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{1,2,3}", result);
-}
-
-test "formatArray with NULL" {
-    const allocator = std.testing.allocator;
-    const elems = [_]Value{
-        Value{ .integer = 1 },
-        .null_value,
-        Value{ .integer = 3 },
-    };
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{1,NULL,3}", result);
-}
-
-test "formatArray with text elements" {
-    const allocator = std.testing.allocator;
-    const elems = [_]Value{
-        Value{ .text = "hello" },
-        Value{ .text = "world" },
-    };
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{\"hello\",\"world\"}", result);
-}
-
-test "formatArray with escaped text" {
-    const allocator = std.testing.allocator;
-    const elems = [_]Value{
-        Value{ .text = "he\"llo" },
-        Value{ .text = "wo\\rld" },
-    };
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{\"he\\\"llo\",\"wo\\\\rld\"}", result);
-}
-
-test "formatArray empty" {
-    const allocator = std.testing.allocator;
-    const elems = [_]Value{};
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{}", result);
-}
-
-test "formatArray nested arrays" {
-    const allocator = std.testing.allocator;
-    const inner1 = try allocator.alloc(Value, 2);
-    defer allocator.free(inner1);
-    inner1[0] = Value{ .integer = 1 };
-    inner1[1] = Value{ .integer = 2 };
-
-    const inner2 = try allocator.alloc(Value, 2);
-    defer allocator.free(inner2);
-    inner2[0] = Value{ .integer = 3 };
-    inner2[1] = Value{ .integer = 4 };
-
-    const elems = [_]Value{
-        Value{ .array = inner1 },
-        Value{ .array = inner2 },
-    };
-    const result = try formatArray(allocator, &elems);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings("{{1,2},{3,4}}", result);
-}
-
-test "parseArrayString simple integers" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{1,2,3}");
-    try std.testing.expect(result != null);
-    const arr = result.?;
-    defer {
-        for (arr) |v| v.free(allocator);
-        allocator.free(arr);
-    }
-    try std.testing.expectEqual(@as(usize, 3), arr.len);
-    try std.testing.expectEqual(@as(i64, 1), arr[0].integer);
-    try std.testing.expectEqual(@as(i64, 2), arr[1].integer);
-    try std.testing.expectEqual(@as(i64, 3), arr[2].integer);
-}
-
-test "parseArrayString with whitespace" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{ 1 , 2 , 3 }");
-    try std.testing.expect(result != null);
-    const arr = result.?;
-    defer {
-        for (arr) |v| v.free(allocator);
-        allocator.free(arr);
-    }
-    try std.testing.expectEqual(@as(usize, 3), arr.len);
-}
-
-test "parseArrayString empty" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{}");
-    try std.testing.expect(result != null);
-    const arr = result.?;
-    defer allocator.free(arr);
-    try std.testing.expectEqual(@as(usize, 0), arr.len);
-}
-
-test "parseArrayString with text elements" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{\"hello\",\"world\"}");
-    try std.testing.expect(result != null);
-    const arr = result.?;
-    defer {
-        for (arr) |v| v.free(allocator);
-        allocator.free(arr);
-    }
-    try std.testing.expectEqual(@as(usize, 2), arr.len);
-    try std.testing.expectEqualStrings("hello", arr[0].text);
-    try std.testing.expectEqualStrings("world", arr[1].text);
-}
-
-test "parseArrayString with NULL" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{1,NULL,3}");
-    try std.testing.expect(result != null);
-    const arr = result.?;
-    defer {
-        for (arr) |v| v.free(allocator);
-        allocator.free(arr);
-    }
-    try std.testing.expectEqual(@as(usize, 3), arr.len);
-    try std.testing.expectEqual(@as(i64, 1), arr[0].integer);
-    try std.testing.expect(arr[1] == .null_value);
-    try std.testing.expectEqual(@as(i64, 3), arr[2].integer);
-}
-
-test "parseArrayString invalid format no braces" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "1,2,3");
-    try std.testing.expect(result == null);
-}
-
-test "parseArrayString invalid format missing closing brace" {
-    const allocator = std.testing.allocator;
-    const result = parseArrayString(allocator, "{1,2,3");
-    try std.testing.expect(result == null);
 }
 
 test "evalExpr array_constructor simple" {
@@ -18962,7 +18037,12 @@ test "ARRAY isTruthy empty array" {
 
 test "ARRAY CAST from text" {
     const allocator = std.testing.allocator;
-    const result = try evalCast(allocator, Value{ .text = "{1,2,3}" }, .type_array);
+    const result = try cast.cast(
+        allocator,
+        Value{ .text = "{1,2,3}" },
+        .{ .column_type = .array },
+        .explicit,
+    );
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 3), result.array.len);
@@ -18977,17 +18057,15 @@ test "ARRAY CAST from array is identity" {
     elems[1] = Value{ .integer = 20 };
 
     const input = Value{ .array = elems };
-    const result = try evalCast(allocator, input, .type_array);
-    // Note: evalCast returns the same array value, not a copy
+    const result = try cast.cast(
+        allocator,
+        input,
+        .{ .column_type = .array },
+        .explicit,
+    );
+    defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 2), result.array.len);
-}
-
-test "ARRAY CAST from non-array non-text returns null" {
-    const allocator = std.testing.allocator;
-    const result = try evalCast(allocator, Value{ .integer = 42 }, .type_array);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
 }
 
 test "ARRAY CAST to text" {
@@ -18998,7 +18076,12 @@ test "ARRAY CAST to text" {
     elems[2] = Value{ .integer = 3 };
 
     const input = Value{ .array = elems };
-    const result = try evalCast(allocator, input, .type_text);
+    const result = try cast.cast(
+        allocator,
+        input,
+        .{ .column_type = .text },
+        .explicit,
+    );
     defer {
         result.free(allocator);
         allocator.free(elems);
@@ -19841,68 +18924,6 @@ test "TSQUERY serialization and deserialization" {
 
     try std.testing.expect(result.value == .tsquery);
     try std.testing.expectEqualStrings(original_text, result.value.tsquery);
-}
-
-test "CAST text to TSVECTOR" {
-    const allocator = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(allocator);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-
-    const text_val = Value{ .text = "the quick brown fox" };
-    const target_type: ast.DataType = .type_tsvector;
-
-    const result = try evalCast(arena, text_val, target_type);
-    // Note: result is arena-allocated, no need to free individually
-
-    try std.testing.expect(result == .tsvector);
-    try std.testing.expectEqualStrings("the quick brown fox", result.tsvector);
-}
-
-test "CAST text to TSQUERY" {
-    const allocator = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(allocator);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-
-    const text_val = Value{ .text = "cat & dog" };
-    const target_type: ast.DataType = .type_tsquery;
-
-    const result = try evalCast(arena, text_val, target_type);
-    // Note: result is arena-allocated, no need to free individually
-
-    try std.testing.expect(result == .tsquery);
-    try std.testing.expectEqualStrings("cat & dog", result.tsquery);
-}
-
-test "CAST TSVECTOR to TSVECTOR (identity)" {
-    const allocator = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(allocator);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-
-    const tv_val = Value{ .tsvector = "word list" };
-    const target_type: ast.DataType = .type_tsvector;
-
-    const result = try evalCast(arena, tv_val, target_type);
-
-    try std.testing.expect(result == .tsvector);
-    try std.testing.expectEqualStrings("word list", result.tsvector);
-}
-
-test "CAST TSQUERY to TSQUERY (identity)" {
-    const allocator = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(allocator);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-
-    const tq_val = Value{ .tsquery = "search & term" };
-    const target_type: ast.DataType = .type_tsquery;
-
-    const result = try evalCast(arena, tq_val, target_type);
-
-    try std.testing.expect(result == .tsquery);
-    try std.testing.expectEqualStrings("search & term", result.tsquery);
 }
 
 test "TSVECTOR serialized size calculation" {

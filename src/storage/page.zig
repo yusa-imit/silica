@@ -106,6 +106,9 @@ pub const DatabaseHeader = struct {
     /// No row in the file has this transaction ID or a higher one.
     /// 0 = unknown: v1.0.x and older write zeros here.
     next_xid: u32 = 0,
+    /// Every value in the file has the type of its column, or has none that fits. v1.0.x and older
+    /// write zero here, and stored what a statement gave.
+    has_typed_values: bool = false,
 
     pub fn serialize(self: DatabaseHeader, buf: []u8) void {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);
@@ -118,8 +121,9 @@ pub const DatabaseHeader = struct {
         buf[24] = self.wal_mode;
         @memcpy(buf[25..56], &self.reserved);
         std.mem.writeInt(u32, buf[56..60], self.next_xid, .little);
-        // Bytes 60-63 reserved for future use, zero-filled
-        @memset(buf[60..64], 0);
+        buf[60] = @intFromBool(self.has_typed_values);
+        // Bytes 61-63 reserved for future use, zero-filled
+        @memset(buf[61..64], 0);
     }
 
     pub fn deserialize(buf: []const u8) !DatabaseHeader {
@@ -143,6 +147,7 @@ pub const DatabaseHeader = struct {
             .wal_mode = buf[24],
             .reserved = reserved,
             .next_xid = std.mem.readInt(u32, buf[56..60], .little),
+            .has_typed_values = buf[60] == 1,
         };
     }
 };
@@ -165,6 +170,8 @@ pub const Pager = struct {
     schema_version: u32,
     /// See `DatabaseHeader.next_xid`.
     next_xid: u32 = 0,
+    /// See `DatabaseHeader.has_typed_values`.
+    has_typed_values: bool = false,
     allocator: std.mem.Allocator,
     /// With a WAL, the header page takes effect together with the pages of the same transaction:
     /// `BufferPool.flushAll` adds it to the WAL. Written in place, it could name a page as free
@@ -244,6 +251,7 @@ pub const Pager = struct {
             .freelist_head = db_header.freelist_head,
             .schema_version = db_header.schema_version,
             .next_xid = db_header.next_xid,
+            .has_typed_values = db_header.has_typed_values,
             .allocator = allocator,
         };
         if (self.page_count == 2 and stat.size < 2 * @as(u64, self.page_size)) {
@@ -278,6 +286,7 @@ pub const Pager = struct {
         self.freelist_head = db_header.freelist_head;
         self.schema_version = db_header.schema_version;
         self.next_xid = db_header.next_xid;
+        self.has_typed_values = db_header.has_typed_values;
         self.is_header_changed = false;
     }
 
@@ -288,6 +297,7 @@ pub const Pager = struct {
             .freelist_head = self.freelist_head,
             .schema_version = self.schema_version,
             .next_xid = self.next_xid,
+            .has_typed_values = self.has_typed_values,
         };
     }
 
@@ -519,6 +529,14 @@ pub const Pager = struct {
         try self.updateHeaderPage();
     }
 
+    /// Store in the file that every value has the type of its column.
+    pub fn setTypedValues(self: *Pager) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        self.has_typed_values = true;
+        try self.updateHeaderPage();
+    }
+
     /// Synchronize the pager's backing store to disk (no-op for memory backing).
     pub fn sync(self: *Pager) !void {
         const guard: Uncancelable = .begin(self.io);
@@ -657,6 +675,7 @@ test "DatabaseHeader serialize/deserialize roundtrip" {
         .schema_version = 3,
         .wal_mode = 1,
         .next_xid = 1025,
+        .has_typed_values = true,
     };
     var buf: [DB_HEADER_SIZE]u8 = undefined;
     header.serialize(&buf);
@@ -668,6 +687,7 @@ test "DatabaseHeader serialize/deserialize roundtrip" {
     try std.testing.expectEqual(header.schema_version, restored.schema_version);
     try std.testing.expectEqual(header.wal_mode, restored.wal_mode);
     try std.testing.expectEqual(header.next_xid, restored.next_xid);
+    try std.testing.expect(restored.has_typed_values);
 }
 
 test "DatabaseHeader rejects invalid magic" {

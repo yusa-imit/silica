@@ -8,6 +8,7 @@ const Token = tokenizer.Token;
 const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
+const cast = @import("cast.zig");
 
 /// Parser error information.
 pub const ParseError = struct {
@@ -1808,10 +1809,7 @@ pub const Parser = struct {
         const a = self.alloc();
         const name = try self.expectIdentifier();
 
-        var data_type: ?ast.DataType = null;
-        if (self.peekIsDataType()) {
-            data_type = self.parseDataType();
-        }
+        const type_name = try self.parseTypeName();
 
         var constraints = std.ArrayListUnmanaged(ast.ColumnConstraint).empty;
         while (self.peekIsColumnConstraint()) {
@@ -1854,7 +1852,8 @@ pub const Parser = struct {
 
         return .{
             .name = name,
-            .data_type = data_type,
+            .data_type = if (type_name) |found| found.data_type else null,
+            .modifier = if (type_name) |found| found.modifier else .{},
             .constraints = if (constraints.items.len > 0)
                 constraints.toOwnedSlice(a) catch return error.OutOfMemory
             else
@@ -1863,26 +1862,32 @@ pub const Parser = struct {
         };
     }
 
-    fn peekIsDataType(self: *const Parser) bool {
-        const t = self.peek().type;
-        return t == .kw_integer or t == .kw_int or t == .kw_real or
-            t == .kw_text or t == .kw_blob or t == .kw_boolean or t == .kw_varchar or
-            t == .kw_date or t == .kw_time or t == .kw_timestamp or t == .kw_interval or
-            t == .kw_numeric or t == .kw_decimal or t == .kw_uuid or
-            t == .kw_serial or t == .kw_bigserial or t == .kw_array or
-            t == .kw_json or t == .kw_jsonb or t == .kw_tsvector or t == .kw_tsquery;
+    /// A type without what can stand in parentheses after it. Null if there is no type.
+    fn parseDataType(self: *Parser) Error!?ast.DataType {
+        return if (try self.parseTypeName()) |found| found.data_type else null;
     }
 
-    fn parseDataType(self: *Parser) ?ast.DataType {
-        const t = self.peek().type;
+    /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
+    /// none.
+    fn parseTypeName(self: *Parser) Error!?ast.TypeName {
+        const data_type = dataTypeOf(self.peek().type) orelse return null;
+        _ = self.advance();
+        if (data_type == .type_array) return .{ .data_type = .type_array };
 
-        // Standalone ARRAY keyword (e.g., column_name ARRAY)
-        if (t == .kw_array) {
-            _ = self.advance();
-            return .type_array;
+        var modifier: ast.TypeModifier = .{};
+        if (self.check(.left_paren)) modifier = try self.parseTypeModifier(data_type);
+        const is_array = self.match(.left_bracket);
+        if (is_array) _ = try self.expect(.right_bracket);
+        if (!is_array and !self.match(.kw_array)) {
+            return .{ .data_type = data_type, .modifier = modifier };
         }
+        modifier.element = data_type;
+        return .{ .data_type = .type_array, .modifier = modifier };
+    }
 
-        const dt: ?ast.DataType = switch (t) {
+    fn dataTypeOf(token_type: TokenType) ?ast.DataType {
+        return switch (token_type) {
+            .kw_array => .type_array,
             .kw_integer => .type_integer,
             .kw_int => .type_int,
             .kw_real => .type_real,
@@ -1905,28 +1910,43 @@ pub const Parser = struct {
             .kw_tsquery => .type_tsquery,
             else => null,
         };
-        if (dt != null) {
-            _ = self.advance();
-            if (self.match(.left_paren)) {
-                _ = self.match(.integer_literal);
-                // Handle NUMERIC(precision, scale) — consume comma and second integer
-                if (self.match(.comma)) {
-                    _ = self.match(.integer_literal);
-                }
-                _ = self.match(.right_paren);
-            }
-            // Support INTEGER[] and INTEGER ARRAY syntax → maps to type_array
-            if (self.peek().type == .left_bracket) {
-                _ = self.advance(); // consume [
-                _ = self.match(.right_bracket); // consume ]
-                return .type_array;
-            }
-            if (self.peek().type == .kw_array) {
-                _ = self.advance(); // consume ARRAY
-                return .type_array;
-            }
+    }
+
+    /// The numbers in parentheses after a type. A type that has none gives an error, so that
+    /// nobody relies on a limit that is not there.
+    fn parseTypeModifier(self: *Parser, data_type: ast.DataType) Error!ast.TypeModifier {
+        const start = self.advance();
+        std.debug.assert(start.type == .left_paren);
+        const first = try self.parseTypeNumber();
+        const second = if (self.match(.comma)) try self.parseTypeNumber() else null;
+        _ = try self.expect(.right_paren);
+
+        switch (data_type) {
+            .type_varchar => {
+                if (second == null and first >= 1) return .{ .length = first };
+                try self.addError(start, "expected VARCHAR(length) with a length of 1 or more");
+            },
+            .type_numeric, .type_decimal => {
+                const scale = second orelse 0;
+                const is_valid = first >= 1 and first <= cast.numeric_digits_max and scale <= first;
+                if (is_valid) return .{ .precision = @intCast(first), .scale = @intCast(scale) };
+                try self.addError(
+                    start,
+                    "expected NUMERIC(precision, scale) with a precision of 1 to 38 and a scale " ++
+                        "that is not greater",
+                );
+            },
+            else => try self.addError(start, "this type has no length or precision"),
         }
-        return dt;
+        return error.ParseFailed;
+    }
+
+    fn parseTypeNumber(self: *Parser) Error!u32 {
+        const token = try self.expect(.integer_literal);
+        return std.fmt.parseInt(u32, self.lexeme(token), 10) catch {
+            try self.addError(token, "number out of range");
+            return error.ParseFailed;
+        };
     }
 
     fn peekIsColumnConstraint(self: *const Parser) bool {
@@ -3101,7 +3121,7 @@ pub const Parser = struct {
         _ = try self.expect(.kw_domain);
         const name = try self.expectIdentifier();
         _ = try self.expect(.kw_as);
-        const base_type = self.parseDataType() orelse {
+        const base_type = try self.parseDataType() orelse {
             try self.addError(self.peek(), "expected data type after AS");
             return error.ParseFailed;
         };
@@ -3148,7 +3168,7 @@ pub const Parser = struct {
         var params = std.ArrayListUnmanaged(ast.FunctionParam).empty;
         while (!self.check(.right_paren) and !self.check(.eof)) {
             const param_name = try self.expectIdentifier();
-            const param_type = self.parseDataType() orelse {
+            const param_type = try self.parseDataType() orelse {
                 try self.addError(self.peek(), "expected data type for parameter");
                 return error.ParseFailed;
             };
@@ -3200,7 +3220,7 @@ pub const Parser = struct {
 
         // RETURNS SETOF type_name
         if (self.match(.kw_setof)) {
-            const element_type = self.parseDataType() orelse {
+            const element_type = try self.parseDataType() orelse {
                 try self.addError(self.peek(), "expected data type after SETOF");
                 return error.ParseFailed;
             };
@@ -3213,7 +3233,7 @@ pub const Parser = struct {
             var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const col_name = try self.expectIdentifier();
-                const col_type = self.parseDataType() orelse {
+                const col_type = try self.parseDataType() orelse {
                     try self.addError(self.peek(), "expected data type for column");
                     return error.ParseFailed;
                 };
@@ -3229,7 +3249,7 @@ pub const Parser = struct {
         }
 
         // RETURNS type_name (scalar)
-        const scalar_type = self.parseDataType() orelse {
+        const scalar_type = try self.parseDataType() orelse {
             try self.addError(self.peek(), "expected return type after RETURNS");
             return error.ParseFailed;
         };
@@ -3252,7 +3272,7 @@ pub const Parser = struct {
         var param_types = std.ArrayListUnmanaged(ast.DataType).empty;
         if (self.match(.left_paren)) {
             while (!self.check(.right_paren) and !self.check(.eof)) {
-                const ptype = self.parseDataType() orelse {
+                const ptype = try self.parseDataType() orelse {
                     try self.addError(self.peek(), "expected data type");
                     return error.ParseFailed;
                 };
@@ -3775,25 +3795,30 @@ pub const Parser = struct {
         return left;
     }
 
+    /// A number as an i64 or an f64 if that keeps all of its digits.
+    fn numberLiteral(text: []const u8) ast.Expr {
+        if (std.fmt.parseInt(i64, text, 10)) |integer| {
+            return .{ .integer_literal = integer };
+        } else |_| {}
+        const digits = std.mem.sliceTo(std.mem.sliceTo(text, 'e'), 'E');
+        const significant = std.mem.trimStart(u8, digits, "0.");
+        // An f64 keeps every decimal of 15 digits. One of them can be the point.
+        const is_exact = significant.len <= 15;
+        const real = std.fmt.parseFloat(f64, text) catch return .{ .numeric_literal = text };
+        return if (is_exact and std.math.isFinite(real))
+            .{ .float_literal = real }
+        else
+            .{ .numeric_literal = text };
+    }
+
     fn parsePrimary(self: *Parser) Error!*const ast.Expr {
         const t = self.peek();
 
         switch (t.type) {
-            .integer_literal => {
+            .integer_literal, .float_literal => {
                 _ = self.advance();
-                const val = std.fmt.parseInt(i64, self.lexeme(t), 10) catch 0;
-                return self.arena.create(
-                    ast.Expr,
-                    .{ .integer_literal = val },
-                ) catch return error.OutOfMemory;
-            },
-            .float_literal => {
-                _ = self.advance();
-                const val = std.fmt.parseFloat(f64, self.lexeme(t)) catch 0.0;
-                return self.arena.create(
-                    ast.Expr,
-                    .{ .float_literal = val },
-                ) catch return error.OutOfMemory;
+                const literal = numberLiteral(self.lexeme(t));
+                return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
             },
             .string_literal => {
                 _ = self.advance();
@@ -3804,10 +3829,14 @@ pub const Parser = struct {
             },
             .blob_literal => {
                 _ = self.advance();
-                return self.arena.create(
-                    ast.Expr,
-                    .{ .blob_literal = self.lexeme(t) },
-                ) catch return error.OutOfMemory;
+                const text = self.lexeme(t); // X'digits'
+                const bytes = cast.parseHex(self.alloc(), text[2 .. text.len - 1]) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try self.addError(t, "expected two hexadecimal digits for each byte");
+                    return error.ParseFailed;
+                };
+                const literal: ast.Expr = .{ .blob_literal = bytes };
+                return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
             },
             .kw_true => {
                 _ = self.advance();
@@ -4409,7 +4438,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
         const expr = try self.parseExpr(0);
         _ = try self.expect(.kw_as);
-        const target_type = self.parseDataType() orelse {
+        const target = try self.parseTypeName() orelse {
             try self.addError(self.peek(), "expected type name in CAST");
             return error.ParseFailed;
         };
@@ -4417,7 +4446,8 @@ pub const Parser = struct {
 
         return self.arena.create(ast.Expr, .{ .cast = .{
             .expr = expr,
-            .target_type = target_type,
+            .target_type = target.data_type,
+            .modifier = target.modifier,
         } }) catch return error.OutOfMemory;
     }
 

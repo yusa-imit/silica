@@ -272,31 +272,31 @@ pub const Analyzer = struct {
             if (is_json_each) {
                 cols[0] = .{
                     .name = col_name_at(tf.column_names, 0, "key"),
-                    .column_type = .text,
+                    .column_type = .untyped,
                     .flags = .{},
                 };
                 cols[1] = .{
                     .name = col_name_at(tf.column_names, 1, "value"),
-                    .column_type = .text,
+                    .column_type = .untyped,
                     .flags = .{},
                 };
             } else if (is_json_array_elements) {
                 cols[0] = .{
                     .name = col_name_at(tf.column_names, 0, "value"),
-                    .column_type = .blob,
+                    .column_type = .untyped,
                     .flags = .{},
                 };
             } else if (std.mem.eql(u8, tf.name, "unnest")) {
                 cols[0] = .{
                     .name = col_name_at(tf.column_names, 0, "unnest"),
-                    .column_type = .blob,
+                    .column_type = .untyped,
                     .flags = .{},
                 };
             } else {
                 // generate_series
                 cols[0] = .{
                     .name = col_name_at(tf.column_names, 0, "generate_series"),
-                    .column_type = .blob,
+                    .column_type = .untyped,
                     .flags = .{},
                 };
             }
@@ -340,7 +340,7 @@ pub const Analyzer = struct {
 
             cols[i] = .{
                 .name = col_name,
-                .column_type = .text, // Default type for VALUES; could be inferred from expressions
+                .column_type = .untyped, // Each row can have another type here.
                 .flags = .{},
             };
         }
@@ -522,13 +522,30 @@ pub const Analyzer = struct {
     }
 
     /// Analyze a query in an expression. It sees everything that the expression sees.
-    fn analyzeSubquery(self: *Analyzer, stmt: *const ast.SelectStmt) void {
+    /// `value IN (SELECT ...)`.
+    fn analyzeInSubquery(
+        self: *Analyzer,
+        value: *const ast.Expr,
+        stmt: *const ast.SelectStmt,
+    ) void {
+        const columns = self.analyzeSubquery(stmt);
+        const width: usize = if (value.* == .row_constructor) value.row_constructor.len else 1;
+        if (columns.len > 0 and columns.len != width) {
+            const text = "IN needs a subquery with {d} column(s), not {d}";
+            return self.addError(.column_count_mismatch, text, .{ width, columns.len });
+        }
+        if (columns.len == 1) {
+            self.checkComparableTypes(self.typeOf(value), columns[0].column_type);
+        }
+    }
+
+    fn analyzeSubquery(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
         const ctes_start = self.ctes_start;
         self.ctes_start = self.ctes.items.len;
         defer self.ctes_start = ctes_start;
-        if (!self.openScope()) return;
+        if (!self.openScope()) return &.{};
         defer self.closeScope();
-        _ = self.analyzeSelect(stmt);
+        return self.analyzeSelect(stmt);
     }
 
     /// Analyze the body of a SELECT (FROM, JOINs, columns, WHERE, GROUP BY, HAVING).
@@ -656,13 +673,47 @@ pub const Analyzer = struct {
         return columns.items;
     }
 
-    /// The type of a column, and `.untyped` for any other expression.
+    /// The type of an expression, and `.untyped` if only its value tells.
     fn typeOf(self: *Analyzer, expr: *const ast.Expr) ColumnType {
-        if (expr.* != .column_ref) return .untyped;
-        return switch (self.findColumn(expr.column_ref)) {
-            .column => |column| column.column_type,
+        return switch (expr.*) {
+            .column_ref => |name| switch (self.findColumn(name)) {
+                .column => |column| column.column_type,
+                else => .untyped,
+            },
+            .integer_literal => .integer,
+            .float_literal => .real,
+            .numeric_literal => .numeric,
+            .blob_literal => .blob,
+            .cast => |conversion| catalog_mod.columnTypeFromAst(conversion.target_type),
+            .paren => |inner| self.typeOf(inner),
+            .unary_op => |operation| switch (operation.op) {
+                .not => .boolean,
+                else => self.typeOf(operation.operand),
+            },
+            .boolean_literal,
+            .between,
+            .in_list,
+            .is_null,
+            .is_distinct_from,
+            .is_json,
+            .like,
+            .any,
+            .all,
+            .exists,
+            => .boolean,
+            // A text of the statement takes the type that the place needs.
             else => .untyped,
         };
+    }
+
+    /// A comparison of two types that have no order between them is an error, as in PostgreSQL.
+    fn checkComparable(self: *Analyzer, left: *const ast.Expr, right: *const ast.Expr) void {
+        self.checkComparableTypes(self.typeOf(left), self.typeOf(right));
+    }
+
+    fn checkComparableTypes(self: *Analyzer, left: ColumnType, right: ColumnType) void {
+        if (left.isComparableWith(right)) return;
+        self.addError(.type_mismatch, "cannot compare {t} with {t}", .{ left, right });
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
@@ -1533,6 +1584,7 @@ pub const Analyzer = struct {
         switch (expr.*) {
             .integer_literal,
             .float_literal,
+            .numeric_literal,
             .string_literal,
             .blob_literal,
             .boolean_literal,
@@ -1556,6 +1608,16 @@ pub const Analyzer = struct {
             .binary_op => |b| {
                 self.analyzeExpr(b.left);
                 self.analyzeExpr(b.right);
+                switch (b.op) {
+                    .equal,
+                    .not_equal,
+                    .less_than,
+                    .greater_than,
+                    .less_than_or_equal,
+                    .greater_than_or_equal,
+                    => self.checkComparable(b.left, b.right),
+                    else => {},
+                }
             },
             .function_call => |f| {
                 if (isMatchRecognizeNavFunction(f.name) and self.mr_pattern_vars == null) {
@@ -1593,10 +1655,18 @@ pub const Analyzer = struct {
                 self.analyzeExpr(b.expr);
                 self.analyzeExpr(b.low);
                 self.analyzeExpr(b.high);
+                self.checkComparable(b.expr, b.low);
+                self.checkComparable(b.expr, b.high);
             },
             .in_list => |il| {
                 self.analyzeExpr(il.expr);
-                for (il.list) |item| self.analyzeExpr(item);
+                if (il.list.len == 1 and il.list[0].* == .subquery) {
+                    return self.analyzeInSubquery(il.expr, il.list[0].subquery);
+                }
+                for (il.list) |item| {
+                    self.analyzeExpr(item);
+                    self.checkComparable(il.expr, item);
+                }
             },
             .is_null => |isn| {
                 self.analyzeExpr(isn.expr);
@@ -1604,6 +1674,7 @@ pub const Analyzer = struct {
             .is_distinct_from => |idf| {
                 self.analyzeExpr(idf.left);
                 self.analyzeExpr(idf.right);
+                self.checkComparable(idf.left, idf.right);
             },
             .is_json => |ij| {
                 self.analyzeExpr(ij.expr);
@@ -1616,6 +1687,7 @@ pub const Analyzer = struct {
                 if (c.operand) |op| self.analyzeExpr(op);
                 for (c.when_clauses) |wc| {
                     self.analyzeExpr(wc.condition);
+                    if (c.operand) |operand| self.checkComparable(operand, wc.condition);
                     self.analyzeExpr(wc.result);
                 }
                 if (c.else_expr) |el| self.analyzeExpr(el);
@@ -1653,8 +1725,8 @@ pub const Analyzer = struct {
                 self.analyzeExpr(all_expr.expr);
                 self.analyzeExpr(all_expr.array);
             },
-            .subquery => |query| self.analyzeSubquery(query),
-            .exists => |exists| self.analyzeSubquery(exists.subquery),
+            .subquery => |query| _ = self.analyzeSubquery(query),
+            .exists => |exists| _ = self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
                 // Analyze arguments and ORDER BY expressions
                 for (osa.args) |arg| self.analyzeExpr(arg);

@@ -40,6 +40,20 @@ pub const DataType = enum {
     type_tsquery,
 };
 
+/// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
+/// Zero stands for no limit.
+pub const TypeModifier = struct {
+    element: ?DataType = null,
+    length: u32 = 0,
+    precision: u8 = 0,
+    scale: u8 = 0,
+};
+
+pub const TypeName = struct {
+    data_type: DataType,
+    modifier: TypeModifier = .{},
+};
+
 /// Which JSON shape `IS JSON` should accept. `.value` accepts any valid JSON
 /// document (the bare `IS JSON` form); the others narrow to a specific shape.
 pub const JsonTypeCheck = enum {
@@ -81,6 +95,7 @@ pub const ForeignKeyAction = enum {
 pub const ColumnDef = struct {
     name: []const u8,
     data_type: ?DataType = null,
+    modifier: TypeModifier = .{},
     constraints: []const ColumnConstraint = &.{},
     generated_expr_sql: ?[]const u8 = null,
 };
@@ -237,6 +252,8 @@ pub const Expr = union(enum) {
     integer_literal: i64,
     /// Float literal
     float_literal: f64,
+    /// A number with more digits than an i64 or an f64 keeps, as it is written.
+    numeric_literal: []const u8,
     /// String literal (without quotes)
     string_literal: []const u8,
     /// Blob literal
@@ -316,6 +333,7 @@ pub const Expr = union(enum) {
     cast: struct {
         expr: *const Expr,
         target_type: DataType,
+        modifier: TypeModifier = .{},
     },
     /// Parenthesized expression
     paren: *const Expr,
