@@ -31,6 +31,7 @@ pub const ast = @import("sql/ast.zig");
 pub const parser = @import("sql/parser.zig");
 pub const parser_fuzz = @import("sql/parser_fuzz.zig");
 pub const catalog = @import("sql/catalog.zig");
+pub const cast = @import("sql/cast.zig");
 pub const analyzer = @import("sql/analyzer.zig");
 pub const planner = @import("sql/planner.zig");
 pub const optimizer = @import("sql/optimizer.zig");
