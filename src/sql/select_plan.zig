@@ -914,6 +914,26 @@ fn isStar(expr: *const Expr) bool {
     return expr.* == .column_ref and std.mem.eql(u8, expr.column_ref.name, "*");
 }
 
+const one: Expr = .{ .integer_literal = 1 };
+const one_column = [_]ast.ResultColumn{.{ .expr = .{ .value = &one } }};
+
+/// A query that has rows whenever `stmt` has them, for EXISTS. It leaves out the SELECT list if
+/// that says nothing about it, so an error in the list is no error of EXISTS.
+pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
+    if (stmt.set_operation != null or stmt.group_by_spec != null or stmt.having != null or
+        stmt.limit != null or stmt.offset != null) return stmt;
+    for (stmt.columns) |column| {
+        if (column == .expr and contains(.aggregate, column.expr.value)) return stmt;
+    }
+    var query = stmt;
+    query.columns = &one_column;
+    query.group_by = &.{};
+    query.distinct = false;
+    query.distinct_on = &.{};
+    query.order_by = &.{};
+    return query;
+}
+
 const Call = enum { aggregate, window };
 
 /// Whether an expression has an aggregate or a window function of its own query in it.

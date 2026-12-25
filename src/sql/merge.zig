@@ -12,6 +12,7 @@ const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
+const policy = @import("policy.zig");
 
 const ChangedRow = Database.ChangedRow;
 const Database = engine.Database;
@@ -35,23 +36,37 @@ pub fn execute(
     try db.checkWriteAllowed();
     const stmt = plan.merge.?;
 
-    const target = try db.writeTarget(arena, stmt.target, .update);
+    const write: policy.Write = .{ .kind = .update, .reads_rows = false };
+    const target = try db.writeTarget(arena, stmt.target, write);
     defer target.table.deinit(db.allocator);
     if (target.view != null) return EngineError.ViewNotUpdatable;
     try db.ssiRegisterRead(target.table.data_root_page_id);
     try db.ssiRegisterWrite(target.table.data_root_page_id);
 
+    const table_name = target.table.name;
+    const readable = try policy.condition(db, arena, table_name, .select, .existing);
+    const inserts = try policy.forWrite(
+        db,
+        arena,
+        table_name,
+        .{ .kind = .insert, .reads_rows = false },
+    );
+    const deletes = try policy.forWrite(
+        db,
+        arena,
+        table_name,
+        .{ .kind = .delete, .reads_rows = false },
+    );
     var insert_target = target;
-    insert_target.conditions = .{ null, null };
-    insert_target.policies = try db.rlsPolicies(arena, target.table.name, .insert);
+    insert_target.row_policies = inserts.new;
     var merge: Merge = .{
         .db = db,
         .arena = arena,
         .stmt = stmt,
         .target = &target,
         .insert_target = &insert_target,
-        .readable = try db.buildRlsUsingExpr(arena, target.table.name, .select),
-        .deletable = try db.buildRlsUsingExpr(arena, target.table.name, .delete),
+        .readable = readable,
+        .delete_policies = deletes.existing,
     };
     try merge.readClauses();
     merge.fireBeforeTriggers();
@@ -92,7 +107,7 @@ const Merge = struct {
     insert_target: *const WriteTarget,
     /// Which rows of the target the policies let the statement read, and which ones delete.
     readable: ?*const ast.Expr,
-    deletable: ?*const ast.Expr,
+    delete_policies: []const *const ast.Expr,
     clauses: []const Clause = &.{},
     source: []const []const Value = &.{},
     /// For each row of the source: whether ON is true for some row of the target.
@@ -197,7 +212,9 @@ const Merge = struct {
             const scratch = scan.scratch.allocator();
             @memcpy(self.pair.values[0..stored.values.len], stored.values);
             const row = self.targetRow();
-            if (!try self.isAllowed(scratch, self.readable, &row)) continue;
+            if (self.readable) |condition| {
+                if (!try self.db.isTrue(scratch, condition, &row)) continue;
+            }
             try self.visitTargetRow(scratch, stored);
         }
     }
@@ -264,15 +281,6 @@ const Merge = struct {
         return .nothing;
     }
 
-    fn isAllowed(
-        self: *Merge,
-        scratch: Allocator,
-        policy: ?*const ast.Expr,
-        row: *const Row,
-    ) EngineError!bool {
-        return self.db.isTrue(scratch, policy orelse return true, row);
-    }
-
     /// Takes down the change of a row of the target. `row` is what the clause can read.
     fn change(
         self: *Merge,
@@ -282,31 +290,31 @@ const Merge = struct {
         row: *const Row,
     ) EngineError!void {
         const gpa = self.arena.allocator();
-        const target_row = self.targetRow();
         switch (action) {
             .nothing => {},
             .delete => {
-                if (!try self.isAllowed(scratch, self.deletable, &target_row)) {
-                    return EngineError.RlsPolicyViolation;
-                }
+                const policies = self.delete_policies;
+                try self.db.checkPolicies(scratch, self.target, policies, stored.values);
                 try self.db.lockRow(&self.target.table, stored.key);
                 try self.deletes.append(gpa, try stored.dupe(gpa));
             },
             .update => |update| {
-                for (self.target.conditions) |condition| {
-                    if (!try self.isAllowed(scratch, condition, &target_row)) {
-                        return EngineError.RlsPolicyViolation;
-                    }
-                }
+                const policies = self.target.conditions;
+                try self.db.checkPolicies(scratch, self.target, policies, stored.values);
                 try self.db.lockRow(&self.target.table, stored.key);
-                try self.updates.append(gpa, try self.db.updateOf(
+                const changed = try self.db.updateOf(
                     gpa,
                     self.target,
                     stored,
                     update.assignments,
                     update.columns,
                     row,
-                ));
+                );
+                if (self.readable) |condition| {
+                    const new_values = changed.new_values;
+                    try self.db.checkPolicies(gpa, self.target, &.{condition}, new_values);
+                }
+                try self.updates.append(gpa, changed);
             },
             .insert => unreachable, // The parser refuses it here.
         }

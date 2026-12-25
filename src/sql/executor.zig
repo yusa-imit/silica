@@ -26,6 +26,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
 const select_plan = @import("select_plan.zig");
+const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
 const hash_index_mod = @import("../storage/hash_index.zig");
@@ -1345,6 +1346,9 @@ pub const EvalError = cast.Error || error{
     ColumnNotFound,
     UnsupportedExpression,
     InvalidPattern,
+    /// A subquery that stands for one value has more than one row.
+    CardinalityViolation,
+    StorageError,
 };
 
 /// Vtable for executing subqueries at the engine level.
@@ -1356,6 +1360,7 @@ pub const SubqueryEvaluator = struct {
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
+        rows: Rows,
     ) EvalError!Value,
     eval_exists_fn: *const fn (
         ptr: *anyopaque,
@@ -1371,13 +1376,30 @@ pub const SubqueryEvaluator = struct {
         needle: Operand,
     ) EvalError!Truth,
 
+    /// How many rows a query that stands for one value can have.
+    pub const Rows = enum {
+        /// More than one row is an error.
+        at_most_one,
+        /// Only the first row counts, as for a function.
+        any_number,
+    };
+
+    /// The evaluator of the database that has the catalog.
+    pub fn of(catalog: ?*const Catalog) EvalError!*const SubqueryEvaluator {
+        const db_catalog = catalog orelse return error.UnsupportedExpression;
+        const evaluator = db_catalog.subquery_evaluator orelse return error.UnsupportedExpression;
+        return @ptrCast(@alignCast(evaluator));
+    }
+
+    /// The value of a query, or NULL if it has no row.
     pub fn evalScalar(
         self: *const SubqueryEvaluator,
         allocator: Allocator,
         stmt: *const ast.SelectStmt,
         row: *const Row,
+        rows: Rows,
     ) EvalError!Value {
-        return self.eval_scalar_fn(self.ptr, allocator, stmt, row);
+        return self.eval_scalar_fn(self.ptr, allocator, stmt, row, rows);
     }
     pub fn evalExists(
         self: *const SubqueryEvaluator,
@@ -1448,7 +1470,7 @@ pub const Operand = struct {
 
     /// A text that stands in the statement has no type of its own. It takes the type of the value
     /// that it is compared with: `id = '7'` compares numbers.
-    fn isUntyped(operand: Operand) bool {
+    pub fn isUntyped(operand: Operand) bool {
         var expr = operand.expr orelse return false;
         while (expr.* == .paren) expr = expr.paren;
         return expr.* == .string_literal and operand.value == .text;
@@ -1507,9 +1529,7 @@ fn evalInList(
     defer value.free(allocator);
 
     if (list.len == 1 and list[0].* == .subquery) {
-        const evaluator_ptr = if (catalog) |c| c.subquery_evaluator else null;
-        const evaluator: *SubqueryEvaluator =
-            @ptrCast(@alignCast(evaluator_ptr orelse return EvalError.UnsupportedExpression));
+        const evaluator: *const SubqueryEvaluator = try .of(catalog);
         const needle: Operand = .{ .value = value, .expr = expr };
         return evaluator.evalContains(allocator, list[0].subquery, row, needle);
     }
@@ -1803,26 +1823,14 @@ pub fn evalExpr(
             return evalQuantified(io, allocator, .all, quantified, row, catalog);
         },
 
-        .subquery => |sel| {
-            const cat = catalog orelse return EvalError.UnsupportedExpression;
-            const ev_ptr = cat.subquery_evaluator orelse return EvalError.UnsupportedExpression;
-            const evaluator: *SubqueryEvaluator = @ptrCast(@alignCast(ev_ptr));
-            return evaluator.evalScalar(
-                allocator,
-                sel,
-                row,
-            ) catch return EvalError.UnsupportedExpression;
+        .subquery => |query| {
+            const evaluator: *const SubqueryEvaluator = try .of(catalog);
+            return evaluator.evalScalar(allocator, query, row, .at_most_one);
         },
 
         .exists => |ex| {
-            const cat = catalog orelse return EvalError.UnsupportedExpression;
-            const ev_ptr = cat.subquery_evaluator orelse return EvalError.UnsupportedExpression;
-            const evaluator: *SubqueryEvaluator = @ptrCast(@alignCast(ev_ptr));
-            const found = evaluator.evalExists(
-                allocator,
-                ex.subquery,
-                row,
-            ) catch return EvalError.UnsupportedExpression;
+            const evaluator: *const SubqueryEvaluator = try .of(catalog);
+            const found = try evaluator.evalExists(allocator, ex.subquery, row);
             return .{ .boolean = if (ex.negated) !found else found };
         },
 
@@ -1841,19 +1849,9 @@ pub fn evalExpr(
             return .{ .array = elems };
         },
 
-        .bind_parameter => |param| {
-            // Resolve positional parameters ($1, $2, etc.) by looking them up
-            // in the current row (which contains function parameters).
-            // The parser converts $N to 0-based index (N-1), so $1 = param 0, $2 = param 1, etc.
-            if (param < row.values.len) {
-                return row.values[param].dupe(allocator) catch return EvalError.OutOfMemory;
-            }
-            // If positional parameter index is out of range, return NULL
-            return .null_value;
-        },
-
-        // Unsupported in row-level evaluation (aggregates handled in AggregateExecutor)
-        .ordered_set_agg => return EvalError.UnsupportedExpression,
+        // The values of parameters are put in their places before a statement runs. Aggregates are
+        // in the plan.
+        .bind_parameter, .ordered_set_agg => return EvalError.UnsupportedExpression,
     }
 }
 
@@ -3948,6 +3946,7 @@ fn countBTreeLeafPages(
     return leaf_count;
 }
 
+/// The value of a function call. The caller owns it.
 fn evalFunctionCall(
     io: Io,
     allocator: Allocator,
@@ -3955,7 +3954,31 @@ fn evalFunctionCall(
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Value {
-    // Built-in scalar functions
+    if (evalBuiltin(io, allocator, fc, row, catalog)) |value| return value else |err| switch (err) {
+        error.UnknownFunction => {},
+        else => |eval_error| return eval_error,
+    }
+
+    // A function that calls itself takes stack for each call. `evalBuiltin` needs a lot of it, so
+    // it has to be over by now.
+    const db_catalog = catalog orelse return error.UnsupportedExpression;
+    const function = db_catalog.getFunction(fc.name) catch |err| return switch (err) {
+        error.TypeNotFound => error.UnsupportedExpression, // The database has no such function.
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StorageError,
+    };
+    defer function.deinit();
+    return sql_function.call(io, allocator, db_catalog, &function, fc.args, row);
+}
+
+/// The value of a built-in function.
+fn evalBuiltin(
+    io: Io,
+    allocator: Allocator,
+    fc: anytype,
+    row: *const Row,
+    catalog: ?*Catalog,
+) (EvalError || error{UnknownFunction})!Value {
     if (std.ascii.eqlIgnoreCase(fc.name, "abs")) {
         if (fc.args.len != 1) return EvalError.TypeError;
         const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
@@ -4454,128 +4477,6 @@ fn evalFunctionCall(
 
         const headline = try generateHeadline(allocator, document, tsquery);
         return Value{ .text = headline };
-    }
-
-    // User-defined functions: look up in catalog and execute
-    if (catalog) |cat| {
-        if (cat.getFunction(fc.name)) |func_info| {
-            defer func_info.deinit();
-
-            // For now, only support SQL-language scalar functions
-            if (!std.mem.eql(u8, func_info.language, "sql")) {
-                return EvalError.UnsupportedExpression; // Non-SQL languages not yet implemented
-            }
-
-            // Verify parameter count
-            if (fc.args.len != func_info.parameters.len) {
-                return EvalError.TypeError;
-            }
-
-            // Evaluate arguments
-            const arg_values =
-                allocator.alloc(Value, fc.args.len) catch return EvalError.OutOfMemory;
-            defer allocator.free(arg_values);
-            var inited_args: usize = 0;
-            defer {
-                for (arg_values[0..inited_args]) |*v| v.free(allocator);
-            }
-
-            for (fc.args, 0..) |arg_expr, i| {
-                arg_values[i] = try evalExpr(io, allocator, arg_expr, row, catalog);
-                inited_args += 1;
-            }
-
-            // Execute SQL-language scalar function
-            // The body is a SQL expression (e.g., "UPPER($1) || ' ' || LOWER($2)")
-            // We need to create a temporary row with parameter bindings
-            var param_row = blk: {
-                const param_columns = allocator.alloc(
-                    []const u8,
-                    func_info.parameters.len,
-                ) catch return EvalError.OutOfMemory;
-                const param_values = allocator.alloc(
-                    Value,
-                    func_info.parameters.len,
-                ) catch return EvalError.OutOfMemory;
-
-                for (func_info.parameters, 0..) |param, i| {
-                    param_columns[i] = param.name;
-                    param_values[i] = try arg_values[i].dupe(allocator);
-                }
-
-                break :blk Row{
-                    .columns = param_columns,
-                    .values = param_values,
-                    .allocator = allocator,
-                };
-            };
-            defer param_row.deinit();
-
-            // Parse and evaluate the function body
-            const result = switch (func_info.return_type) {
-                .scalar => blk: {
-                    // SQL function bodies can be either:
-                    // 1. A bare expression: 'x + 1' → wrap in SELECT
-                    // 2. A SELECT statement: 'SELECT x + 1' → use as-is
-                    const trimmed_body = std.mem.trim(u8, func_info.body, " \t\n\r");
-                    const is_select_stmt = trimmed_body.len >= 6 and
-                        std.ascii.eqlIgnoreCase(trimmed_body[0..6], "SELECT");
-
-                    const sql_to_parse = if (is_select_stmt)
-                        func_info.body
-                    else
-                        std.fmt.allocPrint(allocator, "SELECT {s}", .{func_info.body}) catch {
-                            break :blk Value.null_value;
-                        };
-
-                    defer if (!is_select_stmt) allocator.free(sql_to_parse);
-
-                    var ast_arena = ast.AstArena.init(allocator);
-                    defer ast_arena.deinit();
-
-                    var parser = parser_mod.Parser.init(allocator, sql_to_parse, &ast_arena) catch {
-                        // Parser initialization failed
-                        break :blk Value.null_value;
-                    };
-                    defer parser.deinit();
-
-                    const stmt = parser.parseStatement() catch {
-                        // Parse error - return null
-                        break :blk Value.null_value;
-                    };
-
-                    // Extract the expression from the SELECT statement
-                    const expr: *const ast.Expr = if (stmt) |s| blk2: {
-                        switch (s) {
-                            .select => |sel| {
-                                if (sel.columns.len != 1) break :blk Value.null_value;
-                                switch (sel.columns[0]) {
-                                    .expr => |e| break :blk2 e.value,
-                                    else => break :blk Value.null_value,
-                                }
-                            },
-                            else => break :blk Value.null_value,
-                        }
-                    } else break :blk Value.null_value;
-
-                    // Evaluate the expression with the parameter row
-                    const expr_result = evalExpr(io, allocator, expr, &param_row, catalog) catch {
-                        // Evaluation error - return null
-                        break :blk Value.null_value;
-                    };
-
-                    break :blk expr_result;
-                },
-                .table, .setof => {
-                    // Set-returning functions not yet supported in scalar context
-                    return EvalError.UnsupportedExpression;
-                },
-            };
-
-            return result;
-        } else |_| {
-            // Function not found in catalog — fall through
-        }
     }
 
     // JSON built-in functions
@@ -7788,7 +7689,7 @@ fn evalFunctionCall(
         return Value{ .boolean = result != .null_value };
     }
 
-    return EvalError.UnsupportedExpression;
+    return error.UnknownFunction;
 }
 
 /// Navigate a SQL/JSON path (e.g. '$.key', '$.a[0].b') within a JSON value.

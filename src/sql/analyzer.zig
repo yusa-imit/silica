@@ -470,6 +470,11 @@ pub const Analyzer = struct {
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
         for (stmt.ctes) |*cte| self.analyzeCte(cte, stmt.recursive);
 
+        // There is one LIMIT for all rows, so it cannot read them. The tables are not there yet.
+        assert(self.currentTables().len == 0);
+        if (stmt.limit) |limit| self.analyzeExpr(limit);
+        if (stmt.offset) |offset| self.analyzeExpr(offset);
+
         self.analyzeSelectBody(stmt);
         const columns = self.outputColumns(stmt);
         // Its first SELECT gives the columns. The ones after it read them.
@@ -1335,17 +1340,10 @@ pub const Analyzer = struct {
             },
         }
 
-        // Validate USING expression if present
-        if (stmt.using_expr) |*expr| {
-            self.analyzeExpr(expr);
-        }
-
-        // Validate WITH CHECK expression if present
-        if (stmt.with_check_expr) |*expr| {
-            self.analyzeExpr(expr);
-        }
-
-        // Note: Table existence is checked at catalog layer during execution
+        // The conditions read a row of the table.
+        if (!self.addTableToScope(stmt.table_name, null)) return;
+        if (stmt.using_expr) |*expr| self.analyzeExpr(expr);
+        if (stmt.with_check_expr) |*expr| self.analyzeExpr(expr);
     }
 
     fn analyzeDropPolicy(self: *Analyzer, stmt: *const ast.DropPolicyStmt) void {
@@ -1381,7 +1379,7 @@ pub const Analyzer = struct {
             );
         }
 
-        // Note: Table existence is checked at catalog layer during execution
+        _ = self.addTableToScope(stmt.table_name, null);
     }
 
     // ── WITH ───────────────────────────
@@ -1743,7 +1741,13 @@ pub const Analyzer = struct {
                 self.analyzeExpr(all_expr.expr);
                 self.analyzeExpr(all_expr.array);
             },
-            .subquery => |query| _ = self.analyzeSubquery(query),
+            .subquery => |query| {
+                const columns = self.analyzeSubquery(query);
+                if (columns.len > 1) {
+                    const text = "a subquery that stands for a value needs 1 column, not {d}";
+                    self.addError(.column_count_mismatch, text, .{columns.len});
+                }
+            },
             .exists => |exists| _ = self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
                 // Analyze arguments and ORDER BY expressions
@@ -3423,6 +3427,7 @@ test "CREATE POLICY: valid permissive SELECT policy passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("documents", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const using_expr = ast.Expr{ .boolean_literal = true };
     const stmt = ast.CreatePolicyStmt{
@@ -3445,6 +3450,7 @@ test "CREATE POLICY: valid restrictive UPDATE policy with both clauses passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("posts", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const using_expr = ast.Expr{ .integer_literal = 1 };
     const check_expr = ast.Expr{ .integer_literal = 2 };
@@ -3468,6 +3474,7 @@ test "CREATE POLICY: valid INSERT policy with WITH CHECK clause passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("users", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const check_expr = ast.Expr{ .boolean_literal = true };
     const stmt = ast.CreatePolicyStmt{
@@ -3588,6 +3595,7 @@ test "CREATE POLICY: ALL command with both clauses passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("everything", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const using_expr = ast.Expr{ .boolean_literal = true };
     const check_expr = ast.Expr{ .boolean_literal = false };
@@ -3682,6 +3690,7 @@ test "ALTER TABLE RLS: valid ENABLE passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("sensitive_data", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const stmt = ast.AlterTableRLSStmt{
         .table_name = "sensitive_data",
@@ -3700,6 +3709,7 @@ test "ALTER TABLE RLS: valid DISABLE passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("public_data", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const stmt = ast.AlterTableRLSStmt{
         .table_name = "public_data",
@@ -3718,6 +3728,7 @@ test "ALTER TABLE RLS: valid FORCE ENABLE passes" {
     const allocator = std.testing.allocator;
     var schema = MemorySchema.init(allocator);
     defer schema.deinit();
+    schema.addTable("audit_log", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
     const stmt = ast.AlterTableRLSStmt{
         .table_name = "audit_log",

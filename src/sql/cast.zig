@@ -10,7 +10,7 @@ const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const Value = @import("executor.zig").Value;
 
-const ColumnType = catalog.ColumnType;
+pub const ColumnType = catalog.ColumnType;
 const TypeModifier = catalog.TypeModifier;
 
 pub const Error = error{

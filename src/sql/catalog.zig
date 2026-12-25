@@ -822,6 +822,8 @@ pub const Catalog = struct {
     pool: *BufferPool,
     /// Opaque pointer to SubqueryEvaluator vtable (set by Database after construction).
     subquery_evaluator: ?*anyopaque = null,
+    /// How many functions of the database are running, each called by the one before.
+    function_depth: u16 = 0,
     /// Current transaction ID (set by Database.execSQL for active transactions).
     current_xid: u32 = mvcc_mod.INVALID_XID,
 

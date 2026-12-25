@@ -36,12 +36,15 @@ const analyzer_mod = @import("analyzer.zig");
 const cast = @import("cast.zig");
 const csv = @import("csv.zig");
 const rewrite = @import("rewrite.zig");
+const select_plan = @import("select_plan.zig");
+const sql_function = @import("sql_function.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const executor_mod = @import("executor.zig");
 const index_entry_mod = @import("index_entry.zig");
 const merge_mod = @import("merge.zig");
+const policy_mod = @import("policy.zig");
 const btree_mod = @import("../storage/btree.zig");
 const hash_index_mod = @import("../storage/hash_index.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
@@ -615,7 +618,8 @@ pub const EngineError = error{
     CheckConstraintViolation,
     RlsPolicyViolation,
     ConstraintViolation,
-    /// Two rows are there where only one can be: MERGE would change a row twice.
+    /// Two rows are there where only one can be: MERGE would change a row twice, or a subquery
+    /// that stands for one value has them.
     CardinalityViolation,
     /// A text does not stand for a value of the type, such as 'abc' for an INTEGER.
     InvalidValue,
@@ -634,6 +638,8 @@ fn evalError(err: executor_mod.EvalError) EngineError {
         error.ValueOutOfRange => EngineError.ValueOutOfRange,
         error.TypeError => EngineError.TypeMismatch,
         error.DivisionByZero => EngineError.DivisionByZero,
+        error.CardinalityViolation => EngineError.CardinalityViolation,
+        error.StorageError => EngineError.StorageError,
         else => EngineError.ExecutionError,
     };
 }
@@ -908,6 +914,7 @@ const OperatorChain = struct {
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
+    policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
@@ -1011,6 +1018,8 @@ const OperatorChain = struct {
         if (self.subquery) |s| allocator.destroy(s);
         for (self.outer_row_ops.items) |op| allocator.destroy(op);
         self.outer_row_ops.deinit(allocator);
+        for (self.policy_ops.items) |op| op.destroy();
+        self.policy_ops.deinit(allocator);
         if (self.limit) |l| allocator.destroy(l);
         if (self.sort) |s| allocator.destroy(s);
         if (self.aggregate) |a| allocator.destroy(a);
@@ -1223,6 +1232,8 @@ pub const Database = struct {
     config: ConfigManager,
     /// Vtable for subquery evaluation (self-referential, initialized lazily on first exec).
     subquery_evaluator_vtable: executor_mod.SubqueryEvaluator = undefined,
+    /// How many conditions of policies are evaluated inside each other.
+    policy_depth: u8 = 0,
     /// Currently active transaction (null = auto-commit mode).
     current_txn: ?TransactionContext = null,
     /// Serializes all SQL execution against this Database instance. Server mode
@@ -2841,7 +2852,7 @@ pub const Database = struct {
         ops.locking_clauses = plan.locking_clauses;
         errdefer ops.deinit(self.allocator);
 
-        const iter = try self.openQuery(arena, plan, ops);
+        const iter = try self.openQuery(plan, ops);
         return .{
             .rows = iter,
             ._arena = arena,
@@ -2852,23 +2863,12 @@ pub const Database = struct {
     /// Starts to read the rows of a query. `ops` owns what reads them.
     fn openQuery(
         self: *Database,
-        arena: *AstArena,
         plan: LogicalPlan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         if (plan.ctes.len > 0) try self.materializeCtes(plan.ctes, ops);
 
-        // The rows that the policies of the table let this statement read.
-        var root = plan.root;
-        if (getPrimaryTableFromPlan(root)) |table_name| {
-            if (try self.buildRlsUsingExpr(arena, table_name, .select)) |predicate| {
-                root = try arena.create(PlanNode, .{
-                    .filter = .{ .input = root, .predicate = predicate },
-                });
-            }
-        }
-
-        return self.buildIterator(root, ops) catch EngineError.ExecutionError;
+        return self.buildIterator(plan.root, ops);
     }
 
     pub const QueryRows = struct {
@@ -2887,7 +2887,7 @@ pub const Database = struct {
         const ops = try self.allocator.create(OperatorChain);
         ops.* = .{};
         defer ops.deinit(self.allocator);
-        const iter = try self.openQuery(arena, plan, ops);
+        const iter = try self.openQuery(plan, ops);
         defer iter.close();
 
         var columns: []const []const u8 = &.{};
@@ -2905,72 +2905,6 @@ pub const Database = struct {
             try rows.append(gpa, values);
         }
         return .{ .columns = columns, .rows = rows.items };
-    }
-
-    /// Extract the primary table name from a plan node (if it's a simple scan).
-    fn getPrimaryTableFromPlan(node: *const PlanNode) ?[]const u8 {
-        return switch (node.*) {
-            .scan => |s| s.table,
-            .filter => |f| getPrimaryTableFromPlan(f.input),
-            .project => |p| getPrimaryTableFromPlan(p.input),
-            else => null,
-        };
-    }
-
-    /// The permissive policies of a table for a command. A policy that cannot be read is an
-    /// error: without it, the statement would see or write rows that it must not.
-    pub fn rlsPolicies(
-        self: *Database,
-        arena: *AstArena,
-        table_name: []const u8,
-        command: ast_mod.PolicyCommand,
-    ) EngineError![]const RlsPolicy {
-        if (!try self.catalog.isRLSEnabled(table_name)) return &.{};
-        const names = self.catalog.listPoliciesForTable(self.allocator, table_name) catch
-            return EngineError.StorageError;
-        defer {
-            for (names) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-
-        var policies: std.ArrayList(RlsPolicy) = .empty;
-        for (names) |name| {
-            const policy = self.catalog.getPolicy(table_name, name) catch
-                return EngineError.StorageError;
-            defer policy.deinit();
-            if (policy.policy_type != .permissive) continue;
-            if (policy.command != command and policy.command != .all) continue;
-            const using = policy.using_expr;
-            const with_check = policy.with_check_expr;
-            try policies.append(arena.allocator(), .{
-                .using = if (using) |sql| try parseStoredExpr(arena, sql) else null,
-                .with_check = if (with_check) |sql| try parseStoredExpr(arena, sql) else null,
-            });
-        }
-        return policies.items;
-    }
-
-    pub const RlsPolicy = struct {
-        using: ?*const ast_mod.Expr,
-        with_check: ?*const ast_mod.Expr,
-    };
-
-    /// The rows that the policies of a table let a command read: those that one USING takes. Null
-    /// means all rows.
-    pub fn buildRlsUsingExpr(
-        self: *Database,
-        arena: *AstArena,
-        table_name: []const u8,
-        command: ast_mod.PolicyCommand,
-    ) EngineError!?*const ast_mod.Expr {
-        var result: ?*const ast_mod.Expr = null;
-        for (try self.rlsPolicies(arena, table_name, command)) |policy| {
-            const using = policy.using orelse continue;
-            result = if (result) |left| try arena.create(ast_mod.Expr, .{
-                .binary_op = .{ .left = left, .right = using, .op = .@"or" },
-            }) else using;
-        }
-        return result;
     }
 
     /// Recursively translate a PlanNode tree into an executor RowIterator chain.
@@ -2996,7 +2930,7 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         return switch (node.*) {
-            .scan => |s| self.buildScan(s, ops),
+            .scan => |s| self.buildReadableScan(s, ops),
             .table_function_scan => |tfs| self.buildTableFunctionScan(tfs, ops),
             .values_table_scan => |vts| self.buildValuesTableScan(vts, ops),
             .filter => |f| self.buildFilter(f, ops),
@@ -3033,6 +2967,40 @@ pub const Database = struct {
         );
         ops.match_recognize = match_recognize_op;
         return match_recognize_op.iterator();
+    }
+
+    /// The rows of a scan that the policies of the table let a statement read.
+    fn buildReadableScan(
+        self: *Database,
+        scan: PlanNode.Scan,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        if (!try self.hasPolicies(scan, ops)) return self.buildScan(scan, ops);
+        var whole = scan;
+        // The policies can read columns that the statement does not.
+        whole.index_only = false;
+        return self.readableRows(scan, try self.buildScan(whole, ops), ops);
+    }
+
+    fn hasPolicies(
+        self: *Database,
+        scan: PlanNode.Scan,
+        ops: *const OperatorChain,
+    ) EngineError!bool {
+        if (ops.cte_materialized) |ctes| if (ctes.contains(scan.table)) return false;
+        return self.catalog.isRLSEnabled(scan.table);
+    }
+
+    fn readableRows(
+        self: *Database,
+        scan: PlanNode.Scan,
+        input: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const op = try policy_mod.PolicyOp.create(self, input, scan.table);
+        errdefer op.destroy();
+        try ops.policy_ops.append(self.allocator, op);
+        return op.iterator();
     }
 
     fn buildScan(
@@ -4898,10 +4866,16 @@ pub const Database = struct {
         // Try index selection: if the predicate is `col = literal` and the
         // input is a table scan on a table with an index on that column,
         // use IndexScanOp for a direct B+Tree lookup instead of full scan.
-        if (filter.input.* == .scan) {
+        const is_scan = filter.input.* == .scan;
+        const has_policies = is_scan and try self.hasPolicies(filter.input.scan, ops);
+        if (is_scan) {
             if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, ops)) |iter| {
-                return iter;
+                return if (has_policies) self.readableRows(filter.input.scan, iter, ops) else iter;
             }
+        }
+        // The indexes below give rows that the condition reads again. It must not read rows that
+        // the policies hide, because its errors tell what is in them.
+        if (is_scan and !has_policies) {
             // GIN `consistent` can be lossy, so the scan is always wrapped in a
             // FilterOp recheck of the original predicate — never optimize this away.
             if (self.tryBuildGinIndexScan(filter.input.scan, filter.predicate, ops)) |iter| {
@@ -5335,20 +5309,8 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(limit.input, ops);
 
-        // Evaluate limit/offset expressions (they should be integer literals)
-        const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        const limit_count: ?u64 = if (limit.limit_expr) |expr| blk: {
-            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
-                break :blk null;
-            defer val.free(self.allocator);
-            break :blk if (val.toInteger()) |i| @intCast(i) else null;
-        } else null;
-        const offset_count: u64 = if (limit.offset_expr) |expr| blk: {
-            const val = evalExpr(self.io, self.allocator, expr, &empty_row, null) catch
-                break :blk 0;
-            defer val.free(self.allocator);
-            break :blk if (val.toInteger()) |i| @intCast(i) else 0;
-        } else 0;
+        const limit_count = try self.evalRowCount(limit.limit_expr, ops);
+        const offset_count = try self.evalRowCount(limit.offset_expr, ops) orelse 0;
 
         const limit_op = self.allocator.create(LimitOp) catch return EngineError.OutOfMemory;
         limit_op.* = LimitOp.init(self.io, self.allocator, input, limit_count, offset_count);
@@ -5357,6 +5319,25 @@ pub const Database = struct {
         limit_op.catalog = &self.catalog;
         ops.limit = limit_op;
         return limit_op.iterator();
+    }
+
+    /// The number in LIMIT or OFFSET. NULL is the same as no such clause.
+    fn evalRowCount(
+        self: *Database,
+        clause: ?*const ast_mod.Expr,
+        ops: *const OperatorChain,
+    ) EngineError!?u64 {
+        const expr = clause orelse return null;
+        const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
+        const row = ops.outer_row orelse &no_row;
+        const value = evalExpr(self.io, self.allocator, expr, row, &self.catalog) catch |err|
+            return evalError(err);
+        defer value.free(self.allocator);
+        const integer: cast.Target = .{ .column_type = .integer };
+        const count = cast.cast(self.allocator, value, integer, .assignment) catch |err|
+            return evalError(err);
+        if (count == .null_value) return null;
+        return std.math.cast(u64, count.integer) orelse EngineError.ValueOutOfRange;
     }
 
     fn buildSort(
@@ -5538,13 +5519,14 @@ pub const Database = struct {
         columns: []const TargetColumn,
         /// What a row has to fulfil beside the WHERE of the statement: the WHERE of the view, and
         /// the policies of the table.
-        conditions: [2]?*const ast_mod.Expr,
+        conditions: []const *const ast_mod.Expr,
         /// What each column gets if the statement gives it nothing. Null stands for NULL.
         defaults: []const ?*const ast_mod.Expr,
         /// The CHECK of each column that has one, and what the generated columns compute.
         checks: []const *const ast_mod.Expr,
         generated: []const GeneratedColumn,
-        policies: []const RlsPolicy,
+        /// What the policies of the table ask of a new row.
+        row_policies: []const *const ast_mod.Expr,
     };
 
     pub const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
@@ -5562,7 +5544,7 @@ pub const Database = struct {
         self: *Database,
         arena: *AstArena,
         name: []const u8,
-        command: ast_mod.PolicyCommand,
+        command: policy_mod.Write,
     ) EngineError!WriteTarget {
         const is_table = self.catalog.tableExists(name) catch return EngineError.StorageError;
         const view: ?UpdatableViewInfo = if (is_table)
@@ -5581,7 +5563,7 @@ pub const Database = struct {
         @memset(defaults, null);
         var checks: std.ArrayList(*const ast_mod.Expr) = .empty;
         var generated: std.ArrayList(GeneratedColumn) = .empty;
-        if (command != .delete) for (table.columns, 0..) |column, i| {
+        if (command.kind != .delete) for (table.columns, 0..) |column, i| {
             if (column.default_expr.len > 0) {
                 defaults[i] = try parseStoredExpr(arena, column.default_expr);
             }
@@ -5595,20 +5577,24 @@ pub const Database = struct {
             }
         };
 
-        const reads_rows = command != .insert;
+        const policies = try policy_mod.forWrite(self, arena, table.name, command);
+        var conditions: std.ArrayList(*const ast_mod.Expr) = .empty;
+        if (command.kind != .insert) {
+            if (view) |info| if (info.where_clause) |where| {
+                try conditions.append(arena.allocator(), where);
+            };
+            try conditions.appendSlice(arena.allocator(), policies.existing);
+        }
         return .{
             .table = table,
             .names = names,
             .view = view,
             .columns = try targetColumns(arena.allocator(), &table, view),
-            .conditions = if (reads_rows) .{
-                if (view) |info| info.where_clause else null,
-                try self.buildRlsUsingExpr(arena, table.name, command),
-            } else .{ null, null },
+            .conditions = conditions.items,
             .defaults = defaults,
             .checks = checks.items,
             .generated = generated.items,
-            .policies = try self.rlsPolicies(arena, table.name, command),
+            .row_policies = policies.new,
         };
     }
 
@@ -5760,8 +5746,7 @@ pub const Database = struct {
     ) EngineError!bool {
         const table_row = borrowedRow(arena, target.names, values);
         for (target.conditions) |condition| {
-            const expr = condition orelse continue;
-            if (!try self.isTrue(arena, expr, &table_row)) return false;
+            if (!try self.isTrue(arena, condition, &table_row)) return false;
         }
         const row = try self.namedRow(arena, target, values);
         return self.isTrue(arena, predicate orelse return true, &row);
@@ -5893,14 +5878,24 @@ pub const Database = struct {
         if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
             if (!try self.isTrue(gpa, where, &row)) return EngineError.CheckOptionViolation;
         };
-        for (target.policies) |policy| {
-            const condition = policy.with_check orelse continue;
+        try self.checkPolicies(gpa, target, target.row_policies, values);
+    }
+
+    pub fn checkPolicies(
+        self: *Database,
+        gpa: Allocator,
+        target: *const WriteTarget,
+        policies: []const *const ast_mod.Expr,
+        values: []const Value,
+    ) EngineError!void {
+        const row = borrowedRow(gpa, target.names, values);
+        for (policies) |condition| {
             if (!try self.isTrue(gpa, condition, &row)) return EngineError.RlsPolicyViolation;
         }
     }
 
     /// Parse an expression that the catalog keeps as text.
-    fn parseStoredExpr(arena: *AstArena, sql: []const u8) EngineError!*const ast_mod.Expr {
+    pub fn parseStoredExpr(arena: *AstArena, sql: []const u8) EngineError!*const ast_mod.Expr {
         const text = try arena.allocator().dupe(u8, sql);
         var parser = Parser.init(arena.allocator(), text, arena) catch
             return EngineError.ParseError;
@@ -6082,7 +6077,10 @@ pub const Database = struct {
             else => return EngineError.ExecutionError,
         };
 
-        const target = try self.writeTarget(arena, insert.table, .insert);
+        const target = try self.writeTarget(arena, insert.table, .{
+            .kind = .insert,
+            .reads_rows = insert.returning != null,
+        });
         defer target.table.deinit(self.allocator);
         const table = &target.table;
         // Register SSI write for SERIALIZABLE transactions
@@ -6669,10 +6667,18 @@ pub const Database = struct {
             return EngineError.StorageError;
         const old_row = readRow(gpa, table, old_data) catch return EngineError.StorageError;
 
+        // The row is there, so the policies cannot hide it from the statement: refuse it.
+        const policies = try policy_mod.forWrite(self, arena, table.name, .{
+            .kind = .update,
+            .reads_rows = true,
+        });
+        try self.checkPolicies(gpa, target, policies.existing, old_row.values);
+
         const assignments = on_conflict.assignments;
         const new_values =
             try self.assignOnConflict(gpa, target, assignments, old_row.values, excluded);
         try self.checkNewRow(gpa, target, new_values);
+        try self.checkPolicies(gpa, target, policies.new, new_values);
         const header = try self.newRowHeader();
         const update: RowUpdate = .{
             .key = row_key,
@@ -7097,7 +7103,11 @@ pub const Database = struct {
         const assignments = plan.root.project.columns;
         const source = try writeSource(plan.root.project.input);
 
-        const target = try self.writeTarget(arena, source.table, .update);
+        const target = try self.writeTarget(arena, source.table, .{
+            .kind = .update,
+            .reads_rows = source.predicate != null or plan.returning != null or
+                policy_mod.readsColumn(assignments),
+        });
         defer target.table.deinit(self.allocator);
         const table = &target.table;
         const names = try arena.allocator().alloc([]const u8, assignments.len);
@@ -7353,7 +7363,10 @@ pub const Database = struct {
         }
         try self.checkWriteAllowed();
         const source = try writeSource(plan.root);
-        const target = try self.writeTarget(arena, source.table, .delete);
+        const target = try self.writeTarget(arena, source.table, .{
+            .kind = .delete,
+            .reads_rows = source.predicate != null or plan.returning != null,
+        });
         defer target.table.deinit(self.allocator);
         const table = &target.table;
 
@@ -8205,160 +8218,117 @@ pub const Database = struct {
         self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;
     }
 
+    /// A query inside an expression, for one row of the query around it.
+    const Subquery = struct {
+        db: *Database,
+        arena: *AstArena,
+        ops: *OperatorChain,
+        rows: RowIterator,
+
+        fn open(
+            evaluator_ptr: *anyopaque,
+            stmt: ast_mod.SelectStmt,
+            outer_row: *const Row,
+        ) executor_mod.EvalError!Subquery {
+            const db: *Database = @ptrCast(@alignCast(evaluator_ptr));
+            const arena = try db.allocator.create(AstArena);
+            arena.* = .init(db.allocator);
+            errdefer {
+                arena.deinit();
+                db.allocator.destroy(arena);
+            }
+            var planner: Planner = .init(arena, db.schemaProvider());
+            const plan = planner.plan(.{ .select = stmt }) catch |err| return subqueryError(err);
+            var optimizer: Optimizer = .init(arena);
+            const optimized = optimizer.optimize(plan) catch |err| return subqueryError(err);
+
+            const ops = try db.allocator.create(OperatorChain);
+            ops.* = .{ .outer_row = outer_row };
+            errdefer ops.deinit(db.allocator); // Destroys itself too.
+            const rows = db.openQuery(optimized, ops) catch |err| return subqueryError(err);
+            return .{ .db = db, .arena = arena, .ops = ops, .rows = rows };
+        }
+
+        /// The next row. The caller frees it.
+        fn next(self: *Subquery) executor_mod.EvalError!?Row {
+            return self.rows.next() catch |err| subqueryError(err);
+        }
+
+        fn close(self: *Subquery) void {
+            self.rows.close();
+            self.ops.deinit(self.db.allocator);
+            self.arena.deinit();
+            self.db.allocator.destroy(self.arena);
+        }
+    };
+
+    /// The error of an expression for an error in a query inside it.
+    fn subqueryError(err: anyerror) executor_mod.EvalError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidValue => error.InvalidValue,
+            error.ValueOutOfRange => error.ValueOutOfRange,
+            error.TypeError, error.TypeMismatch => error.TypeError,
+            error.DivisionByZero => error.DivisionByZero,
+            error.ColumnNotFound => error.ColumnNotFound,
+            error.CardinalityViolation => error.CardinalityViolation,
+            error.StorageError => error.StorageError,
+            else => error.UnsupportedExpression,
+        };
+    }
+
     fn sqEvalScalar(
         ptr: *anyopaque,
-        allocator: Allocator,
+        gpa: Allocator,
         stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
-    ) executor_mod.EvalError!executor_mod.Value {
-        const self: *Database = @ptrCast(@alignCast(ptr));
-        return self.runSubqueryScalar(
-            allocator,
-            stmt,
-            outer_row,
-        ) catch return executor_mod.EvalError.UnsupportedExpression;
+        outer_row: *const Row,
+        count: executor_mod.SubqueryEvaluator.Rows,
+    ) executor_mod.EvalError!Value {
+        var subquery: Subquery = try .open(ptr, stmt.*, outer_row);
+        defer subquery.close();
+        const value: Value = value: {
+            var row = try subquery.next() orelse return .null_value;
+            defer row.deinit();
+            if (row.values.len != 1) return error.TypeError;
+            break :value try row.values[0].dupe(gpa);
+        };
+        errdefer value.free(gpa);
+        if (count == .any_number) return value;
+        var second = try subquery.next() orelse return value;
+        second.deinit();
+        return error.CardinalityViolation;
     }
 
     fn sqEvalExists(
         ptr: *anyopaque,
-        allocator: Allocator,
+        gpa: Allocator,
         stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
+        outer_row: *const Row,
     ) executor_mod.EvalError!bool {
-        const self: *Database = @ptrCast(@alignCast(ptr));
-        return self.runSubqueryExists(
-            allocator,
-            stmt,
-            outer_row,
-        ) catch return executor_mod.EvalError.UnsupportedExpression;
+        _ = gpa;
+        var subquery: Subquery = try .open(ptr, select_plan.withoutOutputs(stmt.*), outer_row);
+        defer subquery.close();
+        var row = try subquery.next() orelse return false;
+        row.deinit();
+        return true;
     }
 
     fn sqEvalContains(
         ptr: *anyopaque,
-        allocator: Allocator,
+        gpa: Allocator,
         stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
+        outer_row: *const Row,
         needle: executor_mod.Operand,
     ) executor_mod.EvalError!executor_mod.Truth {
-        const self: *Database = @ptrCast(@alignCast(ptr));
-        return self.runSubqueryContains(
-            allocator,
-            stmt,
-            outer_row,
-            needle,
-        ) catch return executor_mod.EvalError.UnsupportedExpression;
-    }
-
-    fn runSubqueryScalar(
-        self: *Database,
-        allocator: Allocator,
-        stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
-    ) !executor_mod.Value {
-        var sq_arena = try self.allocator.create(AstArena);
-        sq_arena.* = AstArena.init(self.allocator);
-        defer {
-            sq_arena.deinit();
-            self.allocator.destroy(sq_arena);
-        }
-
-        const provider = self.schemaProvider();
-        var plnr = Planner.init(sq_arena, provider);
-        const plan = try plnr.plan(.{ .select = stmt.* });
-        var opt = Optimizer.init(sq_arena);
-        const optimized = try opt.optimize(plan);
-
-        var ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
-        ops.outer_row = outer_row;
-        defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
-        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
-
-        var iter = try self.buildIterator(optimized.root, ops);
-        defer iter.close();
-
-        if (try iter.next()) |*result_row| {
-            var rr = result_row.*;
-            defer rr.deinit();
-            if (rr.values.len > 0) {
-                return rr.values[0].dupe(allocator);
-            }
-        }
-        return .null_value;
-    }
-
-    fn runSubqueryExists(
-        self: *Database,
-        allocator: Allocator,
-        stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
-    ) !bool {
-        _ = allocator;
-        var sq_arena = try self.allocator.create(AstArena);
-        sq_arena.* = AstArena.init(self.allocator);
-        defer {
-            sq_arena.deinit();
-            self.allocator.destroy(sq_arena);
-        }
-
-        const provider = self.schemaProvider();
-        var plnr = Planner.init(sq_arena, provider);
-        const plan = try plnr.plan(.{ .select = stmt.* });
-        var opt = Optimizer.init(sq_arena);
-        const optimized = try opt.optimize(plan);
-
-        var ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
-        ops.outer_row = outer_row;
-        defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
-        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
-
-        var iter = try self.buildIterator(optimized.root, ops);
-        defer iter.close();
-
-        if (try iter.next()) |*rr| {
-            @constCast(rr).deinit();
-            return true;
-        }
-        return false;
-    }
-
-    fn runSubqueryContains(
-        self: *Database,
-        allocator: Allocator,
-        stmt: *const ast_mod.SelectStmt,
-        outer_row: *const executor_mod.Row,
-        needle: executor_mod.Operand,
-    ) !executor_mod.Truth {
-        var sq_arena = try self.allocator.create(AstArena);
-        sq_arena.* = AstArena.init(self.allocator);
-        defer {
-            sq_arena.deinit();
-            self.allocator.destroy(sq_arena);
-        }
-
-        const provider = self.schemaProvider();
-        var plnr = Planner.init(sq_arena, provider);
-        const plan = try plnr.plan(.{ .select = stmt.* });
-        var opt = Optimizer.init(sq_arena);
-        const optimized = try opt.optimize(plan);
-
-        var ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
-        ops.outer_row = outer_row;
-        defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
-        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
-
-        var iter = try self.buildIterator(optimized.root, ops);
-        defer iter.close();
-
+        var subquery: Subquery = try .open(ptr, stmt.*, outer_row);
+        defer subquery.close();
         var found: executor_mod.Truth = false;
-        while (try iter.next()) |next_row| {
+        while (try subquery.next()) |next_row| {
             var row = next_row;
             defer row.deinit();
-            if (row.values.len == 0) continue;
+            if (row.values.len != 1) return error.TypeError;
             const value: executor_mod.Operand = .{ .value = row.values[0] };
-            const is_equal = try executor_mod.compareOperands(allocator, .equal, needle, value);
+            const is_equal = try executor_mod.compareOperands(gpa, .equal, needle, value);
             found = executor_mod.truthOr(found, is_equal);
             if (found == true) break;
         }
@@ -8381,6 +8351,14 @@ pub const Database = struct {
         if (self.is_unusable) return EngineError.StorageError;
         const failure_count = self.pool.failure_count;
         return self.finishStatement(self.runSQL(sql), failure_count);
+    }
+
+    /// Refuse a statement that names something which is not there.
+    fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
+        var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
+        defer analyzer.deinit();
+        analyzer.analyze(stmt);
+        if (analyzer.hasErrors()) return EngineError.AnalysisError;
     }
 
     fn runSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
@@ -8413,6 +8391,7 @@ pub const Database = struct {
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
         }
+        if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
 
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
@@ -8700,6 +8679,12 @@ pub const Database = struct {
                 var mutable_cf = cf;
                 mutable_cf.body =
                     try tokenizer_mod.unquoteString(infra_alloc.allocator(), cf.body);
+                sql_function.check(self.allocator, &mutable_cf) catch |err| return switch (err) {
+                    error.OutOfMemory => EngineError.OutOfMemory,
+                    error.ParseFailed => EngineError.ParseError,
+                    error.UnknownParameter => EngineError.UnboundParameter,
+                    error.NotOneColumn => EngineError.AnalysisError,
+                };
                 self.catalog.createFunction(mutable_cf) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => EngineError.TableAlreadyExists,
@@ -8850,9 +8835,12 @@ pub const Database = struct {
                 return .{ .message = "REVOKE" };
             },
             .create_policy => |cp| {
+                try self.checkStatement(stmt);
                 self.catalog.createPolicy(cp) catch |err| {
                     return switch (err) {
-                        error.TypeAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TypeAlreadyExists,
+                        error.TableAlreadyExists,
+                        => EngineError.TableAlreadyExists,
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -8874,6 +8862,7 @@ pub const Database = struct {
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table_rls => |rls| {
+                try self.checkStatement(stmt);
                 if (rls.enable) {
                     try self.catalog.enableRLS(rls.table_name);
                 } else {
@@ -26916,18 +26905,6 @@ test "SQL function in ORDER BY clause affects sort order" {
     try testing.expectEqual(@as(i64, 2), ids.items[2]); // num=3, negate=-3
 }
 
-// TODO(Milestone 13 limitation): SQL-language functions not fully functional
-// Current implementation returns the body text instead of executing it.
-// Issues discovered during stabilization testing:
-//   1. Functions don't evaluate their body expressions — they return literal text
-//   2. Functions in WHERE/ORDER BY fail (FilterOp/SortOp lack catalog parameter)
-//   3. NULL parameter handling incorrect (returns text instead of NULL)
-//   4. Nested function calls don't work (return unevaluated body text)
-// This is expected for initial Milestone 13 integration — full execution requires:
-//   - Proper evalFunctionCall implementation that evaluates the parsed body
-//   - Catalog threading through FilterOp, SortOp operators
-//   - Type conversion from evaluated result to proper Value variant
-
 // ── Milestone 14H: Trigger Engine Integration Tests ──────────────
 
 test "CREATE TRIGGER and DROP TRIGGER integration" {
@@ -27412,6 +27389,15 @@ test "CREATE POLICY and DROP POLICY basic" {
     var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
+    for ([_][]const u8{
+        "CREATE TABLE users (id INTEGER)",
+        "CREATE TABLE data (public BOOLEAN)",
+        "CREATE TABLE posts (author_id INTEGER)",
+    }) |sql| {
+        var created = try db.execSQL(sql);
+        created.close(allocator);
+    }
+
     // CREATE POLICY for SELECT
     var r1 = try db.execSQL(
         "CREATE POLICY view_policy ON users FOR SELECT USING (id = current_user_id());",
@@ -27465,23 +27451,26 @@ test "ALTER TABLE RLS commands" {
     var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
 
+    var created = try db.execSQL("CREATE TABLE sensitive_data (id INTEGER)");
+    created.close(allocator);
+
     // ALTER TABLE ENABLE RLS
     var r1 = try db.execSQL("ALTER TABLE sensitive_data ENABLE ROW LEVEL SECURITY;");
     defer r1.close(allocator);
     try std.testing.expectEqualStrings("ALTER TABLE", r1.message);
 
     // ALTER TABLE DISABLE RLS
-    var r2 = try db.execSQL("ALTER TABLE public_data DISABLE ROW LEVEL SECURITY;");
+    var r2 = try db.execSQL("ALTER TABLE sensitive_data DISABLE ROW LEVEL SECURITY;");
     defer r2.close(allocator);
     try std.testing.expectEqualStrings("ALTER TABLE", r2.message);
 
     // ALTER TABLE FORCE RLS
-    var r3 = try db.execSQL("ALTER TABLE admin_logs FORCE ROW LEVEL SECURITY;");
+    var r3 = try db.execSQL("ALTER TABLE sensitive_data FORCE ROW LEVEL SECURITY;");
     defer r3.close(allocator);
     try std.testing.expectEqualStrings("ALTER TABLE", r3.message);
 
     // ALTER TABLE NO FORCE RLS
-    var r4 = try db.execSQL("ALTER TABLE normal_table NO FORCE ROW LEVEL SECURITY;");
+    var r4 = try db.execSQL("ALTER TABLE sensitive_data NO FORCE ROW LEVEL SECURITY;");
     defer r4.close(allocator);
     try std.testing.expectEqualStrings("ALTER TABLE", r4.message);
 }
@@ -27500,6 +27489,9 @@ test "CREATE POLICY UPDATE with both USING and WITH CHECK" {
 
     var db = try Database.open(std.testing.io, allocator, path, .{});
     defer db.close();
+
+    var created = try db.execSQL("CREATE TABLE comments (user_id TEXT)");
+    created.close(allocator);
 
     // CREATE POLICY UPDATE with both clauses
     var r1 = try db.execSQL(
@@ -41303,6 +41295,8 @@ test "RLS DELETE USING — only deletes rows matching policy" {
     defer r7.close(allocator);
 
     // Verify only inactive row remains (id=2, status='inactive')
+    var disabled = try db.exec("ALTER TABLE items DISABLE ROW LEVEL SECURITY");
+    disabled.close(allocator);
     var r8 = try db.exec("SELECT id, status FROM items");
     defer r8.close(allocator);
 
@@ -41369,6 +41363,8 @@ test "RLS UPDATE USING — only updates rows matching policy" {
     defer r7.close(allocator);
 
     // Verify results: electronics rows have price=999, clothing row still has price=50
+    var disabled = try db.exec("ALTER TABLE products DISABLE ROW LEVEL SECURITY");
+    disabled.close(allocator);
     var r8 = try db.exec("SELECT id, category, price FROM products ORDER BY id");
     defer r8.close(allocator);
 
@@ -41505,6 +41501,8 @@ test "RLS INSERT WITH CHECK — allows valid inserts" {
     defer r4.close(allocator);
 
     // Verify the valid row was inserted
+    var disabled = try db.exec("ALTER TABLE employees DISABLE ROW LEVEL SECURITY");
+    disabled.close(allocator);
     var r5 = try db.exec("SELECT id, dept, salary FROM employees");
     defer r5.close(allocator);
 
