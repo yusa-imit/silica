@@ -66,6 +66,7 @@ pub const OpenOptions = struct {
     page_size: u32 = 4096,           // Page size in bytes (512-65536)
     cache_size: u32 = 2000,          // Buffer pool size (pages)
     wal_enabled: bool = true,        // Enable write-ahead log
+    exclusive: bool = true,          // Fail if the file is open already, in any process
     isolation_level: IsolationLevel = .read_committed,
     // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
     environ_map: ?*const std.process.Environ.Map = null,
@@ -82,6 +83,7 @@ task's next cancelation point.
 - `error.FileNotFound` — Database file doesn't exist and creation failed
 - `error.InvalidPageSize` — Page size not power of 2 or out of range
 - `error.CorruptDatabase` — Database file header invalid
+- `error.FileLocked` — The file is open already, in this or another process
 - `error.OutOfMemory` — Allocation failed
 
 **Example:**
@@ -114,6 +116,23 @@ pub fn close(self: *Database) void
 ```zig
 db.close();
 ```
+
+---
+
+### Database.backup()
+
+Writes a copy of everything that is committed to a new file, while the database stays open.
+
+```zig
+pub fn backup(self: *Database, path: []const u8) !void
+```
+
+When it returns, the copy is on the disk. Copying the file by other means misses changes that are
+only in memory or in the WAL file.
+
+**Errors:**
+- `error.TransactionInProgress` — Run COMMIT or ROLLBACK first
+- `error.PathAlreadyExists` — There is a file at `path`, or a WAL file for it
 
 ---
 

@@ -29,6 +29,9 @@ const Value = executor_mod.Value;
 const mvcc_mod = @import("mvcc.zig");
 const IsolationLevel = mvcc_mod.IsolationLevel;
 
+/// The connections of a test are several databases on one file.
+const shared: engine_mod.OpenOptions = .{ .exclusive = false };
+
 // ════════════════════════════════
 // Test Helpers
 // ════════════════════════════════
@@ -137,7 +140,7 @@ const TransferTask = struct {
     seed: u64,
 
     fn run(self: *TransferTask) !void {
-        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
         defer db.close();
 
         var prng = std.Random.DefaultPrng.init(self.seed + self.thread_id);
@@ -276,7 +279,7 @@ fn bankTransferTest(isolation: IsolationLevel) !void {
 
     // Setup: Create accounts table with 10 accounts, $100 each
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE accounts (id INTEGER, balance INTEGER)");
@@ -315,7 +318,7 @@ fn bankTransferTest(isolation: IsolationLevel) !void {
     }
 
     // Verify: Total balance should still be $1000
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, shared);
     defer db.close();
 
     const total = try execSqlGetInt(&db, "SELECT SUM(balance) FROM accounts");
@@ -338,7 +341,7 @@ const IncrementTask = struct {
     allocator: std.mem.Allocator,
 
     fn run(self: *IncrementTask) !void {
-        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
         defer db.close();
 
         var i: usize = 0;
@@ -440,7 +443,7 @@ fn lostUpdateTest(isolation: IsolationLevel, expect_prevented: bool) !void {
 
     // Setup: Create counter table
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE counter (id INTEGER, value INTEGER)");
@@ -471,7 +474,7 @@ fn lostUpdateTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     }
 
     // Verify: Counter should be 100 if lost updates are prevented
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, shared);
     defer db.close();
 
     const final_value = try execSqlGetInt(&db, "SELECT value FROM counter WHERE id = 1");
@@ -503,7 +506,7 @@ const DoctorTask = struct {
     success: *bool,
 
     fn run(self: *DoctorTask) !void {
-        var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+        var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
         defer db.close();
 
         var retry_count: usize = 0;
@@ -604,7 +607,7 @@ fn writeSkewTest(isolation: IsolationLevel, expect_prevented: bool) !void {
 
     // Setup: Two doctors, both on-call
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE doctors (id INTEGER, name TEXT, on_call INTEGER)");
@@ -642,7 +645,7 @@ fn writeSkewTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     }
 
     // Verify: At least one doctor must still be on-call
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
+    var db = try Database.open(std.testing.io, allocator, db_path, shared);
     defer db.close();
 
     const on_call_count = try execSqlGetInt(&db, "SELECT COUNT(*) FROM doctors WHERE on_call = 1");
@@ -689,7 +692,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     defer cleanupDbFiles(allocator, db_path);
     // Setup: Create table with 5 rows
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE items (id INTEGER, value INTEGER)");
@@ -720,7 +723,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
         first_count_done: *std.atomic.Value(bool),
         writer_committed: *std.atomic.Value(bool),
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             try beginTx(&db, self.isolation);
@@ -748,7 +751,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
         writer_committed: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
             // Wait for reader to start transaction and complete first count
             while (!self.tx_started.load(.seq_cst)) {
@@ -852,7 +855,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
 
     // Setup: Create table with initial value
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -865,7 +868,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
         allocator: std.mem.Allocator,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             try beginTx(&db, .read_committed);
@@ -888,7 +891,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
         read_value: *i64,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             // Wait for writer to start
@@ -959,7 +962,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
 
     // Setup
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -979,7 +982,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
         reader_started: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             try beginTx(&db, self.isolation);
@@ -1007,7 +1010,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
         reader_started: *std.atomic.Value(bool),
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             // Wait for the first read
@@ -1078,7 +1081,7 @@ fn longForkTestDisabled() !void {
     defer cleanupDbFiles(allocator, db_path);
     // Setup: Create table with 10 rows
     {
-        var db = try Database.open(std.testing.io, allocator, db_path, .{});
+        var db = try Database.open(std.testing.io, allocator, db_path, shared);
         defer db.close();
 
         try execSql(&db, "CREATE TABLE data (id INTEGER, value INTEGER)");
@@ -1101,7 +1104,7 @@ fn longForkTestDisabled() !void {
         sum1: *i64,
         sum2: *i64,
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             try beginTx(&db, .repeatable_read);
@@ -1124,7 +1127,7 @@ fn longForkTestDisabled() !void {
         writer_id: usize,
 
         fn run(self: *@This()) !void {
-            var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
+            var db = try Database.open(std.testing.io, self.allocator, self.db_path, shared);
             defer db.close();
 
             // Wait for long reader to start
@@ -1214,7 +1217,7 @@ test "auto-commit: aborted INSERT is invisible" {
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(std.testing.io, allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, shared);
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1349,7 +1352,7 @@ test "auto-commit: mixed committed and aborted rows" {
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(std.testing.io, allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, shared);
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1420,7 +1423,7 @@ test "auto-commit: aggregate functions skip aborted rows" {
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(std.testing.io, allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, shared);
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, val INTEGER)");
@@ -1463,7 +1466,7 @@ test "auto-commit: JOIN does not see aborted rows" {
     var full_path_buf: [512]u8 = undefined;
     const full_path = try std.fmt.bufPrint(&full_path_buf, "{s}/{s}", .{ db_full_path, db_path });
 
-    var db = try Database.open(std.testing.io, allocator, full_path, .{});
+    var db = try Database.open(std.testing.io, allocator, full_path, shared);
     defer db.close();
 
     try execSql(&db, "CREATE TABLE t1 (id INTEGER, name TEXT)");

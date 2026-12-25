@@ -11,6 +11,28 @@ Lost data in v1.0.x, fixed after v1.0.1 and not released yet:
 When the disk is full or has an error, COMMIT and statements outside a transaction can report
 success although nothing was saved.
 
+### Two processes lose each other's rows
+
+**Affects**: v1.0.0, v1.0.1
+
+Nothing stops two processes from opening one file. Each keeps pages in memory and writes them over
+those of the other. Let only one process use a file at a time: stop the server before you open its
+database in the shell.
+
+### Copies of an open database are incomplete
+
+**Affects**: v1.0.0, v1.0.1
+
+`.backup`, `.save` and any other copy of the file miss the changes that the running process has only
+in memory. Close the database first, and copy the `-wal` file too if there is one.
+
+### Commits of a process with `wal_mode` are missing without it
+
+**Affects**: v1.0.0, v1.0.1
+
+After a process with `wal_mode` was killed, its last commits are only in the `-wal` file. A process
+without `wal_mode` ignores that file. Open and close the database once with `wal_mode` before.
+
 ### DELETE and UPDATE do nothing after a reopen
 
 **Affects**: v1.0.0, v1.0.1

@@ -256,6 +256,40 @@ pub const Wal = struct {
         return wal;
     }
 
+    /// Whether the file has transactions that are not in the main file yet, as far as is known.
+    pub fn hasCommits(self: *const Wal) bool {
+        return self.committed_frame_count > 0;
+    }
+
+    /// Delete the file. Everything in it has to be in the main file: see `checkpoint`. The next
+    /// `writeFrame` makes a new one.
+    pub fn deleteFile(self: *Wal) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        assert(!self.hasCommits());
+        assert(self.pending_index.count() == 0);
+        const file = self.file orelse return;
+        file.close(self.io);
+        self.file = null;
+        self.total_frame_count = 0;
+        self.has_stale_tail = false;
+        try std.Io.Dir.cwd().deleteFile(self.io, self.wal_path);
+    }
+
+    /// The database file is a new one, so the WAL file is of another database that was deleted.
+    pub fn setAsideOrphan(self: *Wal) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const file = self.file orelse return;
+        log.warn("{s} belongs to a database file that is gone", .{self.wal_path});
+        file.close(self.io);
+        self.file = null;
+        self.page_index.clearRetainingCapacity();
+        self.total_frame_count = 0;
+        self.committed_frame_count = 0;
+        try setAside(self.io, self.allocator, self.wal_path);
+    }
+
     /// Rename a WAL file that cannot be used. It may hold the only copy of a transaction, so it is
     /// not deleted, and neither is one that was renamed before.
     fn setAside(io: Io, allocator: Allocator, wal_path: []const u8) !void {
@@ -856,7 +890,7 @@ pub const Wal = struct {
 
 /// Make the entry of a new file in its directory durable: an fsync of the file does not. After a
 /// power cut, the file could be missing otherwise.
-fn syncDirectoryOf(io: Io, path: []const u8) !void {
+pub fn syncDirectoryOf(io: Io, path: []const u8) !void {
     // Windows cannot open a directory for this, and does not need it.
     if (builtin.os.tag == .windows) return;
     const directory = std.Io.Dir.cwd().openFile(

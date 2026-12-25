@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **A database file can be open once at a time.** Opening it again, in the same or another process,
+  fails with `error.FileLocked` (in the shell: "Another process has the database open."). Before,
+  the rows of one of the two were lost without an error. The lock ends with `close` or with the
+  process. `OpenOptions.exclusive = false` brings the old behaviour back.
 - A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
   was `StorageError`.
 - Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
@@ -142,6 +146,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   baseline to zero in batches.
 
 ### Added
+- `Database.backup(path)` writes a copy of the database to a new file, also of one in memory.
 - **WAL checkpoint retention callback** (`Wal.setRetentionCallback`/`clearRetentionCallback`,
   plan 001 item 1) — `checkpoint()` now flushes committed pages to the main DB file
   unconditionally, then defers WAL truncation when a registered callback reports a replica
@@ -160,6 +165,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **`.backup` and `.save` left out changes**: the copy missed what the running shell had committed
+  but not written to the main file yet. `.save` of a database in memory stored values such as dates
+  as NULL and left out views and triggers; it is an exact copy now. Neither works in the middle of a
+  transaction, nor if the `-wal` file of an earlier database with the new name is there.
+- **Commits in a WAL file were ignored without `wal_mode`**: after a process with `wal_mode` was
+  killed, a process without it did not see its last commits and could damage the file. `open` now
+  puts them into the main file whatever the option says.
+- A database that was opened through a symbolic link used another WAL file than by its own name.
+- A WAL file that belongs to a database file that was deleted is renamed to `<database>-wal.bak`,
+  and not applied to the new database of that name.
 - **A commit that failed was reported as a success**: with `wal_mode`, a full disk or an error of
   the disk at COMMIT went unnoticed, and the rows were gone after a reopen. The statement or the
   COMMIT now fails with `StorageError`, and the database goes back to its last commit and stays

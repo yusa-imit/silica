@@ -85,8 +85,11 @@ fn runServer(
         .max_connections = max_connections,
         .database_path = db_path,
         .environ_map = init.environ_map,
-    }) catch {
-        printError(stderr, "Failed to initialize server");
+    }) catch |err| {
+        printError(stderr, switch (err) {
+            error.FileLocked => describeOpenError(err),
+            else => "Failed to initialize server",
+        });
         stderr.flush() catch {};
         std.process.exit(1);
     };
@@ -174,8 +177,8 @@ pub fn main(init: std.process.Init) !void {
     var mode = initialMode(&arg_parser, stderr);
 
     // Open database
-    var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch {
-        printError(stderr, "Failed to open database.");
+    var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch |e| {
+        printError(stderr, describeOpenError(e));
         stderr.flush() catch {};
         std.process.exit(1);
     };
@@ -366,8 +369,9 @@ fn reopenDatabase(
     // Close current database
     db.close();
     // Try to open new database
-    db.* = Database.open(init.io, init.gpa, new_path, options) catch {
-        printError(stderr, "Failed to open database. Reopening original database.");
+    db.* = Database.open(init.io, init.gpa, new_path, options) catch |err| {
+        printError(stderr, describeOpenError(err));
+        stderr.writeAll("Reopening original database.\n") catch {};
         stderr.flush() catch {};
         // Reopen original database on failure
         db.* = Database.open(init.io, init.gpa, db_path.*, options) catch {
@@ -1323,14 +1327,7 @@ fn showDbInfo(db: *Database, db_path: []const u8, stdout: anytype, stderr: anyty
         return;
     };
 
-    // Allocate buffer for reading freelist pages
-    const page_buf = pager.allocPageBuf() catch {
-        printError(stderr, "Out of memory.");
-        return;
-    };
-    defer pager.freePageBuf(page_buf);
-
-    const free_page_count = countFreePages(pager, page_buf);
+    const free_page_count = countFreePages(db.pool);
 
     // Display database information (SQLite-compatible format)
     stdout.writeAll("database page size:  ") catch {};
@@ -1365,32 +1362,16 @@ fn showDbInfo(db: *Database, db_path: []const u8, stdout: anytype, stderr: anyty
 }
 
 /// Count pages on the freelist by walking it (bounded to avoid infinite loops).
-fn countFreePages(pager: anytype, page_buf: []u8) u32 {
-    std.debug.assert(page_buf.len > 0);
+///
+/// The pool knows their contents. The file can have older ones.
+fn countFreePages(pool: *silica.buffer_pool.BufferPool) u32 {
     var free_page_count: u32 = 0;
-    var freelist_current = pager.freelist_head;
-
-    // Traverse freelist to count free pages (limit to avoid infinite loops)
-    const max_freelist_depth: u32 = 10000;
-    while (freelist_current != 0 and free_page_count < max_freelist_depth) {
+    var page_id = pool.pager.freelist_head;
+    while (page_id != 0 and page_id < pool.pager.page_count and free_page_count < 10_000) {
         free_page_count += 1;
-
-        // Read the free page to get next pointer
-        pager.readPage(freelist_current, page_buf) catch break;
-
-        // For free pages, the next free page ID is stored at offset PAGE_HEADER_SIZE
-        if (page_buf.len >= silica.page.PAGE_HEADER_SIZE + 4) {
-            freelist_current = std.mem.readInt(
-                u32,
-                page_buf[silica.page.PAGE_HEADER_SIZE..][0..4],
-                .little,
-            );
-        } else {
-            break;
-        }
-
-        // Sanity check to avoid infinite loops
-        if (freelist_current >= pager.page_count) break;
+        const frame = pool.fetchPage(page_id) catch break;
+        defer pool.unpinPage(page_id, false);
+        page_id = silica.page.nextFreePage(frame.data);
     }
     return free_page_count;
 }
@@ -2047,381 +2028,30 @@ fn printInsertValue(stdout: anytype, value: anytype) void {
     }
 }
 
-/// Create a backup copy of the database file
+/// Write a copy of the database, which can be in memory, to a new file.
 fn backupDatabase(
-    io: Io,
-    source_path: []const u8,
-    dest_path: []const u8,
+    db: *Database,
+    path: []const u8,
+    success: []const u8,
     stdout: anytype,
     stderr: anytype,
 ) void {
-    // Don't allow backing up to the same file
-    if (std.mem.eql(u8, source_path, dest_path)) {
-        printError(stderr, "Cannot backup to the same file");
-        return;
+    if (std.mem.eql(u8, db.db_path, path)) {
+        return printError(stderr, "Cannot backup to the same file");
     }
-
-    // Check if destination already exists
-    Io.Dir.cwd().access(io, dest_path, .{}) catch |err| switch (err) {
-        error.FileNotFound => {}, // OK, file doesn't exist
-        else => {
-            printError(stderr, "Cannot access destination path");
-            return;
-        },
-    };
-
-    // If we reach here and access() succeeded, the file exists
-    if (Io.Dir.cwd().access(io, dest_path, .{})) |_| {
-        printError(
-            stderr,
-            "Destination file already exists. Remove it first or choose a different name",
-        );
-        return;
-    } else |_| {}
-
-    // Copy the database file
-    Io.Dir.cwd().copyFile(source_path, Io.Dir.cwd(), dest_path, io, .{}) catch |err| {
-        const msg = switch (err) {
-            error.FileNotFound => "Source database file not found",
-            error.AccessDenied => "Access denied. Check file permissions",
-            error.PathAlreadyExists => "Destination file already exists. " ++
-                "Remove it first or choose a different name",
-            error.IsDir => "Cannot backup to a directory",
-            error.NotDir => "Parent directory does not exist",
-            error.NoSpaceLeft => "No space left on device",
-            else => "Failed to create backup",
-        };
-        printError(stderr, msg);
-        return;
-    };
-
-    stdout.print("Database backed up to: {s}\n", .{dest_path}) catch {};
-}
-
-/// Save database to a file (works with both file-based and :memory: databases)
-fn saveDatabase(
-    io: Io,
-    allocator: std.mem.Allocator,
-    source_db: *Database,
-    source_path: []const u8,
-    dest_path: []const u8,
-    stdout: anytype,
-    stderr: anytype,
-) void {
-    // Check if destination already exists
-    if (Io.Dir.cwd().access(io, dest_path, .{})) |_| {
-        printError(
-            stderr,
-            "Destination file already exists. Remove it first or choose a different name",
-        );
-        return;
-    } else |_| {}
-    // If source is a regular file (not :memory:), just use backup (file copy)
-    if (!std.mem.eql(u8, source_path, ":memory:")) {
-        backupDatabase(io, source_path, dest_path, stdout, stderr);
-        return;
-    }
-
-    // For :memory: databases, dump and restore into a new database at the destination
-    var dest_db = Database.open(io, allocator, dest_path, .{}) catch |err| {
-        const msg = switch (err) {
-            error.OutOfMemory => "Out of memory",
-            error.AccessDenied => "Access denied. Check file permissions",
-            error.NoSpaceLeft => "No space left on device",
-            else => "Failed to create destination database",
-        };
-        printError(stderr, msg);
-        return;
-    };
-    defer dest_db.close();
-
-    // Get list of tables from source database
-    const table_names = source_db.catalog.listTables(allocator) catch |err| {
-        const msg = switch (err) {
-            error.OutOfMemory => "Out of memory",
-            else => "Failed to list tables",
-        };
-        printError(stderr, msg);
-        return;
-    };
-    defer {
-        for (table_names) |name| allocator.free(name);
-        allocator.free(table_names);
-    }
-
-    if (table_names.len == 0) {
-        stdout.print("Database saved to: {s} (empty database)\n", .{dest_path}) catch {};
-        return;
-    }
-
-    // Sort table names alphabetically for consistent output
-    std.mem.sort([]const u8, table_names, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
-
-    // Begin transaction in destination database
-    _ = dest_db.exec("BEGIN TRANSACTION;") catch {
-        printError(stderr, "Failed to begin transaction");
-        return;
-    };
-
-    // For each table: get schema, create in dest, copy data
-    for (table_names) |table_name| {
-        // Get table schema from source
-        const table_info = source_db.catalog.getTable(table_name) catch |err| {
-            const msg = switch (err) {
-                error.OutOfMemory => "Out of memory",
-                else => "Failed to get table schema",
-            };
-            printError(stderr, msg);
-            _ = dest_db.exec("ROLLBACK;") catch {};
-            return;
-        };
-        defer table_info.deinit(source_db.allocator);
-
-        // Build CREATE TABLE statement
-        var create_sql: std.ArrayList(u8) = .empty;
-        defer create_sql.deinit(allocator);
-
-        if (!buildCreateTableSql(allocator, &create_sql, table_name, table_info)) {
-            printError(stderr, "Out of memory");
-            _ = dest_db.exec("ROLLBACK;") catch {};
-            return;
-        }
-
-        // Execute CREATE TABLE in destination
-        _ = dest_db.exec(create_sql.items) catch |err| {
-            stderr.print(
-                "Failed to create table {s}: {s}\n",
-                .{ table_name, @errorName(err) },
-            ) catch {};
-            _ = dest_db.exec("ROLLBACK;") catch {};
-            return;
-        };
-
-        // Copy data: SELECT all rows from source, INSERT into dest
-        var select_sql_buf: [256]u8 = undefined;
-        const select_sql = std.fmt.bufPrint(
-            &select_sql_buf,
-            "SELECT * FROM {s};",
-            .{table_name},
-        ) catch {
-            printError(stderr, "Table name too long");
-            _ = dest_db.exec("ROLLBACK;") catch {};
-            return;
-        };
-
-        var result = source_db.exec(select_sql) catch |err| {
-            stderr.print(
-                "Failed to read data from {s}: {s}\n",
-                .{ table_name, @errorName(err) },
-            ) catch {};
-            _ = dest_db.exec("ROLLBACK;") catch {};
-            return;
-        };
-        defer result.close(allocator);
-
-        // Insert rows into destination
-        if (result.rows) |*rows| {
-            while (true) {
-                const maybe_row = rows.next() catch break;
-                if (maybe_row) |row| {
-                    defer {
-                        for (row.values) |v| v.free(allocator);
-                        allocator.free(row.values);
-                        allocator.free(row.columns);
-                    }
-
-                    // Build INSERT statement
-                    var insert_sql: std.ArrayList(u8) = .empty;
-                    defer insert_sql.deinit(allocator);
-
-                    insert_sql.print(
-                        allocator,
-                        "INSERT INTO {s} VALUES (",
-                        .{table_name},
-                    ) catch continue;
-
-                    for (row.values, 0..) |value, j| {
-                        switch (value) {
-                            .null_value => insert_sql.appendSlice(allocator, "NULL") catch {},
-                            .integer => |v| insert_sql.print(allocator, "{}", .{v}) catch {},
-                            .real => |v| insert_sql.print(allocator, "{d}", .{v}) catch {},
-                            .text => |v| {
-                                insert_sql.appendSlice(allocator, "'") catch {};
-                                for (v) |ch| {
-                                    if (ch == '\'') {
-                                        insert_sql.appendSlice(allocator, "''") catch {};
-                                    } else {
-                                        insert_sql.append(allocator, ch) catch {};
-                                    }
-                                }
-                                insert_sql.appendSlice(allocator, "'") catch {};
-                            },
-                            .blob => |v| {
-                                insert_sql.appendSlice(allocator, "X'") catch {};
-                                for (v) |byte| {
-                                    insert_sql.print(allocator, "{X:0>2}", .{byte}) catch {};
-                                }
-                                insert_sql.appendSlice(allocator, "'") catch {};
-                            },
-                            .boolean => |v| {
-                                const bool_str = if (v) "TRUE" else "FALSE";
-                                insert_sql.appendSlice(allocator, bool_str) catch {};
-                            },
-                            else => insert_sql.appendSlice(allocator, "NULL") catch {},
-                        }
-
-                        if (j < row.values.len - 1) {
-                            insert_sql.appendSlice(allocator, ", ") catch {};
-                        }
-                    }
-
-                    insert_sql.appendSlice(allocator, ");") catch {};
-
-                    // Execute INSERT in destination
-                    _ = dest_db.exec(insert_sql.items) catch |err| {
-                        stderr.print(
-                            "Failed to insert row into {s}: {s}\n",
-                            .{ table_name, @errorName(err) },
-                        ) catch {};
-                        // Continue with next row instead of aborting
-                        continue;
-                    };
-                } else break;
-            }
-        }
-
-        // Copy indexes for this table
-        for (table_info.indexes) |idx| {
-            // Skip auto-generated indexes (PRIMARY KEY, UNIQUE)
-            if (idx.index_name.len == 0) continue;
-
-            var create_index_sql: std.ArrayList(u8) = .empty;
-            defer create_index_sql.deinit(allocator);
-
-            create_index_sql.appendSlice(allocator, "CREATE ") catch continue;
-            if (idx.is_unique) {
-                create_index_sql.appendSlice(allocator, "UNIQUE ") catch continue;
-            }
-            create_index_sql.print(allocator, "INDEX {s} ON {s} ({s});", .{
-                idx.index_name,
-                table_name,
-                idx.column_name,
-            }) catch continue;
-
-            _ = dest_db.exec(create_index_sql.items) catch |err| {
-                stderr.print(
-                    "Warning: Failed to create index {s}: {s}\n",
-                    .{ idx.index_name, @errorName(err) },
-                ) catch {};
-                // Continue even if index creation fails
-            };
-        }
-    }
-
-    // Commit transaction
-    _ = dest_db.exec("COMMIT;") catch {
-        printError(stderr, "Failed to commit transaction");
-        _ = dest_db.exec("ROLLBACK;") catch {};
-        return;
-    };
-
-    stdout.print("Database saved to: {s}\n", .{dest_path}) catch {};
-}
-
-/// Build a CREATE TABLE statement for `table_info` into `create_sql`.
-/// Returns false when the statement header cannot be allocated.
-fn buildCreateTableSql(
-    allocator: std.mem.Allocator,
-    create_sql: *std.ArrayList(u8),
-    table_name: []const u8,
-    table_info: anytype,
-) bool {
-    std.debug.assert(table_name.len > 0);
-    std.debug.assert(create_sql.items.len == 0);
-    create_sql.print(allocator, "CREATE TABLE {s} (\n", .{table_name}) catch return false;
-
-    // Check if there are table-level constraints
-    const has_table_constraints = table_info.table_constraints.len > 0;
-    appendCreateColumns(allocator, create_sql, table_info, has_table_constraints);
-    appendCreateConstraints(allocator, create_sql, table_info.table_constraints);
-
-    create_sql.appendSlice(allocator, "\n);") catch {};
-    return true;
-}
-
-/// Append the column definitions of a CREATE TABLE statement.
-fn appendCreateColumns(
-    allocator: std.mem.Allocator,
-    create_sql: *std.ArrayList(u8),
-    table_info: anytype,
-    has_table_constraints: bool,
-) void {
-    std.debug.assert(create_sql.items.len > 0);
-    for (table_info.columns, 0..) |col, i| {
-        create_sql.appendSlice(allocator, "  ") catch {};
-        create_sql.appendSlice(allocator, col.name) catch {};
-        create_sql.appendSlice(allocator, " ") catch {};
-
-        // Column type (untyped defaults to INTEGER)
-        const type_name = columnTypeName(col.column_type);
-        const type_sql = if (type_name.len == 0) "INTEGER" else type_name;
-        create_sql.appendSlice(allocator, type_sql) catch {};
-
-        // Add column constraints (only if not part of table-level constraint)
-        if (col.flags.primary_key and !has_table_constraints) {
-            create_sql.appendSlice(allocator, " PRIMARY KEY") catch {};
-        }
-        if (col.flags.not_null) {
-            create_sql.appendSlice(allocator, " NOT NULL") catch {};
-        }
-        if (col.flags.unique and !col.flags.primary_key) {
-            create_sql.appendSlice(allocator, " UNIQUE") catch {};
-        }
-        if (col.flags.autoincrement) {
-            create_sql.appendSlice(allocator, " AUTOINCREMENT") catch {};
-        }
-
-        // Comma for all but last column (unless there are table constraints)
-        const is_last_column = (i == table_info.columns.len - 1);
-        if (!is_last_column or has_table_constraints) {
-            create_sql.appendSlice(allocator, ",\n") catch {};
-        }
-    }
-}
-
-/// Append table-level PRIMARY KEY / UNIQUE constraints of a CREATE TABLE statement.
-fn appendCreateConstraints(
-    allocator: std.mem.Allocator,
-    create_sql: *std.ArrayList(u8),
-    table_constraints: anytype,
-) void {
-    std.debug.assert(create_sql.items.len > 0);
-    for (table_constraints, 0..) |constraint, j| {
-        create_sql.appendSlice(allocator, "  ") catch {};
-        const cols = switch (constraint) {
-            .primary_key => |cols| cols,
-            .unique => |cols| cols,
-        };
-        const open = switch (constraint) {
-            .primary_key => "PRIMARY KEY (",
-            .unique => "UNIQUE (",
-        };
-        create_sql.appendSlice(allocator, open) catch {};
-        for (cols, 0..) |col_name, k| {
-            create_sql.appendSlice(allocator, col_name) catch {};
-            if (k < cols.len - 1) {
-                create_sql.appendSlice(allocator, ", ") catch {};
-            }
-        }
-        create_sql.appendSlice(allocator, ")") catch {};
-        if (j < table_constraints.len - 1) {
-            create_sql.appendSlice(allocator, ",\n") catch {};
-        }
-    }
+    db.backup(path) catch |err| return printError(stderr, switch (err) {
+        error.TransactionInProgress => "Cannot copy the database in the middle of a " ++
+            "transaction. Run COMMIT or ROLLBACK first",
+        error.PathAlreadyExists => "Destination file or its -wal file already exists. " ++
+            "Remove it first or choose a different name",
+        error.AccessDenied, error.PermissionDenied => "Access denied. Check file permissions",
+        error.IsDir => "Cannot copy the database to a directory",
+        error.FileNotFound, error.NotDir => "Parent directory does not exist",
+        error.NoSpaceLeft, error.DiskQuota => "No space left on device",
+        error.OutOfMemory => "Out of memory",
+        else => "Failed to copy the database",
+    });
+    stdout.print("{s}: {s}\n", .{ success, path }) catch {};
 }
 
 fn importCsvFile(
@@ -2797,14 +2427,14 @@ fn handleDotCommand(
         if (rest.len == 0) {
             printError(stderr, "Usage: .backup FILENAME");
         } else {
-            backupDatabase(io, db_path, rest, stdout, stderr);
+            backupDatabase(db, rest, "Database backed up to", stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".save")) {
         const rest = std.mem.trimStart(u8, cmd[5..], " \t");
         if (rest.len == 0) {
             printError(stderr, "Usage: .save FILENAME");
         } else {
-            saveDatabase(io, allocator, db, db_path, rest, stdout, stderr);
+            backupDatabase(db, rest, "Database saved to", stdout, stderr);
         }
     } else if (std.mem.startsWith(u8, cmd, ".import")) {
         const rest = std.mem.trimStart(u8, cmd[7..], " \t");
@@ -3227,6 +2857,13 @@ fn printUsage(writer: anytype) void {
         \\  silica server --port 5432 db    Start server on custom port
         \\
     ) catch {};
+}
+
+fn describeOpenError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.FileLocked => "Another process has the database open.",
+        else => "Failed to open database.",
+    };
 }
 
 fn printError(writer: anytype, message: []const u8) void {
