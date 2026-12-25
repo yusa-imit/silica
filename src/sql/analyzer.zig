@@ -9,6 +9,7 @@
 //! - Duplicate column/alias detection
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
@@ -84,16 +85,46 @@ const ScopeTable = struct {
 
 // ── Analyzer ───────────────────────────
 
+/// The tables of one query. Queries inside another have a scope of their own.
+const Scope = struct {
+    /// Where its tables begin in `scope_tables`. They end where the next scope begins.
+    start: usize = 0,
+    /// True while a query in its FROM is analyzed, which does not see the tables beside it.
+    is_hidden: bool = false,
+};
+
+/// What a column name stands for.
+const Lookup = union(enum) {
+    column: ResolvedColumn,
+    ambiguous,
+    no_column,
+    no_table,
+};
+
+const Cte = struct {
+    name: []const u8,
+    columns: []const ColumnInfo,
+};
+
+/// How deep queries can be inside each other.
+const scopes_max = 64;
+
 pub const Analyzer = struct {
     allocator: Allocator,
     schema: SchemaProvider,
     errors: std.ArrayListUnmanaged(AnalysisError),
-    /// Tables in scope for the current statement.
+    /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
+    /// The open scopes, the innermost last. There is always one.
+    scopes: [scopes_max]Scope = @splat(.{}),
+    scopes_len: usize = 1,
     /// Arena for strings produced during analysis.
     arena: std.heap.ArenaAllocator,
-    /// CTE names in scope (name → column info from CTE definition).
-    cte_columns: std.StringHashMapUnmanaged([]const ColumnInfo),
+    /// The WITH queries that can be read here, the innermost last.
+    ctes: std.ArrayListUnmanaged(Cte) = .empty,
+    /// The WITH queries before this one belong to a query around the expression that is analyzed.
+    /// The engine cannot read them there.
+    ctes_start: usize = 0,
     /// Set while analyzing a MATCH_RECOGNIZE DEFINE/MEASURES expression: the
     /// declared pattern variable names, so `var.column` qualifiers can be
     /// resolved against the underlying source table instead of a table alias.
@@ -110,14 +141,13 @@ pub const Analyzer = struct {
             .errors = .empty,
             .scope_tables = .empty,
             .arena = std.heap.ArenaAllocator.init(allocator),
-            .cte_columns = .{},
         };
     }
 
     pub fn deinit(self: *Analyzer) void {
         self.errors.deinit(self.allocator);
         self.scope_tables.deinit(self.allocator);
-        self.cte_columns.deinit(self.allocator);
+        self.ctes.deinit(self.allocator);
         self.arena.deinit();
     }
 
@@ -128,45 +158,76 @@ pub const Analyzer = struct {
 
     fn clearScope(self: *Analyzer) void {
         self.scope_tables.clearRetainingCapacity();
-        self.cte_columns.clearRetainingCapacity();
+        self.scopes[0] = .{};
+        self.scopes_len = 1;
+        self.ctes.clearRetainingCapacity();
+        self.ctes_start = 0;
     }
 
-    /// Add a table to the current scope. Returns false if alias conflicts.
-    fn addTableToScope(self: *Analyzer, table_name: []const u8, alias: ?[]const u8) bool {
-        const visible_name = alias orelse table_name;
-
-        // Check for duplicate alias
-        for (self.scope_tables.items) |st| {
-            if (std.ascii.eqlIgnoreCase(st.alias, visible_name)) {
-                self.addError(.duplicate_alias, "duplicate table alias: '{s}'", .{visible_name});
-                return false;
-            }
-        }
-
-        // Check CTE scope first
-        if (self.cte_columns.get(table_name)) |cte_cols| {
-            self.scope_tables.append(self.allocator, .{
-                .alias = visible_name,
-                .table_name = table_name,
-                .columns = cte_cols,
-            }) catch {};
-            return true;
-        }
-
-        // Look up table in catalog
-        const table_info = self.schema.getTable(self.allocator, table_name);
-        if (table_info == null) {
-            self.addError(.table_not_found, "table not found: '{s}'", .{table_name});
+    /// Begin a query inside the current one. False, with an error, if they are too many.
+    fn openScope(self: *Analyzer) bool {
+        if (self.scopes_len == scopes_max) {
+            const text = "queries are nested deeper than {d} levels";
+            self.addError(.invalid_expression, text, .{scopes_max});
             return false;
         }
-
-        self.scope_tables.append(self.allocator, .{
-            .alias = visible_name,
-            .table_name = table_name,
-            .columns = table_info.?.columns,
-        }) catch {};
-
+        self.scopes[self.scopes_len] = .{ .start = self.scope_tables.items.len };
+        self.scopes_len += 1;
         return true;
+    }
+
+    fn closeScope(self: *Analyzer) void {
+        assert(self.scopes_len > 1);
+        self.scopes_len -= 1;
+        self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len].start);
+    }
+
+    /// The tables of the current query.
+    fn currentTables(self: *Analyzer) []ScopeTable {
+        return self.scope_tables.items[self.scopes[self.scopes_len - 1].start..];
+    }
+
+    fn addToScope(
+        self: *Analyzer,
+        alias: []const u8,
+        table_name: []const u8,
+        columns: []const ColumnInfo,
+    ) bool {
+        for (self.currentTables()) |table| {
+            if (!std.ascii.eqlIgnoreCase(table.alias, alias)) continue;
+            self.addError(.duplicate_alias, "duplicate table alias: '{s}'", .{alias});
+            return false;
+        }
+        self.scope_tables.append(self.allocator, .{
+            .alias = alias,
+            .table_name = table_name,
+            .columns = columns,
+        }) catch {
+            self.addError(.invalid_expression, "out of memory", .{});
+            return false;
+        };
+        return true;
+    }
+
+    /// Add a table to the current scope. Returns false if there is no such table, or the alias is
+    /// taken.
+    fn addTableToScope(self: *Analyzer, table_name: []const u8, alias: ?[]const u8) bool {
+        const visible_name = alias orelse table_name;
+        var i = self.ctes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const cte = self.ctes.items[i];
+            if (!std.mem.eql(u8, cte.name, table_name)) continue;
+            if (i >= self.ctes_start) return self.addToScope(visible_name, cte.name, cte.columns);
+            const text = "WITH query '{s}' cannot be read inside a subquery yet";
+            self.addError(.table_not_found, text, .{table_name});
+            return false;
+        }
+        const table_info = self.schema.getTable(self.allocator, table_name) orelse {
+            self.addError(.table_not_found, "table not found: '{s}'", .{table_name});
+            return false;
+        };
+        return self.addToScope(visible_name, table_name, table_info.columns);
     }
 
     /// Register a table function's output columns in scope.
@@ -176,14 +237,6 @@ pub const Analyzer = struct {
 
         // Determine the visible name for the table function
         const func_alias = tf.alias orelse tf.name;
-
-        // Check for duplicate alias
-        for (self.scope_tables.items) |st| {
-            if (std.ascii.eqlIgnoreCase(st.alias, func_alias)) {
-                self.addError(.duplicate_alias, "duplicate table alias: '{s}'", .{func_alias});
-                return;
-            }
-        }
 
         // Determine default column names based on function type, then apply overrides
         const is_json_each = std.mem.eql(u8, tf.name, "json_each") or
@@ -256,11 +309,7 @@ pub const Analyzer = struct {
                 };
             }
 
-            self.scope_tables.append(self.allocator, .{
-                .alias = func_alias,
-                .table_name = tf.name,
-                .columns = cols,
-            }) catch {};
+            _ = self.addToScope(func_alias, tf.name, cols);
         } else {
             // Unknown table function
             self.addError(.table_not_found, "unknown table function: '{s}'", .{tf.name});
@@ -269,14 +318,6 @@ pub const Analyzer = struct {
 
     fn addValuesTableToScope(self: *Analyzer, ref: *const ast.TableRef) void {
         const vt = ref.values_table;
-
-        // Check for duplicate alias
-        for (self.scope_tables.items) |st| {
-            if (std.ascii.eqlIgnoreCase(st.alias, vt.alias)) {
-                self.addError(.duplicate_alias, "duplicate table alias: '{s}'", .{vt.alias});
-                return;
-            }
-        }
 
         // Determine number of columns from first row
         const n_cols = if (vt.rows.len > 0) vt.rows[0].len else 0;
@@ -304,69 +345,65 @@ pub const Analyzer = struct {
             };
         }
 
-        self.scope_tables.append(self.allocator, .{
-            .alias = vt.alias,
-            .table_name = vt.alias, // Use alias as the table_name for scope tracking
-            .columns = cols,
-        }) catch {};
+        _ = self.addToScope(vt.alias, vt.alias, cols);
     }
 
     /// Resolve a column reference to the table it belongs to.
     fn resolveColumn(self: *Analyzer, name: ast.Name) ?ResolvedColumn {
-        if (name.prefix) |prefix| {
-            // Qualified: find the specific table
-            for (self.scope_tables.items) |st| {
-                if (std.ascii.eqlIgnoreCase(st.alias, prefix)) {
-                    for (st.columns, 0..) |col, i| {
-                        if (std.ascii.eqlIgnoreCase(col.name, name.name)) {
-                            return .{
-                                .table = st.alias,
-                                .column = col.name,
-                                .column_type = col.column_type,
-                                .index = i,
-                            };
-                        }
-                    }
-                    self.addError(
-                        .column_not_found,
-                        "column '{s}' not found in table '{s}'",
-                        .{ name.name, prefix },
-                    );
-                    return null;
-                }
+        switch (self.findColumn(name)) {
+            .column => |column| return column,
+            .ambiguous => {
+                const text = "ambiguous column reference: '{s}'";
+                self.addError(.ambiguous_column, text, .{name.name});
+            },
+            .no_table => {
+                self.addError(.table_not_found, "table or alias '{s}' not found", .{name.prefix.?});
+            },
+            .no_column => if (name.prefix) |table| {
+                const text = "column '{s}' not found in table '{s}'";
+                self.addError(.column_not_found, text, .{ name.name, table });
+            } else {
+                self.addError(.column_not_found, "column '{s}' not found", .{name.name});
+            },
+        }
+        return null;
+    }
+
+    /// Look for a column in the current query, and then in the queries around it.
+    fn findColumn(self: *Analyzer, name: ast.Name) Lookup {
+        const missing: Lookup = if (name.prefix == null) .no_column else .no_table;
+        var end = self.scope_tables.items.len;
+        var i = self.scopes_len;
+        while (i > 0) {
+            i -= 1;
+            const scope = self.scopes[i];
+            defer end = scope.start;
+            if (scope.is_hidden) continue;
+            const found = findColumnIn(self.scope_tables.items[scope.start..end], name);
+            if (std.meta.activeTag(found) != std.meta.activeTag(missing)) return found;
+        }
+        return missing;
+    }
+
+    fn findColumnIn(tables: []const ScopeTable, name: ast.Name) Lookup {
+        var result: Lookup = if (name.prefix == null) .no_column else .no_table;
+        for (tables) |table| {
+            if (name.prefix) |prefix| {
+                if (!std.ascii.eqlIgnoreCase(table.alias, prefix)) continue;
+                result = .no_column;
             }
-            self.addError(.table_not_found, "table or alias '{s}' not found", .{prefix});
-            return null;
-        }
-
-        // Unqualified: search all tables in scope
-        var found: ?ResolvedColumn = null;
-        for (self.scope_tables.items) |st| {
-            for (st.columns, 0..) |col, i| {
-                if (std.ascii.eqlIgnoreCase(col.name, name.name)) {
-                    if (found != null) {
-                        self.addError(
-                            .ambiguous_column,
-                            "ambiguous column reference: '{s}'",
-                            .{name.name},
-                        );
-                        return null;
-                    }
-                    found = .{
-                        .table = st.alias,
-                        .column = col.name,
-                        .column_type = col.column_type,
-                        .index = i,
-                    };
-                }
+            for (table.columns, 0..) |column, i| {
+                if (!std.ascii.eqlIgnoreCase(column.name, name.name)) continue;
+                if (result == .column) return .ambiguous;
+                result = .{ .column = .{
+                    .table = table.alias,
+                    .column = column.name,
+                    .column_type = column.column_type,
+                    .index = i,
+                } };
             }
         }
-
-        if (found == null) {
-            self.addError(.column_not_found, "column '{s}' not found", .{name.name});
-        }
-
-        return found;
+        return result;
     }
 
     // ── Statement Analysis ──────────────────────
@@ -375,7 +412,7 @@ pub const Analyzer = struct {
     pub fn analyze(self: *Analyzer, stmt: ast.Stmt) void {
         self.clearScope();
         switch (stmt) {
-            .select => |s| self.analyzeSelect(&s),
+            .select => |s| _ = self.analyzeSelect(&s),
             .insert => |s| self.analyzeInsert(&s),
             .update => |s| self.analyzeUpdate(&s),
             .delete => |s| self.analyzeDelete(&s),
@@ -388,7 +425,7 @@ pub const Analyzer = struct {
             .transaction => {},
             .vacuum => {},
             .analyze => {},
-            .create_view => |s| self.analyzeSelect(&s.select),
+            .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view => {},
             .create_type => {},
             .drop_type => {},
@@ -417,55 +454,81 @@ pub const Analyzer = struct {
         }
     }
 
-    fn analyzeSelect(self: *Analyzer, stmt: *const ast.SelectStmt) void {
-        // Process CTEs — register each CTE as a virtual table in scope
-        for (stmt.ctes) |cte| {
-            // Infer column info from the CTE's inner SELECT
-            const cte_cols = self.inferCteColumns(&cte);
-            self.cte_columns.put(self.allocator, cte.name, cte_cols) catch {};
-        }
+    /// Analyze a query in the current scope. Returns its output columns.
+    fn analyzeSelect(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
+        return self.analyzeQuery(stmt, null);
+    }
 
-        // Analyze the left (primary) SELECT body
+    /// `recursive_cte` is the WITH query whose text this is, if it can read its own rows.
+    fn analyzeQuery(
+        self: *Analyzer,
+        stmt: *const ast.SelectStmt,
+        recursive_cte: ?*const ast.CteDefinition,
+    ) []const ColumnInfo {
+        const ctes_len = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(ctes_len);
+        for (stmt.ctes) |*cte| self.analyzeCte(cte, stmt.recursive);
+
         self.analyzeSelectBody(stmt);
+        const columns = self.outputColumns(stmt);
+        // Its first SELECT gives the columns. The ones after it read them.
+        if (recursive_cte) |cte| self.addCte(cte, columns);
 
-        // Analyze set operation if present
-        if (stmt.set_operation) |set_op| {
-            const left_count = self.countResultColumns(stmt);
-
-            // Clear scope for the right side analysis
-            self.scope_tables.shrinkRetainingCapacity(0);
-
-            // Re-register CTEs for right side (they share the WITH scope)
-            // CTE columns are already in cte_columns hashmap
-
-            self.analyzeSelectBody(set_op.right);
-
-            const right_count = self.countResultColumns(set_op.right);
-
-            // Validate column counts match
-            if (left_count != right_count and left_count > 0 and right_count > 0) {
-                self.addError(
-                    .column_count_mismatch,
-                    "set operation requires equal column counts: left has {d}, right has {d}",
-                    .{ left_count, right_count },
-                );
-            }
-
-            // Recursively analyze chained set operations on the right side
-            if (set_op.right.set_operation != null) {
-                // The right side's body was already analyzed above; now analyze its chain
-                self.analyzeSetOpChain(set_op.right, left_count);
-            }
-
-            // Restore scope for outer ORDER BY / LIMIT analysis.
-            // Clear scope completely (right side polluted positions 0..saved_scope),
-            // then re-analyze the left body to rebuild the correct scope.
-            self.scope_tables.shrinkRetainingCapacity(0);
-            self.analyzeSelectBody(stmt);
+        var next = stmt.set_operation;
+        while (next) |set_operation| : (next = set_operation.right.set_operation) {
+            const right = self.analyzeSetOperationSide(set_operation.right);
+            if (columns.len == right.len or columns.len == 0 or right.len == 0) continue;
+            self.addError(
+                .column_count_mismatch,
+                "set operation requires equal column counts: left has {d}, right has {d}",
+                .{ columns.len, right.len },
+            );
         }
 
-        // ORDER BY — applies to the compound result
         for (stmt.order_by) |o| self.analyzeExpr(o.expr);
+        return columns;
+    }
+
+    fn analyzeSetOperationSide(
+        self: *Analyzer,
+        stmt: *const ast.SelectStmt,
+    ) []const ColumnInfo {
+        const left = &self.scopes[self.scopes_len - 1];
+        assert(!left.is_hidden);
+        left.is_hidden = true;
+        defer left.is_hidden = false;
+        if (!self.openScope()) return &.{};
+        defer self.closeScope();
+        self.analyzeSelectBody(stmt);
+        return self.outputColumns(stmt);
+    }
+
+    /// Analyze a query in FROM. It sees the tables beside it only if it is LATERAL.
+    fn analyzeFromQuery(
+        self: *Analyzer,
+        stmt: *const ast.SelectStmt,
+        is_lateral: bool,
+    ) []const ColumnInfo {
+        if (stmt.ctes.len > 0) {
+            self.addError(.invalid_expression, "WITH cannot be used inside FROM yet", .{});
+        }
+        const outer = &self.scopes[self.scopes_len - 1];
+        assert(!outer.is_hidden);
+        outer.is_hidden = !is_lateral;
+        defer outer.is_hidden = false;
+        if (!self.openScope()) return &.{};
+        defer self.closeScope();
+        return self.analyzeSelect(stmt);
+    }
+
+    /// Analyze a query in an expression. It sees everything that the expression sees.
+    fn analyzeSubquery(self: *Analyzer, stmt: *const ast.SelectStmt) void {
+        const ctes_start = self.ctes_start;
+        self.ctes_start = self.ctes.items.len;
+        defer self.ctes_start = ctes_start;
+        if (!self.openScope()) return;
+        defer self.closeScope();
+        _ = self.analyzeSelect(stmt);
     }
 
     /// Analyze the body of a SELECT (FROM, JOINs, columns, WHERE, GROUP BY, HAVING).
@@ -488,14 +551,14 @@ pub const Analyzer = struct {
             switch (col) {
                 .all_columns => {
                     // * requires at least one table in scope
-                    if (self.scope_tables.items.len == 0) {
+                    if (self.currentTables().len == 0) {
                         self.addError(.star_not_allowed, "SELECT * requires a FROM clause", .{});
                     }
                 },
                 .table_all_columns => |tbl| {
                     // table.* — verify the table is in scope
                     var found = false;
-                    for (self.scope_tables.items) |st| {
+                    for (self.currentTables()) |st| {
                         if (std.ascii.eqlIgnoreCase(st.alias, tbl)) {
                             found = true;
                             break;
@@ -517,6 +580,8 @@ pub const Analyzer = struct {
 
         // WHERE
         if (stmt.where) |w| self.analyzeExpr(w);
+
+        for (stmt.distinct_on) |expr| self.analyzeExpr(expr);
 
         // GROUP BY
         for (stmt.group_by) |g| self.analyzeExpr(g);
@@ -568,55 +633,36 @@ pub const Analyzer = struct {
         }
     }
 
-    /// Recursively analyze chained set operations, validating column counts.
-    fn analyzeSetOpChain(self: *Analyzer, stmt: *const ast.SelectStmt, expected_count: usize) void {
-        if (stmt.set_operation) |set_op| {
-            const right_count = self.countResultColumns(set_op.right);
-            if (expected_count != right_count and expected_count > 0 and right_count > 0) {
-                self.addError(
-                    .column_count_mismatch,
-                    "set operation requires equal column counts: expected {d}, got {d}",
-                    .{ expected_count, right_count },
-                );
-            }
-
-            // Clear scope and analyze the chained right side body
-            self.scope_tables.shrinkRetainingCapacity(0);
-            self.analyzeSelectBody(set_op.right);
-
-            // Continue chain
-            if (set_op.right.set_operation != null) {
-                self.analyzeSetOpChain(set_op.right, expected_count);
+    /// The columns that a SELECT gives, with the tables of its FROM in the current scope.
+    fn outputColumns(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
+        const arena = self.arena.allocator();
+        var columns = std.ArrayListUnmanaged(ColumnInfo).empty;
+        for (stmt.columns) |item| {
+            switch (item) {
+                .all_columns => for (self.currentTables()) |table| {
+                    columns.appendSlice(arena, table.columns) catch return &.{};
+                },
+                .table_all_columns => |name| for (self.currentTables()) |table| {
+                    if (!std.ascii.eqlIgnoreCase(table.alias, name)) continue;
+                    columns.appendSlice(arena, table.columns) catch return &.{};
+                },
+                .expr => |e| columns.append(arena, .{
+                    .name = e.alias orelse ast.outputName(e.value),
+                    .column_type = self.typeOf(e.value),
+                    .flags = .{},
+                }) catch return &.{},
             }
         }
+        return columns.items;
     }
 
-    /// Count the number of result columns in a SELECT statement.
-    /// Returns 0 for SELECT * (unknown at analysis time without full expansion).
-    fn countResultColumns(self: *Analyzer, stmt: *const ast.SelectStmt) usize {
-        var count: usize = 0;
-        for (stmt.columns) |col| {
-            switch (col) {
-                .all_columns => {
-                    // * expands to all columns in scope — count from scope tables
-                    for (self.scope_tables.items) |st| {
-                        count += st.columns.len;
-                    }
-                },
-                .table_all_columns => |tbl| {
-                    for (self.scope_tables.items) |st| {
-                        if (std.ascii.eqlIgnoreCase(st.alias, tbl)) {
-                            count += st.columns.len;
-                            break;
-                        }
-                    }
-                },
-                .expr => {
-                    count += 1;
-                },
-            }
-        }
-        return count;
+    /// The type of a column, and `.untyped` for any other expression.
+    fn typeOf(self: *Analyzer, expr: *const ast.Expr) ColumnType {
+        if (expr.* != .column_ref) return .untyped;
+        return switch (self.findColumn(expr.column_ref)) {
+            .column => |column| column.column_type,
+            else => .untyped,
+        };
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
@@ -754,8 +800,9 @@ pub const Analyzer = struct {
             .table => |t| {
                 if (!self.addTableToScope(t.name, t.alias)) return;
             },
-            .subquery => {
-                // Subqueries create their own scope — skip for now (matches resolveTableRef)
+            .subquery => |query| {
+                const columns = self.analyzeFromQuery(query.select, false);
+                if (!self.addToScope(query.alias, query.alias, columns)) return;
             },
         }
 
@@ -1256,64 +1303,47 @@ pub const Analyzer = struct {
         // Note: Table existence is checked at catalog layer during execution
     }
 
-    // ── CTE Column Inference ─────────────────────
+    // ── WITH ───────────────────────────
 
-    /// Infer column metadata from a CTE definition.
-    /// Uses explicit column names if provided, otherwise derives from SELECT result columns.
-    fn inferCteColumns(self: *Analyzer, cte: *const ast.CteDefinition) []const ColumnInfo {
-        const a = self.arena.allocator();
-
-        // If explicit column names are provided, use them
-        if (cte.column_names.len > 0) {
-            var cols = std.ArrayListUnmanaged(ColumnInfo).empty;
-            for (cte.column_names) |col_name| {
-                cols.append(a, .{
-                    .name = col_name,
-                    .column_type = .blob, // type unknown at analysis time
-                    .flags = .{},
-                }) catch {};
+    fn analyzeCte(self: *Analyzer, cte: *const ast.CteDefinition, is_recursive: bool) void {
+        const columns = columns: {
+            if (!self.openScope()) return;
+            defer self.closeScope();
+            const reads_itself = is_recursive and cte.select.set_operation != null;
+            if (cte.select.ctes.len > 0) {
+                self.addError(.invalid_expression, "WITH cannot be used inside WITH yet", .{});
             }
-            // CYCLE clause adds an extra column to the output
-            if (cte.cycle) |cy| {
-                cols.append(a, .{
-                    .name = cy.cycle_column,
-                    .column_type = .blob,
-                    .flags = .{},
-                }) catch {};
-            }
-            return cols.toOwnedSlice(a) catch return &.{};
-        }
+            break :columns self.analyzeQuery(cte.select, if (reads_itself) cte else null);
+        };
+        self.addCte(cte, columns);
+    }
 
-        // Derive column names from result columns
-        var cols = std.ArrayListUnmanaged(ColumnInfo).empty;
-        for (cte.select.columns, 0..) |col, i| {
-            const col_name: []const u8 = switch (col) {
-                .all_columns => "*",
-                .table_all_columns => |t| t,
-                .expr => |e| blk: {
-                    // Use alias if present
-                    if (e.alias) |alias_name| break :blk alias_name;
-                    // Try to extract a name from column_ref
-                    if (e.value.* == .column_ref) break :blk e.value.column_ref.name;
-                    // For expressions/literals, generate a generic name
-                    break :blk std.fmt.allocPrint(a, "column{d}", .{i}) catch "?column?";
-                },
-            };
-            cols.append(a, .{
-                .name = col_name,
-                .column_type = .blob,
-                .flags = .{},
-            }) catch {};
+    /// Let the queries that follow read a WITH query. `columns` are those of its SELECT.
+    fn addCte(
+        self: *Analyzer,
+        cte: *const ast.CteDefinition,
+        columns: []const ColumnInfo,
+    ) void {
+        const arena = self.arena.allocator();
+        if (cte.column_names.len > columns.len and columns.len > 0) {
+            const text = "WITH query '{s}' has {d} columns, not {d}";
+            const args = .{ cte.name, columns.len, cte.column_names.len };
+            self.addError(.column_count_mismatch, text, args);
         }
-        // CYCLE clause adds an extra column to the output
-        if (cte.cycle) |cy| {
-            cols.append(a, .{
-                .name = cy.cycle_column,
-                .column_type = .blob,
-                .flags = .{},
-            }) catch {};
-        }
-        return cols.toOwnedSlice(a) catch return &.{};
+        const cycle_columns: usize = if (cte.cycle == null) 0 else 1;
+        const result = arena.alloc(ColumnInfo, columns.len + cycle_columns) catch return;
+        for (result[0..columns.len], columns, 0..) |*to, column, i| to.* = .{
+            .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
+            .column_type = column.column_type,
+            .flags = .{},
+        };
+        if (cte.cycle) |cycle| result[columns.len] = .{
+            .name = cycle.cycle_column,
+            .column_type = .untyped,
+            .flags = .{},
+        };
+        self.ctes.append(self.allocator, .{ .name = cte.name, .columns = result }) catch
+            self.addError(.invalid_expression, "out of memory", .{});
     }
 
     // ── Table Reference Resolution ───────────────────
@@ -1323,8 +1353,9 @@ pub const Analyzer = struct {
             .table_name => |tn| {
                 _ = self.addTableToScope(tn.name, tn.alias);
             },
-            .subquery => {
-                // Subqueries create their own scope — skip for now
+            .subquery => |query| {
+                const columns = self.analyzeFromQuery(query.select, query.is_lateral);
+                _ = self.addToScope(query.alias, query.alias, columns);
             },
             .table_function => |tf| {
                 // Table functions (e.g., unnest) produce rows, analyze args
@@ -1605,12 +1636,8 @@ pub const Analyzer = struct {
                 self.analyzeExpr(all_expr.expr);
                 self.analyzeExpr(all_expr.array);
             },
-            .subquery => {
-                // Subqueries have their own scope — skip deep analysis for now
-            },
-            .exists => {
-                // EXISTS subqueries have their own scope — skip deep analysis for now
-            },
+            .subquery => |query| self.analyzeSubquery(query),
+            .exists => |exists| self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
                 // Analyze arguments and ORDER BY expressions
                 for (osa.args) |arg| self.analyzeExpr(arg);

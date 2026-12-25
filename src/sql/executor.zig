@@ -1257,11 +1257,13 @@ pub const Value = union(enum) {
             .integer => |av| switch (b) {
                 .integer => |bv| std.math.order(av, bv),
                 .real => |bv| std.math.order(@as(f64, @floatFromInt(av)), bv),
+                .numeric => |bv| compareNumeric(intToNumeric(av, 0), bv),
                 else => .lt, // integers < text/blob/bool
             },
             .real => |av| switch (b) {
                 .integer => |bv| std.math.order(av, @as(f64, @floatFromInt(bv))),
                 .real => |bv| std.math.order(av, bv),
+                .numeric => |bv| std.math.order(av, numericToReal(bv)),
                 else => .lt,
             },
             .text => |av| switch (b) {
@@ -1315,11 +1317,8 @@ pub const Value = union(enum) {
             },
             .numeric => |av| switch (b) {
                 .numeric => |bv| compareNumeric(av, bv),
-                .integer => |bv| compareNumeric(av, intToNumeric(bv, av.scale)),
-                .real => |bv| {
-                    const bn = realToNumeric(bv, av.scale);
-                    return compareNumeric(av, bn);
-                },
+                .integer => |bv| compareNumeric(av, intToNumeric(bv, 0)),
+                .real => |bv| std.math.order(numericToReal(av), bv), // As in PostgreSQL.
                 else => .lt,
             },
             .uuid => |av| switch (b) {
@@ -1446,6 +1445,8 @@ pub const Row = struct {
     /// Column values (owned by this row).
     values: []Value,
     allocator: Allocator,
+    /// In a correlated subquery, the row of the query around it.
+    outer: ?*const Row = null,
 
     pub fn deinit(self: *Row) void {
         for (self.values) |v| v.free(self.allocator);
@@ -1453,39 +1454,20 @@ pub const Row = struct {
         self.allocator.free(self.columns);
     }
 
-    /// Look up a column value by name (case-insensitive).
-    /// Returns NULL if column doesn't exist or if the row doesn't have enough values
-    /// (this handles ALTER TABLE ADD COLUMN where existing rows are shorter).
-    pub fn getColumn(self: *const Row, name: []const u8) ?Value {
-        for (self.columns, 0..) |col, i| {
-            if (std.ascii.eqlIgnoreCase(col, name)) {
-                // Return NULL if row doesn't have enough values (e.g., added column)
-                if (i >= self.values.len) return .null_value;
-                return self.values[i];
-            }
+    /// The value that a name in an expression means, see `findColumn`. The row keeps the value.
+    pub fn get(self: *const Row, name: ast.Name) ?Value {
+        var next: ?*const Row = self;
+        while (next) |row| : (next = row.outer) {
+            const index = findColumn(row.columns, name) orelse continue;
+            // A row from before ALTER TABLE ADD COLUMN is shorter.
+            return if (index < row.values.len) row.values[index] else .null_value;
         }
         return null;
     }
 
-    /// Look up a column value by qualified name (table.column).
-    pub fn getQualifiedColumn(self: *const Row, table: []const u8, column: []const u8) ?Value {
-        // Try "table.column" format first
-        for (self.columns, 0..) |col, i| {
-            // Check if column name is "table.column"
-            if (std.mem.find(u8, col, ".")) |dot_pos| {
-                const col_table = col[0..dot_pos];
-                const col_name = col[dot_pos + 1 ..];
-                if (std.ascii.eqlIgnoreCase(col_table, table) and
-                    std.ascii.eqlIgnoreCase(col_name, column))
-                {
-                    // Return NULL if row doesn't have enough values (e.g., added column)
-                    if (i >= self.values.len) return .null_value;
-                    return self.values[i];
-                }
-            }
-        }
-        // Fall back to unqualified lookup
-        return self.getColumn(column);
+    /// The value of a column by its name without a table.
+    pub fn getColumn(self: *const Row, name: []const u8) ?Value {
+        return self.get(.{ .name = name });
     }
 
     /// Create a deep copy of this row.
@@ -1512,6 +1494,67 @@ pub const Row = struct {
         };
     }
 };
+
+// ── Column Names ─────────────────────────
+
+/// The place of the column that a name in an expression means, or null if there is none.
+///
+/// The rows of a FROM clause have `table.column` for a name, with the alias of the table if it has
+/// one. A column without a table is the result of an expression, or it belongs to the one table
+/// that an UPDATE, a CHECK or a trigger reads. So `u.a` finds `u.a` or `a`, and never `t.a`.
+fn findColumn(columns: []const []const u8, name: ast.Name) ?usize {
+    const table = name.prefix orelse {
+        for (columns, 0..) |column, i| {
+            if (std.ascii.eqlIgnoreCase(column, name.name)) return i;
+            if (std.ascii.eqlIgnoreCase(bareName(column), name.name)) return i;
+        }
+        return null;
+    };
+    var without_table: ?usize = null;
+    for (columns, 0..) |column, i| {
+        if (!std.ascii.eqlIgnoreCase(bareName(column), name.name)) continue;
+        if (isOfTable(column, table)) return i;
+        if (without_table == null and tableName(column) == null) without_table = i;
+    }
+    return without_table;
+}
+
+/// `a` of the column `t.a`.
+pub fn bareName(column: []const u8) []const u8 {
+    const dot = std.mem.findScalar(u8, column, '.') orelse return column;
+    return column[dot + 1 ..];
+}
+
+/// `t` of the column `t.a`.
+fn tableName(column: []const u8) ?[]const u8 {
+    const dot = std.mem.findScalar(u8, column, '.') orelse return null;
+    return column[0..dot];
+}
+
+/// The name of a column in the rows of a FROM clause.
+pub fn qualifiedName(gpa: Allocator, table: []const u8, column: []const u8) Allocator.Error![]u8 {
+    return std.mem.concat(gpa, u8, &.{ table, ".", column });
+}
+
+fn isOfTable(column: []const u8, table: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(tableName(column) orelse return false, table);
+}
+
+test findColumn {
+    const row = [_][]const u8{ "t.a", "u.a", "u.b", "c", "count(*)" };
+    const cases = [_]struct { ast.Name, ?usize }{
+        .{ .{ .prefix = "t", .name = "a" }, 0 },
+        .{ .{ .prefix = "U", .name = "A" }, 1 },
+        .{ .{ .prefix = "t", .name = "b" }, null }, // Not `u.b`.
+        .{ .{ .prefix = "x", .name = "a" }, null },
+        .{ .{ .prefix = "t", .name = "c" }, 3 },
+        .{ .{ .name = "a" }, 0 },
+        .{ .{ .name = "b" }, 2 },
+        .{ .{ .name = "u" }, null },
+        .{ .{ .name = "count(*)" }, 4 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], findColumn(&row, case[0]));
+}
 
 // ── Row Serialization ────────────────────────
 
@@ -2051,13 +2094,8 @@ pub fn evalExpr(
         .boolean_literal => |v| return .{ .boolean = v },
         .null_literal => return .null_value,
         .column_ref => |ref| {
-            if (ref.prefix) |table| {
-                const found = row.getQualifiedColumn(table, ref.name) orelse
-                    return EvalError.ColumnNotFound;
-                return found.dupe(allocator) catch return EvalError.OutOfMemory;
-            }
-            return (row.getColumn(ref.name) orelse
-                return EvalError.ColumnNotFound).dupe(allocator) catch return EvalError.OutOfMemory;
+            const found = row.get(ref) orelse return EvalError.ColumnNotFound;
+            return found.dupe(allocator) catch return EvalError.OutOfMemory;
         },
 
         .paren => |inner| return evalExpr(io, allocator, inner, row, catalog),
@@ -8732,6 +8770,7 @@ pub const RowIterator = struct {
     pub const VTable = struct {
         next: *const fn (ptr: *anyopaque) ExecError!?Row,
         close: *const fn (ptr: *anyopaque) void,
+        columns: *const fn (ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8,
     };
 
     pub fn next(self: RowIterator) ExecError!?Row {
@@ -8740,6 +8779,25 @@ pub const RowIterator = struct {
 
     pub fn close(self: RowIterator) void {
         self.vtable.close(self.ptr);
+    }
+
+    /// The names of the columns, also when there is no row. The caller frees the slice. The names
+    /// belong to the operators, and live until those are freed.
+    pub fn columns(self: RowIterator, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.vtable.columns(self.ptr, gpa);
+    }
+
+    /// The vtable of an operator with the methods `next`, `close` and `columns`.
+    pub fn from(op: anytype) RowIterator {
+        const Op = @typeInfo(@TypeOf(op)).pointer.child;
+        return .{
+            .ptr = op,
+            .vtable = &.{
+                .next = @ptrCast(&Op.next),
+                .close = @ptrCast(&Op.close),
+                .columns = @ptrCast(&Op.columns),
+            },
+        };
     }
 };
 
@@ -8806,8 +8864,14 @@ pub const InstrumentedIterator = struct {
             .vtable = &.{
                 .next = nextErased,
                 .close = closeErased,
+                .columns = columnsErased,
             },
         };
+    }
+
+    fn columnsErased(ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const self: *InstrumentedIterator = @ptrCast(@alignCast(ptr));
+        return self.inner.columns(gpa);
     }
 
     fn nextErased(ptr: *anyopaque) ExecError!?Row {
@@ -9034,14 +9098,12 @@ pub const ScanOp = struct {
         if (self.cursor) |*c| c.deinit();
     }
 
+    pub fn columns(self: *ScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *ScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&ScanOp.next),
-                .close = @ptrCast(&ScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -9418,14 +9480,12 @@ pub const IndexScanOp = struct {
         }
     }
 
+    pub fn columns(self: *IndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *IndexScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&IndexScanOp.next),
-                .close = @ptrCast(&IndexScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -9715,14 +9775,12 @@ pub const BitmapHeapScanOp = struct {
         }
     }
 
+    pub fn columns(self: *BitmapHeapScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *BitmapHeapScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&BitmapHeapScanOp.next),
-                .close = @ptrCast(&BitmapHeapScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -9873,14 +9931,12 @@ pub const IndexOnlyScanOp = struct {
         if (self.cursor) |*c| c.deinit();
     }
 
+    pub fn columns(self: *IndexOnlyScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *IndexOnlyScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&IndexOnlyScanOp.next),
-                .close = @ptrCast(&IndexOnlyScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -10072,14 +10128,12 @@ pub const GinIndexScanOp = struct {
         }
     }
 
+    pub fn columns(self: *GinIndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *GinIndexScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&GinIndexScanOp.next),
-                .close = @ptrCast(&GinIndexScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -10093,7 +10147,6 @@ pub const FilterOp = struct {
     input: RowIterator,
     predicate: *const ast.Expr,
     catalog: ?*Catalog = null,
-    outer_row: ?*const Row = null,
 
     pub fn init(
         io: Io,
@@ -10112,34 +10165,8 @@ pub const FilterOp = struct {
     pub fn next(self: *FilterOp) ExecError!?Row {
         while (true) {
             var row = try self.input.next() orelse return null;
-            // For correlated subqueries, combine inner row with outer row so both are visible
-            var eval_row: Row = if (self.outer_row) |outer|
-                combineRows(self.allocator, &row, outer) catch {
-                    row.deinit();
-                    return ExecError.OutOfMemory;
-                }
-            else
-                row;
-            const val =
-                evalExpr(
-                    self.io,
-                    self.allocator,
-                    self.predicate,
-                    &eval_row,
-                    self.catalog,
-                ) catch |err| {
-                    if (self.outer_row != null) eval_row.deinit();
-                    row.deinit();
-                    return switch (err) {
-                        error.OutOfMemory => ExecError.OutOfMemory,
-                        error.TypeError => ExecError.TypeError,
-                        error.DivisionByZero => ExecError.DivisionByZero,
-                        error.ColumnNotFound => ExecError.ColumnNotFound,
-                        error.UnsupportedExpression => ExecError.UnsupportedExpression,
-                        error.InvalidPattern => ExecError.InvalidPattern,
-                    };
-                };
-            if (self.outer_row != null) eval_row.deinit();
+            errdefer row.deinit();
+            const val = try evalExpr(self.io, self.allocator, self.predicate, &row, self.catalog);
             defer val.free(self.allocator);
 
             if (val.isTruthy()) return row;
@@ -10151,14 +10178,12 @@ pub const FilterOp = struct {
         self.input.close();
     }
 
+    pub fn columns(self: *FilterOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.input.columns(gpa);
+    }
+
     pub fn iterator(self: *FilterOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&FilterOp.next),
-                .close = @ptrCast(&FilterOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -10172,6 +10197,8 @@ pub const ProjectOp = struct {
     input: RowIterator,
     columns: []const PlanNode.ProjectColumn,
     catalog: ?*Catalog,
+    /// The names of the result, once the first row is there.
+    out_names: ?[]const []const u8 = null,
 
     pub fn init(
         io: Io,
@@ -10193,75 +10220,96 @@ pub const ProjectOp = struct {
         var row = try self.input.next() orelse return null;
         defer row.deinit();
 
-        const vals =
-            self.allocator.alloc(Value, self.columns.len) catch return ExecError.OutOfMemory;
-        var inited: usize = 0;
+        const gpa = self.allocator;
+        if (self.out_names == null) self.out_names = try self.namesOf(gpa, row.columns);
+        const names = try gpa.dupe([]const u8, self.out_names.?);
+        errdefer gpa.free(names);
+        const values = try gpa.alloc(Value, names.len);
+        var count: usize = 0;
         errdefer {
-            for (vals[0..inited]) |v| v.free(self.allocator);
-            self.allocator.free(vals);
+            for (values[0..count]) |value| value.free(gpa);
+            gpa.free(values);
         }
 
-        const col_names =
-            self.allocator.alloc([]const u8, self.columns.len) catch return ExecError.OutOfMemory;
-        errdefer self.allocator.free(col_names);
-
-        for (self.columns, 0..) |col, i| {
-            vals[i] = evalExpr(self.io, self.allocator, col.expr, &row, self.catalog) catch |err| {
-                // When an aggregate function has an alias (e.g., SUM(x) AS total),
-                // the AggregateOp stores the result under the alias name. Try looking
-                // up by alias before reporting an error.
-                if (err == error.UnsupportedExpression) {
-                    // Try alias first (aggregates, window functions with AS)
-                    if (col.alias) |alias| {
-                        if (row.getColumn(alias)) |v| {
-                            vals[i] = v.dupe(self.allocator) catch return ExecError.OutOfMemory;
-                            inited += 1;
-                            col_names[i] = col.alias orelse exprColumnName(col.expr);
-                            continue;
-                        }
-                    }
-                    // For window functions, look up by function name
-                    if (col.expr.* == .window_function) {
-                        if (row.getColumn(col.expr.window_function.name)) |v| {
-                            vals[i] = v.dupe(self.allocator) catch return ExecError.OutOfMemory;
-                            inited += 1;
-                            col_names[i] = col.alias orelse col.expr.window_function.name;
-                            continue;
-                        }
-                    }
-                    // For ordered-set aggregates (percentile_cont, percentile_disc, mode),
-                    // look up by function name from the AggregateOp output row.
-                    if (col.expr.* == .ordered_set_agg) {
-                        if (row.getColumn(col.expr.ordered_set_agg.name)) |v| {
-                            vals[i] = v.dupe(self.allocator) catch return ExecError.OutOfMemory;
-                            inited += 1;
-                            col_names[i] = col.alias orelse col.expr.ordered_set_agg.name;
-                            continue;
-                        }
-                    }
-                }
-                return switch (err) {
-                    error.OutOfMemory => ExecError.OutOfMemory,
-                    error.TypeError => ExecError.TypeError,
-                    error.DivisionByZero => ExecError.DivisionByZero,
-                    error.ColumnNotFound => ExecError.ColumnNotFound,
-                    error.UnsupportedExpression => ExecError.UnsupportedExpression,
-                    error.InvalidPattern => ExecError.InvalidPattern,
-                };
+        for (self.columns) |column| {
+            const star = starOf(column.expr) orelse {
+                values[count] = try self.evalColumn(column, &row);
+                count += 1;
+                continue;
             };
-            inited += 1;
-            col_names[i] = col.alias orelse exprColumnName(col.expr);
+            for (row.columns, 0..) |name, i| {
+                if (!star.takes(name)) continue;
+                const value = if (i < row.values.len) row.values[i] else .null_value;
+                values[count] = try value.dupe(gpa);
+                count += 1;
+            }
         }
+        std.debug.assert(count == values.len);
+        return .{ .columns = names, .values = values, .allocator = gpa };
+    }
 
-        return Row{
-            .columns = col_names,
-            .values = vals,
-            .allocator = self.allocator,
+    /// The value of an expression of the SELECT list.
+    fn evalColumn(
+        self: *ProjectOp,
+        column: PlanNode.ProjectColumn,
+        row: *const Row,
+    ) ExecError!Value {
+        return evalExpr(self.io, self.allocator, column.expr, row, self.catalog) catch |err| {
+            if (err != error.UnsupportedExpression) return err;
+            // AggregateOp and WindowOp have computed the function. The value has the alias for a
+            // name if there is one, and otherwise the name of the function.
+            const name = column.alias orelse switch (column.expr.*) {
+                .window_function => |func| func.name,
+                .ordered_set_agg => |func| func.name,
+                else => return err,
+            };
+            const value = row.getColumn(name) orelse return err;
+            return value.dupe(self.allocator);
         };
+    }
+
+    /// `*` or `t.*` in a SELECT list.
+    const Star = struct {
+        table: ?[]const u8,
+
+        fn takes(self: Star, column: []const u8) bool {
+            return isOfTable(column, self.table orelse return true);
+        }
+    };
+
+    fn starOf(expr: *const ast.Expr) ?Star {
+        if (expr.* != .column_ref or !std.mem.eql(u8, expr.column_ref.name, "*")) return null;
+        return .{ .table = expr.column_ref.prefix };
+    }
+
+    /// The names of the result, without the tables, for an input with these columns.
+    fn namesOf(
+        self: *const ProjectOp,
+        gpa: Allocator,
+        input: []const []const u8,
+    ) Allocator.Error![]const []const u8 {
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer names.deinit(gpa);
+        for (self.columns) |column| {
+            if (starOf(column.expr)) |star| {
+                for (input) |name| if (star.takes(name)) try names.append(gpa, bareName(name));
+            } else {
+                try names.append(gpa, column.alias orelse ast.outputName(column.expr));
+            }
+        }
+        return names.toOwnedSlice(gpa);
     }
 
     pub fn close(self: *ProjectOp) void {
         self.input.close();
+        if (self.out_names) |names| self.allocator.free(names);
+    }
+
+    /// The names of the result.
+    pub fn outputColumns(self: *ProjectOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const input = try self.input.columns(gpa);
+        defer gpa.free(input);
+        return self.namesOf(gpa, input);
     }
 
     pub fn iterator(self: *ProjectOp) RowIterator {
@@ -10270,23 +10318,105 @@ pub const ProjectOp = struct {
             .vtable = &.{
                 .next = @ptrCast(&ProjectOp.next),
                 .close = @ptrCast(&ProjectOp.close),
+                .columns = @ptrCast(&ProjectOp.outputColumns),
             },
         };
     }
 };
 
-/// Extract a display name from an expression (for unnamed columns).
-fn exprColumnName(expr: *const ast.Expr) []const u8 {
-    return switch (expr.*) {
-        .column_ref => |ref| ref.name,
-        .function_call => |fc| fc.name,
-        .window_function => |wf| wf.name,
-        .integer_literal => "?column?",
-        .float_literal => "?column?",
-        .string_literal => "?column?",
-        else => "?column?",
-    };
+// ── Subquery Operator ────────────────────────
+
+/// Gives the rows of a subquery in FROM the names `alias.column`.
+pub const SubqueryOp = struct {
+    allocator: Allocator,
+    input: RowIterator,
+    alias: []const u8,
+    /// `alias.column` for each column, once the first row is there.
+    names: ?[]const []const u8 = null,
+
+    pub fn init(allocator: Allocator, input: RowIterator, alias: []const u8) SubqueryOp {
+        return .{ .allocator = allocator, .input = input, .alias = alias };
+    }
+
+    fn ensureNames(self: *SubqueryOp) Allocator.Error![]const []const u8 {
+        if (self.names) |names| return names;
+        const gpa = self.allocator;
+        const input = try self.input.columns(gpa);
+        defer gpa.free(input);
+        const names = try gpa.alloc([]const u8, input.len);
+        var count: usize = 0;
+        errdefer {
+            for (names[0..count]) |name| gpa.free(name);
+            gpa.free(names);
+        }
+        for (names, input) |*name, column| {
+            name.* = try qualifiedName(gpa, self.alias, column);
+            count += 1;
+        }
+        self.names = names;
+        return names;
+    }
+
+    pub fn next(self: *SubqueryOp) ExecError!?Row {
+        const names = try self.ensureNames();
+        var row = try self.input.next() orelse return null;
+        errdefer row.deinit();
+        const columns_of_row = try self.allocator.dupe([]const u8, names);
+        row.allocator.free(row.columns);
+        row.columns = columns_of_row;
+        return row;
+    }
+
+    pub fn close(self: *SubqueryOp) void {
+        self.input.close();
+        const names = self.names orelse return;
+        for (names) |name| self.allocator.free(name);
+        self.allocator.free(names);
+    }
+
+    pub fn columns(self: *SubqueryOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, try self.ensureNames());
+    }
+
+    pub fn iterator(self: *SubqueryOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};
+
+/// The name of a column that GROUP BY keeps. A column of a table keeps the name of the table, so
+/// that `u.id` and `p.id` stay apart.
+fn groupName(input: []const []const u8, expr: *const ast.Expr) []const u8 {
+    if (expr.* == .column_ref) {
+        if (findColumn(input, expr.column_ref)) |index| return input[index];
+    }
+    return ast.outputName(expr);
 }
+
+// ── Outer Row Operator ───────────────────────
+
+/// Lets the expressions that read the rows of a correlated subquery see the row around it.
+pub const OuterRowOp = struct {
+    input: RowIterator,
+    outer: *const Row,
+
+    pub fn next(self: *OuterRowOp) ExecError!?Row {
+        var row = try self.input.next() orelse return null;
+        row.outer = self.outer;
+        return row;
+    }
+
+    pub fn close(self: *OuterRowOp) void {
+        self.input.close();
+    }
+
+    pub fn columns(self: *OuterRowOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.input.columns(gpa);
+    }
+
+    pub fn iterator(self: *OuterRowOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};
 
 // ── Limit Operator ─────────────────────────
 
@@ -10361,14 +10491,12 @@ pub const LimitOp = struct {
         }
     }
 
+    pub fn columns(self: *LimitOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.input.columns(gpa);
+    }
+
     pub fn iterator(self: *LimitOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&LimitOp.next),
-                .close = @ptrCast(&LimitOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 
     fn saveTieKey(self: *LimitOp, row: Row) !void {
@@ -10462,14 +10590,12 @@ pub const SortOp = struct {
         self.input.close();
     }
 
+    pub fn columns(self: *SortOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.input.columns(gpa);
+    }
+
     pub fn iterator(self: *SortOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&SortOp.next),
-                .close = @ptrCast(&SortOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 
     const SortContext = struct {
@@ -10684,14 +10810,19 @@ pub const WindowOp = struct {
         self.input.close();
     }
 
+    pub fn columns(self: *WindowOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const input = try self.input.columns(gpa);
+        defer gpa.free(input);
+        const names = try gpa.alloc([]const u8, input.len + self.funcs.len);
+        @memcpy(names[0..input.len], input);
+        for (names[input.len..], self.funcs, self.aliases) |*name, func, alias| {
+            name.* = alias orelse func.window_function.name;
+        }
+        return names;
+    }
+
     pub fn iterator(self: *WindowOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&WindowOp.next),
-                .close = @ptrCast(&WindowOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 
     // ── Partition helpers ──────────────────────
@@ -11409,8 +11540,14 @@ pub const MatchRecognizeOp = struct {
         }
 
         while (true) {
-            const row = try self.input.next() orelse break;
-            input_rows.append(alloc, row) catch return ExecError.OutOfMemory;
+            var row = try self.input.next() orelse break;
+            errdefer row.deinit();
+            // The name of a pattern variable stands before a column where a table would.
+            const names = try alloc.alloc([]const u8, row.columns.len);
+            for (names, row.columns) |*to, name| to.* = bareName(name);
+            alloc.free(row.columns);
+            row.columns = names;
+            try input_rows.append(alloc, row);
         }
 
         if (input_rows.items.len == 0) {
@@ -11538,8 +11675,8 @@ pub const MatchRecognizeOp = struct {
         match: *const pattern_match_mod.Match,
     ) ExecError!void {
         // Build output row with PARTITION BY + MEASURE columns
-        var columns = std.ArrayListUnmanaged([]const u8).empty;
-        defer columns.deinit(alloc);
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        defer names.deinit(alloc);
 
         var values = std.ArrayListUnmanaged(Value).empty;
         defer values.deinit(alloc);
@@ -11556,13 +11693,13 @@ pub const MatchRecognizeOp = struct {
                 &all_rows[match.start],
                 self.catalog,
             ) catch Value.null_value;
-            columns.append(alloc, exprColumnName(pb_expr)) catch return ExecError.OutOfMemory;
+            names.append(alloc, ast.outputName(pb_expr)) catch return ExecError.OutOfMemory;
             values.append(alloc, val) catch return ExecError.OutOfMemory;
         }
 
         // Emit columns and values for each measure
         for (self.spec.measures) |measure| {
-            columns.append(alloc, measure.alias) catch return ExecError.OutOfMemory;
+            names.append(alloc, measure.alias) catch return ExecError.OutOfMemory;
 
             const match_eval_ctx = MatchEvalContext{
                 .op = self,
@@ -11577,7 +11714,7 @@ pub const MatchRecognizeOp = struct {
         }
 
         const output_row = Row{
-            .columns = try columns.toOwnedSlice(alloc),
+            .columns = try names.toOwnedSlice(alloc),
             .values = try values.toOwnedSlice(alloc),
             .allocator = alloc,
         };
@@ -11595,15 +11732,15 @@ pub const MatchRecognizeOp = struct {
         // matched row's own columns (there is a 1:1 correspondence with input rows here, unlike
         // ONE ROW PER MATCH), plus any MEASURES re-evaluated per row.
         for (match.variable_per_row, 0..) |_, row_offset| {
-            var columns = std.ArrayListUnmanaged([]const u8).empty;
-            defer columns.deinit(alloc);
+            var names = std.ArrayListUnmanaged([]const u8).empty;
+            defer names.deinit(alloc);
 
             var values = std.ArrayListUnmanaged(Value).empty;
             defer values.deinit(alloc);
 
             const source_row = &all_rows[match.start + row_offset];
             for (source_row.columns, 0..) |col_name, i| {
-                columns.append(alloc, col_name) catch return ExecError.OutOfMemory;
+                names.append(alloc, col_name) catch return ExecError.OutOfMemory;
                 const val = if (i < source_row.values.len)
                     source_row.values[i].dupe(alloc) catch return ExecError.OutOfMemory
                 else
@@ -11612,7 +11749,7 @@ pub const MatchRecognizeOp = struct {
             }
 
             for (self.spec.measures) |measure| {
-                columns.append(alloc, measure.alias) catch return ExecError.OutOfMemory;
+                names.append(alloc, measure.alias) catch return ExecError.OutOfMemory;
 
                 // For RUNNING semantics, create a truncated match view that only includes rows
                 // up to the current row. For FINAL semantics, use the full match.
@@ -11638,7 +11775,7 @@ pub const MatchRecognizeOp = struct {
             }
 
             const output_row = Row{
-                .columns = try columns.toOwnedSlice(alloc),
+                .columns = try names.toOwnedSlice(alloc),
                 .values = try values.toOwnedSlice(alloc),
                 .allocator = alloc,
             };
@@ -11813,14 +11950,22 @@ pub const MatchRecognizeOp = struct {
         self.input.close();
     }
 
+    pub fn columns(self: *MatchRecognizeOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer names.deinit(gpa);
+        if (self.spec.rows_per_match == .all_rows) {
+            const input = try self.input.columns(gpa);
+            defer gpa.free(input);
+            for (input) |name| try names.append(gpa, bareName(name));
+        } else {
+            for (self.spec.partition_by) |expr| try names.append(gpa, ast.outputName(expr));
+        }
+        for (self.spec.measures) |measure| try names.append(gpa, measure.alias);
+        return names.toOwnedSlice(gpa);
+    }
+
     pub fn iterator(self: *MatchRecognizeOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&MatchRecognizeOp.next),
-                .close = @ptrCast(&MatchRecognizeOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 
     // ── Match context and helpers ────────────────────
@@ -11983,6 +12128,8 @@ pub const AggregateOp = struct {
     input: RowIterator,
     group_by: []const *const ast.Expr,
     aggregates: []const planner_mod.PlanNode.AggregateExpr,
+    /// The names of the columns of the result. See `columns`.
+    names: []const []const u8 = &.{},
     result_rows: std.ArrayListUnmanaged(Row) = .empty,
     index: usize = 0,
     materialized: bool = false,
@@ -12005,6 +12152,9 @@ pub const AggregateOp = struct {
     }
 
     fn materialize(self: *AggregateOp) ExecError!void {
+        std.debug.assert(self.names.len == 0);
+        self.names = self.columns(self.allocator) catch return ExecError.OutOfMemory;
+
         // Collect all input rows
         var input_rows = std.ArrayListUnmanaged(Row).empty;
         defer {
@@ -12108,8 +12258,8 @@ pub const AggregateOp = struct {
             self.allocator.free(vals);
         }
 
-        const col_names =
-            self.allocator.alloc([]const u8, total_cols) catch return ExecError.OutOfMemory;
+        const col_names = self.allocator.dupe([]const u8, self.names) catch
+            return ExecError.OutOfMemory;
         errdefer self.allocator.free(col_names);
 
         // Group by columns from first row in group
@@ -12120,7 +12270,6 @@ pub const AggregateOp = struct {
                 vals[i] = .null_value;
             }
             inited += 1;
-            col_names[i] = exprColumnName(gb_expr);
         }
 
         // Aggregate columns
@@ -12132,7 +12281,6 @@ pub const AggregateOp = struct {
                 vals[idx] = self.computeAggregate(agg, group);
             }
             inited += 1;
-            col_names[idx] = agg.alias orelse aggFuncName(agg.func);
         }
 
         self.result_rows.append(self.allocator, Row{
@@ -12154,8 +12302,8 @@ pub const AggregateOp = struct {
             for (vals[0..inited]) |v| v.free(self.allocator);
             self.allocator.free(vals);
         }
-        const col_names =
-            self.allocator.alloc([]const u8, total_cols) catch return ExecError.OutOfMemory;
+        const col_names = self.allocator.dupe([]const u8, self.names) catch
+            return ExecError.OutOfMemory;
         errdefer self.allocator.free(col_names);
 
         for (self.group_by, 0..) |gb_expr, i| {
@@ -12166,7 +12314,6 @@ pub const AggregateOp = struct {
                 vals[i] = .null_value;
             }
             inited += 1;
-            col_names[i] = exprColumnName(gb_expr);
         }
 
         for (self.aggregates, 0..) |agg, i| {
@@ -12177,7 +12324,6 @@ pub const AggregateOp = struct {
                 vals[idx] = self.computeAggregate(agg, group);
             }
             inited += 1;
-            col_names[idx] = agg.alias orelse aggFuncName(agg.func);
         }
 
         self.result_rows.append(self.allocator, Row{
@@ -13521,16 +13667,23 @@ pub const AggregateOp = struct {
         for (self.result_rows.items[self.index..]) |*r| r.deinit();
         self.result_rows.deinit(self.allocator);
         self.input.close();
+        self.allocator.free(self.names);
+    }
+
+    pub fn columns(self: *AggregateOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const input = try self.input.columns(gpa);
+        defer gpa.free(input);
+        const groups = self.group_by.len;
+        const names = try gpa.alloc([]const u8, groups + self.aggregates.len);
+        for (names[0..groups], self.group_by) |*name, expr| name.* = groupName(input, expr);
+        for (names[groups..], self.aggregates) |*name, agg| {
+            name.* = agg.alias orelse aggFuncName(agg.func);
+        }
+        return names;
     }
 
     pub fn iterator(self: *AggregateOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&AggregateOp.next),
-                .close = @ptrCast(&AggregateOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 
     const GroupContext = struct {
@@ -13650,10 +13803,15 @@ fn aggFuncName(func: AggFunc) []const u8 {
     };
 }
 
-// ── Nested Loop Join ────────────────────────
+// ── Join Operators ────────────────────────
 
-/// Nested loop join — iterates all combinations of left and right rows.
-pub const NestedLoopJoinOp = struct {
+/// Compares the rows of two sides.
+///
+/// The rows of the right side are kept in memory, the rows of the left side are read one by one.
+pub const JoinOp = struct {
+    /// Two columns that the ON condition compares, by their places in the rows.
+    const Key = struct { left: usize, right: usize };
+
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
     allocator: Allocator,
@@ -13661,11 +13819,37 @@ pub const NestedLoopJoinOp = struct {
     right: RowIterator,
     join_type: ast.JoinType,
     on_condition: ?*const ast.Expr,
-    left_row: ?Row = null,
+    catalog: ?*Catalog = null,
+    /// The row of the query around this one, if this one is a correlated subquery.
+    outer_row: ?*const Row = null,
+
+    /// Compare a row of the left side only with the rows of the right side that have the same key.
+    /// The key is each `left column = right column` that has to be true in the ON condition.
+    /// Without one, every pair is compared, as if this were false.
+    is_hashed: bool = false,
+
+    is_started: bool = false,
+    /// The names of the left side and of the right side.
+    names: []const []const u8 = &.{},
+    left_width: usize = 0,
+    right_width: usize = 0,
+    /// The values of the pair that is compared. The rows own them.
+    pair: []Value = &.{},
+
     right_rows: std.ArrayListUnmanaged(Row) = .empty,
-    right_index: usize = 0,
-    right_materialized: bool = false,
-    left_matched: bool = false,
+    /// Which of `right_rows` have a match. Only for RIGHT and FULL.
+    right_matched: std.DynamicBitSetUnmanaged = .{},
+    keys: std.ArrayListUnmanaged(Key) = .empty,
+    /// The places in `right_rows` by the hash of the key.
+    buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(usize)) = .empty,
+
+    left_row: ?Row = null,
+    is_left_matched: bool = false,
+    /// The rows of the right side to compare `left_row` with. Null means all of them.
+    candidates: ?[]const usize = null,
+    next_candidate: usize = 0,
+    /// The next row of the right side to look at when the left side is at its end.
+    next_unmatched: usize = 0,
 
     pub fn init(
         io: Io,
@@ -13674,7 +13858,7 @@ pub const NestedLoopJoinOp = struct {
         right: RowIterator,
         join_type: ast.JoinType,
         on_condition: ?*const ast.Expr,
-    ) NestedLoopJoinOp {
+    ) JoinOp {
         return .{
             .io = io,
             .allocator = allocator,
@@ -13685,84 +13869,247 @@ pub const NestedLoopJoinOp = struct {
         };
     }
 
-    fn materializeRight(self: *NestedLoopJoinOp) ExecError!void {
-        while (true) {
-            const row = try self.right.next() orelse break;
-            self.right_rows.append(self.allocator, row) catch return ExecError.OutOfMemory;
-        }
-        self.right_materialized = true;
+    fn initHashed(
+        io: Io,
+        allocator: Allocator,
+        left: RowIterator,
+        right: RowIterator,
+        join_type: ast.JoinType,
+        on_condition: ?*const ast.Expr,
+    ) JoinOp {
+        var op = JoinOp.init(io, allocator, left, right, join_type, on_condition);
+        op.is_hashed = true;
+        return op;
     }
 
-    pub fn next(self: *NestedLoopJoinOp) ExecError!?Row {
-        if (!self.right_materialized) try self.materializeRight();
-
-        while (true) {
-            // Get current left row
-            if (self.left_row == null) {
-                self.left_row = try self.left.next();
-                if (self.left_row == null) return null;
-                self.right_index = 0;
-                self.left_matched = false;
+    pub fn next(self: *JoinOp) ExecError!?Row {
+        if (!self.is_started) try self.start();
+        while (self.left_row != null or try self.readLeft()) {
+            while (self.nextRight()) |index| {
+                if (!try self.isMatch(index)) continue;
+                self.is_left_matched = true;
+                if (self.keepsRight()) self.right_matched.set(index);
+                return try self.result(&self.left_row.?, &self.right_rows.items[index]);
             }
-
-            // Try each right row
-            while (self.right_index < self.right_rows.items.len) {
-                const right_row = &self.right_rows.items[self.right_index];
-                self.right_index += 1;
-
-                // Build combined row
-                var combined = try combineRows(self.allocator, &self.left_row.?, right_row);
-
-                // Check join condition
-                if (self.on_condition) |cond| {
-                    const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
-                        combined.deinit();
-                        continue;
-                    };
-                    defer val.free(self.allocator);
-                    if (!val.isTruthy()) {
-                        combined.deinit();
-                        continue;
-                    }
-                }
-
-                self.left_matched = true;
-                return combined;
-            }
-
-            // Exhausted right side for current left row
-            if (!self.left_matched and (self.join_type == .left or self.join_type == .full)) {
-                // Emit left row with NULLs for right columns
-                const result =
-                    try leftOuterRow(self.allocator, &self.left_row.?, self.right_rows.items);
-                self.left_row.?.deinit();
-                self.left_row = null;
-                return result;
-            }
-
-            self.left_row.?.deinit();
+            var left_row = self.left_row.?;
             self.left_row = null;
+            defer left_row.deinit();
+            if (!self.is_left_matched and self.keepsLeft()) {
+                return try self.result(&left_row, null);
+            }
+        }
+        if (!self.keepsRight()) return null;
+        while (self.next_unmatched < self.right_rows.items.len) {
+            const index = self.next_unmatched;
+            self.next_unmatched += 1;
+            if (!self.right_matched.isSet(index)) {
+                return try self.result(null, &self.right_rows.items[index]);
+            }
+        }
+        return null;
+    }
+
+    /// Whether a row of the left side without a match is in the result, with NULLs.
+    fn keepsLeft(self: *const JoinOp) bool {
+        return self.join_type == .left or self.join_type == .full;
+    }
+
+    fn keepsRight(self: *const JoinOp) bool {
+        return self.join_type == .right or self.join_type == .full;
+    }
+
+    fn start(self: *JoinOp) ExecError!void {
+        const gpa = self.allocator;
+        const left = try self.left.columns(gpa);
+        defer gpa.free(left);
+        const right = try self.right.columns(gpa);
+        defer gpa.free(right);
+        self.names = try std.mem.concat(gpa, []const u8, &.{ left, right });
+        self.left_width = left.len;
+        self.right_width = right.len;
+        self.pair = try gpa.alloc(Value, self.names.len);
+
+        while (try self.right.next()) |right_row| {
+            var row = right_row;
+            errdefer row.deinit();
+            try self.right_rows.append(gpa, row);
+        }
+        const count = self.right_rows.items.len;
+        if (self.keepsRight()) {
+            self.right_matched = try std.DynamicBitSetUnmanaged.initEmpty(gpa, count);
+        }
+        if (self.is_hashed) try self.hashRight();
+        self.is_started = true;
+    }
+
+    fn readLeft(self: *JoinOp) ExecError!bool {
+        std.debug.assert(self.left_row == null);
+        self.left_row = try self.left.next() orelse return false;
+        self.is_left_matched = false;
+        self.next_candidate = 0;
+        const values = self.left_row.?.values;
+        @memcpy(self.pair[0..self.left_width], values);
+        if (self.keys.items.len > 0) {
+            const hash = self.keyHash(values, .left);
+            const bucket = if (hash) |h| self.buckets.get(h) else null;
+            self.candidates = if (bucket) |rows| rows.items else &.{};
+        }
+        return true;
+    }
+
+    fn nextRight(self: *JoinOp) ?usize {
+        const count = if (self.candidates) |rows| rows.len else self.right_rows.items.len;
+        if (self.next_candidate == count) return null;
+        defer self.next_candidate += 1;
+        const rows = self.candidates orelse return self.next_candidate;
+        return rows[self.next_candidate];
+    }
+
+    /// Whether the ON condition is true for the row of the left side and this one.
+    fn isMatch(self: *JoinOp, right_index: usize) ExecError!bool {
+        const condition = self.on_condition orelse return true;
+        const values = self.right_rows.items[right_index].values;
+        @memcpy(self.pair[self.left_width..][0..self.right_width], values);
+        const row: Row = .{
+            .columns = self.names,
+            .values = self.pair,
+            .allocator = self.allocator,
+            .outer = self.outer_row,
+        };
+        const value = try evalExpr(self.io, self.allocator, condition, &row, self.catalog);
+        defer value.free(self.allocator);
+        return value.isTruthy();
+    }
+
+    /// A row of the result. A side that is null has NULL in each of its columns.
+    fn result(self: *JoinOp, left: ?*const Row, right: ?*const Row) ExecError!Row {
+        const gpa = self.allocator;
+        const width = self.left_width + self.right_width;
+        const names = try gpa.dupe([]const u8, self.names);
+        errdefer gpa.free(names);
+        const values = try gpa.alloc(Value, width);
+        @memset(values, .null_value);
+        errdefer {
+            for (values) |value| value.free(gpa);
+            gpa.free(values);
+        }
+        if (left) |row| {
+            for (values[0..self.left_width], row.values) |*to, from| to.* = try from.dupe(gpa);
+        }
+        if (right) |row| {
+            for (values[self.left_width..], row.values) |*to, from| to.* = try from.dupe(gpa);
+        }
+        return .{ .columns = names, .values = values, .allocator = gpa };
+    }
+
+    // ── Hashing ─────────────────────────
+
+    fn hashRight(self: *JoinOp) ExecError!void {
+        if (self.on_condition) |condition| try self.findKeys(condition);
+        if (self.keys.items.len == 0) return;
+        for (self.right_rows.items, 0..) |*row, index| {
+            const hash = self.keyHash(row.values, .right) orelse continue;
+            const bucket = try self.buckets.getOrPutValue(self.allocator, hash, .empty);
+            try bucket.value_ptr.append(self.allocator, index);
         }
     }
 
-    pub fn close(self: *NestedLoopJoinOp) void {
-        if (self.left_row) |*lr| lr.deinit();
-        for (self.right_rows.items) |*r| r.deinit();
-        self.right_rows.deinit(self.allocator);
+    /// Collect the equalities that have to be true for the condition to be true.
+    fn findKeys(self: *JoinOp, condition: *const ast.Expr) ExecError!void {
+        switch (condition.*) {
+            .paren => |inner| try self.findKeys(inner),
+            .binary_op => |op| switch (op.op) {
+                .@"and" => {
+                    try self.findKeys(op.left);
+                    try self.findKeys(op.right);
+                },
+                .equal => {
+                    const a = self.columnOf(op.left) orelse return;
+                    const b = self.columnOf(op.right) orelse return;
+                    const left = @min(a, b);
+                    const right = @max(a, b);
+                    if (left >= self.left_width or right < self.left_width) return;
+                    if (right - self.left_width >= self.right_width) return;
+                    const key: Key = .{ .left = left, .right = right - self.left_width };
+                    try self.keys.append(self.allocator, key);
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn columnOf(self: *const JoinOp, expr: *const ast.Expr) ?usize {
+        return if (expr.* == .column_ref) findColumn(self.names, expr.column_ref) else null;
+    }
+
+    /// Null if a value of the key is NULL: it is equal to nothing.
+    fn keyHash(self: *const JoinOp, values: []const Value, side: enum { left, right }) ?u64 {
+        std.debug.assert(self.keys.items.len > 0);
+        var hasher = std.hash.Wyhash.init(0);
+        for (self.keys.items) |key| {
+            const value = values[if (side == .left) key.left else key.right];
+            if (value == .null_value) return null;
+            hashValue(&hasher, value);
+        }
+        return hasher.final();
+    }
+
+    pub fn close(self: *JoinOp) void {
+        const gpa = self.allocator;
+        if (self.left_row) |*row| row.deinit();
+        for (self.right_rows.items) |*row| row.deinit();
+        self.right_rows.deinit(gpa);
+        self.right_matched.deinit(gpa);
+        self.keys.deinit(gpa);
+        var buckets = self.buckets.valueIterator();
+        while (buckets.next()) |bucket| bucket.deinit(gpa);
+        self.buckets.deinit(gpa);
+        gpa.free(self.names);
+        gpa.free(self.pair);
         self.left.close();
         self.right.close();
     }
 
-    pub fn iterator(self: *NestedLoopJoinOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&NestedLoopJoinOp.next),
-                .close = @ptrCast(&NestedLoopJoinOp.close),
-            },
-        };
+    pub fn columns(self: *JoinOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const left = try self.left.columns(gpa);
+        defer gpa.free(left);
+        const right = try self.right.columns(gpa);
+        defer gpa.free(right);
+        return std.mem.concat(gpa, []const u8, &.{ left, right });
+    }
+
+    pub fn iterator(self: *JoinOp) RowIterator {
+        return RowIterator.from(self);
     }
 };
+
+/// Values that are equal have the same hash, also if one is an integer and the other a real number.
+fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
+    switch (value) {
+        .integer, .real, .numeric => {
+            const number = value.toReal().?;
+            const bits: u64 = if (number == 0) 0 else @bitCast(number); // -0.0 is equal to 0.0.
+            hasher.update(std.mem.asBytes(&bits));
+        },
+        .date => |days| {
+            const micros = @as(i64, days) * MICROS_PER_DAY; // As in `Value.compare`.
+            hasher.update(std.mem.asBytes(&micros));
+        },
+        .timestamp => |micros| hasher.update(std.mem.asBytes(&micros)),
+        .time => |micros| hasher.update(std.mem.asBytes(&micros)),
+        .interval => |interval| {
+            hasher.update(std.mem.asBytes(&interval.months));
+            hasher.update(std.mem.asBytes(&interval.days));
+            hasher.update(std.mem.asBytes(&interval.micros));
+        },
+        .text, .blob, .tsvector, .tsquery => |bytes| hasher.update(bytes),
+        .boolean => |b| hasher.update(&.{@intFromBool(b)}),
+        .uuid => |uuid| hasher.update(&uuid),
+        .array => |items| for (items) |item| hashValue(hasher, item),
+        .null_value => hasher.update("null"),
+    }
+}
 
 pub fn combineRows(allocator: Allocator, left: *const Row, right: *const Row) ExecError!Row {
     const total = left.columns.len + right.columns.len;
@@ -13825,385 +14172,6 @@ fn leftOuterRow(allocator: Allocator, left: *const Row, right_sample: []const Ro
         .allocator = allocator,
     };
 }
-
-// ── Hash Join Operator ───────────────────────
-
-/// Join key information extracted from ON condition.
-const JoinKeys = struct {
-    left_indices: []usize, // Column indices in left table
-    right_indices: []usize, // Column indices in right table
-};
-
-/// Extract join key column indices from ON condition.
-/// Currently supports simple equi-joins: a.col1 = b.col2 [AND a.col3 = b.col4 ...]
-/// Returns null if ON condition is not a supported equi-join pattern.
-fn extractJoinKeys(
-    allocator: Allocator,
-    on_condition: ?*const ast.Expr,
-    left_row: *const Row,
-    right_row: *const Row,
-) ?JoinKeys {
-    const cond = on_condition orelse return null;
-
-    var left_list = std.ArrayListUnmanaged(usize).empty;
-    errdefer left_list.deinit(allocator);
-    var right_list = std.ArrayListUnmanaged(usize).empty;
-    errdefer right_list.deinit(allocator);
-
-    // Recursive helper to extract equality predicates
-    extractEqualities(
-        cond,
-        left_row,
-        right_row,
-        &left_list,
-        &right_list,
-        allocator,
-    ) catch return null;
-
-    if (left_list.items.len == 0) return null;
-
-    return JoinKeys{
-        .left_indices = left_list.toOwnedSlice(allocator) catch return null,
-        .right_indices = right_list.toOwnedSlice(allocator) catch return null,
-    };
-}
-
-/// Recursively extract equalities from expression tree.
-fn extractEqualities(
-    expr: *const ast.Expr,
-    left_row: *const Row,
-    right_row: *const Row,
-    left_list: *std.ArrayListUnmanaged(usize),
-    right_list: *std.ArrayListUnmanaged(usize),
-    allocator: Allocator,
-) !void {
-    switch (expr.*) {
-        .binary_op => |binop| {
-            if (binop.op == .equal) {
-                // Check if this is col1 = col2
-                const left_col = getColumnRef(binop.left);
-                const right_col = getColumnRef(binop.right);
-
-                if (left_col != null and right_col != null) {
-                    // Find indices in respective rows
-                    const left_idx = findColumnIndex(left_row, left_col.?);
-                    const right_idx = findColumnIndex(right_row, right_col.?);
-
-                    if (left_idx != null and right_idx != null) {
-                        try left_list.append(allocator, left_idx.?);
-                        try right_list.append(allocator, right_idx.?);
-                    }
-                    // If one side is in right and other in left, swap
-                    else if (left_idx == null and right_idx == null) {
-                        const left_in_right = findColumnIndex(right_row, left_col.?);
-                        const right_in_left = findColumnIndex(left_row, right_col.?);
-                        if (left_in_right != null and right_in_left != null) {
-                            try left_list.append(allocator, right_in_left.?);
-                            try right_list.append(allocator, left_in_right.?);
-                        }
-                    }
-                }
-            } else if (binop.op == .@"and") {
-                // Recursively process AND branches
-                try extractEqualities(
-                    binop.left,
-                    left_row,
-                    right_row,
-                    left_list,
-                    right_list,
-                    allocator,
-                );
-                try extractEqualities(
-                    binop.right,
-                    left_row,
-                    right_row,
-                    left_list,
-                    right_list,
-                    allocator,
-                );
-            }
-        },
-        else => {}, // Ignore non-binary-op expressions
-    }
-}
-
-/// Extract column_ref from expression if it's a simple column reference.
-/// Returns the Name struct which includes both the column name and optional table prefix.
-fn getColumnRef(expr: *const ast.Expr) ?ast.Name {
-    return switch (expr.*) {
-        .column_ref => |name| name,
-        else => null,
-    };
-}
-
-/// Find column index in row by name (case-insensitive).
-/// If name has a prefix (table.column), tries to match qualified name first,
-/// then falls back to matching just the column name if no qualified match found.
-fn findColumnIndex(row: *const Row, name: ast.Name) ?usize {
-    // If name has a prefix, try to match "prefix.name" first
-    if (name.prefix) |prefix| {
-        var buf: [256]u8 = undefined;
-        const qualified =
-            std.fmt.bufPrint(&buf, "{s}.{s}", .{ prefix, name.name }) catch return null;
-        for (row.columns, 0..) |col, i| {
-            if (std.ascii.eqlIgnoreCase(col, qualified)) return i;
-        }
-    }
-
-    // Fall back to matching just the column name (unqualified)
-    for (row.columns, 0..) |col, i| {
-        if (std.ascii.eqlIgnoreCase(col, name.name)) return i;
-    }
-    return null;
-}
-
-/// Hash join: builds hash table from right side, probes with left side.
-pub const HashJoinOp = struct {
-    /// For expressions that read the clock or randomness, e.g. now() and random().
-    io: Io,
-    allocator: Allocator,
-    left: RowIterator,
-    right: RowIterator,
-    hash_table: std.AutoHashMap(u64, std.ArrayListUnmanaged(Row)),
-    join_type: ast.JoinType,
-    on_condition: ?*const ast.Expr,
-    join_keys: ?JoinKeys = null, // Extracted join key indices
-    left_row: ?Row = null,
-    current_matches: ?[]Row = null,
-    match_index: usize = 0,
-    left_matched: bool = false,
-    all_right_rows: std.ArrayListUnmanaged(Row) = .empty,
-    hash_table_built: bool = false,
-
-    pub fn init(
-        io: Io,
-        allocator: Allocator,
-        left: RowIterator,
-        right: RowIterator,
-        join_type: ast.JoinType,
-        on_condition: ?*const ast.Expr,
-    ) HashJoinOp {
-        return .{
-            .io = io,
-            .allocator = allocator,
-            .left = left,
-            .right = right,
-            .hash_table = std.AutoHashMap(u64, std.ArrayListUnmanaged(Row)).init(allocator),
-            .join_type = join_type,
-            .on_condition = on_condition,
-        };
-    }
-
-    fn buildHashTable(self: *HashJoinOp) ExecError!void {
-        // Process all right rows and build hash table
-        while (true) {
-            const row = try self.right.next() orelse break;
-            const row_index = self.all_right_rows.items.len;
-            self.all_right_rows.append(self.allocator, row) catch return ExecError.OutOfMemory;
-
-            const hash = self.hashRowWithKeys(&self.all_right_rows.items[row_index], true);
-            const gop = self.hash_table.getOrPut(hash) catch return ExecError.OutOfMemory;
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .empty;
-            }
-            gop.value_ptr.append(
-                self.allocator,
-                self.all_right_rows.items[row_index],
-            ) catch return ExecError.OutOfMemory;
-        }
-
-        self.hash_table_built = true;
-    }
-
-    /// Hash a row using extracted join key indices, or fall back to first column.
-    /// is_right: true if hashing right-side row (build), false for left-side (probe).
-    fn hashRowWithKeys(self: *const HashJoinOp, row: *const Row, is_right: bool) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-
-        if (self.join_keys) |keys| {
-            const indices = if (is_right) keys.right_indices else keys.left_indices;
-            for (indices) |idx| {
-                if (idx < row.values.len) {
-                    hashValue(&hasher, &row.values[idx]);
-                }
-            }
-        } else {
-            // Fall back to first column if key extraction failed
-            if (row.values.len > 0) {
-                hashValue(&hasher, &row.values[0]);
-            }
-        }
-
-        return hasher.final();
-    }
-
-    fn hashValue(hasher: *std.hash.Wyhash, val: *const Value) void {
-        switch (val.*) {
-            .integer => |i| hasher.update(std.mem.asBytes(&i)),
-            .real => |f| hasher.update(std.mem.asBytes(&f)),
-            .text => |t| hasher.update(t),
-            .boolean => |b| hasher.update(&[_]u8{if (b) 1 else 0}),
-            .blob => |b| hasher.update(b),
-            .null_value => hasher.update(&[_]u8{0}),
-            .date => |d| hasher.update(std.mem.asBytes(&d)),
-            .time => |t| hasher.update(std.mem.asBytes(&t)),
-            .timestamp => |ts| hasher.update(std.mem.asBytes(&ts)),
-            .interval => |iv| {
-                hasher.update(std.mem.asBytes(&iv.months));
-                hasher.update(std.mem.asBytes(&iv.days));
-                hasher.update(std.mem.asBytes(&iv.micros));
-            },
-            .numeric => |n| {
-                hasher.update(std.mem.asBytes(&n.value));
-                hasher.update(std.mem.asBytes(&n.scale));
-            },
-            .uuid => |u| hasher.update(&u),
-            .array => |a| {
-                for (a) |item| hashValue(hasher, &item);
-            },
-            .tsvector, .tsquery => |ts| hasher.update(ts),
-        }
-    }
-
-    pub fn next(self: *HashJoinOp) ExecError!?Row {
-        // Extract join keys before building hash table (on first call)
-        // We need to build hash table first to have rows available, THEN extract keys and rebuild
-        if (!self.hash_table_built) {
-            // First pass: build hash table with all right rows
-            try self.buildHashTable();
-
-            // Extract join keys from first left row and first right row (if available)
-            if (self.join_keys == null and self.all_right_rows.items.len > 0) {
-                const first_left = try self.left.next();
-                if (first_left) |left_row| {
-                    self.join_keys = extractJoinKeys(
-                        self.allocator,
-                        self.on_condition,
-                        &left_row,
-                        &self.all_right_rows.items[0],
-                    );
-
-                    // If we successfully extracted keys, rebuild hash table with correct hashing
-                    if (self.join_keys != null) {
-                        // Clear old hash table
-                        var it = self.hash_table.iterator();
-                        while (it.next()) |entry| {
-                            entry.value_ptr.deinit(self.allocator);
-                        }
-                        self.hash_table.clearRetainingCapacity();
-
-                        // Rebuild with correct join key hashing
-                        for (self.all_right_rows.items) |*row| {
-                            const hash = self.hashRowWithKeys(row, true);
-                            const gop =
-                                self.hash_table.getOrPut(hash) catch return ExecError.OutOfMemory;
-                            if (!gop.found_existing) {
-                                gop.value_ptr.* = .empty;
-                            }
-                            gop.value_ptr.append(
-                                self.allocator,
-                                row.*,
-                            ) catch return ExecError.OutOfMemory;
-                        }
-                    }
-
-                    // Save first left row to process it
-                    self.left_row = left_row;
-                }
-            }
-        }
-
-        while (true) {
-            // Emit matches for current left row
-            if (self.current_matches) |matches| {
-                while (self.match_index < matches.len) {
-                    const right_row = &matches[self.match_index];
-                    self.match_index += 1;
-
-                    var combined = try combineRows(self.allocator, &self.left_row.?, right_row);
-
-                    // Check join condition
-                    if (self.on_condition) |cond| {
-                        const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
-                            combined.deinit();
-                            continue;
-                        };
-                        defer val.free(self.allocator);
-                        if (!val.isTruthy()) {
-                            combined.deinit();
-                            continue;
-                        }
-                    }
-
-                    self.left_matched = true;
-                    return combined;
-                }
-
-                // Exhausted matches for this left row
-                if (!self.left_matched and (self.join_type == .left or self.join_type == .full)) {
-                    const result = try leftOuterRow(
-                        self.allocator,
-                        &self.left_row.?,
-                        self.all_right_rows.items,
-                    );
-                    self.left_row.?.deinit();
-                    self.left_row = null;
-                    self.current_matches = null;
-                    return result;
-                }
-
-                self.left_row.?.deinit();
-                self.left_row = null;
-                self.current_matches = null;
-            }
-
-            // Get next left row (or use the one we already fetched during key extraction)
-            if (self.left_row == null) {
-                self.left_row = try self.left.next();
-            }
-            if (self.left_row == null) return null;
-
-            self.left_matched = false;
-            self.match_index = 0;
-
-            // Probe hash table using extracted keys
-            const hash = self.hashRowWithKeys(&self.left_row.?, false);
-            if (self.hash_table.get(hash)) |matches| {
-                self.current_matches = matches.items;
-            } else {
-                self.current_matches = &[_]Row{};
-            }
-        }
-    }
-
-    pub fn close(self: *HashJoinOp) void {
-        if (self.left_row) |*lr| lr.deinit();
-        // Only free rows once from all_right_rows (hash_table contains shallow copies)
-        for (self.all_right_rows.items) |*row| row.deinit();
-        self.all_right_rows.deinit(self.allocator);
-        var iter = self.hash_table.valueIterator();
-        while (iter.next()) |list| {
-            list.deinit(self.allocator); // Only free the list, not the rows
-        }
-        self.hash_table.deinit();
-        if (self.join_keys) |keys| {
-            self.allocator.free(keys.left_indices);
-            self.allocator.free(keys.right_indices);
-        }
-        self.left.close();
-        self.right.close();
-    }
-
-    pub fn iterator(self: *HashJoinOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&HashJoinOp.next),
-                .close = @ptrCast(&HashJoinOp.close),
-            },
-        };
-    }
-};
 
 // ── Merge Join Operator ───────────────────────
 
@@ -14394,14 +14362,16 @@ pub const MergeJoinOp = struct {
         self.right.close();
     }
 
+    pub fn columns(self: *MergeJoinOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const left = try self.left.columns(gpa);
+        defer gpa.free(left);
+        const right = try self.right.columns(gpa);
+        defer gpa.free(right);
+        return std.mem.concat(gpa, []const u8, &.{ left, right });
+    }
+
     pub fn iterator(self: *MergeJoinOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&MergeJoinOp.next),
-                .close = @ptrCast(&MergeJoinOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -14477,14 +14447,12 @@ pub const ValuesOp = struct {
 
     pub fn close(_: *ValuesOp) void {}
 
+    pub fn columns(self: *ValuesOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *ValuesOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&ValuesOp.next),
-                .close = @ptrCast(&ValuesOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -14525,14 +14493,12 @@ pub const EmptyOp = struct {
 
     pub fn close(_: *EmptyOp) void {}
 
+    pub fn columns(_: *EmptyOp, _: Allocator) Allocator.Error![]const []const u8 {
+        return &.{};
+    }
+
     pub fn iterator(self: *EmptyOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&EmptyOp.next),
-                .close = @ptrCast(&EmptyOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -14597,14 +14563,12 @@ pub const MaterializedOp = struct {
         self.allocator.free(self.col_names);
     }
 
+    pub fn columns(self: *MaterializedOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.col_names);
+    }
+
     pub fn iterator(self: *MaterializedOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&MaterializedOp.next),
-                .close = @ptrCast(&MaterializedOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -14697,14 +14661,12 @@ pub const DistinctOp = struct {
         self.allocated_keys.deinit(self.allocator);
     }
 
+    pub fn columns(self: *DistinctOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.input.columns(gpa);
+    }
+
     pub fn iterator(self: *DistinctOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&DistinctOp.next),
-                .close = @ptrCast(&DistinctOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -14915,14 +14877,13 @@ pub const SetOpOp = struct {
         self.allocated_keys.deinit(self.allocator);
     }
 
+    /// The names are those of the left side.
+    pub fn columns(self: *SetOpOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.left.columns(gpa);
+    }
+
     pub fn iterator(self: *SetOpOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&SetOpOp.next),
-                .close = @ptrCast(&SetOpOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -15679,7 +15640,7 @@ test "ValuesOp produces literal rows" {
     try std.testing.expectEqual(@as(?Row, null), try values.next());
 }
 
-test "NestedLoopJoinOp inner join" {
+test "JoinOp inner join" {
     const allocator = std.testing.allocator;
 
     var left = InMemorySource.init(allocator, &.{ "users.id", "users.name" });
@@ -15698,7 +15659,7 @@ test "NestedLoopJoinOp inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var join = NestedLoopJoinOp.init(
+    var join = JoinOp.init(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -15710,13 +15671,13 @@ test "NestedLoopJoinOp inner join" {
 
     var r1 = (try join.next()).?;
     defer r1.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r1.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 100), r1.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 100), r1.values[3].integer);
 
     var r2 = (try join.next()).?;
     defer r2.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r2.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 200), r2.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r2.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 200), r2.values[3].integer);
 
     // Bob (id=2) has no matching orders, so no row emitted
     try std.testing.expectEqual(@as(?Row, null), try join.next());
@@ -15724,7 +15685,7 @@ test "NestedLoopJoinOp inner join" {
 
 // ── Hash Join Tests ────────────────────────
 
-test "HashJoinOp inner join with equijoin predicate" {
+test "hashed JoinOp inner join with equijoin predicate" {
     const allocator = std.testing.allocator;
 
     // Left table: users (id, name)
@@ -15746,7 +15707,7 @@ test "HashJoinOp inner join with equijoin predicate" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         users.iterator(),
@@ -15759,23 +15720,23 @@ test "HashJoinOp inner join with equijoin predicate" {
     // Expect 3 matching rows: (1, Alice, 100), (1, Alice, 200), (3, Charlie, 300)
     var r1 = (try hash_join.next()).?;
     defer r1.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r1.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 100), r1.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 100), r1.values[3].integer);
 
     var r2 = (try hash_join.next()).?;
     defer r2.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r2.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 200), r2.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r2.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 200), r2.values[3].integer);
 
     var r3 = (try hash_join.next()).?;
     defer r3.deinit();
-    try std.testing.expectEqual(@as(i64, 3), r3.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 300), r3.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), r3.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 300), r3.values[3].integer);
 
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp left outer join" {
+test "hashed JoinOp left outer join" {
     const allocator = std.testing.allocator;
 
     // Left table: users (id, name)
@@ -15794,7 +15755,7 @@ test "HashJoinOp left outer join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "user_id", .prefix = "orders" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         users.iterator(),
@@ -15807,37 +15768,37 @@ test "HashJoinOp left outer join" {
     // Expect (1, Alice, 100) and (2, Bob, NULL)
     var r1 = (try hash_join.next()).?;
     defer r1.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r1.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 100), r1.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 100), r1.values[3].integer);
 
     var r2 = (try hash_join.next()).?;
     defer r2.deinit();
-    try std.testing.expectEqual(@as(i64, 2), r2.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(Value.null_value, r2.getQualifiedColumn("orders", "amount").?);
+    try std.testing.expectEqual(@as(i64, 2), r2.values[0].integer);
+    try std.testing.expectEqual(Value.null_value, r2.values[3]);
 
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp builds hash table from right side" {
+test "hashed JoinOp builds hash table from right side" {
     const allocator = std.testing.allocator;
 
     // Small left table (should be probe side)
-    var left = InMemorySource.init(allocator, &.{"id"});
+    var left = InMemorySource.init(allocator, &.{"l.id"});
     try left.addRow(&.{Value{ .integer = 1 }});
     defer left.deinit();
 
     // Larger right table (should be build side)
-    var right = InMemorySource.init(allocator, &.{"id"});
+    var right = InMemorySource.init(allocator, &.{"r.id"});
     try right.addRow(&.{Value{ .integer = 1 }});
     try right.addRow(&.{Value{ .integer = 2 }});
     try right.addRow(&.{Value{ .integer = 3 }});
     defer right.deinit();
 
-    const left_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
-    const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
+    const left_ref = ast.Expr{ .column_ref = .{ .prefix = "l", .name = "id" } };
+    const right_ref = ast.Expr{ .column_ref = .{ .prefix = "r", .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -15855,25 +15816,25 @@ test "HashJoinOp builds hash table from right side" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp handles hash collisions" {
+test "hashed JoinOp handles hash collisions" {
     const allocator = std.testing.allocator;
 
     // Create data with same hash but different values
-    var left = InMemorySource.init(allocator, &.{"val"});
+    var left = InMemorySource.init(allocator, &.{"l.val"});
     try left.addRow(&.{Value{ .text = "abc" }});
     try left.addRow(&.{Value{ .text = "def" }});
     defer left.deinit();
 
-    var right = InMemorySource.init(allocator, &.{"val"});
+    var right = InMemorySource.init(allocator, &.{"r.val"});
     try right.addRow(&.{Value{ .text = "abc" }});
     try right.addRow(&.{Value{ .text = "xyz" }});
     defer right.deinit();
 
-    const left_ref = ast.Expr{ .column_ref = .{ .name = "val" } };
-    const right_ref = ast.Expr{ .column_ref = .{ .name = "val" } };
+    const left_ref = ast.Expr{ .column_ref = .{ .prefix = "l", .name = "val" } };
+    const right_ref = ast.Expr{ .column_ref = .{ .prefix = "r", .name = "val" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -15891,7 +15852,7 @@ test "HashJoinOp handles hash collisions" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp empty build side returns no rows" {
+test "hashed JoinOp empty build side returns no rows" {
     const allocator = std.testing.allocator;
 
     // Left table has rows
@@ -15908,7 +15869,7 @@ test "HashJoinOp empty build side returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -15960,18 +15921,18 @@ test "MergeJoinOp inner join with sorted inputs" {
     // Expect 3 matching rows
     var r1 = (try merge_join.next()).?;
     defer r1.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r1.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 100), r1.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 100), r1.values[3].integer);
 
     var r2 = (try merge_join.next()).?;
     defer r2.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r2.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 200), r2.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r2.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 200), r2.values[3].integer);
 
     var r3 = (try merge_join.next()).?;
     defer r3.deinit();
-    try std.testing.expectEqual(@as(i64, 3), r3.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 300), r3.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), r3.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 300), r3.values[3].integer);
 
     try std.testing.expectEqual(@as(?Row, null), try merge_join.next());
 }
@@ -16008,13 +15969,13 @@ test "MergeJoinOp left outer join with sorted inputs" {
     // Expect (1, Alice, 100) and (2, Bob, NULL)
     var r1 = (try merge_join.next()).?;
     defer r1.deinit();
-    try std.testing.expectEqual(@as(i64, 1), r1.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(@as(i64, 100), r1.getQualifiedColumn("orders", "amount").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
+    try std.testing.expectEqual(@as(i64, 100), r1.values[3].integer);
 
     var r2 = (try merge_join.next()).?;
     defer r2.deinit();
-    try std.testing.expectEqual(@as(i64, 2), r2.getQualifiedColumn("users", "id").?.integer);
-    try std.testing.expectEqual(Value.null_value, r2.getQualifiedColumn("orders", "amount").?);
+    try std.testing.expectEqual(@as(i64, 2), r2.values[0].integer);
+    try std.testing.expectEqual(Value.null_value, r2.values[3]);
 
     try std.testing.expectEqual(@as(?Row, null), try merge_join.next());
 }
@@ -16133,17 +16094,17 @@ test "MergeJoinOp empty left side returns no rows" {
 
 // ── Comprehensive Edge Case Tests for Join Operators ─────────────
 
-test "HashJoinOp NULL join keys never match (SQL standard)" {
+test "hashed JoinOp NULL join keys never match (SQL standard)" {
     const allocator = std.testing.allocator;
 
     // Left table with NULL key
-    var left = InMemorySource.init(allocator, &.{ "id", "name" });
+    var left = InMemorySource.init(allocator, &.{ "left.id", "left.name" });
     try left.addRow(&.{ Value.null_value, Value{ .text = "Alice" } });
     try left.addRow(&.{ Value{ .integer = 1 }, Value{ .text = "Bob" } });
     defer left.deinit();
 
     // Right table with NULL key
-    var right = InMemorySource.init(allocator, &.{ "id", "val" });
+    var right = InMemorySource.init(allocator, &.{ "right.id", "right.val" });
     try right.addRow(&.{ Value.null_value, Value{ .integer = 100 } });
     try right.addRow(&.{ Value{ .integer = 1 }, Value{ .integer = 200 } });
     defer right.deinit();
@@ -16152,7 +16113,7 @@ test "HashJoinOp NULL join keys never match (SQL standard)" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "right" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -16171,7 +16132,7 @@ test "HashJoinOp NULL join keys never match (SQL standard)" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp empty left side returns no rows for inner join" {
+test "hashed JoinOp empty left side returns no rows for inner join" {
     const allocator = std.testing.allocator;
 
     // Empty left (probe) side
@@ -16188,7 +16149,7 @@ test "HashJoinOp empty left side returns no rows for inner join" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -16202,7 +16163,7 @@ test "HashJoinOp empty left side returns no rows for inner join" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp both sides empty returns no rows" {
+test "hashed JoinOp both sides empty returns no rows" {
     const allocator = std.testing.allocator;
 
     var left = InMemorySource.init(allocator, &.{"id"});
@@ -16215,7 +16176,7 @@ test "HashJoinOp both sides empty returns no rows" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -16228,7 +16189,7 @@ test "HashJoinOp both sides empty returns no rows" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "HashJoinOp large duplicate group stress test" {
+test "hashed JoinOp large duplicate group stress test" {
     const allocator = std.testing.allocator;
 
     // Left table: 50 rows with same key
@@ -16249,7 +16210,7 @@ test "HashJoinOp large duplicate group stress test" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -16382,26 +16343,26 @@ test "MergeJoinOp large duplicate group stress test" {
     try std.testing.expectEqual(@as(usize, 2500), count);
 }
 
-test "HashJoinOp left outer join with no matches emits null-padded rows" {
+test "hashed JoinOp left outer join with no matches emits null-padded rows" {
     const allocator = std.testing.allocator;
 
     // Left table has rows not in right
-    var left = InMemorySource.init(allocator, &.{"id"});
+    var left = InMemorySource.init(allocator, &.{"l.id"});
     try left.addRow(&.{Value{ .integer = 10 }});
     try left.addRow(&.{Value{ .integer = 20 }});
     defer left.deinit();
 
     // Right table has different keys
-    var right = InMemorySource.init(allocator, &.{"id"});
+    var right = InMemorySource.init(allocator, &.{"r.id"});
     try right.addRow(&.{Value{ .integer = 1 }});
     try right.addRow(&.{Value{ .integer = 2 }});
     defer right.deinit();
 
-    const left_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
-    const right_ref = ast.Expr{ .column_ref = .{ .name = "id" } };
+    const left_ref = ast.Expr{ .column_ref = .{ .prefix = "l", .name = "id" } };
+    const right_ref = ast.Expr{ .column_ref = .{ .prefix = "r", .name = "id" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         left.iterator(),
@@ -16673,8 +16634,14 @@ const InMemorySource = struct {
             .vtable = &.{
                 .next = &InMemorySource.nextFn,
                 .close = &InMemorySource.closeFn,
+                .columns = &InMemorySource.columnsFn,
             },
         };
+    }
+
+    fn columnsFn(ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const self: *InMemorySource = @ptrCast(@alignCast(ptr));
+        return gpa.dupe([]const u8, self.col_names);
     }
 };
 
@@ -17414,7 +17381,7 @@ test "Row.clone with empty row" {
     cloned.deinit();
 }
 
-test "Row.getQualifiedColumn with table prefix" {
+test "Row.get with a table" {
     const allocator = std.testing.allocator;
 
     const cols = try allocator.alloc([]const u8, 3);
@@ -17435,27 +17402,26 @@ test "Row.getQualifiedColumn with table prefix" {
     defer row.deinit();
 
     // Qualified lookup: users.id → 1
-    const uid = row.getQualifiedColumn("users", "id");
+    const uid = row.get(.{ .prefix = "users", .name = "id" });
     try std.testing.expect(uid != null);
     try std.testing.expectEqual(@as(i64, 1), uid.?.integer);
 
     // Qualified lookup: orders.id → 100
-    const oid = row.getQualifiedColumn("orders", "id");
+    const oid = row.get(.{ .prefix = "orders", .name = "id" });
     try std.testing.expect(oid != null);
     try std.testing.expectEqual(@as(i64, 100), oid.?.integer);
 
     // Qualified lookup: users.name → "Alice"
-    const name = row.getQualifiedColumn("users", "name");
+    const name = row.get(.{ .prefix = "users", .name = "name" });
     try std.testing.expect(name != null);
     try std.testing.expectEqualStrings("Alice", name.?.text);
 
-    // Non-existent table — falls back to unqualified lookup for "id"
-    // but no plain "id" column exists (all are qualified), so returns null
-    const none = row.getQualifiedColumn("products", "id");
+    // The column of another table does not count.
+    const none = row.get(.{ .prefix = "products", .name = "id" });
     try std.testing.expect(none == null);
 }
 
-test "Row.getQualifiedColumn falls back to unqualified" {
+test "Row.get finds a column without a table" {
     const allocator = std.testing.allocator;
 
     const cols = try allocator.alloc([]const u8, 2);
@@ -17473,8 +17439,7 @@ test "Row.getQualifiedColumn falls back to unqualified" {
     };
     defer row.deinit();
 
-    // No "t.id" found, falls back to plain "id"
-    const val = row.getQualifiedColumn("t", "id");
+    const val = row.get(.{ .prefix = "t", .name = "id" });
     try std.testing.expect(val != null);
     try std.testing.expectEqual(@as(i64, 5), val.?.integer);
 }
@@ -20926,18 +20891,18 @@ test "to_tsquery: empty string returns empty" {
 //     try std.testing.expect(result.boolean == false);
 // }
 
-test "extractJoinKeys handles qualified column names with ambiguous columns" {
+test "hashed JoinOp finds a key that both sides have" {
     const allocator = std.testing.allocator;
 
     // Scenario: Both tables have a column named "id"
     // Left table: t1 (id, value)
-    var t1 = InMemorySource.init(allocator, &.{ "id", "value" });
+    var t1 = InMemorySource.init(allocator, &.{ "t1.id", "t1.value" });
     try t1.addRow(&.{ Value{ .integer = 1 }, Value{ .text = "A" } });
     try t1.addRow(&.{ Value{ .integer = 2 }, Value{ .text = "B" } });
     defer t1.deinit();
 
     // Right table: t2 (id, amount)
-    var t2 = InMemorySource.init(allocator, &.{ "id", "amount" });
+    var t2 = InMemorySource.init(allocator, &.{ "t2.id", "t2.amount" });
     try t2.addRow(&.{ Value{ .integer = 1 }, Value{ .integer = 100 } });
     try t2.addRow(&.{ Value{ .integer = 2 }, Value{ .integer = 200 } });
     defer t2.deinit();
@@ -20947,7 +20912,7 @@ test "extractJoinKeys handles qualified column names with ambiguous columns" {
     const right_ref = ast.Expr{ .column_ref = .{ .name = "id", .prefix = "t2" } };
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
-    var hash_join = HashJoinOp.init(
+    var hash_join = JoinOp.initHashed(
         std.testing.io,
         allocator,
         t1.iterator(),
@@ -20958,8 +20923,6 @@ test "extractJoinKeys handles qualified column names with ambiguous columns" {
     defer hash_join.close();
 
     // Should successfully match rows: (1, A, 100) and (2, B, 200)
-    // This test FAILS if extractJoinKeys ignores table prefixes,
-    // because it would extract "id" = "id" without resolving which table's "id".
     var r1 = (try hash_join.next()).?;
     defer r1.deinit();
     try std.testing.expectEqual(@as(i64, 1), r1.values[0].integer);
@@ -20977,11 +20940,15 @@ test "extractJoinKeys handles qualified column names with ambiguous columns" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "extractJoinKeys handles mixed qualified and unqualified column names" {
+test "hashed JoinOp finds a key at different places in the sides" {
     const allocator = std.testing.allocator;
 
     // Left table: employees (id, dept_id, name)
-    var employees = InMemorySource.init(allocator, &.{ "id", "dept_id", "name" });
+    var employees = InMemorySource.init(allocator, &.{
+        "employees.id",
+        "employees.dept_id",
+        "employees.name",
+    });
     try employees.addRow(&.{
         Value{ .integer = 1 },
         Value{ .integer = 10 },
@@ -20995,7 +20962,10 @@ test "extractJoinKeys handles mixed qualified and unqualified column names" {
     defer employees.deinit();
 
     // Right table: departments (dept_id, dept_name)
-    var departments = InMemorySource.init(allocator, &.{ "dept_id", "dept_name" });
+    var departments = InMemorySource.init(allocator, &.{
+        "departments.dept_id",
+        "departments.dept_name",
+    });
     try departments.addRow(&.{ Value{ .integer = 10 }, Value{ .text = "Engineering" } });
     try departments.addRow(&.{ Value{ .integer = 20 }, Value{ .text = "Sales" } });
     defer departments.deinit();
@@ -21007,7 +20977,7 @@ test "extractJoinKeys handles mixed qualified and unqualified column names" {
     const cond = ast.Expr{ .binary_op = .{ .op = .equal, .left = &left_ref, .right = &right_ref } };
 
     var hash_join =
-        HashJoinOp.init(
+        JoinOp.initHashed(
             std.testing.io,
             allocator,
             employees.iterator(),
@@ -21037,11 +21007,15 @@ test "extractJoinKeys handles mixed qualified and unqualified column names" {
     try std.testing.expectEqual(@as(?Row, null), try hash_join.next());
 }
 
-test "extractJoinKeys handles multiple qualified columns in AND condition" {
+test "hashed JoinOp with two keys" {
     const allocator = std.testing.allocator;
 
     // Left table: orders (order_id, customer_id, product_id)
-    var orders = InMemorySource.init(allocator, &.{ "order_id", "customer_id", "product_id" });
+    var orders = InMemorySource.init(allocator, &.{
+        "orders.order_id",
+        "orders.customer_id",
+        "orders.product_id",
+    });
     try orders.addRow(&.{
         Value{ .integer = 1 },
         Value{ .integer = 100 },
@@ -21055,7 +21029,11 @@ test "extractJoinKeys handles multiple qualified columns in AND condition" {
     defer orders.deinit();
 
     // Right table: shipments (order_id, customer_id, status)
-    var shipments = InMemorySource.init(allocator, &.{ "order_id", "customer_id", "status" });
+    var shipments = InMemorySource.init(allocator, &.{
+        "shipments.order_id",
+        "shipments.customer_id",
+        "shipments.status",
+    });
     try shipments.addRow(&.{
         Value{ .integer = 1 },
         Value{ .integer = 100 },
@@ -21092,7 +21070,7 @@ test "extractJoinKeys handles multiple qualified columns in AND condition" {
         ast.Expr{ .binary_op = .{ .op = .@"and", .left = &order_id_eq, .right = &customer_id_eq } };
 
     var hash_join =
-        HashJoinOp.init(
+        JoinOp.initHashed(
             std.testing.io,
             allocator,
             orders.iterator(),
@@ -21319,14 +21297,15 @@ pub const StatActivityScanOp = struct {
         // No resources to clean up
     }
 
+    pub fn columns(_: *StatActivityScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, &.{
+            "pid",   "usename", "application_name", "client_addr",
+            "query", "state",   "query_start",      "state_change",
+        });
+    }
+
     pub fn iterator(self: *StatActivityScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&StatActivityScanOp.next),
-                .close = @ptrCast(&StatActivityScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 
@@ -21472,14 +21451,13 @@ pub const LocksScanOp = struct {
         self.opened = false;
     }
 
+    pub fn columns(_: *LocksScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const names = [_][]const u8{ "locktype", "mode", "pid", "relation", "tuple", "granted" };
+        return gpa.dupe([]const u8, &names);
+    }
+
     pub fn iterator(self: *LocksScanOp) RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&LocksScanOp.next),
-                .close = @ptrCast(&LocksScanOp.close),
-            },
-        };
+        return RowIterator.from(self);
     }
 };
 

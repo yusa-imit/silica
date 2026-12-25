@@ -94,11 +94,12 @@ const ExecError = executor_mod.ExecError;
 const ScanOp = executor_mod.ScanOp;
 const FilterOp = executor_mod.FilterOp;
 const ProjectOp = executor_mod.ProjectOp;
+const OuterRowOp = executor_mod.OuterRowOp;
+const SubqueryOp = executor_mod.SubqueryOp;
 const LimitOp = executor_mod.LimitOp;
 const SortOp = executor_mod.SortOp;
 const AggregateOp = executor_mod.AggregateOp;
-const NestedLoopJoinOp = executor_mod.NestedLoopJoinOp;
-const HashJoinOp = executor_mod.HashJoinOp;
+const JoinOp = executor_mod.JoinOp;
 const MergeJoinOp = executor_mod.MergeJoinOp;
 const ValuesOp = executor_mod.ValuesOp;
 const MaterializedOp = executor_mod.MaterializedOp;
@@ -213,88 +214,90 @@ pub fn cleanupGlobalTmRegistry(io: Io) void {
 
 const ColumnRef = planner_mod.ColumnRef;
 
-/// Extract output column references from a plan tree's leaf Scan node.
-fn extractPlanColumns(node: *const PlanNode) []const ColumnRef {
-    return switch (node.*) {
-        .scan => |s| s.columns,
-        .table_function_scan => &.{}, // Table functions determine columns at execution time
-        .values_table_scan => &.{}, // Values table expressions determine columns at execution time
-        .filter => |f| extractPlanColumns(f.input),
-        .project => |p| extractPlanColumns(p.input),
-        .sort => |s| extractPlanColumns(s.input),
-        .limit => |l| extractPlanColumns(l.input),
-        .aggregate => |a| extractPlanColumns(a.input),
-        .distinct => |d| extractPlanColumns(d.input),
-        .window => |w| extractPlanColumns(w.input),
-        .match_recognize => |mr| extractPlanColumns(mr.input),
-        .join => |j| extractPlanColumns(j.left),
-        .set_op => |s| extractPlanColumns(s.left),
-        .values => &.{},
-        .empty => &.{},
-    };
+/// The columns of the rows that a plan gives, with the tables that they belong to.
+fn planColumns(arena: Allocator, node: *const PlanNode) Allocator.Error![]const ColumnRef {
+    switch (node.*) {
+        .scan => |s| return withTable(arena, s.columns, s.alias orelse s.table),
+        .subquery_scan => |s| {
+            return withTable(arena, try planColumns(arena, s.input), s.alias);
+        },
+        .table_function_scan => |tfs| {
+            const names = try tfsColumns(arena, tfs);
+            const columns = try arena.alloc(ColumnRef, names.len);
+            for (columns, names) |*column, name| {
+                const bare = executor_mod.bareName(name);
+                column.* = .{ .table = tfs.alias orelse tfs.function_name, .column = bare };
+            }
+            return columns;
+        },
+        .values_table_scan => |values| {
+            const width = if (values.rows.len == 0) 0 else values.rows[0].len;
+            const columns = try arena.alloc(ColumnRef, width);
+            for (columns, 0..) |*column, i| column.* = .{
+                .table = values.alias,
+                .column = if (i < values.column_names.len)
+                    values.column_names[i]
+                else
+                    try std.fmt.allocPrint(arena, "column{d}", .{i + 1}),
+            };
+            return columns;
+        },
+        .project => |p| return projectColumns(arena, p),
+        .join => |j| {
+            const left = try planColumns(arena, j.left);
+            return std.mem.concat(arena, ColumnRef, &.{ left, try planColumns(arena, j.right) });
+        },
+        .filter => |f| return planColumns(arena, f.input),
+        .sort => |s| return planColumns(arena, s.input),
+        .limit => |l| return planColumns(arena, l.input),
+        .aggregate => |a| return planColumns(arena, a.input),
+        .distinct => |d| return planColumns(arena, d.input),
+        .window => |w| return planColumns(arena, w.input),
+        .match_recognize => |mr| return planColumns(arena, mr.input),
+        .set_op => |s| return planColumns(arena, s.left),
+        .values, .empty => return &.{},
+    }
 }
 
-/// Resolve the output columns of a view plan. For Project nodes,
-/// extracts the projected column names and types. Falls back to
-/// the underlying Scan columns for SELECT *.
-fn resolveViewPlanColumns(
-    allocator: std.mem.Allocator,
-    node: *const PlanNode,
-) ?[]const ColumnRef {
-    switch (node.*) {
-        .project => |proj| {
-            // Check for SELECT * (single column_ref with name "*")
-            if (proj.columns.len == 1) {
-                if (proj.columns[0].expr.* == .column_ref) {
-                    if (std.mem.eql(u8, proj.columns[0].expr.column_ref.name, "*")) {
-                        // SELECT * — use the Scan columns directly
-                        return extractPlanColumns(proj.input);
-                    }
-                }
+fn withTable(
+    arena: Allocator,
+    columns: []const ColumnRef,
+    table: []const u8,
+) Allocator.Error![]const ColumnRef {
+    const result = try arena.dupe(ColumnRef, columns);
+    for (result) |*column| column.table = table;
+    return result;
+}
+
+/// The columns of a SELECT list. The type of an expression is TEXT here.
+fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![]const ColumnRef {
+    const input = try planColumns(arena, project.input);
+    var columns = std.ArrayListUnmanaged(ColumnRef).empty;
+    for (project.columns) |item| {
+        const name: ast_mod.Name = if (item.expr.* == .column_ref) item.expr.column_ref else {
+            const output = item.alias orelse ast_mod.outputName(item.expr);
+            try columns.append(arena, .{ .table = "", .column = output });
+            continue;
+        };
+        const is_star = std.mem.eql(u8, name.name, "*");
+        var found: ?ColumnRef = null;
+        for (input) |column| {
+            const table = name.prefix orelse column.table;
+            if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+            if (is_star) {
+                try columns.append(arena, column);
+            } else if (found == null and std.ascii.eqlIgnoreCase(name.name, column.column)) {
+                found = column;
             }
-
-            // Get the scan columns for type info
-            const scan_cols = extractPlanColumns(proj.input);
-
-            var cols = std.ArrayListUnmanaged(ColumnRef).empty;
-            for (proj.columns) |pc| {
-                // Use alias if provided, else resolve column_ref name
-                const name = pc.alias orelse switch (pc.expr.*) {
-                    .column_ref => |cr| cr.name,
-                    .function_call => |fc| fc.name,
-                    else => "?",
-                };
-
-                // Try to find the type from the scan columns
-                var col_type = planner_mod.ValueType.text;
-                switch (pc.expr.*) {
-                    .column_ref => |cr| {
-                        for (scan_cols) |sc| {
-                            if (std.ascii.eqlIgnoreCase(sc.column, cr.name)) {
-                                col_type = sc.col_type;
-                                break;
-                            }
-                        }
-                    },
-                    else => {},
-                }
-
-                cols.append(allocator, .{
-                    .table = "",
-                    .column = name,
-                    .col_type = col_type,
-                }) catch return null;
-            }
-            return cols.toOwnedSlice(allocator) catch return null;
-        },
-        .sort => |s| return resolveViewPlanColumns(allocator, s.input),
-        .limit => |l| return resolveViewPlanColumns(allocator, l.input),
-        .filter => |f| return resolveViewPlanColumns(allocator, f.input),
-        .aggregate => |a| return resolveViewPlanColumns(allocator, a.input),
-        .window => |w| return resolveViewPlanColumns(allocator, w.input),
-        .scan => |s| return s.columns,
-        else => return null,
+        }
+        if (is_star) continue;
+        try columns.append(arena, .{
+            .table = "",
+            .column = item.alias orelse name.name,
+            .col_type = if (found) |column| column.col_type else .text,
+        });
     }
+    return columns.toOwnedSlice(arena);
 }
 
 // ── MVCC Row Detection ───────────────────────
@@ -958,11 +961,11 @@ const OperatorChain = struct {
     gin_index_scan: ?*executor_mod.GinIndexScanOp = null,
     filter: ?*FilterOp = null,
     project: ?*ProjectOp = null,
+    subquery: ?*SubqueryOp = null,
     limit: ?*LimitOp = null,
     sort: ?*SortOp = null,
     aggregate: ?*AggregateOp = null,
-    join: ?*NestedLoopJoinOp = null,
-    hash_join: ?*HashJoinOp = null,
+    join: ?*JoinOp = null,
     merge_join: ?*MergeJoinOp = null,
     values: ?*ValuesOp = null,
     empty: ?*EmptyOp = null,
@@ -971,14 +974,13 @@ const OperatorChain = struct {
     set_op: ?*SetOpOp = null,
     window: ?*WindowOp = null,
     match_recognize: ?*executor_mod.MatchRecognizeOp = null,
-    /// Operator chains for set operation sub-queries (need cleanup).
-    set_op_chains: std.ArrayListUnmanaged(*OperatorChain) = .empty,
+    /// The chains of the parts of the query that have their own operators: the sides of a join or
+    /// of a set operation, and the subqueries in FROM. See `childChain`.
+    children: std.ArrayListUnmanaged(*OperatorChain) = .empty,
     /// Materialized CTE results: name → MaterializedOp*.
     cte_materialized: ?std.StringHashMapUnmanaged(*MaterializedOp) = null,
     /// Operator chains for CTE sub-queries (need cleanup).
     cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .empty,
-    // For joins, we may need a second scan
-    scan2: ?*ScanOp = null,
     /// Per-statement RC snapshot that needs cleanup (owned by this chain).
     rc_snapshot: ?Snapshot = null,
     /// Activity tracker for pg_stat_activity (reference, not owned).
@@ -991,6 +993,7 @@ const OperatorChain = struct {
     lateral_join: ?*LateralJoinOp = null,
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
+    outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     /// Row-level locking clauses from SELECT FOR UPDATE/SHARE (non-owning reference).
     locking_clauses: []const ast_mod.LockingClause = &.{},
     /// Bitmap index scan operators (leaf operations, one per indexed equality).
@@ -1023,10 +1026,6 @@ const OperatorChain = struct {
         // Operators are closed via RowIterator.close() already.
         // We just free the heap-allocated structs.
         if (self.scan) |s| {
-            freeScanColNames(allocator, s);
-            allocator.destroy(s);
-        }
-        if (self.scan2) |s| {
             freeScanColNames(allocator, s);
             allocator.destroy(s);
         }
@@ -1095,11 +1094,13 @@ const OperatorChain = struct {
         self.bitmap_heap_scans.deinit(allocator);
         if (self.filter) |f| allocator.destroy(f);
         if (self.project) |p| allocator.destroy(p);
+        if (self.subquery) |s| allocator.destroy(s);
+        for (self.outer_row_ops.items) |op| allocator.destroy(op);
+        self.outer_row_ops.deinit(allocator);
         if (self.limit) |l| allocator.destroy(l);
         if (self.sort) |s| allocator.destroy(s);
         if (self.aggregate) |a| allocator.destroy(a);
         if (self.join) |j| allocator.destroy(j);
-        if (self.hash_join) |hj| allocator.destroy(hj);
         if (self.merge_join) |mj| allocator.destroy(mj);
         if (self.values) |v| allocator.destroy(v);
         if (self.empty) |e| allocator.destroy(e);
@@ -1111,12 +1112,11 @@ const OperatorChain = struct {
         if (self.stat_activity_scan) |s| allocator.destroy(s);
         if (self.locks_scan) |l| allocator.destroy(l);
         if (self.lateral_join) |lj| allocator.destroy(lj);
-        // Clean up set operation sub-query chains.
-        for (self.set_op_chains.items) |chain| {
+        for (self.children.items) |chain| {
             chain.cte_materialized = null;
             chain.deinit(allocator);
         }
-        self.set_op_chains.deinit(allocator);
+        self.children.deinit(allocator);
         // Clean up CTE sub-query chains first (clear their cte_materialized
         // references to avoid double-free — the parent owns the map).
         for (self.cte_ops.items) |cte_chain| {
@@ -1137,46 +1137,46 @@ const OperatorChain = struct {
     }
 };
 
-/// Returns heap-allocated column names for a built-in table-valued function.
-/// Used by LEFT JOIN LATERAL when the right side produces zero rows — we still need
-/// the column schema to emit properly NULL-filled right columns.
-/// Caller owns the returned slice and must free each element and the slice itself.
-/// Return the column name at `idx` from the table function's explicit column_names list,
-/// falling back to `default` when no override was provided.
-fn tfsColName(tfs: PlanNode.TableFunctionScan, idx: usize, default: []const u8) []const u8 {
-    return if (idx < tfs.column_names.len) tfs.column_names[idx] else default;
+/// The name of a column of a scan in its rows: `table.column`, with the alias if there is one.
+fn scanColumn(gpa: Allocator, scan: PlanNode.Scan, column: []const u8) Allocator.Error![]const u8 {
+    return executor_mod.qualifiedName(gpa, scan.alias orelse scan.table, column);
 }
 
-fn tvfDefaultColumnNames(
-    allocator: Allocator,
-    func_name: []const u8,
-) Allocator.Error![]const []const u8 {
-    const static_names: []const []const u8 = blk: {
-        if (std.mem.eql(u8, func_name, "json_each") or
-            std.mem.eql(u8, func_name, "jsonb_each") or
-            std.mem.eql(u8, func_name, "json_each_text") or
-            std.mem.eql(u8, func_name, "jsonb_each_text"))
-            break :blk &[_][]const u8{ "key", "value" };
-        if (std.mem.eql(u8, func_name, "json_array_elements") or
-            std.mem.eql(u8, func_name, "jsonb_array_elements") or
-            std.mem.eql(u8, func_name, "json_array_elements_text") or
-            std.mem.eql(u8, func_name, "jsonb_array_elements_text"))
-            break :blk &[_][]const u8{"value"};
-        if (std.mem.eql(u8, func_name, "unnest"))
-            break :blk &[_][]const u8{"unnest"};
-        if (std.mem.eql(u8, func_name, "generate_series"))
-            break :blk &[_][]const u8{"generate_series"};
-        break :blk &[_][]const u8{};
-    };
+/// The name of a column of a table function in its rows. `default` is its name if the query has no
+/// list of names.
+fn tfsColumn(
+    gpa: Allocator,
+    tfs: PlanNode.TableFunctionScan,
+    index: usize,
+    default: []const u8,
+) Allocator.Error![]const u8 {
+    const column = if (index < tfs.column_names.len) tfs.column_names[index] else default;
+    return executor_mod.qualifiedName(gpa, tfs.alias orelse tfs.function_name, column);
+}
 
-    const result = try allocator.alloc([]const u8, static_names.len);
-    for (result, static_names) |*dest, src| {
-        dest.* = try allocator.dupe(u8, src);
+/// The names of all columns of a table function. Caller owns the slice and its elements.
+fn tfsColumns(gpa: Allocator, tfs: PlanNode.TableFunctionScan) Allocator.Error![]const []const u8 {
+    const defaults: []const []const u8 = if (std.mem.find(u8, tfs.function_name, "_each") != null)
+        &.{ "key", "value" }
+    else if (std.mem.find(u8, tfs.function_name, "array_elements") != null)
+        &.{"value"}
+    else
+        &.{tfs.function_name};
+
+    const names = try gpa.alloc([]const u8, defaults.len + @intFromBool(tfs.with_ordinality));
+    var count: usize = 0;
+    errdefer {
+        for (names[0..count]) |name| gpa.free(name);
+        gpa.free(names);
     }
-    return result;
+    for (names, 0..) |*name, i| {
+        name.* = try tfsColumn(gpa, tfs, i, if (i < defaults.len) defaults[i] else "ordinality");
+        count += 1;
+    }
+    return names;
 }
 
-/// LATERAL join operator — for each left row, evaluates right SRF with that row as context.
+/// LATERAL join: calls the table function on the right side once for each row of the left side.
 const LateralJoinOp = struct {
     allocator: Allocator,
     db: *Database,
@@ -1185,13 +1185,12 @@ const LateralJoinOp = struct {
     join_type: ast_mod.JoinType,
     on_condition: ?*const ast_mod.Expr,
 
-    // State
-    current_left_row: ?executor_mod.Row = null,
+    /// The names of the right side, once the first row is there.
+    right_names: ?[]const []const u8 = null,
+    left_row: ?Row = null,
+    is_left_matched: bool = false,
     right_iter: ?executor_mod.RowIterator = null,
-    right_col_count: usize = 0,
-    right_col_names: ?[]const []const u8 = null,
     right_ops: OperatorChain = .{},
-    exhausted: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -1211,144 +1210,89 @@ const LateralJoinOp = struct {
         };
     }
 
-    pub fn iterator(self: *LateralJoinOp) executor_mod.RowIterator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .next = @ptrCast(&LateralJoinOp.next),
-                .close = @ptrCast(&LateralJoinOp.close),
-            },
-        };
-    }
-
-    fn next(ctx: *anyopaque) executor_mod.ExecError!?executor_mod.Row {
-        const self: *LateralJoinOp = @ptrCast(@alignCast(ctx));
-
-        while (!self.exhausted) {
-            // If we have a right iterator, try to get the next row from it
-            if (self.right_iter) |*right| {
-                if (try right.next()) |right_row| {
-                    var rr = right_row;
-                    defer rr.deinit();
-                    if (self.current_left_row) |left_row| {
-                        return try executor_mod.combineRows(self.allocator, &left_row, &rr);
-                    }
-                    return executor_mod.ExecError.ExecutionError;
+    pub fn next(self: *LateralJoinOp) executor_mod.ExecError!?Row {
+        while (self.left_row != null or try self.readLeft()) {
+            while (try self.right_iter.?.next()) |right_row| {
+                var right = right_row;
+                defer right.deinit();
+                var row = try executor_mod.combineRows(self.allocator, &self.left_row.?, &right);
+                errdefer row.deinit();
+                if (try self.isMatch(&row)) {
+                    self.is_left_matched = true;
+                    return row;
                 }
-                // Right iterator exhausted
-                right.close();
-                self.right_iter = null;
-                // Free the MaterializedOp struct (data was freed by right.close() above)
-                if (self.right_ops.materialized) |m| self.allocator.destroy(m);
-                self.right_ops.materialized = null;
-
-                // For LEFT JOIN LATERAL, if right produced no rows, emit left with NULLs
-                if (self.join_type == .left) {
-                    if (self.current_left_row) |left_row| {
-                        // If we never peeked a row (right produced zero rows immediately),
-                        // derive column names from the TVF's static schema.
-                        if (self.right_col_names == null) {
-                            self.right_col_names = try tvfDefaultColumnNames(
-                                self.allocator,
-                                self.tfs.function_name,
-                            );
-                        }
-                        const right_count = if (self.right_col_names) |rn| rn.len else 0;
-                        const null_cols = try self.allocator.alloc([]const u8, right_count);
-                        errdefer self.allocator.free(null_cols);
-                        // Column name strings are owned by right_col_names (freed in close()).
-                        // Row.deinit() only frees the slice, not individual strings — no dupe
-                        // needed.
-                        if (self.right_col_names) |rn| {
-                            for (null_cols, rn) |*dest, src| dest.* = src;
-                        }
-
-                        const null_vals = try self.allocator.alloc(executor_mod.Value, right_count);
-                        errdefer self.allocator.free(null_vals);
-                        for (null_vals) |*val| {
-                            val.* = .null_value;
-                        }
-
-                        var null_right = executor_mod.Row{
-                            .columns = null_cols,
-                            .values = null_vals,
-                            .allocator = self.allocator,
-                        };
-                        defer null_right.deinit();
-                        return try executor_mod.combineRows(self.allocator, &left_row, &null_right);
-                    }
-                }
+                row.deinit();
             }
-
-            // Need next left row
-            if (self.current_left_row) |*old| {
-                old.deinit();
-                self.current_left_row = null;
+            self.closeRight();
+            var left_row = self.left_row.?;
+            self.left_row = null;
+            defer left_row.deinit();
+            if (!self.is_left_matched and self.join_type == .left) {
+                return try self.withNulls(&left_row);
             }
-
-            const left_row = try self.left.next() orelse {
-                self.exhausted = true;
-                return null;
-            };
-            self.current_left_row = left_row;
-
-            // Evaluate right SRF with left_row as context
-            // (right_ops should already be cleaned up by previous right.close() call)
-            self.right_ops = .{};
-            self.right_iter = self.db.buildTableFunctionScanWithContext(
-                self.tfs,
-                left_row,
-                &self.right_ops,
-            ) catch return executor_mod.ExecError.ExecutionError;
-
-            // Peek at first right row to determine column count and names
-            if (try self.right_iter.?.next()) |peek_row| {
-                var pr = peek_row;
-                defer pr.deinit();
-                self.right_col_count = pr.columns.len;
-                // Capture column names for LEFT JOIN NULL row (if not already saved)
-                if (self.right_col_names == null and pr.columns.len > 0) {
-                    const names = try self.allocator.alloc([]const u8, pr.columns.len);
-                    errdefer self.allocator.free(names);
-                    for (names, pr.columns) |*dest, src| {
-                        dest.* = try self.allocator.dupe(u8, src);
-                    }
-                    self.right_col_names = names;
-                }
-                if (self.current_left_row) |left_row2| {
-                    return try executor_mod.combineRows(self.allocator, &left_row2, &pr);
-                }
-                return executor_mod.ExecError.ExecutionError;
-            }
-
-            // Right iterator returned no rows on first call
-            // For LEFT JOIN, we'll emit left + NULLs (handled next loop)
-            // For INNER, we skip this left row
-            if (self.join_type != .left) {
-                if (self.right_iter) |*r| r.close();
-                self.right_iter = null;
-                // Free the MaterializedOp struct from right_ops (materialized data already freed by
-                // close)
-                if (self.right_ops.materialized) |m| self.allocator.destroy(m);
-                self.right_ops.materialized = null;
-            }
-            // Continue loop to handle LEFT JOIN or get next left row
         }
-
         return null;
     }
 
-    pub fn close(ctx: *anyopaque) void {
-        const self: *LateralJoinOp = @ptrCast(@alignCast(ctx));
-        if (self.right_iter) |*r| r.close();
-        // Free the MaterializedOp struct from right_ops (data already freed by close)
-        if (self.right_ops.materialized) |m| self.allocator.destroy(m);
-        if (self.right_col_names) |names| {
-            for (names) |n| self.allocator.free(@constCast(n));
+    fn readLeft(self: *LateralJoinOp) executor_mod.ExecError!bool {
+        std.debug.assert(self.left_row == null and self.right_iter == null);
+        self.left_row = try self.left.next() orelse return false;
+        self.is_left_matched = false;
+        self.right_iter = self.db.buildTableFunctionScanWithContext(
+            self.tfs,
+            self.left_row.?,
+            &self.right_ops,
+        ) catch return error.ExecutionError;
+        return true;
+    }
+
+    fn isMatch(self: *LateralJoinOp, row: *const Row) executor_mod.ExecError!bool {
+        const condition = self.on_condition orelse return true;
+        const value = try evalExpr(self.db.io, self.allocator, condition, row, &self.db.catalog);
+        defer value.free(self.allocator);
+        return value.isTruthy();
+    }
+
+    /// The row of the left side with NULL for each column of the function.
+    fn withNulls(self: *LateralJoinOp, left_row: *const Row) executor_mod.ExecError!Row {
+        const names = try self.rightNames();
+        const nulls = try self.allocator.alloc(Value, names.len);
+        defer self.allocator.free(nulls);
+        @memset(nulls, .null_value);
+        const right: Row = .{ .columns = names, .values = nulls, .allocator = self.allocator };
+        return executor_mod.combineRows(self.allocator, left_row, &right);
+    }
+
+    fn rightNames(self: *LateralJoinOp) Allocator.Error![]const []const u8 {
+        if (self.right_names == null) self.right_names = try tfsColumns(self.allocator, self.tfs);
+        return self.right_names.?;
+    }
+
+    fn closeRight(self: *LateralJoinOp) void {
+        if (self.right_iter) |right| right.close();
+        self.right_iter = null;
+        if (self.right_ops.materialized) |op| self.allocator.destroy(op);
+        self.right_ops = .{};
+    }
+
+    pub fn close(self: *LateralJoinOp) void {
+        self.closeRight();
+        if (self.left_row) |*row| row.deinit();
+        if (self.right_names) |names| {
+            for (names) |name| self.allocator.free(name);
             self.allocator.free(names);
         }
-        if (self.current_left_row) |*lr| lr.deinit();
         self.left.close();
+    }
+
+    pub fn columns(self: *LateralJoinOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const left = try self.left.columns(gpa);
+        defer gpa.free(left);
+        return std.mem.concat(gpa, []const u8, &.{ left, try self.rightNames() });
+    }
+
+    pub fn iterator(self: *LateralJoinOp) executor_mod.RowIterator {
+        return executor_mod.RowIterator.from(self);
     }
 };
 
@@ -2057,6 +2001,15 @@ pub const Database = struct {
                     .rows = new_rows,
                 } };
             },
+            .subquery_scan => |s| .{ .subquery_scan = .{
+                .input = try substituteParamsInNode(
+                    template_arena,
+                    execution_arena,
+                    s.input,
+                    params,
+                ),
+                .alias = s.alias,
+            } },
             .filter => |f| .{ .filter = .{
                 .input = try substituteParamsInNode(
                     template_arena,
@@ -3547,12 +3500,29 @@ pub const Database = struct {
         node: *const PlanNode,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
+        const iter = try self.buildOperator(node, ops);
+        const outer_row = ops.outer_row orelse return iter;
+        const op = self.allocator.create(OuterRowOp) catch return EngineError.OutOfMemory;
+        op.* = .{ .input = iter, .outer = outer_row };
+        ops.outer_row_ops.append(self.allocator, op) catch {
+            self.allocator.destroy(op);
+            return EngineError.OutOfMemory;
+        };
+        return op.iterator();
+    }
+
+    fn buildOperator(
+        self: *Database,
+        node: *const PlanNode,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         return switch (node.*) {
             .scan => |s| self.buildScan(s, ops),
             .table_function_scan => |tfs| self.buildTableFunctionScan(tfs, ops),
             .values_table_scan => |vts| self.buildValuesTableScan(vts, ops),
             .filter => |f| self.buildFilter(f, ops),
             .project => |p| self.buildProject(p, ops),
+            .subquery_scan => |sq| self.buildSubqueryScan(sq, ops),
             .limit => |l| self.buildLimit(l, ops),
             .sort => |s| self.buildSort(s, ops),
             .aggregate => |a| self.buildAggregate(a, ops),
@@ -3649,11 +3619,10 @@ pub const Database = struct {
 
             const unnest_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
             const col_names = try self.allocator.alloc([]const u8, unnest_ctx_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "unnest"));
-            if (tfs.with_ordinality) col_names[1] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 1, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "unnest");
+            if (tfs.with_ordinality) {
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
             for (array_value.array, 1..) |elem, ord| {
@@ -3717,11 +3686,10 @@ pub const Database = struct {
 
             const gs_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
             const col_names = try self.allocator.alloc([]const u8, gs_ctx_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "generate_series"));
-            if (tfs.with_ordinality) col_names[1] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 1, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "generate_series");
+            if (tfs.with_ordinality) {
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -3854,12 +3822,11 @@ pub const Database = struct {
             // NULL → empty result
             if (json_val == .null_value) {
                 const col_names = try self.allocator.alloc([]const u8, je_ctx_n_cols);
-                col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "key"));
-                col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "value"));
-                if (tfs.with_ordinality) col_names[2] = try self.allocator.dupe(
-                    u8,
-                    tfsColName(tfs, 2, "ordinality"),
-                );
+                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
+                if (tfs.with_ordinality) {
+                    col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
+                }
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -3873,12 +3840,11 @@ pub const Database = struct {
             };
 
             const col_names = try self.allocator.alloc([]const u8, je_ctx_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "key"));
-            col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "value"));
-            if (tfs.with_ordinality) col_names[2] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 2, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
+            col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
+            if (tfs.with_ordinality) {
+                col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -4000,11 +3966,10 @@ pub const Database = struct {
             // NULL → empty result
             if (json_val == .null_value) {
                 const col_names = try self.allocator.alloc([]const u8, jae_ctx_n_cols);
-                col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "value"));
-                if (tfs.with_ordinality) col_names[1] = try self.allocator.dupe(
-                    u8,
-                    tfsColName(tfs, 1, "ordinality"),
-                );
+                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
+                if (tfs.with_ordinality) {
+                    col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
+                }
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -4018,11 +3983,10 @@ pub const Database = struct {
             };
 
             const col_names = try self.allocator.alloc([]const u8, jae_ctx_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "value"));
-            if (tfs.with_ordinality) col_names[1] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 1, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
+            if (tfs.with_ordinality) {
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -4158,9 +4122,9 @@ pub const Database = struct {
             // Build column names (1 or 2 if WITH ORDINALITY)
             const unnest_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
             const col_names = try self.allocator.alloc([]const u8, unnest_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "unnest"));
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "unnest");
             if (tfs.with_ordinality) {
-                col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "ordinality"));
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
             }
 
             // Convert array elements into rows (with 1-based ordinality if requested)
@@ -4237,9 +4201,9 @@ pub const Database = struct {
             // Build column names (1 or 2 if WITH ORDINALITY)
             const gs_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
             const col_names = try self.allocator.alloc([]const u8, gs_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "generate_series"));
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "generate_series");
             if (tfs.with_ordinality) {
-                col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "ordinality"));
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
             }
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
@@ -4371,12 +4335,11 @@ pub const Database = struct {
             // NULL → empty result
             if (json_val == .null_value) {
                 const col_names = try self.allocator.alloc([]const u8, je_n_cols);
-                col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "key"));
-                col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "value"));
-                if (tfs.with_ordinality) col_names[2] = try self.allocator.dupe(
-                    u8,
-                    tfsColName(tfs, 2, "ordinality"),
-                );
+                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
+                if (tfs.with_ordinality) {
+                    col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
+                }
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -4390,12 +4353,11 @@ pub const Database = struct {
             };
 
             const col_names = try self.allocator.alloc([]const u8, je_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "key"));
-            col_names[1] = try self.allocator.dupe(u8, tfsColName(tfs, 1, "value"));
-            if (tfs.with_ordinality) col_names[2] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 2, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
+            col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
+            if (tfs.with_ordinality) {
+                col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
 
@@ -4511,11 +4473,10 @@ pub const Database = struct {
             // Build column names (1 or 2 if WITH ORDINALITY)
             const jae_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
             const col_names = try self.allocator.alloc([]const u8, jae_n_cols);
-            col_names[0] = try self.allocator.dupe(u8, tfsColName(tfs, 0, "value"));
-            if (tfs.with_ordinality) col_names[1] = try self.allocator.dupe(
-                u8,
-                tfsColName(tfs, 1, "ordinality"),
-            );
+            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
+            if (tfs.with_ordinality) {
+                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
+            }
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
 
@@ -4640,9 +4601,11 @@ pub const Database = struct {
         const col_names = try alloc.alloc([]const u8, n_cols);
         for (0..n_cols) |i| {
             if (i < vts.column_names.len) {
-                col_names[i] = try alloc.dupe(u8, vts.column_names[i]);
+                col_names[i] =
+                    try executor_mod.qualifiedName(alloc, vts.alias, vts.column_names[i]);
             } else {
-                col_names[i] = try std.fmt.allocPrint(alloc, "column{d}", .{i + 1});
+                const args = .{ vts.alias, i + 1 };
+                col_names[i] = try std.fmt.allocPrint(alloc, "{s}.column{d}", args);
             }
         }
 
@@ -4687,107 +4650,80 @@ pub const Database = struct {
         ops: *OperatorChain,
         view_info: catalog_mod.Catalog.ViewInfo,
     ) EngineError!RowIterator {
-        // Phase 1: Parse and execute the view's SQL (uses temporary arenas)
+        // Temporary arenas for parsing/planning. The rows are copied.
+        var view_arena = AstArena.init(self.allocator);
+        defer view_arena.deinit();
+        var infra_alloc = std.heap.ArenaAllocator.init(self.allocator);
+        defer infra_alloc.deinit();
+
+        var p = Parser.init(infra_alloc.allocator(), view_info.sql, &view_arena) catch
+            return EngineError.ParseError;
+        defer p.deinit();
+        const stmt = (p.parseStatement() catch return EngineError.ParseError) orelse
+            return EngineError.ParseError;
+        const view_select = switch (stmt) {
+            .create_view => |cv| cv.select,
+            .select => |s| s,
+            else => return EngineError.ExecutionError,
+        };
+
+        var plnr = Planner.init(&view_arena, self.schemaProvider());
+        const view_plan = plnr.plan(.{ .select = view_select }) catch return EngineError.PlanError;
+        var opt = Optimizer.init(&view_arena);
+        const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
+
+        const view_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
+        view_ops.* = .{};
+        defer view_ops.deinit(self.allocator);
+        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, view_ops);
+        const table = scan.alias orelse scan.table;
+        const names = view_info.column_names;
+        ops.materialized = try self.materializePlan(optimized.root, view_ops, table, names);
+        return ops.materialized.?.iterator();
+    }
+
+    /// Run a plan to its end and keep its rows. `names` replaces the names of the first columns.
+    /// With `table`, the columns are called `table.column`.
+    fn materializePlan(
+        self: *Database,
+        plan: *const PlanNode,
+        ops: *OperatorChain,
+        table: ?[]const u8,
+        names: []const []const u8,
+    ) EngineError!*MaterializedOp {
+        const iter = self.buildIterator(plan, ops) catch return EngineError.ExecutionError;
+        defer iter.close();
+        const result = self.allocator.create(MaterializedOp) catch return EngineError.OutOfMemory;
+        errdefer self.allocator.destroy(result);
+
         var rows = std.ArrayListUnmanaged([]Value).empty;
-        var first_row_cols: ?[]const []const u8 = null;
-
-        {
-            // Temporary arenas for parsing/planning — freed after materialization
-            var view_arena = AstArena.init(self.allocator);
-            defer view_arena.deinit();
-
-            var infra_alloc = std.heap.ArenaAllocator.init(self.allocator);
-            defer infra_alloc.deinit();
-
-            var p = Parser.init(
-                infra_alloc.allocator(),
-                view_info.sql,
-                &view_arena,
-            ) catch return EngineError.ParseError;
-            defer p.deinit();
-
-            const stmt =
-                (p.parseStatement() catch return EngineError.ParseError) orelse
-                return EngineError.ParseError;
-
-            const view_select = switch (stmt) {
-                .create_view => |cv| cv.select,
-                .select => |s| s,
-                else => return EngineError.ExecutionError,
-            };
-
-            const provider = self.schemaProvider();
-            var plnr = Planner.init(&view_arena, provider);
-            const view_plan = plnr.plan(
-                .{ .select = view_select },
-            ) catch return EngineError.PlanError;
-
-            var opt = Optimizer.init(&view_arena);
-            const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
-
-            const view_ops = self.allocator.create(
-                OperatorChain,
-            ) catch return EngineError.OutOfMemory;
-            view_ops.* = .{};
-
-            var view_iter = self.buildIterator(
-                optimized.root,
-                view_ops,
-            ) catch return EngineError.ExecutionError;
-
-            // Materialize all rows
-            while (view_iter.next() catch null) |row_data| {
-                var row = row_data;
-                if (first_row_cols == null) {
-                    // Save column names from the first row (duped to survive arena cleanup)
-                    const saved = self.allocator.alloc(
-                        []const u8,
-                        row.columns.len,
-                    ) catch return EngineError.OutOfMemory;
-                    for (row.columns, 0..) |c, i| {
-                        saved[i] = self.allocator.dupe(u8, c) catch return EngineError.OutOfMemory;
-                    }
-                    first_row_cols = saved;
-                }
-                const vals = self.allocator.alloc(
-                    Value,
-                    row.values.len,
-                ) catch return EngineError.OutOfMemory;
-                for (row.values, 0..) |v, i| {
-                    vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-                }
-                row.deinit();
-                rows.append(self.allocator, vals) catch return EngineError.OutOfMemory;
-            }
-            view_iter.close();
-            view_ops.deinit(self.allocator);
+        errdefer {
+            for (rows.items) |row| freeValues(self.allocator, row);
+            rows.deinit(self.allocator);
         }
-        // view_arena and infra_alloc are now freed via defer
+        while (iter.next() catch return EngineError.ExecutionError) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            const values = try self.dupeRowValues(row.values);
+            rows.append(self.allocator, values) catch return EngineError.OutOfMemory;
+        }
 
-        // Phase 2: Build column names
-        const col_names_result = if (first_row_cols) |inner_cols| blk: {
-            defer {
-                for (inner_cols) |c| self.allocator.free(@constCast(c));
-                self.allocator.free(inner_cols);
-            }
-            break :blk self.buildViewColNames(
-                inner_cols,
-                scan.alias,
-                view_info.column_names,
-            ) catch return EngineError.OutOfMemory;
-        } else self.buildViewColNamesFromScan(scan, view_info.column_names) catch
+        const columns = iter.columns(self.allocator) catch return EngineError.OutOfMemory;
+        defer self.allocator.free(columns);
+        if (names.len > columns.len) return EngineError.ExecutionError;
+        const result_names = self.allocator.alloc([]const u8, columns.len) catch
             return EngineError.OutOfMemory;
-
-        // Phase 3: Create MaterializedOp
-        const mat_op = self.allocator.create(MaterializedOp) catch return EngineError.OutOfMemory;
-        mat_op.* = MaterializedOp.init(
-            self.allocator,
-            col_names_result,
-            rows.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory,
-        );
-
-        ops.materialized = mat_op;
-        return mat_op.iterator();
+        for (result_names, columns, 0..) |*to, column, i| {
+            const name = if (i < names.len) names[i] else executor_mod.bareName(column);
+            to.* = if (table) |t|
+                executor_mod.qualifiedName(self.allocator, t, name) catch
+                    return EngineError.OutOfMemory
+            else
+                self.allocator.dupe(u8, name) catch return EngineError.OutOfMemory;
+        }
+        const owned = rows.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory;
+        result.* = MaterializedOp.init(self.allocator, result_names, owned);
+        return result;
     }
 
     /// Build a scan for pg_stat_activity system table
@@ -4839,66 +4775,6 @@ pub const Database = struct {
         return locks_op.iterator();
     }
 
-    /// Build column names for a view from the inner query's row columns.
-    /// Applies view column aliases and scan alias prefix.
-    fn buildViewColNames(
-        self: *Database,
-        row_cols: []const []const u8,
-        scan_alias: ?[]const u8,
-        view_col_names: []const []const u8,
-    ) ![]const []const u8 {
-        const num_cols = row_cols.len;
-        const cols = try self.allocator.alloc([]const u8, num_cols);
-        errdefer self.allocator.free(cols);
-
-        for (0..num_cols) |i| {
-            // Use view column alias if available, else strip any table prefix from inner column
-            // name
-            const base_name = if (i < view_col_names.len)
-                view_col_names[i]
-            else blk: {
-                // Strip "table." prefix from inner query column names
-                const inner = row_cols[i];
-                if (std.mem.findScalar(u8, inner, '.')) |dot| {
-                    break :blk inner[dot + 1 ..];
-                }
-                break :blk inner;
-            };
-
-            if (scan_alias) |alias| {
-                cols[i] = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ alias, base_name });
-            } else {
-                cols[i] = try self.allocator.dupe(u8, base_name);
-            }
-        }
-        return cols;
-    }
-
-    /// Build column names for an empty view result from the scan's column refs.
-    fn buildViewColNamesFromScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        view_col_names: []const []const u8,
-    ) ![]const []const u8 {
-        const num_cols = scan.columns.len;
-        const cols = try self.allocator.alloc([]const u8, num_cols);
-        errdefer self.allocator.free(cols);
-
-        for (scan.columns, 0..) |col_ref, i| {
-            const base_name = if (i < view_col_names.len)
-                view_col_names[i]
-            else
-                col_ref.column;
-
-            if (scan.alias) |alias| {
-                cols[i] = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ alias, base_name });
-            } else {
-                cols[i] = try self.allocator.dupe(u8, base_name);
-            }
-        }
-        return cols;
-    }
-
     // ── CTE execution ────────────────────────
 
     /// Materialize all CTEs in definition order and store in ops.cte_materialized.
@@ -4925,85 +4801,7 @@ pub const Database = struct {
 
             ops.cte_ops.append(self.allocator, cte_ops) catch return EngineError.OutOfMemory;
 
-            var cte_iter = self.buildIterator(
-                cte.plan,
-                cte_ops,
-            ) catch return EngineError.ExecutionError;
-
-            // Materialize all rows from the CTE query
-            var rows = std.ArrayListUnmanaged([]Value).empty;
-            var first_row_cols: ?[]const []const u8 = null;
-
-            while (cte_iter.next() catch return EngineError.ExecutionError) |row_data| {
-                var row = row_data;
-                if (first_row_cols == null) {
-                    const saved = self.allocator.alloc(
-                        []const u8,
-                        row.columns.len,
-                    ) catch return EngineError.OutOfMemory;
-                    for (row.columns, 0..) |c, i| {
-                        saved[i] = self.allocator.dupe(u8, c) catch return EngineError.OutOfMemory;
-                    }
-                    first_row_cols = saved;
-                }
-                const vals = self.allocator.alloc(
-                    Value,
-                    row.values.len,
-                ) catch return EngineError.OutOfMemory;
-                for (row.values, 0..) |v, i| {
-                    vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-                }
-                row.deinit();
-                rows.append(self.allocator, vals) catch return EngineError.OutOfMemory;
-            }
-            cte_iter.close();
-
-            // Build column names: use explicit CTE column aliases or inner query column names
-            const col_names = if (cte.column_names.len > 0) blk: {
-                // Free inner column names if we're overriding with explicit aliases
-                if (first_row_cols) |inner| {
-                    for (inner) |c| self.allocator.free(@constCast(c));
-                    self.allocator.free(inner);
-                }
-                const names = self.allocator.alloc(
-                    []const u8,
-                    cte.column_names.len,
-                ) catch return EngineError.OutOfMemory;
-                for (cte.column_names, 0..) |name, i| {
-                    names[i] = self.allocator.dupe(u8, name) catch return EngineError.OutOfMemory;
-                }
-                break :blk names;
-            } else if (first_row_cols) |inner_cols| blk: {
-                // Strip table prefixes from inner column names
-                const names = self.allocator.alloc(
-                    []const u8,
-                    inner_cols.len,
-                ) catch return EngineError.OutOfMemory;
-                for (inner_cols, 0..) |c, i| {
-                    const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
-                    names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
-                    self.allocator.free(@constCast(c));
-                }
-                self.allocator.free(inner_cols);
-                break :blk names;
-            } else blk: {
-                // Empty result set
-                const names = self.allocator.alloc(
-                    []const u8,
-                    0,
-                ) catch return EngineError.OutOfMemory;
-                break :blk names;
-            };
-
-            // Create MaterializedOp
-            const mat_op = self.allocator.create(
-                MaterializedOp,
-            ) catch return EngineError.OutOfMemory;
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                rows.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory,
-            );
+            const mat_op = try self.materializePlan(cte.plan, cte_ops, null, cte.column_names);
 
             cte_map.put(self.allocator, cte.name, mat_op) catch return EngineError.OutOfMemory;
         }
@@ -5139,12 +4937,15 @@ pub const Database = struct {
                 all_rows.append(self.allocator, base_vals) catch return EngineError.OutOfMemory;
             }
         }
-        anchor_iter.close();
-
-        // If anchor produced no rows, create empty CTE
+        // Without a row the names come from the plan.
         if (col_names == null) {
-            col_names = try self.buildEmptyColNames(cte.column_names);
+            const names = anchor_iter.columns(self.allocator) catch return EngineError.OutOfMemory;
+            defer self.allocator.free(names);
+            const no_values: Row =
+                .{ .columns = names, .values = &.{}, .allocator = self.allocator };
+            col_names = try self.captureColNames(&no_values, cte.column_names);
         }
+        anchor_iter.close();
 
         // Build extended column names (with cycle column appended) for output
         const output_col_names: []const []const u8 = if (cte.cycle) |cy| blk: {
@@ -5387,24 +5188,6 @@ pub const Database = struct {
         return names;
     }
 
-    /// Build empty column names from explicit CTE column aliases.
-    fn buildEmptyColNames(
-        self: *Database,
-        cte_col_names: []const []const u8,
-    ) EngineError![]const []const u8 {
-        if (cte_col_names.len > 0) {
-            const names = self.allocator.alloc(
-                []const u8,
-                cte_col_names.len,
-            ) catch return EngineError.OutOfMemory;
-            for (cte_col_names, 0..) |name, i| {
-                names[i] = self.allocator.dupe(u8, name) catch return EngineError.OutOfMemory;
-            }
-            return names;
-        }
-        return self.allocator.alloc([]const u8, 0) catch return EngineError.OutOfMemory;
-    }
-
     /// Duplicate row values.
     fn dupeRowValues(self: *Database, values: []const Value) EngineError![]Value {
         const vals = self.allocator.alloc(Value, values.len) catch return EngineError.OutOfMemory;
@@ -5449,15 +5232,8 @@ pub const Database = struct {
             num_cols,
         ) catch return EngineError.OutOfMemory;
         for (source_mat.col_names, 0..) |c, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, c },
-                ) catch return EngineError.OutOfMemory;
-            } else {
-                col_names[i] = self.allocator.dupe(u8, c) catch return EngineError.OutOfMemory;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, c) catch
+                return EngineError.OutOfMemory;
         }
 
         // Duplicate all rows
@@ -5566,31 +5342,11 @@ pub const Database = struct {
                 []const u8,
                 1 + idx.included_columns.len,
             ) catch return EngineError.OutOfMemory;
-            if (scan.alias) |alias| {
-                cov_cols[0] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, idx.column_name },
-                ) catch return EngineError.OutOfMemory;
-            } else {
-                cov_cols[0] = self.allocator.dupe(
-                    u8,
-                    idx.column_name,
-                ) catch return EngineError.OutOfMemory;
-            }
+            cov_cols[0] = scanColumn(self.allocator, scan, idx.column_name) catch
+                return EngineError.OutOfMemory;
             for (idx.included_columns, 0..) |incl_col, i| {
-                if (scan.alias) |alias| {
-                    cov_cols[1 + i] = std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}.{s}",
-                        .{ alias, incl_col },
-                    ) catch return EngineError.OutOfMemory;
-                } else {
-                    cov_cols[1 + i] = self.allocator.dupe(
-                        u8,
-                        incl_col,
-                    ) catch return EngineError.OutOfMemory;
-                }
+                cov_cols[1 + i] = scanColumn(self.allocator, scan, incl_col) catch
+                    return EngineError.OutOfMemory;
             }
 
             // Build col_names with requested columns only (subset of covering_columns)
@@ -5599,18 +5355,8 @@ pub const Database = struct {
                 scan.columns.len,
             ) catch return EngineError.OutOfMemory;
             for (scan.columns, 0..) |col_ref, i| {
-                if (scan.alias) |alias| {
-                    requested_col_names[i] = std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}.{s}",
-                        .{ alias, col_ref.column },
-                    ) catch return EngineError.OutOfMemory;
-                } else {
-                    requested_col_names[i] = self.allocator.dupe(
-                        u8,
-                        col_ref.column,
-                    ) catch return EngineError.OutOfMemory;
-                }
+                requested_col_names[i] = scanColumn(self.allocator, scan, col_ref.column) catch
+                    return EngineError.OutOfMemory;
             }
 
             const index_scan_op = self.allocator.create(
@@ -5639,18 +5385,8 @@ pub const Database = struct {
             table_info.columns.len,
         ) catch return EngineError.OutOfMemory;
         for (table_info.columns, 0..) |col, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, col.name },
-                ) catch return EngineError.OutOfMemory;
-            } else {
-                col_names[i] = self.allocator.dupe(
-                    u8,
-                    col.name,
-                ) catch return EngineError.OutOfMemory;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
+                return EngineError.OutOfMemory;
         }
 
         const scan_op = self.allocator.create(ScanOp) catch return EngineError.OutOfMemory;
@@ -5693,11 +5429,8 @@ pub const Database = struct {
         }
         scan_op.initCursor(); // Must be called after heap placement
 
-        if (ops.scan == null) {
-            ops.scan = scan_op;
-        } else {
-            ops.scan2 = scan_op;
-        }
+        std.debug.assert(ops.scan == null);
+        ops.scan = scan_op;
         return scan_op.iterator();
     }
 
@@ -5721,7 +5454,6 @@ pub const Database = struct {
                 ) catch return EngineError.OutOfMemory;
                 gin_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
                 gin_filter_op.catalog = &self.catalog;
-                gin_filter_op.outer_row = ops.outer_row;
                 ops.filter = gin_filter_op;
                 return gin_filter_op.iterator();
             }
@@ -5734,7 +5466,6 @@ pub const Database = struct {
                 ) catch return EngineError.OutOfMemory;
                 bitmap_filter_op.* = FilterOp.init(self.io, self.allocator, iter, filter.predicate);
                 bitmap_filter_op.catalog = &self.catalog;
-                bitmap_filter_op.outer_row = ops.outer_row;
                 ops.filter = bitmap_filter_op;
                 return bitmap_filter_op.iterator();
             }
@@ -5744,7 +5475,6 @@ pub const Database = struct {
         const filter_op = self.allocator.create(FilterOp) catch return EngineError.OutOfMemory;
         filter_op.* = FilterOp.init(self.io, self.allocator, input, filter.predicate);
         filter_op.catalog = &self.catalog;
-        filter_op.outer_row = ops.outer_row;
         ops.filter = filter_op;
         return filter_op.iterator();
     }
@@ -5784,15 +5514,8 @@ pub const Database = struct {
             table_info.columns.len,
         ) catch return null;
         for (table_info.columns, 0..) |col, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, col.name },
-                ) catch return null;
-            } else {
-                col_names[i] = self.allocator.dupe(u8, col.name) catch return null;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
+                return null;
         }
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
@@ -5845,15 +5568,8 @@ pub const Database = struct {
                 []const u8,
                 1 + idx_info.included_columns.len,
             ) catch return null;
-            if (scan.alias) |alias| {
-                cov_cols[0] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, idx_info.column_name },
-                ) catch return null;
-            } else {
-                cov_cols[0] = self.allocator.dupe(u8, idx_info.column_name) catch return null;
-            }
+            cov_cols[0] = scanColumn(self.allocator, scan, idx_info.column_name) catch
+                return null;
             for (idx_info.included_columns, 0..) |incl_col, i| {
                 if (scan.alias) |alias| {
                     cov_cols[1 + i] = std.fmt.allocPrint(
@@ -5928,15 +5644,8 @@ pub const Database = struct {
             table_info.columns.len,
         ) catch return null;
         for (table_info.columns, 0..) |col, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, col.name },
-                ) catch return null;
-            } else {
-                col_names[i] = self.allocator.dupe(u8, col.name) catch return null;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
+                return null;
         }
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
@@ -6085,15 +5794,8 @@ pub const Database = struct {
             table_info.columns.len,
         ) catch return null;
         for (table_info.columns, 0..) |col, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, col.name },
-                ) catch return null;
-            } else {
-                col_names[i] = self.allocator.dupe(u8, col.name) catch return null;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
+                return null;
         }
 
         // Create BitmapHeapScanOp as the root operator
@@ -6163,15 +5865,8 @@ pub const Database = struct {
             table_info.columns.len,
         ) catch return null;
         for (table_info.columns, 0..) |col, i| {
-            if (scan.alias) |alias| {
-                col_names[i] = std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}.{s}",
-                    .{ alias, col.name },
-                ) catch return null;
-            } else {
-                col_names[i] = self.allocator.dupe(u8, col.name) catch return null;
-            }
+            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
+                return null;
         }
 
         // Create BitmapHeapScanOp as the root operator
@@ -6195,18 +5890,6 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         const input = try self.buildIterator(project.input, ops);
-
-        // Check if this is a SELECT * (single column_ref with name "*")
-        if (project.columns.len == 1) {
-            if (project.columns[0].expr.* == .column_ref) {
-                const ref = project.columns[0].expr.column_ref;
-                if (std.mem.eql(u8, ref.name, "*") and ref.prefix == null) {
-                    // SELECT * — pass through all columns without projection
-                    return input;
-                }
-            }
-        }
-
         const project_op = self.allocator.create(ProjectOp) catch return EngineError.OutOfMemory;
         project_op.* = ProjectOp.init(
             self.io,
@@ -6275,84 +5958,76 @@ pub const Database = struct {
         return agg_op.iterator();
     }
 
+    /// A chain for a part of the query that has its own operators: one chain has room for one
+    /// operator of each kind. `ops` frees it.
+    fn childChain(self: *Database, ops: *OperatorChain) EngineError!*OperatorChain {
+        const child = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
+        child.* = .{
+            .cte_materialized = ops.cte_materialized,
+            .activity_tracker = ops.activity_tracker,
+            .outer_row = ops.outer_row,
+            .locking_clauses = ops.locking_clauses,
+        };
+        ops.children.append(self.allocator, child) catch {
+            self.allocator.destroy(child);
+            return EngineError.OutOfMemory;
+        };
+        return child;
+    }
+
+    fn buildSubqueryScan(
+        self: *Database,
+        scan: PlanNode.SubqueryScan,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const input = try self.buildIterator(scan.input, try self.childChain(ops));
+        const op = self.allocator.create(SubqueryOp) catch return EngineError.OutOfMemory;
+        op.* = SubqueryOp.init(self.allocator, input, scan.alias);
+        ops.subquery = op;
+        return op.iterator();
+    }
+
     fn buildJoin(
         self: *Database,
         join: PlanNode.Join,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        // Check if right side is a LATERAL table function scan
-        if (join.right.* == .table_function_scan) {
-            const tfs = join.right.table_function_scan;
-            if (tfs.is_lateral) {
-                // Use LateralJoinOp instead of regular join
-                const left = try self.buildIterator(join.left, ops);
-                const lateral_op = self.allocator.create(
-                    LateralJoinOp,
-                ) catch return EngineError.OutOfMemory;
-                lateral_op.* = LateralJoinOp.init(
-                    self.allocator,
-                    self,
-                    left,
-                    tfs,
-                    join.join_type,
-                    join.on_condition,
-                );
-                ops.lateral_join = lateral_op;
-                return lateral_op.iterator();
+        const left = try self.buildIterator(join.left, try self.childChain(ops));
+        if (join.right.* == .table_function_scan and join.right.table_function_scan.is_lateral) {
+            // The function reads the row of the left side, so that side has to come first.
+            if (join.join_type == .right or join.join_type == .full) {
+                return EngineError.ExecutionError;
             }
+            const op = self.allocator.create(LateralJoinOp) catch return EngineError.OutOfMemory;
+            op.* = LateralJoinOp.init(
+                self.allocator,
+                self,
+                left,
+                join.right.table_function_scan,
+                join.join_type,
+                join.on_condition,
+            );
+            ops.lateral_join = op;
+            return op.iterator();
         }
 
-        const left = try self.buildIterator(join.left, ops);
-        const right = try self.buildIterator(join.right, ops);
+        const right = try self.buildIterator(join.right, try self.childChain(ops));
 
-        // Use the algorithm selected by the optimizer
-        return switch (join.algorithm) {
-            .nested_loop => {
-                const join_op = self.allocator.create(
-                    NestedLoopJoinOp,
-                ) catch return EngineError.OutOfMemory;
-                join_op.* = NestedLoopJoinOp.init(
-                    self.io,
-                    self.allocator,
-                    left,
-                    right,
-                    join.join_type,
-                    join.on_condition,
-                );
-                ops.join = join_op;
-                return join_op.iterator();
-            },
-            .hash => {
-                const join_op = self.allocator.create(
-                    HashJoinOp,
-                ) catch return EngineError.OutOfMemory;
-                join_op.* = HashJoinOp.init(
-                    self.io,
-                    self.allocator,
-                    left,
-                    right,
-                    join.join_type,
-                    join.on_condition,
-                );
-                ops.hash_join = join_op;
-                return join_op.iterator();
-            },
-            .merge => {
-                const join_op = self.allocator.create(
-                    MergeJoinOp,
-                ) catch return EngineError.OutOfMemory;
-                join_op.* = MergeJoinOp.init(
-                    self.io,
-                    self.allocator,
-                    left,
-                    right,
-                    join.join_type,
-                    join.on_condition,
-                );
-                ops.merge_join = join_op;
-                return join_op.iterator();
-            },
-        };
+        const condition = join.on_condition;
+        if (join.algorithm == .merge) {
+            const op = self.allocator.create(MergeJoinOp) catch return EngineError.OutOfMemory;
+            const join_type = join.join_type;
+            op.* = MergeJoinOp.init(self.io, self.allocator, left, right, join_type, condition);
+            ops.merge_join = op;
+            return op.iterator();
+        }
+        const op = self.allocator.create(JoinOp) catch return EngineError.OutOfMemory;
+        op.* = JoinOp.init(self.io, self.allocator, left, right, join.join_type, condition);
+        op.is_hashed = join.algorithm == .hash;
+        op.catalog = &self.catalog;
+        op.outer_row = ops.outer_row;
+        ops.join = op;
+        return op.iterator();
     }
 
     fn buildDistinct(
@@ -6384,21 +6059,8 @@ pub const Database = struct {
         set_op: PlanNode.SetOp,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        // Each side of a set operation needs its own OperatorChain because
-        // both sides produce independent operator trees (scan, project, etc.)
-        // that would otherwise overwrite each other in a single chain.
-        const left_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
-        left_ops.* = .{};
-        left_ops.cte_materialized = ops.cte_materialized;
-        ops.set_op_chains.append(self.allocator, left_ops) catch return EngineError.OutOfMemory;
-
-        const right_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
-        right_ops.* = .{};
-        right_ops.cte_materialized = ops.cte_materialized;
-        ops.set_op_chains.append(self.allocator, right_ops) catch return EngineError.OutOfMemory;
-
-        const left = try self.buildIterator(set_op.left, left_ops);
-        const right = try self.buildIterator(set_op.right, right_ops);
+        const left = try self.buildIterator(set_op.left, try self.childChain(ops));
+        const right = try self.buildIterator(set_op.right, try self.childChain(ops));
         const set_op_op = self.allocator.create(SetOpOp) catch return EngineError.OutOfMemory;
         set_op_op.* = SetOpOp.init(self.allocator, left, right, set_op.op);
         ops.set_op = set_op_op;
@@ -9726,8 +9388,7 @@ pub const Database = struct {
                             for (ec_tgt_vals) |v| v.free(self.allocator);
                             self.allocator.free(ec_tgt_vals);
                         }
-                        // Use unqualified column names so bare references (e.g. "score") resolve.
-                        // getQualifiedColumn falls back to getColumn, so qualified refs also work.
+                        // Names without a table are found with a table and without one.
                         const ec_col_names = self.allocator.alloc(
                             []const u8,
                             tgt_cnt,
@@ -9811,10 +9472,8 @@ pub const Database = struct {
                                 ) catch return EngineError.OutOfMemory;
                                 updated_inited += 1;
                             }
-                            // Evaluate assignments using target row as context.
-                            // Use unqualified names so bare refs (e.g. "priority") resolve;
-                            // getQualifiedColumn falls back to getColumn so qualified refs also
-                            // work.
+                            // The assignments read the target row. Names without a table are found
+                            // with a table and without one.
                             const upd_col_names = self.allocator.alloc(
                                 []const u8,
                                 tgt_cnt,
@@ -10297,6 +9956,7 @@ pub const Database = struct {
         ops.* = .{};
         ops.outer_row = outer_row;
         defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
+        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
 
         var iter = try self.buildIterator(optimized.root, ops);
         defer iter.close();
@@ -10335,6 +9995,7 @@ pub const Database = struct {
         ops.* = .{};
         ops.outer_row = outer_row;
         defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
+        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
 
         var iter = try self.buildIterator(optimized.root, ops);
         defer iter.close();
@@ -10370,6 +10031,7 @@ pub const Database = struct {
         ops.* = .{};
         ops.outer_row = outer_row;
         defer ops.deinit(self.allocator); // deinit() calls destroy(self) internally
+        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, ops);
 
         var iter = try self.buildIterator(optimized.root, ops);
         defer iter.close();
@@ -12239,8 +11901,7 @@ pub const Database = struct {
 
         // Extract output columns from the plan — Project resolves to named/typed columns
         const arena_alloc = self.schema_arena.allocator();
-        const plan_cols = resolveViewPlanColumns(arena_alloc, optimized.root) orelse
-            return null;
+        const plan_cols = planColumns(arena_alloc, optimized.root) catch return null;
 
         if (plan_cols.len > 0) {
             const columns = arena_alloc.alloc(ColumnInfo, plan_cols.len) catch return null;

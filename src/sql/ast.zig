@@ -203,6 +203,16 @@ pub const ResultColumn = union(enum) {
     },
 };
 
+/// The name of a result column that has no alias.
+pub fn outputName(expr: *const Expr) []const u8 {
+    return switch (expr.*) {
+        .column_ref => |name| name.name,
+        .function_call => |call| call.name,
+        .window_function => |call| call.name,
+        else => "?column?",
+    };
+}
+
 /// Window function call payload: func(...) OVER (PARTITION BY ... ORDER BY ... frame)
 pub const WindowFunctionExpr = struct {
     /// Function name (e.g., "row_number", "rank", "sum")

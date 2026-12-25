@@ -153,6 +153,8 @@ pub const PlanNode = union(enum) {
     filter: Filter,
     /// Project — select/compute output columns.
     project: Project,
+    /// Subquery scan — the rows of a subquery in FROM, under its alias.
+    subquery_scan: SubqueryScan,
     /// Join — combine rows from two inputs.
     join: Join,
     /// Sort — order rows by specified columns.
@@ -216,6 +218,11 @@ pub const PlanNode = union(enum) {
     pub const Project = struct {
         input: *const PlanNode,
         columns: []const ProjectColumn,
+    };
+
+    pub const SubqueryScan = struct {
+        input: *const PlanNode,
+        alias: []const u8,
     };
 
     pub const ProjectColumn = struct {
@@ -543,16 +550,8 @@ fn deriveOutputSchemaFromNode(
                 }
 
                 const col_type = resolveExprType(col.expr, schema, allocator, default_table);
-                const field_name = if (col.alias) |alias|
-                    alias
-                else switch (col.expr.*) {
-                    .column_ref => |col_ref| col_ref.name,
-                    .function_call => |func| func.name,
-                    else => "?column?",
-                };
-
                 try fields.append(allocator, OutputField{
-                    .name = field_name,
+                    .name = col.alias orelse ast.outputName(col.expr),
                     .type_oid = col_type,
                 });
             }
@@ -685,6 +684,7 @@ fn deriveOutputSchemaFromNode(
         .sort => |s| return deriveOutputSchemaFromNode(s.input, schema, allocator),
         .limit => |l| return deriveOutputSchemaFromNode(l.input, schema, allocator),
         .distinct => |d| return deriveOutputSchemaFromNode(d.input, schema, allocator),
+        .subquery_scan => |s| return deriveOutputSchemaFromNode(s.input, schema, allocator),
         .join => {
             // JOIN should have been wrapped in a Project node
             // If not, return empty schema
@@ -884,6 +884,16 @@ pub const Planner = struct {
             } });
         }
 
+        // 3.4. DISTINCT ON — before Project, because its expressions read the tables and not the
+        // SELECT list.
+        const is_distinct_on = stmt.distinct_on.len > 0 and stmt.set_operation == null;
+        if (stmt.distinct and is_distinct_on) {
+            node = try self.createNode(.{ .distinct = .{
+                .input = node,
+                .on_exprs = stmt.distinct_on,
+            } });
+        }
+
         // 3.5. WITH TIES Limit — must come BEFORE Project so ORDER BY key columns are still
         // accessible when the tie-boundary comparison runs inside LimitOp.
         if (stmt.with_ties) {
@@ -906,8 +916,8 @@ pub const Planner = struct {
             } });
         }
 
-        // 4. DISTINCT / DISTINCT ON → Distinct (after project, before limit)
-        if (stmt.distinct) {
+        // 4. DISTINCT → Distinct (after project, before limit)
+        if (stmt.distinct and !is_distinct_on) {
             node = try self.createNode(.{ .distinct = .{
                 .input = node,
                 .on_exprs = stmt.distinct_on,
@@ -1170,7 +1180,10 @@ pub const Planner = struct {
             .subquery => |sq| {
                 // Plan the subquery as a nested SELECT
                 const sub_plan = try self.planSelect(sq.select.*);
-                return sub_plan.root;
+                const input = sub_plan.root;
+                return self.createNode(.{
+                    .subquery_scan = .{ .input = input, .alias = sq.alias },
+                });
             },
             .table_function => |tf| {
                 // Table function call — create a special scan node for table-valued functions
@@ -1634,6 +1647,7 @@ pub fn formatPlan(node: *const PlanNode, writer: anytype, depth: usize) !void {
         .scan, .table_function_scan, .values_table_scan, .values, .empty => {},
         .filter => |f| try formatPlan(f.input, writer, depth + 1),
         .project => |p| try formatPlan(p.input, writer, depth + 1),
+        .subquery_scan => |s| try formatPlan(s.input, writer, depth + 1),
         .join => |j| {
             try formatPlan(j.left, writer, depth + 1);
             try formatPlan(j.right, writer, depth + 1);
@@ -1674,6 +1688,7 @@ fn formatPlanHeader(node: *const PlanNode, writer: anytype) !void {
         },
         .filter => try writer.writeAll("Filter\n"),
         .project => |p| try writer.print("Project ({d} columns)\n", .{p.columns.len}),
+        .subquery_scan => |s| try writer.print("Subquery Scan: {s}\n", .{s.alias}),
         .join => |j| try writer.print("Join ({s})\n", .{@tagName(j.join_type)}),
         .sort => |s| try writer.print("Sort ({d} keys)\n", .{s.order_by.len}),
         .aggregate => |a| {
@@ -2905,22 +2920,10 @@ test "plan SELECT DISTINCT ON" {
         &schema,
     );
 
-    // Should be: Distinct On → Project → Sort → Scan
-    switch (plan.root.*) {
-        .distinct => |d| {
-            try testing.expectEqual(@as(usize, 1), d.on_exprs.len);
-            switch (d.input.*) {
-                .project => |p| {
-                    switch (p.input.*) {
-                        .sort => {},
-                        else => return error.InvalidPlan,
-                    }
-                },
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
+    // The expressions of DISTINCT ON read the tables, so it comes before Project.
+    const distinct = plan.root.project.input.distinct;
+    try testing.expectEqual(@as(usize, 1), distinct.on_exprs.len);
+    try testing.expect(distinct.input.* == .sort);
 }
 
 test "plan DISTINCT with LIMIT" {

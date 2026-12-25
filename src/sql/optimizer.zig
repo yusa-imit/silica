@@ -108,6 +108,7 @@ pub const Optimizer = struct {
             },
             .filter => |f| try self.collectScanNames(f.input, scan_names, allocator),
             .project => |p| try self.collectScanNames(p.input, scan_names, allocator),
+            .subquery_scan => |s| try self.collectScanNames(s.input, scan_names, allocator),
             .sort => |s| try self.collectScanNames(s.input, scan_names, allocator),
             .aggregate => |a| try self.collectScanNames(a.input, scan_names, allocator),
             .limit => |l| try self.collectScanNames(l.input, scan_names, allocator),
@@ -143,6 +144,9 @@ pub const Optimizer = struct {
                 for (p.columns) |col| {
                     try self.collectColumnRefsFromExpr(col.expr, allocator, scan_names, result);
                 }
+            },
+            .subquery_scan => |s| {
+                try self.collectColumnRefsFromNode(s.input, allocator, scan_names, result);
             },
             .join => |j| {
                 try self.collectColumnRefsFromNode(j.left, allocator, scan_names, result);
@@ -516,6 +520,10 @@ pub const Optimizer = struct {
                     .alias = mr.alias,
                 } });
             },
+            .subquery_scan => |s| self.createNode(.{ .subquery_scan = .{
+                .input = try self.optimizeNode(s.input),
+                .alias = s.alias,
+            } }),
             .scan => |s| self.optimizeScan(s),
             // Leaf nodes — no optimization
             .table_function_scan, .values_table_scan, .values, .empty => node,
@@ -554,39 +562,29 @@ pub const Optimizer = struct {
         predicate: *const ast.Expr,
         join: PlanNode.Join,
     ) !*const PlanNode {
-        // Check which side of the join the predicate references
-        const refs_left = self.exprReferencesTable(predicate, join.left);
-        const refs_right = self.exprReferencesTable(predicate, join.right);
-
-        if (refs_left and !refs_right) {
-            // Push filter to left side only
-            const new_left = try self.createNode(.{ .filter = .{
+        // The rows of a side that gets NULLs from the join (the right side of a LEFT JOIN) have to
+        // go into the join, whatever WHERE says about them.
+        const can_push_left = join.join_type == .inner or join.join_type == .cross or
+            join.join_type == .left;
+        const can_push_right = join.join_type == .inner or join.join_type == .cross or
+            join.join_type == .right;
+        var pushed = join;
+        if (can_push_left and exprReadsOnly(predicate, join.left)) {
+            pushed.left = try self.createNode(.{ .filter = .{
                 .input = join.left,
                 .predicate = predicate,
             } });
-            return self.createNode(.{ .join = .{
-                .left = new_left,
-                .right = join.right,
-                .join_type = join.join_type,
-                .on_condition = join.on_condition,
-            } });
+            return self.createNode(.{ .join = pushed });
         }
-
-        if (refs_right and !refs_left) {
-            // Push filter to right side only
-            const new_right = try self.createNode(.{ .filter = .{
+        if (can_push_right and exprReadsOnly(predicate, join.right)) {
+            pushed.right = try self.createNode(.{ .filter = .{
                 .input = join.right,
                 .predicate = predicate,
             } });
-            return self.createNode(.{ .join = .{
-                .left = join.left,
-                .right = new_right,
-                .join_type = join.join_type,
-                .on_condition = join.on_condition,
-            } });
+            return self.createNode(.{ .join = pushed });
         }
 
-        // References both sides or neither — keep filter above join
+        // Keep the filter above the join
         const opt_join = try self.createNode(.{ .join = join });
         return self.createNode(.{ .filter = .{
             .input = opt_join,
@@ -594,14 +592,10 @@ pub const Optimizer = struct {
         } });
     }
 
-    fn exprReferencesTable(_: *Optimizer, expr: *const ast.Expr, plan_node: *const PlanNode) bool {
-        // Get the table name from the plan node (if it's a scan)
-        const table_name = switch (plan_node.*) {
-            .scan => |s| s.alias orelse s.table,
-            else => return false,
-        };
-
-        return exprMentionsTable(expr, table_name);
+    /// Whether the expression needs nothing but the rows of this scan.
+    fn exprReadsOnly(expr: *const ast.Expr, node: *const PlanNode) bool {
+        if (node.* != .scan) return false;
+        return exprUsesOnlyTable(expr, node.scan.alias orelse node.scan.table);
     }
 
     // ── Project Optimization ─────────────────────
@@ -876,10 +870,14 @@ pub const Optimizer = struct {
         return switch (expr.*) {
             .boolean_literal => |b| b,
             .integer_literal => |i| i != 0,
-            .binary_op => |op| {
-                if (op.op != .equal) return false;
-                // Check if both sides are identical literals
-                return exprsEqual(op.left, op.right);
+            .binary_op => |op| switch (op.left.*) {
+                // Not for a column or NULL: `NULL = NULL` is unknown.
+                .integer_literal,
+                .float_literal,
+                .string_literal,
+                .boolean_literal,
+                => op.op == .equal and exprsEqual(op.left, op.right),
+                else => false,
             },
             else => false,
         };
@@ -916,52 +914,34 @@ pub fn indexCoversColumns(
     return true;
 }
 
-/// Check if an expression mentions a specific table name (in qualified column refs).
-fn exprMentionsTable(expr: *const ast.Expr, table: []const u8) bool {
+/// Whether every column in the expression is written as a column of this table. False when in
+/// doubt: a name without a table, a subquery, a function such as random().
+fn exprUsesOnlyTable(expr: *const ast.Expr, table: []const u8) bool {
     return switch (expr.*) {
-        .column_ref => |cr| {
-            if (cr.prefix) |p| return std.mem.eql(u8, p, table);
-            return false;
-        },
-        .binary_op => |op| {
-            return exprMentionsTable(op.left, table) or exprMentionsTable(op.right, table);
-        },
-        .unary_op => |op| exprMentionsTable(op.operand, table),
-        .paren => |inner| exprMentionsTable(inner, table),
-        .function_call => |fc| {
-            for (fc.args) |arg| {
-                if (exprMentionsTable(arg, table)) return true;
-            }
-            return false;
-        },
-        .between => |b| {
-            return exprMentionsTable(b.expr, table) or
-                exprMentionsTable(b.low, table) or
-                exprMentionsTable(b.high, table);
-        },
-        .in_list => |il| {
-            if (exprMentionsTable(il.expr, table)) return true;
-            for (il.list) |item| {
-                if (exprMentionsTable(item, table)) return true;
-            }
-            return false;
-        },
-        .is_null => |isn| exprMentionsTable(isn.expr, table),
-        .like => |lk| exprMentionsTable(lk.expr, table) or exprMentionsTable(lk.pattern, table),
-        .case_expr => |ce| {
-            if (ce.operand) |op| {
-                if (exprMentionsTable(op, table)) return true;
-            }
-            for (ce.when_clauses) |wc| {
-                if (exprMentionsTable(wc.condition, table) or exprMentionsTable(wc.result, table))
-                    return true;
-            }
-            if (ce.else_expr) |ee| return exprMentionsTable(ee, table);
-            return false;
-        },
-        .cast => |c| exprMentionsTable(c.expr, table),
+        .integer_literal,
+        .float_literal,
+        .string_literal,
+        .blob_literal,
+        .boolean_literal,
+        .null_literal,
+        => true,
+        .column_ref => |name| std.ascii.eqlIgnoreCase(name.prefix orelse return false, table),
+        .binary_op => |op| exprUsesOnlyTable(op.left, table) and exprUsesOnlyTable(op.right, table),
+        .unary_op => |op| exprUsesOnlyTable(op.operand, table),
+        .paren => |inner| exprUsesOnlyTable(inner, table),
+        .function_call => |call| call.args.len > 0 and exprsUseOnlyTable(call.args, table),
+        .between => |b| exprsUseOnlyTable(&.{ b.expr, b.low, b.high }, table),
+        .in_list => |in| exprUsesOnlyTable(in.expr, table) and exprsUseOnlyTable(in.list, table),
+        .is_null => |is| exprUsesOnlyTable(is.expr, table),
+        .like => |like| exprsUseOnlyTable(&.{ like.expr, like.pattern }, table),
+        .cast => |cast| exprUsesOnlyTable(cast.expr, table),
         else => false,
     };
+}
+
+fn exprsUseOnlyTable(exprs: []const *const ast.Expr, table: []const u8) bool {
+    for (exprs) |expr| if (!exprUsesOnlyTable(expr, table)) return false;
+    return true;
 }
 
 /// Shallow equality check for constant expressions.
@@ -1351,32 +1331,25 @@ test "exprsEqual with different types" {
     ));
 }
 
-test "exprMentionsTable with qualified refs" {
+test exprUsesOnlyTable {
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();
-
-    const expr = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "age", .prefix = "u" } });
-    const scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users", .alias = "u" } });
-    const other = try arena.create(PlanNode, .{ .scan = .{ .table = "orders", .alias = "o" } });
-
-    var opt = Optimizer.init(&arena);
-    try testing.expect(opt.exprReferencesTable(expr, scan));
-    try testing.expect(!opt.exprReferencesTable(expr, other));
-}
-
-test "exprMentionsTable with binary op" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    const expr = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .greater_than,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "age", .prefix = "u" } }),
-        .right = try arena.create(ast.Expr, .{ .integer_literal = 18 }),
-    } });
-    const scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users", .alias = "u" } });
-
-    var opt = Optimizer.init(&arena);
-    try testing.expect(opt.exprReferencesTable(expr, scan));
+    const cases = [_]struct { []const u8, bool }{
+        .{ "a.x = 1", true },
+        .{ "A.x BETWEEN 1 AND a.y + 2", true },
+        .{ "upper(a.p) LIKE 'k%' OR a.x IN (1, a.y)", true },
+        .{ "a.x = b.x", false },
+        .{ "a.x = 1 AND y = 2", false }, // `y` can be a column of another table.
+        .{ "a.x < random()", false },
+        .{ "a.x = (SELECT 1)", false },
+        .{ "a.x IN (1, b.x)", false },
+    };
+    for (cases) |case| {
+        var parser = try parser_mod.Parser.init(testing.allocator, case[0], &arena);
+        defer parser.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try testing.expectEqual(case[1], exprUsesOnlyTable(try parser.parseExpr(0), "a"));
+    }
 }
 
 test "optimize full query with pushdown" {
