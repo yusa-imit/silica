@@ -191,6 +191,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Functions for dates and times give the answers of PostgreSQL, or an error.** They gave wrong
+  numbers, or NULL for what they did not know. If you have stored what they gave, look at weeks,
+  ages, fractions of seconds and texts made by `to_char`.
+  - `to_char` lost the minus: `to_char(-125, '999')` was `125`. It knows all patterns of PostgreSQL
+    but those for a currency and `TM`. Its results have a blank in the place of the minus, and names
+    of months and days fill up nine places; `FM` leaves both out. A number of 20 digits
+    ended the process.
+  - `date_part('week', ...)` and `date_trunc('week', ...)` counted weeks from January 1. They follow
+    ISO 8601 now: 2021-01-03 is in week 53. `IW`, `IYYY` and `ID` of `to_char` too.
+  - `date_part` keeps the fraction of `second` and `epoch`. It takes TIME and INTERVAL, which gave
+    NULL. `EXTRACT(YEAR FROM ...)` works, and gives a NUMERIC.
+  - `age` counts years, months and days. It gave only days.
+  - `to_date('2024-02-30', 'YYYY-MM-DD')`, `make_date(2024, 13, 1)` and a field that does not exist
+    are errors. They were NULL. A template of `to_date` or `to_timestamp` needs a year.
+  - `to_timestamp(1700000000)` gives the time for seconds since 1970.
+  - `now()` and `current_timestamp` have microseconds, and are the same in the whole transaction.
+    They had only seconds, and rows of one statement could get two different times.
 - **Functions for texts keep characters whole.** `left`, `right`, `substr`, `reverse`, `lpad`, `rpad`,
   `overlay` and `translate` counted bytes. With text that is not ASCII, they cut characters apart, and
   statements stored the pieces: `left('가나다', 2)` was two bytes of `가`. If you have used them in an

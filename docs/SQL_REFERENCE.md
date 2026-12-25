@@ -962,20 +962,52 @@ functions give a REAL. An argument without a result, such as in `ln(0)` or `sqrt
 
 ### Date/Time Functions
 
+A field is one of `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `week`, `month`,
+`quarter`, `year`, `decade`, `century` and `millennium`. `date_part` and `extract` also have `dow`
+(0 is Sunday), `isodow` (7 is Sunday), `doy`, `isoyear`, `julian` and `epoch`. Weeks are those of
+ISO 8601.
+
 | Function | Description | Example |
 |----------|-------------|---------|
-| `now()` | Current timestamp | `now()` → '2024-03-25 14:30:00' |
-| `current_timestamp` | Current timestamp | Same as `now()` |
-| `current_date` | Current date | `current_date` → '2024-03-25' |
-| `current_time` | Current time | `current_time` → '14:30:00' |
-| `date_trunc(field, ts)` | Truncate | `date_trunc('hour', now())` |
-| `date_part(field, ts)` | Extract field | `date_part('year', now())` → 2024 |
-| `extract(field FROM ts)` | Extract field | `extract(YEAR FROM now())` → 2024 |
-| `age(ts1, ts2)` | Interval between | `age(ts1, ts2)` |
-| `make_date(y, m, d)` | Construct date | `make_date(2024, 3, 25)` |
-| `make_timestamp(y,m,d,h,min,s)` | Construct timestamp | `make_timestamp(2024,3,25,14,30,0)` |
-| `to_char(ts, format)` | Format as string | `to_char(now(), 'YYYY-MM-DD')` |
-| `to_timestamp(str, format)` | Parse timestamp | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
+| `now()`, `current_timestamp` | When the transaction began, in UTC | `now()` → 2024-03-25 14:30:00.123456 |
+| `current_date`, `current_time` | The parts of it | `current_date` → 2024-03-25 |
+| `clock_timestamp()` | The time now | Changes within a statement |
+| `date_trunc(field, time)` | Cut off what is smaller | `date_trunc('week', now())` |
+| `date_part(field, time)` | A field as a REAL | `date_part('year', now())` → 2024 |
+| `extract(field FROM time)` | A field as a NUMERIC | `extract(YEAR FROM now())` → 2024 |
+| `age(time1, time2)` | Years, months and days between | `age(make_date(2024, 3, 31), make_date(2024, 2, 29))` → 1 mon 2 days |
+| `age(time)` | The same from today | `age(birthday)` |
+| `make_date(y, m, d)` | A DATE | `make_date(2024, 3, 25)` |
+| `make_time(h, min, s)` | A TIME | `make_time(14, 30, 0.5)` |
+| `make_timestamp(y,m,d,h,min,s)` | A TIMESTAMP | `make_timestamp(2024,3,25,14,30,0)` |
+| `to_char(time, template)` | A text | `to_char(now(), 'YYYY-MM-DD')` |
+| `to_date(text, template)` | A DATE | `to_date('25 Mar 2024', 'DD Mon YYYY')` |
+| `to_timestamp(text, template)` | A TIMESTAMP | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
+| `to_timestamp(seconds)` | Seconds since 1970 | `to_timestamp(1711377000)` |
+
+Templates have the patterns of PostgreSQL. The most common ones:
+
+| Pattern | Meaning |
+|---------|---------|
+| `YYYY`, `YY`, `MM`, `DD`, `DDD` | Year, month, day of the month and of the year |
+| `HH24`, `HH12`, `MI`, `SS`, `MS`, `US` | Hour, minute, second, and its fraction |
+| `AM` or `PM` | Morning or afternoon, with `HH12` |
+| `Month`, `Mon`, `Day`, `Dy` | Names, also as `MONTH` or `month` |
+| `IYYY`, `IW`, `ID` | Year, week and day of ISO 8601 |
+| `TZH`, `TZM` | Offset of the time zone |
+| `FM` before a pattern | Without zeros and blanks that fill up |
+| `"text"` | The text itself |
+
+### Number Templates
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `to_char(number, template)` | A text | `to_char(1234.5, 'FM9,999.00')` → '1,234.50' |
+| `to_number(text, template)` | A NUMERIC | `to_number('1,234.5-', '9,999.9MI')` → -1234.5 |
+
+`9` is a digit, and `0` one that is also shown if it is a leading or trailing zero. Others are `.`,
+`,`, `S`, `MI`, `PL`, `SG` and `PR` for the sign, `FM`, `V`, `EEEE`, `RN` and `TH`. A number that has
+too many digits for the template is shown as `#`.
 
 ### Aggregate Functions
 

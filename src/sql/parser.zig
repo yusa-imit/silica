@@ -4073,6 +4073,16 @@ pub const Parser = struct {
         return null;
     }
 
+    /// The first part of `EXTRACT(YEAR FROM time)`, as a text.
+    fn parseExtractField(self: *Parser) Error!*const ast.Expr {
+        const token = self.advance();
+        _ = try self.expect(.kw_from);
+        const text = self.lexeme(token);
+        const field = if (token.type == .string_literal) try self.stringText(token) else text;
+        return self.arena.create(ast.Expr, .{ .string_literal = field }) catch
+            return error.OutOfMemory;
+    }
+
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
         const name_token = self.advance();
@@ -4091,6 +4101,9 @@ pub const Parser = struct {
             ) catch return error.OutOfMemory;
             args.append(a, star_expr) catch return error.OutOfMemory;
         } else if (!self.check(.right_paren)) {
+            if (std.ascii.eqlIgnoreCase(name, "extract") and self.checkAhead(.kw_from, 1)) {
+                args.append(a, try self.parseExtractField()) catch return error.OutOfMemory;
+            }
             if (self.match(.kw_distinct)) {
                 distinct = true;
             }

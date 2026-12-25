@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const cast = @import("cast.zig");
 const math_function = @import("math_function.zig");
 const text_function = @import("text_function.zig");
+const time_function = @import("time_function.zig");
 const Value = @import("executor.zig").Value;
 const ColumnType = @FieldType(cast.Target, "column_type");
 
@@ -27,6 +28,12 @@ pub const Argument = enum {
     /// The same, but a text of the statement is a NUMERIC and not a REAL.
     decimal,
     array,
+    /// DATE or TIMESTAMP.
+    moment,
+    /// The same, or TIME or INTERVAL.
+    time,
+    /// What `to_char` shows: a time or a number.
+    shown,
 
     /// The type that a text of the statement gets here: `round('2.5')`. Null if it stays a text.
     pub fn typeOfText(self: Argument) ?ColumnType {
@@ -37,6 +44,7 @@ pub const Argument = enum {
             .number => .real,
             .decimal => .numeric,
             .array => .array,
+            .moment, .time, .shown => .timestamp,
         };
     }
 
@@ -49,6 +57,15 @@ pub const Argument = enum {
             .integer => value == .integer,
             .number, .decimal => value == .integer or value == .numeric or value == .real,
             .array => value == .array,
+            .moment => value == .date or value == .timestamp,
+            .time => switch (value) {
+                .date, .timestamp, .time, .interval => true,
+                else => false,
+            },
+            .shown => switch (value) {
+                .date, .timestamp, .time, .interval, .integer, .numeric, .real => true,
+                else => false,
+            },
         };
     }
 };
@@ -74,7 +91,7 @@ pub const Function = struct {
 pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
-    math_function.functions ++ text_function.functions,
+    math_function.functions ++ text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

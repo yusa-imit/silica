@@ -826,6 +826,8 @@ pub const Catalog = struct {
     function_depth: u16 = 0,
     /// Current transaction ID (set by Database.execSQL for active transactions).
     current_xid: u32 = mvcc_mod.INVALID_XID,
+    /// When the transaction began, in microseconds since 1970, for now(). Set by `Database`.
+    transaction_time: ?i64 = null,
 
     /// Initialize the schema catalog. If `is_new_db` is true, the schema
     /// root page will be initialized as an empty B+Tree leaf.

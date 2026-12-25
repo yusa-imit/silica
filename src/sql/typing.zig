@@ -759,6 +759,10 @@ const Typing = struct {
             },
             .second => if (types.len > 1) types[1] else untyped,
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
+            .truncated => {
+                const is_duration = types.len > 1 and isDuration(types[1].column_type);
+                return plain(if (is_duration) .interval else .timestamp);
+            },
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
             .integer_array => arrayOf(plain(.integer)),
@@ -909,6 +913,8 @@ const Result = union(enum) {
     common,
     /// A part of a text or of bytes.
     text_or_bytes,
+    /// A TIMESTAMP, or an INTERVAL if the second argument is a TIME or an INTERVAL.
+    truncated,
     array_of_first,
     text_array,
     integer_array,
@@ -996,7 +1002,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "sin", gives(.real) },
     .{ "sqrt", gives(.real) },
     .{ "tan", gives(.real) },
-    .{ "to_number", gives(.real) },
+    .{ "to_number", gives(.numeric) },
     .{ "trunc", .rounded },
     .{ "width_bucket", gives(.integer) },
     // Text
@@ -1052,7 +1058,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "current_time", gives(.time) },
     .{ "current_timestamp", gives(.timestamp) },
     .{ "date_part", gives(.real) },
-    .{ "date_trunc", gives(.timestamp) },
+    .{ "date_trunc", .truncated },
+    .{ "extract", gives(.numeric) },
     .{ "make_date", gives(.date) },
     .{ "make_time", gives(.time) },
     .{ "make_timestamp", gives(.timestamp) },
