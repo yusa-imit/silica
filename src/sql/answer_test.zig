@@ -2306,3 +2306,74 @@ test "CREATE TABLE AS reads the rows of its transaction and changes with it" {
     try session.expect("SELECT id FROM c ORDER BY id", "3;12");
     try session.expect("SELECT count(*) FROM gone", "0");
 }
+
+test "LIKE and NOT leave AND and OR to the condition around them" {
+    var session = try Session.init(&.{
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT, x INTEGER, ok BOOLEAN)",
+        "INSERT INTO u VALUES (1, 'alice', 1, true), (2, 'bob', 2, false), (3, NULL, 3, " ++
+            "NULL), (4, 'anna', NULL, true)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM u WHERE name LIKE 'a%' AND x = 1 ORDER BY id", "1");
+    try session.expect("SELECT id FROM u WHERE name LIKE 'a%' OR x = 2 ORDER BY id", "1;2;4");
+    try session.expect("SELECT id FROM u WHERE name NOT LIKE 'a%' AND x = 2 ORDER BY id", "2");
+    try session.expect("SELECT id FROM u WHERE name LIKE 'al' || '%' AND x = 1 ORDER BY id", "1");
+    try session.expect("SELECT id FROM u WHERE name ILIKE 'A%' AND x = 1 ORDER BY id", "1");
+    try session.expect("SELECT id FROM u WHERE name SIMILAR TO 'a%' AND x = 1 ORDER BY id", "1");
+    try session.expect("SELECT id FROM u WHERE NOT name LIKE 'a%' ORDER BY id", "2");
+    try session.expect("SELECT id FROM u WHERE NOT name IS NULL ORDER BY id", "1;2;4");
+    try session.expect("SELECT id FROM u WHERE NOT x IN (1, 2) ORDER BY id", "3");
+    try session.expect("SELECT id FROM u WHERE NOT x = 1 ORDER BY id", "2;3");
+    try session.expect("SELECT id FROM u WHERE NOT x BETWEEN 1 AND 2 ORDER BY id", "3");
+    try session.expect("SELECT id FROM u WHERE NOT x > 1 AND x < 9 ORDER BY id", "1");
+    try session.expect("SELECT id FROM u WHERE NOT ok AND x = 2 ORDER BY id", "2");
+    try session.expect("SELECT id FROM u WHERE NOT NOT x = 1 OR NOT ok ORDER BY id", "1;2");
+    try session.expect("SELECT id FROM u WHERE x IS DISTINCT FROM 1 AND ok ORDER BY id", "4");
+    try session.expect(
+        "SELECT id FROM u WHERE x IS NOT DISTINCT FROM 1 OR x = 2 ORDER BY id",
+        "1;2",
+    );
+    try session.expect("SELECT id FROM u WHERE NOT x IS DISTINCT FROM 1 ORDER BY id", "1");
+    try session.run("DELETE FROM u WHERE NOT x IS NULL AND NOT name LIKE 'b%'");
+    try session.expect("SELECT id FROM u ORDER BY id", "2;3;4");
+}
+
+test "operators bind as tight as in PostgreSQL" {
+    var session = try Session.init(&.{
+        "CREATE TABLE u (id INTEGER)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT 1 + 2 * 3 - 4, -2 * 3 + 1, 2 - 3 - 4, 100 / 10 / 5, 1 - -2",
+        "3|-5|-5|2|3",
+    );
+    try session.expect(
+        "SELECT 1 | 2 + 4, 1 << 2 + 1, 5 & 3 | 8, 6 | 3 & 5, ~5 & 7, ~1 + 2, -1 & 3",
+        "7|8|9|5|2|-4|3",
+    );
+    try session.expect(
+        "SELECT 5 & 3 = 1, 'a' || 'b' = 'ab', 1 + 1 IS DISTINCT FROM 2, 1 = 2 IS NOT NULL",
+        "t|t|f|t",
+    );
+    try session.expect(
+        "SELECT 3 = 1 + 2 AND 2 > 1, true OR true AND false, NOT true AND false, NOT " ++
+            "false OR true",
+        "t|t|f|t",
+    );
+    try session.expect(
+        "SELECT 'ab' LIKE 'a' || '%', 'ab' NOT LIKE 'a' || '%', 1 + 1 NOT IN (1 + 2, 3)",
+        "t|f|t",
+    );
+    try session.expect(
+        "SELECT 3 BETWEEN 1 + 1 AND 2 + 2, 3 NOT BETWEEN 2 | 1 AND 7 AND true, NOT NULL IS NULL",
+        "t|f|f",
+    );
+    try session.expect(
+        "SELECT true = 'a' LIKE 'a', false = 1 IN (1, 2), true = 2 BETWEEN 1 AND 3",
+        "t|f|t",
+    );
+    try session.expect(
+        "SELECT NULL IS DISTINCT FROM NULL OR NULL, 1 IS DISTINCT FROM 2 AND 3 > 1",
+        "NULL|t",
+    );
+}
