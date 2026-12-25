@@ -1,0 +1,1322 @@
+//! Conversion of SQL values between types, and to and from text, with the rules of PostgreSQL.
+//!
+//! A value that the type cannot hold is an error. It never turns into NULL or another value.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const catalog = @import("catalog.zig");
+const Value = @import("executor.zig").Value;
+
+const ColumnType = catalog.ColumnType;
+const TypeModifier = catalog.TypeModifier;
+
+pub const Error = error{
+    OutOfMemory,
+    /// The text does not stand for a value of the type.
+    InvalidValue,
+    /// The value has too many digits or characters for the type.
+    ValueOutOfRange,
+    /// There is no conversion between the two types.
+    TypeError,
+};
+
+/// Why a value changes its type.
+pub const Context = enum {
+    /// `CAST(value AS type)`. Allows all conversions.
+    explicit,
+    /// The value goes into a column. Some conversions need a CAST, and text can be too long.
+    assignment,
+};
+
+pub const Target = struct {
+    column_type: ColumnType,
+    modifier: TypeModifier = .{},
+
+    pub fn fromAst(data_type: ast.DataType, modifier: ast.TypeModifier) Target {
+        return .{
+            .column_type = catalog.columnTypeFromAst(data_type),
+            .modifier = .fromAst(modifier),
+        };
+    }
+
+    /// The type of a value, for a text that is compared with it.
+    pub fn ofValue(value: Value) Target {
+        if (value != .array) return .{ .column_type = typeOf(value) };
+        const element: ColumnType = for (value.array) |element| {
+            if (element != .null_value) break typeOf(element);
+        } else .untyped;
+        return .{ .column_type = .array, .modifier = .{ .element = element } };
+    }
+
+    pub fn ofColumn(column: *const catalog.ColumnInfo) Target {
+        return .{ .column_type = column.column_type, .modifier = column.modifier };
+    }
+};
+
+/// The value as a value of the type. The caller owns the result.
+pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Error!Value {
+    if (value == .null_value) return .null_value;
+    return switch (target.column_type) {
+        .untyped => try value.dupe(gpa),
+        .integer => .{ .integer = try toInteger(value, context) },
+        .real => .{ .real = try toReal(value) },
+        .text => .{ .text = try toText(gpa, value, target.modifier.length, context) },
+        .blob => .{ .blob = try toBlob(gpa, value) },
+        .boolean => .{ .boolean = try toBoolean(value, context) },
+        .date => .{ .date = try toDate(value) },
+        .time => .{ .time = try toTime(value) },
+        .timestamp => .{ .timestamp = try toTimestamp(value) },
+        .interval => .{ .interval = try toInterval(value) },
+        .numeric => .{ .numeric = try toNumeric(value, target.modifier) },
+        .uuid => .{ .uuid = switch (value) {
+            .uuid => |bytes| bytes,
+            .text => |text| try parseUuid(text),
+            else => return Error.TypeError,
+        } },
+        .array => .{ .array = try toArray(gpa, value, target.modifier, context) },
+        .json, .jsonb => .{ .text = try toJson(gpa, value, context) },
+        .tsvector => .{ .tsvector = try searchText(gpa, value) },
+        .tsquery => .{ .tsquery = try searchText(gpa, value) },
+    };
+}
+
+/// The value as a value of the type, or null if it would lose something, such as the .6 of 1.6 for
+/// an INTEGER. The caller owns the result.
+pub fn withoutLoss(gpa: Allocator, value: Value, target: Target) error{OutOfMemory}!?Value {
+    if (value == .text and target.column_type == .blob) {
+        return .{ .blob = try gpa.dupe(u8, value.text) }; // A \\ in it is two characters.
+    }
+    const result = cast(gpa, value, target, .explicit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const is_kept = if (value == .text)
+        keepsText(value.text, result)
+    else is_kept: {
+        const back = cast(gpa, result, .ofValue(value), .explicit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :is_kept false,
+        };
+        defer back.free(gpa);
+        break :is_kept back.eql(value);
+    };
+    if (is_kept) return result;
+    result.free(gpa);
+    return null;
+}
+
+/// Whether a value has all that its text says. A number drops the zeros at the start of 007, a REAL
+/// digits after the 17th, a DATE a time, and all of DATE, TIME and TIMESTAMP a time zone.
+fn keepsText(text: []const u8, value: Value) bool {
+    switch (value) {
+        .date => |days| {
+            const micros = toTimestamp(.{ .text = text }) catch return false;
+            return micros == days * micros_per_day and !hasTimeZone(text);
+        },
+        .time, .timestamp => return !hasTimeZone(text),
+        .integer, .numeric => return !startsWithZeros(text),
+        .real => |real| {
+            if (startsWithZeros(text)) return false;
+            if (!std.math.isFinite(real)) return true;
+            const number = parseDecimal(trimmed(text)) catch return false;
+            const kept = decimalOfReal(real) catch return false;
+            return std.meta.eql(number.withoutZeros(), kept.withoutZeros());
+        },
+        else => return true,
+    }
+}
+
+/// Whether the text of a number has zeros that say nothing about the number, as codes have.
+fn startsWithZeros(text: []const u8) bool {
+    const digits = std.mem.trimStart(u8, trimmed(text), "+-");
+    return digits.len > 1 and digits[0] == '0' and std.ascii.isDigit(digits[1]);
+}
+
+/// Whether there is a time zone other than UTC in the text of a DATE, a TIME or a TIMESTAMP.
+fn hasTimeZone(text: []const u8) bool {
+    const colon = std.mem.findScalar(u8, text, ':') orelse return false;
+    const sign = std.mem.findAnyPos(u8, text, colon, "+-") orelse return false;
+    return std.mem.findAny(u8, text[sign..], "123456789") != null;
+}
+
+/// The type of a value. NULL has none.
+pub fn typeOf(value: Value) ColumnType {
+    return switch (value) {
+        .null_value => .untyped,
+        .integer => .integer,
+        .real => .real,
+        .text => .text,
+        .blob => .blob,
+        .boolean => .boolean,
+        .date => .date,
+        .time => .time,
+        .timestamp => .timestamp,
+        .interval => .interval,
+        .numeric => .numeric,
+        .uuid => .uuid,
+        .array => .array,
+        .tsvector => .tsvector,
+        .tsquery => .tsquery,
+    };
+}
+
+/// Whether a value is what a column of the type holds. NULL is, in every column.
+pub fn isOfType(value: Value, column_type: ColumnType) bool {
+    if (value == .null_value) return true;
+    return switch (column_type) {
+        .untyped => true,
+        .json, .jsonb => value == .text,
+        else => typeOf(value) == column_type,
+    };
+}
+
+fn searchText(gpa: Allocator, value: Value) Error![]u8 {
+    return switch (value) {
+        .text, .tsvector, .tsquery => |text| try gpa.dupe(u8, text),
+        else => Error.TypeError,
+    };
+}
+
+fn trimmed(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \t\r\n");
+}
+
+// ── Numbers ────────────────────────
+
+fn toInteger(value: Value, context: Context) Error!i64 {
+    switch (value) {
+        .integer => |v| return v,
+        .real => |v| {
+            const rounded = @round(v);
+            const is_in_range = rounded >= -0x1p63 and rounded < 0x1p63; // False for NaN.
+            return if (is_in_range) @intFromFloat(rounded) else Error.ValueOutOfRange;
+        },
+        .numeric => |v| {
+            const rounded = try rescaled(decimalOf(v), 0);
+            return std.math.cast(i64, rounded) orelse Error.ValueOutOfRange;
+        },
+        .boolean => |v| return if (context == .explicit) @intFromBool(v) else Error.TypeError,
+        .text => |text| return std.fmt.parseInt(i64, trimmed(text), 0) catch |err| switch (err) {
+            error.Overflow => Error.ValueOutOfRange,
+            error.InvalidCharacter => Error.InvalidValue,
+        },
+        else => return Error.TypeError,
+    }
+}
+
+fn toReal(value: Value) Error!f64 {
+    switch (value) {
+        .integer => |v| return @floatFromInt(v),
+        .real => |v| return v,
+        .numeric => |v| {
+            // By way of the text, so that the result is the nearest number to the decimal.
+            var buffer: [80]u8 = undefined;
+            // SAFETY: an i128 has at most 40 characters and the scale 3.
+            const text = std.fmt.bufPrint(&buffer, "{d}e-{d}", .{ v.value, v.scale }) catch
+                unreachable;
+            // SAFETY: digits, "e-" and digits are the text of a number.
+            return std.fmt.parseFloat(f64, text) catch unreachable;
+        },
+        .text => |text| {
+            const number = trimmed(text);
+            if (std.mem.findScalar(u8, number, '_') != null) return Error.InvalidValue;
+            const result = std.fmt.parseFloat(f64, number) catch return Error.InvalidValue;
+            const has_digit = std.mem.findAny(u8, number, "0123456789") != null;
+            if (std.math.isInf(result) and has_digit) return Error.ValueOutOfRange;
+            return result;
+        },
+        else => return Error.TypeError,
+    }
+}
+
+fn toBoolean(value: Value, context: Context) Error!bool {
+    switch (value) {
+        .boolean => |v| return v,
+        .integer => |v| return if (context == .explicit) v != 0 else Error.TypeError,
+        .text => |text| return parseBoolean(trimmed(text)) orelse Error.InvalidValue,
+        else => return Error.TypeError,
+    }
+}
+
+/// Any start of true, false, yes, no, on and off that only one of them has, and 1 and 0.
+fn parseBoolean(text: []const u8) ?bool {
+    const Word = struct { text: []const u8, length_min: usize, value: bool };
+    const words = [_]Word{
+        .{ .text = "true", .length_min = 1, .value = true },
+        .{ .text = "false", .length_min = 1, .value = false },
+        .{ .text = "yes", .length_min = 1, .value = true },
+        .{ .text = "no", .length_min = 1, .value = false },
+        .{ .text = "on", .length_min = 2, .value = true },
+        .{ .text = "off", .length_min = 2, .value = false },
+        .{ .text = "1", .length_min = 1, .value = true },
+        .{ .text = "0", .length_min = 1, .value = false },
+    };
+    for (words) |word| {
+        if (text.len < word.length_min or text.len > word.text.len) continue;
+        if (std.ascii.eqlIgnoreCase(text, word.text[0..text.len])) return word.value;
+    }
+    return null;
+}
+
+/// `value * 10 ^ exponent`.
+const Decimal = struct {
+    value: i128,
+    exponent: i32,
+
+    /// The same number with the shortest value.
+    fn withoutZeros(decimal: Decimal) Decimal {
+        if (decimal.value == 0) return .{ .value = 0, .exponent = 0 };
+        var result = decimal;
+        while (@rem(result.value, 10) == 0) {
+            result.value = @divExact(result.value, 10);
+            result.exponent += 1;
+        }
+        return result;
+    }
+};
+
+fn decimalOf(numeric: Value.Numeric) Decimal {
+    return .{ .value = numeric.value, .exponent = -@as(i32, numeric.scale) };
+}
+
+/// The number that the shortest text of a real stands for.
+fn decimalOfReal(real: f64) Error!Decimal {
+    var buffer: [64]u8 = undefined;
+    // SAFETY: the shortest text of an f64 has at most 24 characters.
+    const text = std.fmt.bufPrint(&buffer, "{e}", .{real}) catch unreachable;
+    return parseDecimal(text) catch return Error.ValueOutOfRange; // inf and nan.
+}
+
+fn toNumeric(value: Value, modifier: TypeModifier) Error!Value.Numeric {
+    const decimal: Decimal = switch (value) {
+        .numeric => |v| decimalOf(v),
+        .integer => |v| .{ .value = v, .exponent = 0 },
+        .real => |v| try decimalOfReal(v),
+        .text => |text| try parseDecimal(trimmed(text)),
+        else => return Error.TypeError,
+    };
+    return numericOf(decimal, modifier);
+}
+
+/// The text as a NUMERIC with all of its digits.
+pub fn parseNumeric(text: []const u8) Error!Value.Numeric {
+    return numericOf(try parseDecimal(trimmed(text)), .{});
+}
+
+fn numericOf(decimal: Decimal, modifier: TypeModifier) Error!Value.Numeric {
+    if (modifier.precision == 0) {
+        const scale = @max(0, -decimal.exponent);
+        if (scale > numeric_digits_max) return Error.ValueOutOfRange;
+        return .{ .value = try rescaled(decimal, @intCast(scale)), .scale = @intCast(scale) };
+    }
+    assert(modifier.precision <= numeric_digits_max);
+    const value = try rescaled(decimal, modifier.scale);
+    if (@abs(value) >= powerOfTen(modifier.precision)) return Error.ValueOutOfRange;
+    return .{ .value = value, .scale = modifier.scale };
+}
+
+/// The most digits that a NUMERIC can have.
+pub const numeric_digits_max = 38;
+
+fn powerOfTen(exponent: u32) u128 {
+    assert(exponent <= numeric_digits_max);
+    return std.math.pow(u128, 10, exponent);
+}
+
+/// `decimal * 10 ^ scale`, rounded to the nearest integer. A half goes away from zero.
+fn rescaled(decimal: Decimal, scale: u8) Error!i128 {
+    if (decimal.value == 0) return 0;
+    const shift = decimal.exponent + scale;
+    if (shift > numeric_digits_max) return Error.ValueOutOfRange;
+    if (shift >= 0) {
+        const factor: i128 = @intCast(powerOfTen(@intCast(shift)));
+        return std.math.mul(i128, decimal.value, factor) catch Error.ValueOutOfRange;
+    }
+    if (-shift > numeric_digits_max) return 0;
+    const divisor: i128 = @intCast(powerOfTen(@intCast(-shift)));
+    const quotient = @divTrunc(decimal.value, divisor);
+    const remainder = @abs(@rem(decimal.value, divisor));
+    if (remainder < @divExact(@abs(divisor), 2)) return quotient;
+    return if (decimal.value < 0) quotient - 1 else quotient + 1;
+}
+
+fn parseDecimal(text: []const u8) Error!Decimal {
+    var scanner: Scanner = .{ .text = text };
+    const is_negative = scanner.takeSign();
+    var value: i128 = 0;
+    var exponent: i32 = 0;
+    var digits_count: usize = 0;
+    var is_fraction = false;
+    while (scanner.peek()) |character| : (scanner.at += 1) switch (character) {
+        '0'...'9' => {
+            value = std.math.mul(i128, value, 10) catch return Error.ValueOutOfRange;
+            value = std.math.add(i128, value, character - '0') catch return Error.ValueOutOfRange;
+            if (is_fraction) exponent -= 1;
+            digits_count += 1;
+        },
+        '.' => {
+            if (is_fraction) return Error.InvalidValue;
+            is_fraction = true;
+        },
+        else => break,
+    };
+    if (digits_count == 0) return Error.InvalidValue;
+    if (scanner.take('e') or scanner.take('E')) {
+        const is_small = scanner.takeSign();
+        const power: i32 = @intCast(scanner.digits(1, 4) orelse return Error.InvalidValue);
+        exponent += if (is_small) -power else power;
+    }
+    if (!scanner.isAtEnd()) return Error.InvalidValue;
+    return .{ .value = if (is_negative) -value else value, .exponent = exponent };
+}
+
+// ── Text and bytes ─────────────────────
+
+fn toText(gpa: Allocator, value: Value, length_max: u32, context: Context) Error![]u8 {
+    const text = try format(gpa, value);
+    if (length_max == 0) return text;
+    const bytes_count = characterStart(text, length_max) orelse return text;
+    defer gpa.free(text);
+    const is_blank = std.mem.trimStart(u8, text[bytes_count..], " ").len == 0;
+    if (context == .assignment and !is_blank) return Error.ValueOutOfRange;
+    return try gpa.dupe(u8, text[0..bytes_count]);
+}
+
+/// Where the character with an index begins. Null if the text has only so many characters.
+fn characterStart(text: []const u8, index: u32) ?usize {
+    var characters_count: u32 = 0;
+    for (text, 0..) |byte, at| {
+        if (byte & 0xc0 == 0x80) continue; // Inside of a character.
+        if (characters_count == index) return at;
+        characters_count += 1;
+    }
+    return null;
+}
+
+fn toBlob(gpa: Allocator, value: Value) Error![]u8 {
+    return switch (value) {
+        .blob => |bytes| try gpa.dupe(u8, bytes),
+        .text => |text| try parseBytes(gpa, text),
+        else => Error.TypeError,
+    };
+}
+
+/// `\x` with hexadecimal digits, or the bytes themselves with `\\` and `\` with three octal
+/// digits.
+fn parseBytes(gpa: Allocator, text: []const u8) Error![]u8 {
+    if (std.mem.startsWith(u8, text, "\\x")) return parseHex(gpa, text[2..]);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    var at: usize = 0;
+    while (at < text.len) {
+        if (text[at] != '\\') {
+            try bytes.append(gpa, text[at]);
+            at += 1;
+        } else if (std.mem.startsWith(u8, text[at..], "\\\\")) {
+            try bytes.append(gpa, '\\');
+            at += 2;
+        } else {
+            if (at + 4 > text.len) return Error.InvalidValue;
+            const digits = text[at + 1 ..][0..3];
+            const byte = std.fmt.parseInt(u8, digits, 8) catch return Error.InvalidValue;
+            try bytes.append(gpa, byte);
+            at += 4;
+        }
+    }
+    return bytes.toOwnedSlice(gpa);
+}
+
+/// The bytes of pairs of hexadecimal digits.
+pub fn parseHex(gpa: Allocator, digits: []const u8) Error![]u8 {
+    if (digits.len % 2 != 0) return Error.InvalidValue;
+    const bytes = try gpa.alloc(u8, digits.len / 2);
+    errdefer gpa.free(bytes);
+    _ = std.fmt.hexToBytes(bytes, digits) catch return Error.InvalidValue;
+    return bytes;
+}
+
+fn toJson(gpa: Allocator, value: Value, context: Context) Error![]u8 {
+    switch (value) {
+        .text => |text| {
+            if (!try std.json.validate(gpa, text)) return Error.InvalidValue;
+            return try gpa.dupe(u8, text);
+        },
+        .integer, .real, .numeric, .boolean => {
+            return if (context == .explicit) try format(gpa, value) else Error.TypeError;
+        },
+        else => return Error.TypeError,
+    }
+}
+
+// ── Dates and times ─────────────────────
+
+const micros_per_second: i64 = 1_000_000;
+const micros_per_minute: i64 = 60 * micros_per_second;
+const micros_per_hour: i64 = 60 * micros_per_minute;
+const micros_per_day: i64 = 24 * micros_per_hour;
+
+pub fn toDate(value: Value) Error!i32 {
+    return switch (value) {
+        .date => |days| days,
+        .timestamp => |micros| daysOf(micros),
+        .text => |text| (try parseDateTime(text)).days,
+        else => Error.TypeError,
+    };
+}
+
+fn toTime(value: Value) Error!i64 {
+    return switch (value) {
+        .time => |micros| micros,
+        .timestamp => |micros| @mod(micros, micros_per_day),
+        .interval => |interval| @mod(interval.micros, micros_per_day),
+        .text => |text| try parseTime(text),
+        else => Error.TypeError,
+    };
+}
+
+pub fn toTimestamp(value: Value) Error!i64 {
+    return switch (value) {
+        .timestamp => |micros| micros,
+        .date => |days| @as(i64, days) * micros_per_day,
+        .text => |text| {
+            const parsed = try parseDateTime(text);
+            return parsed.days * micros_per_day + parsed.micros;
+        },
+        else => Error.TypeError,
+    };
+}
+
+fn toInterval(value: Value) Error!Value.Interval {
+    return switch (value) {
+        .interval => |interval| interval,
+        .time => |micros| .{ .months = 0, .days = 0, .micros = micros },
+        .text => |text| try parseInterval(text),
+        else => Error.TypeError,
+    };
+}
+
+/// The day of a timestamp, as days since 1970-01-01.
+pub fn daysOf(micros: i64) i32 {
+    // An i64 of microseconds has about 107 million days on each side.
+    return @intCast(@divFloor(micros, micros_per_day));
+}
+
+const DateTime = struct { days: i32, micros: i64 };
+
+/// `YYYY-MM-DD`, with or without a time and a time zone. As in PostgreSQL, a time zone does not
+/// change a value of a type that has none.
+fn parseDateTime(text: []const u8) Error!DateTime {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    const days = try scanner.date();
+    if (scanner.isAtEnd()) return .{ .days = days, .micros = 0 };
+    if (!scanner.take('T') and !scanner.skipBlanks()) return Error.InvalidValue;
+    const micros = try scanner.timeOfDay();
+    if (!scanner.skipTimeZone() or !scanner.isAtEnd()) return Error.InvalidValue;
+    return .{ .days = days, .micros = micros };
+}
+
+fn parseTime(text: []const u8) Error!i64 {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    const micros = try scanner.timeOfDay();
+    if (!scanner.skipTimeZone() or !scanner.isAtEnd()) return Error.InvalidValue;
+    return micros;
+}
+
+/// Numbers with units, such as `1 day 2 hours`, and `hours:minutes:seconds`, in any order.
+fn parseInterval(text: []const u8) Error!Value.Interval {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    if (scanner.isAtEnd()) return Error.InvalidValue;
+    var sum: IntervalSum = .{};
+    while (!scanner.isAtEnd()) {
+        const is_negative = scanner.takeSign();
+        const number = scanner.digits(1, 9) orelse return Error.InvalidValue;
+        if (scanner.peek() == ':') {
+            const micros = number * micros_per_hour + try scanner.minutesAndSeconds();
+            sum.micros += if (is_negative) -micros else micros;
+        } else {
+            const millionths = scanner.fraction() orelse return Error.InvalidValue;
+            _ = scanner.skipBlanks();
+            const unit = scanner.word();
+            const sign: i64 = if (is_negative) -1 else 1;
+            if (!sum.add(unit, sign * number, sign * millionths)) return Error.InvalidValue;
+        }
+        _ = scanner.skipBlanks();
+        if (std.ascii.eqlIgnoreCase(scanner.text[scanner.at..], "ago")) {
+            sum = .{ .months = -sum.months, .days = -sum.days, .micros = -sum.micros };
+            break;
+        }
+    }
+    return .{
+        .months = std.math.cast(i32, sum.months) orelse return Error.ValueOutOfRange,
+        .days = std.math.cast(i32, sum.days) orelse return Error.ValueOutOfRange,
+        .micros = std.math.cast(i64, sum.micros) orelse return Error.ValueOutOfRange,
+    };
+}
+
+const IntervalSum = struct {
+    months: i128 = 0,
+    days: i128 = 0,
+    micros: i128 = 0,
+
+    const Unit = struct {
+        names: []const []const u8,
+        months: i64 = 0,
+        days: i64 = 0,
+        micros: i64 = 0,
+    };
+
+    const units = [_]Unit{
+        .{
+            .names = &.{ "", "s", "sec", "secs", "second", "seconds" },
+            .micros = micros_per_second,
+        },
+        .{ .names = &.{ "m", "min", "mins", "minute", "minutes" }, .micros = micros_per_minute },
+        .{ .names = &.{ "h", "hr", "hrs", "hour", "hours" }, .micros = micros_per_hour },
+        .{ .names = &.{ "ms", "msec", "msecs", "millisecond", "milliseconds" }, .micros = 1000 },
+        .{ .names = &.{ "us", "usec", "usecs", "microsecond", "microseconds" }, .micros = 1 },
+        .{ .names = &.{ "d", "day", "days" }, .days = 1 },
+        .{ .names = &.{ "w", "week", "weeks" }, .days = 7 },
+        .{ .names = &.{ "mon", "mons", "month", "months" }, .months = 1 },
+        .{ .names = &.{ "y", "yr", "yrs", "year", "years" }, .months = 12 },
+        .{ .names = &.{ "decade", "decades" }, .months = 120 },
+        .{ .names = &.{ "century", "centuries" }, .months = 1200 },
+    };
+
+    /// Add `number + millionths / 1_000_000` units. False if there is no such unit.
+    fn add(sum: *IntervalSum, name: []const u8, number: i64, millionths: i64) bool {
+        const unit = for (units) |unit| {
+            const is_found = for (unit.names) |unit_name| {
+                if (std.ascii.eqlIgnoreCase(unit_name, name)) break true;
+            } else false;
+            if (is_found) break unit;
+        } else return false;
+        sum.months += number * unit.months;
+        sum.days += number * unit.days;
+        sum.micros += number * unit.micros + @divTrunc(millionths * unit.micros, 1_000_000);
+        if (unit.months > 1) {
+            sum.months += @divTrunc(millionths * unit.months, 1_000_000);
+        } else {
+            // A part of a month is so many of 30 days. A part of a day is a time.
+            const days_millionths = millionths * (unit.days + unit.months * 30);
+            sum.days += @divTrunc(days_millionths, 1_000_000);
+            const rest = @rem(days_millionths, 1_000_000);
+            sum.micros += @divTrunc(rest * micros_per_day, 1_000_000);
+        }
+        return true;
+    }
+};
+
+fn isLeapYear(year: i32) bool {
+    return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0;
+}
+
+pub fn daysInMonth(month: u8, year: i32) u8 {
+    assert(month >= 1 and month <= 12);
+    if (month == 2 and isLeapYear(year)) return 29;
+    return ([_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[month - 1];
+}
+
+/// The days from 1970-01-01 to a date. Years begin in March here, so that a leap day is the last
+/// day of a year.
+pub fn dateToDays(year: i32, month: u8, day: u8) i32 {
+    const y = if (month <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const year_of_era = y - era * 400;
+    const month_index = @as(i32, month) + @as(i32, if (month > 2) -3 else 9);
+    const day_of_year = @divFloor(153 * month_index + 2, 5) + day - 1;
+    const leap_days = @divFloor(year_of_era, 4) - @divFloor(year_of_era, 100);
+    return era * 146097 + year_of_era * 365 + leap_days + day_of_year - 719468;
+}
+
+pub const Date = struct { year: i32, month: u8, day: u8 };
+
+pub fn daysToDate(days: i32) Date {
+    const z = days + 719468;
+    const era = @divFloor(z, 146097);
+    const day_of_era = z - era * 146097;
+    const year_of_era = @divFloor(day_of_era - @divFloor(day_of_era, 1460) +
+        @divFloor(day_of_era, 36524) - @divFloor(day_of_era, 146096), 365);
+    const day_of_year = day_of_era -
+        (365 * year_of_era + @divFloor(year_of_era, 4) - @divFloor(year_of_era, 100));
+    const month_index = @divFloor(5 * day_of_year + 2, 153);
+    const month = month_index + @as(i32, if (month_index < 10) 3 else -9);
+    return .{
+        .year = year_of_era + era * 400 + @as(i32, if (month <= 2) 1 else 0),
+        .month = @intCast(month),
+        .day = @intCast(day_of_year - @divFloor(153 * month_index + 2, 5) + 1),
+    };
+}
+
+/// Reads the parts of a text one after the other.
+const Scanner = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn isAtEnd(scanner: *const Scanner) bool {
+        return scanner.at == scanner.text.len;
+    }
+
+    fn peek(scanner: *const Scanner) ?u8 {
+        return if (scanner.isAtEnd()) null else scanner.text[scanner.at];
+    }
+
+    fn take(scanner: *Scanner, character: u8) bool {
+        if (scanner.peek() != character) return false;
+        scanner.at += 1;
+        return true;
+    }
+
+    /// Whether there is a minus. Also takes a plus.
+    fn takeSign(scanner: *Scanner) bool {
+        if (scanner.take('-')) return true;
+        _ = scanner.take('+');
+        return false;
+    }
+
+    fn skipBlanks(scanner: *Scanner) bool {
+        const start = scanner.at;
+        while (scanner.take(' ')) {}
+        return scanner.at > start;
+    }
+
+    fn word(scanner: *Scanner) []const u8 {
+        const start = scanner.at;
+        while (scanner.peek()) |character| : (scanner.at += 1) {
+            if (!std.ascii.isAlphabetic(character)) break;
+        }
+        return scanner.text[start..scanner.at];
+    }
+
+    /// A number with so many digits, or null.
+    fn digits(scanner: *Scanner, count_min: usize, count_max: usize) ?i64 {
+        assert(count_max <= 18);
+        const start = scanner.at;
+        var number: i64 = 0;
+        while (scanner.peek()) |character| : (scanner.at += 1) {
+            if (!std.ascii.isDigit(character)) break;
+            if (scanner.at - start == count_max) return null;
+            number = number * 10 + (character - '0');
+        }
+        return if (scanner.at - start < count_min) null else number;
+    }
+
+    /// The millionths of a decimal fraction, rounded, and 0 without a fraction. Null if there is a
+    /// point and no digit.
+    fn fraction(scanner: *Scanner) ?i64 {
+        if (!scanner.take('.')) return 0;
+        const start = scanner.at;
+        var number: i64 = 0;
+        while (scanner.peek()) |character| : (scanner.at += 1) {
+            if (!std.ascii.isDigit(character)) break;
+            const index = scanner.at - start;
+            if (index < 6) number = number * 10 + (character - '0');
+            if (index == 6 and character >= '5') number += 1;
+        }
+        const digits_count = scanner.at - start;
+        if (digits_count == 0) return null;
+        for (@min(digits_count, 6)..6) |_| number *= 10;
+        return number;
+    }
+
+    /// Days since 1970-01-01.
+    fn date(scanner: *Scanner) Error!i32 {
+        const year = scanner.digits(4, 6) orelse return Error.InvalidValue;
+        if (!scanner.take('-')) return Error.InvalidValue;
+        const month = scanner.digits(1, 2) orelse return Error.InvalidValue;
+        if (!scanner.take('-')) return Error.InvalidValue;
+        const day = scanner.digits(1, 2) orelse return Error.InvalidValue;
+        if (year == 0 or month < 1 or month > 12 or day < 1) return Error.ValueOutOfRange;
+        if (year > 200_000) return Error.ValueOutOfRange; // Its microseconds fit into an i64.
+        if (day > daysInMonth(@intCast(month), @intCast(year))) return Error.ValueOutOfRange;
+        return dateToDays(@intCast(year), @intCast(month), @intCast(day));
+    }
+
+    /// Microseconds since midnight. 24:00 is the end of the day.
+    fn timeOfDay(scanner: *Scanner) Error!i64 {
+        const hours = scanner.digits(1, 2) orelse return Error.InvalidValue;
+        if (scanner.peek() != ':') return Error.InvalidValue;
+        const micros = hours * micros_per_hour + try scanner.minutesAndSeconds();
+        return if (micros > micros_per_day) Error.ValueOutOfRange else micros;
+    }
+
+    /// `:minutes` or `:minutes:seconds`, in microseconds.
+    fn minutesAndSeconds(scanner: *Scanner) Error!i64 {
+        assert(scanner.peek() == ':');
+        scanner.at += 1;
+        const minutes = scanner.digits(1, 2) orelse return Error.InvalidValue;
+        if (minutes > 59) return Error.ValueOutOfRange;
+        if (!scanner.take(':')) return minutes * micros_per_minute;
+        const seconds = scanner.digits(1, 2) orelse return Error.InvalidValue;
+        if (seconds > 59) return Error.ValueOutOfRange;
+        const millionths = scanner.fraction() orelse return Error.InvalidValue;
+        return minutes * micros_per_minute + seconds * micros_per_second + millionths;
+    }
+
+    /// `Z`, or a sign with `HH`, `HHMM` or `HH:MM`, if there is one. False if it is not complete.
+    fn skipTimeZone(scanner: *Scanner) bool {
+        _ = scanner.skipBlanks();
+        if (scanner.isAtEnd() or scanner.take('Z') or scanner.take('z')) return true;
+        if (scanner.peek() != '+' and scanner.peek() != '-') return false;
+        scanner.at += 1;
+        const start = scanner.at;
+        _ = scanner.digits(1, 4) orelse return false;
+        if (scanner.at - start == 3) return false;
+        if (scanner.at - start <= 2 and scanner.take(':')) {
+            _ = scanner.digits(2, 2) orelse return false;
+        }
+        return true;
+    }
+};
+
+// ── UUID ─────────────────────────
+
+/// 32 hexadecimal digits. There can be a hyphen after each four, and braces around all.
+pub fn parseUuid(text: []const u8) Error![16]u8 {
+    var digits = trimmed(text);
+    if (digits.len > 2 and digits[0] == '{' and digits[digits.len - 1] == '}') {
+        digits = digits[1 .. digits.len - 1];
+    }
+    var hex: [32]u8 = undefined;
+    var count: usize = 0;
+    for (digits, 0..) |character, i| {
+        if (character == '-') {
+            const is_allowed = count > 0 and count % 4 == 0 and digits[i - 1] != '-';
+            if (!is_allowed or count == hex.len) return Error.InvalidValue;
+            continue;
+        }
+        if (count == hex.len) return Error.InvalidValue;
+        hex[count] = character;
+        count += 1;
+    }
+    if (count != hex.len) return Error.InvalidValue;
+    var bytes: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&bytes, &hex) catch return Error.InvalidValue;
+    return bytes;
+}
+
+// ── Arrays ────────────────────────
+
+fn toArray(
+    gpa: Allocator,
+    value: Value,
+    modifier: TypeModifier,
+    context: Context,
+) Error![]Value {
+    const element: Target = .{
+        .column_type = modifier.element,
+        .modifier = .{
+            .length = modifier.length,
+            .precision = modifier.precision,
+            .scale = modifier.scale,
+        },
+    };
+    return switch (value) {
+        .array => |elements| try castElements(gpa, elements, element, context),
+        .text => |text| try parseArray(gpa, text, element),
+        else => Error.TypeError,
+    };
+}
+
+fn castElements(
+    gpa: Allocator,
+    elements: []const Value,
+    target: Target,
+    context: Context,
+) Error![]Value {
+    const results = try gpa.alloc(Value, elements.len);
+    var count: usize = 0;
+    errdefer {
+        for (results[0..count]) |result| result.free(gpa);
+        gpa.free(results);
+    }
+    for (results, elements) |*result, element| {
+        // The elements of a list of lists have the type, not the lists.
+        result.* = if (element == .array)
+            .{ .array = try castElements(gpa, element.array, target, context) }
+        else
+            try cast(gpa, element, target, context);
+        count += 1;
+    }
+    return results;
+}
+
+/// `{1,2,NULL}`. An element with quotes is always text.
+pub fn parseArray(gpa: Allocator, text: []const u8, element: Target) Error![]Value {
+    var scanner: Scanner = .{ .text = trimmed(text) };
+    const elements = try parseElements(gpa, &scanner, element);
+    errdefer {
+        for (elements) |value| value.free(gpa);
+        gpa.free(elements);
+    }
+    if (!scanner.isAtEnd()) return Error.InvalidValue;
+    return elements;
+}
+
+fn parseElements(gpa: Allocator, scanner: *Scanner, target: Target) Error![]Value {
+    if (!scanner.take('{')) return Error.InvalidValue;
+    var elements: std.ArrayList(Value) = .empty;
+    errdefer {
+        for (elements.items) |value| value.free(gpa);
+        elements.deinit(gpa);
+    }
+    _ = scanner.skipBlanks();
+    if (scanner.take('}')) return elements.toOwnedSlice(gpa);
+    while (true) {
+        _ = scanner.skipBlanks();
+        try elements.ensureUnusedCapacity(gpa, 1);
+        elements.appendAssumeCapacity(try parseElement(gpa, scanner, target));
+        _ = scanner.skipBlanks();
+        if (scanner.take('}')) return elements.toOwnedSlice(gpa);
+        if (!scanner.take(',')) return Error.InvalidValue;
+    }
+}
+
+// The two that hold an array, with names so that no function has one of them alone.
+const array_start = '{';
+const array_end = '}';
+
+fn parseElement(gpa: Allocator, scanner: *Scanner, target: Target) Error!Value {
+    if (scanner.peek() == array_start) return Error.TypeError; // No arrays of more dimensions yet.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const has_quotes = scanner.take('"');
+    while (scanner.peek()) |character| {
+        if (has_quotes) {
+            if (character == '"') break;
+        } else switch (character) {
+            ',', array_end => break,
+            array_start, '"' => return Error.InvalidValue,
+            else => {},
+        }
+        scanner.at += 1;
+        const is_escape = character == '\\';
+        if (is_escape and scanner.isAtEnd()) return Error.InvalidValue;
+        try text.append(gpa, if (is_escape) scanner.text[scanner.at] else character);
+        if (is_escape) scanner.at += 1;
+    }
+    if (has_quotes) {
+        if (!scanner.take('"')) return Error.InvalidValue;
+        return cast(gpa, .{ .text = text.items }, target, .assignment);
+    }
+    const word = trimmed(text.items);
+    if (word.len == 0) return Error.InvalidValue;
+    if (std.ascii.eqlIgnoreCase(word, "NULL")) return .null_value;
+    if (target.column_type == .untyped) return guess(gpa, word);
+    return cast(gpa, .{ .text = word }, target, .assignment);
+}
+
+/// An element of an array whose elements have no known type.
+fn guess(gpa: Allocator, word: []const u8) Error!Value {
+    if (std.fmt.parseInt(i64, word, 10)) |integer| return .{ .integer = integer } else |_| {}
+    if (std.fmt.parseFloat(f64, word)) |real| return .{ .real = real } else |_| {}
+    return .{ .text = try gpa.dupe(u8, word) };
+}
+
+// ── The text of a value ────────────────────
+
+/// The value as text, in the form that can be read back. NULL has none. The caller owns it.
+pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
+    return switch (value) {
+        .null_value => unreachable,
+        .integer => |v| std.fmt.allocPrint(gpa, "{d}", .{v}),
+        .real => |v| formatReal(gpa, v),
+        .boolean => |v| gpa.dupe(u8, if (v) "true" else "false"),
+        .text, .tsvector, .tsquery => |text| gpa.dupe(u8, text),
+        .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
+        .date => |v| formatDate(gpa, v),
+        .time => |v| formatTime(gpa, v),
+        .timestamp => |v| formatTimestamp(gpa, v),
+        .interval => |v| formatInterval(gpa, v),
+        .numeric => |v| formatNumeric(gpa, v),
+        .uuid => |v| formatUuid(gpa, v),
+        .array => |v| formatArray(gpa, v),
+    };
+}
+
+fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
+    if (std.math.isNan(value)) return gpa.dupe(u8, "NaN");
+    if (std.math.isInf(value)) return gpa.dupe(u8, if (value < 0) "-Infinity" else "Infinity");
+    return std.fmt.allocPrint(gpa, "{d}", .{value});
+}
+
+pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {
+    const date = daysToDate(days);
+    const sign = if (date.year < 0) "-" else "";
+    const year = @abs(date.year);
+    return std.fmt.allocPrint(
+        gpa,
+        "{s}{d:0>4}-{d:0>2}-{d:0>2}",
+        .{ sign, year, date.month, date.day },
+    );
+}
+
+/// `HH:MM:SS`, and the fraction of the second if there is one.
+pub fn formatTime(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
+    assert(micros >= 0);
+    const hours: u64 = @intCast(@divTrunc(micros, micros_per_hour));
+    const minutes: u64 = @intCast(@rem(@divTrunc(micros, micros_per_minute), 60));
+    const seconds: u64 = @intCast(@rem(@divTrunc(micros, micros_per_second), 60));
+    const millionths: u64 = @intCast(@rem(micros, micros_per_second));
+    var buffer: [7]u8 = undefined;
+    // SAFETY: a point and six digits fill the buffer.
+    const fraction = if (millionths == 0) "" else std.mem.trimEnd(
+        u8,
+        std.fmt.bufPrint(&buffer, ".{d:0>6}", .{millionths}) catch unreachable,
+        "0",
+    );
+    return std.fmt.allocPrint(
+        gpa,
+        "{d:0>2}:{d:0>2}:{d:0>2}{s}",
+        .{ hours, minutes, seconds, fraction },
+    );
+}
+
+pub fn formatTimestamp(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
+    const date = try formatDate(gpa, daysOf(micros));
+    defer gpa.free(date);
+    const time = try formatTime(gpa, @mod(micros, micros_per_day));
+    defer gpa.free(time);
+    return std.fmt.allocPrint(gpa, "{s} {s}", .{ date, time });
+}
+
+/// Such as `1 year 2 mons 3 days 04:05:06`.
+pub fn formatInterval(gpa: Allocator, interval: Value.Interval) error{OutOfMemory}![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    const parts = [_]struct { number: i32, unit: []const u8 }{
+        .{ .number = @divTrunc(interval.months, 12), .unit = "year" },
+        .{ .number = @rem(interval.months, 12), .unit = "mon" },
+        .{ .number = interval.days, .unit = "day" },
+    };
+    var is_negative_before = false;
+    for (parts) |part| {
+        if (part.number == 0) continue;
+        // After a negative part, a positive one has its sign, so that it is not read as negative.
+        const sign = if (is_negative_before and part.number > 0) "+" else "";
+        const plural = if (part.number == 1) "" else "s";
+        try text.print(gpa, "{s}{d} {s}{s} ", .{ sign, part.number, part.unit, plural });
+        is_negative_before = part.number < 0;
+    }
+    if (interval.micros == 0 and text.items.len > 0) {
+        _ = text.pop(); // The blank at the end.
+        return text.toOwnedSlice(gpa);
+    }
+    if (interval.micros < 0) try text.append(gpa, '-');
+    if (interval.micros > 0 and is_negative_before) try text.append(gpa, '+');
+    const time = try formatTime(gpa, @intCast(@abs(interval.micros)));
+    defer gpa.free(time);
+    try text.appendSlice(gpa, time);
+    return text.toOwnedSlice(gpa);
+}
+
+/// Such as `123.45`, with as many digits after the point as the number has.
+pub fn formatNumeric(gpa: Allocator, numeric: Value.Numeric) error{OutOfMemory}![]u8 {
+    const digits = @abs(numeric.value);
+    const sign = if (numeric.value < 0) "-" else "";
+    if (numeric.scale == 0) return std.fmt.allocPrint(gpa, "{s}{d}", .{ sign, digits });
+    const divisor = powerOfTen(numeric.scale);
+    return std.fmt.allocPrint(gpa, "{s}{d}.{[2]d:0>[3]}", .{
+        sign,
+        digits / divisor,
+        digits % divisor,
+        numeric.scale,
+    });
+}
+
+pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(gpa, "{x}-{x}-{x}-{x}-{x}", .{
+        bytes[0..4], bytes[4..6], bytes[6..8], bytes[8..10], bytes[10..16],
+    });
+}
+
+pub fn formatArray(gpa: Allocator, elements: []const Value) error{OutOfMemory}![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    try text.append(gpa, '{');
+    for (elements, 0..) |element, i| {
+        if (i > 0) try text.append(gpa, ',');
+        switch (element) {
+            .null_value => try text.appendSlice(gpa, "NULL"),
+            .boolean => |v| try text.append(gpa, if (v) 't' else 'f'),
+            else => {
+                const element_text = try format(gpa, element);
+                defer gpa.free(element_text);
+                if (element != .array and needsQuotes(element_text)) {
+                    try appendQuoted(gpa, &text, element_text);
+                } else {
+                    try text.appendSlice(gpa, element_text);
+                }
+            },
+        }
+    }
+    try text.append(gpa, '}');
+    return text.toOwnedSlice(gpa);
+}
+
+fn needsQuotes(text: []const u8) bool {
+    if (text.len == 0 or std.ascii.eqlIgnoreCase(text, "NULL")) return true;
+    return std.mem.findAny(u8, text, "{},\"\\ \t\r\n\x0b\x0c") != null;
+}
+
+fn appendQuoted(gpa: Allocator, text: *std.ArrayList(u8), element: []const u8) !void {
+    try text.append(gpa, '"');
+    for (element) |character| {
+        if (character == '"' or character == '\\') try text.append(gpa, '\\');
+        try text.append(gpa, character);
+    }
+    try text.append(gpa, '"');
+}
+
+// ── Tests ────────────────────────
+
+const testing = std.testing;
+
+const TextCase = struct { ColumnType, []const u8, ?[]const u8 };
+
+// The answers are those of `text::type::text` in PostgreSQL 16.
+const text_cases = [_]TextCase{
+    .{ .integer, "12", "12" },
+    .{ .integer, " -7 ", "-7" },
+    .{ .integer, "+5", "5" },
+    .{ .integer, "0x1F", "31" },
+    .{ .integer, "1_000", "1000" },
+    .{ .integer, "", null },
+    .{ .integer, "abc", null },
+    .{ .integer, "1.5", null },
+    .{ .integer, "9223372036854775807", "9223372036854775807" },
+    .{ .integer, "9223372036854775808", null },
+    .{ .integer, "-9223372036854775808", "-9223372036854775808" },
+    .{ .integer, "1e3", null },
+    .{ .real, "1.5", "1.5" },
+    .{ .real, " -2e3 ", "-2000" },
+    .{ .real, ".5", "0.5" },
+    .{ .real, "5.", "5" },
+    .{ .real, "nan", "NaN" },
+    .{ .real, "-Infinity", "-Infinity" },
+    .{ .real, "1e999", null },
+    .{ .real, "abc", null },
+    .{ .real, "", null },
+    .{ .real, "1_0", null },
+    .{ .boolean, "t", "true" },
+    .{ .boolean, "TRUE", "true" },
+    .{ .boolean, "fa", "false" },
+    .{ .boolean, " yes ", "true" },
+    .{ .boolean, "n", "false" },
+    .{ .boolean, "on", "true" },
+    .{ .boolean, "of", "false" },
+    .{ .boolean, "o", null },
+    .{ .boolean, "1", "true" },
+    .{ .boolean, "0", "false" },
+    .{ .boolean, "2", null },
+    .{ .boolean, "truee", null },
+    .{ .boolean, "", null },
+    .{ .numeric, "1.50", "1.50" },
+    .{ .numeric, "-0.001", "-0.001" },
+    .{ .numeric, "1e3", "1000" },
+    .{ .numeric, "1.5e-3", "0.0015" },
+    .{ .numeric, ".5", "0.5" },
+    .{ .numeric, "5.", "5" },
+    .{ .numeric, "+7", "7" },
+    .{ .numeric, "abc", null },
+    .{ .numeric, "1.2.3", null },
+    .{ .numeric, "", null },
+    .{ .numeric, "-", null },
+    .{ .numeric, "1e", null },
+    .{ .numeric, "12345678901234567890.123456789", "12345678901234567890.123456789" },
+    .{ .date, "2024-03-15", "2024-03-15" },
+    .{ .date, "2024-3-5", "2024-03-05" },
+    .{ .date, "2024-03-15 10:20:30", "2024-03-15" },
+    .{ .date, " 1970-01-01 ", "1970-01-01" },
+    .{ .date, "0001-01-01", "0001-01-01" },
+    .{ .date, "2024-02-30", null },
+    .{ .date, "2023-02-29", null },
+    .{ .date, "2024-02-29", "2024-02-29" },
+    .{ .date, "2024-13-01", null },
+    .{ .date, "not-a-date", null },
+    .{ .date, "", null },
+    .{ .date, "2024-03-15x", null },
+    .{ .date, "1969-12-31", "1969-12-31" },
+    .{ .time, "14:30:45", "14:30:45" },
+    .{ .time, "14:30", "14:30:00" },
+    .{ .time, "00:00:00.5", "00:00:00.5" },
+    .{ .time, "12:34:56.123456", "12:34:56.123456" },
+    .{ .time, "12:34:56.1234567", "12:34:56.123457" },
+    .{ .time, "24:00:00", "24:00:00" },
+    .{ .time, "24:00:01", null },
+    .{ .time, "23:59:60.5", null },
+    .{ .time, "25:00:00", null },
+    .{ .time, "12:60", null },
+    .{ .time, "12", null },
+    .{ .time, "", null },
+    .{ .time, "10:20:30Z", "10:20:30" },
+    .{ .time, "1:2:3", "01:02:03" },
+    .{ .timestamp, "2024-03-15 14:30:45", "2024-03-15 14:30:45" },
+    .{ .timestamp, "2024-03-15T14:30:45.25", "2024-03-15 14:30:45.25" },
+    .{ .timestamp, "2024-03-15", "2024-03-15 00:00:00" },
+    .{ .timestamp, "1969-12-31 12:00:00.5", "1969-12-31 12:00:00.5" },
+    .{ .timestamp, "2024-03-15 14:30:45+09", "2024-03-15 14:30:45" },
+    .{ .timestamp, "2024-03-15 14:30:45 +09:30", "2024-03-15 14:30:45" },
+    .{ .timestamp, "2024-03-15 14:30:45Z", "2024-03-15 14:30:45" },
+    .{ .timestamp, "2024-03-15 24:00:00", "2024-03-16 00:00:00" },
+    .{ .timestamp, "2024-03-15 ", "2024-03-15 00:00:00" },
+    .{ .timestamp, "2024-03-15 14", null },
+    .{ .timestamp, "2024-03-15 14:30:45 x", null },
+    .{ .timestamp, "1900-01-01 00:00:01", "1900-01-01 00:00:01" },
+    .{ .interval, "1 day", "1 day" },
+    .{ .interval, "2 hours 30 minutes", "02:30:00" },
+    .{ .interval, "1 year 2 mons 3 days 04:05:06", "1 year 2 mons 3 days 04:05:06" },
+    .{ .interval, "-1 day", "-1 days" },
+    .{ .interval, "-1 day 2:00", "-1 days +02:00:00" },
+    .{ .interval, "1.5 hours", "01:30:00" },
+    .{ .interval, "1.5 days", "1 day 12:00:00" },
+    .{ .interval, "1.5 months", "1 mon 15 days" },
+    .{ .interval, "1.5 years", "1 year 6 mons" },
+    .{ .interval, "1 week", "7 days" },
+    .{ .interval, "90 minutes", "01:30:00" },
+    .{ .interval, "100:00:00", "100:00:00" },
+    .{ .interval, "-00:00:01.5", "-00:00:01.5" },
+    .{ .interval, "5", "00:00:05" },
+    .{ .interval, "3 days ago", "-3 days" },
+    .{ .interval, "1 fortnight", null },
+    .{ .interval, "", null },
+    .{ .interval, "1 day x", null },
+    .{ .interval, "-14 months", "-1 years -2 mons" },
+    .{ .interval, "1 mon -2 days", "1 mon -2 days" },
+    .{ .interval, "250 ms", "00:00:00.25" },
+    .{ .interval, "1.25 seconds", "00:00:01.25" },
+    .{ .uuid, "550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000" },
+    .{ .uuid, "550E8400E29B41D4A716446655440000", "550e8400-e29b-41d4-a716-446655440000" },
+    .{ .uuid, "{550e8400-e29b-41d4-a716-446655440000}", "550e8400-e29b-41d4-a716-446655440000" },
+    .{ .uuid, "550e8400-e29b-41d4-a716", null },
+    .{ .uuid, "not-a-uuid", null },
+    .{ .uuid, "550e8400-e29b-41d4-a716-4466554400001", null },
+    .{ .uuid, "5-50e8400e29b41d4a716446655440000", null },
+    .{ .blob, "abc", "\\x616263" },
+    .{ .blob, "\\x4142", "\\x4142" },
+    .{ .blob, "\\x4", null },
+    .{ .blob, "\\xzz", null },
+    .{ .blob, "a\\\\b", "\\x615c62" },
+    .{ .blob, "a\\101b", "\\x614162" },
+    .{ .blob, "a\\9", null },
+    .{ .json, "{\"a\": 1}", "{\"a\": 1}" },
+    .{ .json, "[1,2]", "[1,2]" },
+    .{ .json, "\"x\"", "\"x\"" },
+    .{ .json, "5", "5" },
+    .{ .json, "abc", null },
+    .{ .json, "{a:1}", null },
+    .{ .json, "", null },
+};
+
+test "text becomes a value and the value becomes text" {
+    const gpa = testing.allocator;
+    for (text_cases) |case| {
+        const column_type, const input, const expected = case;
+        errdefer std.debug.print("case: {t} '{s}'\n", .{ column_type, input });
+        const target: Target = .{ .column_type = column_type };
+        const value = cast(gpa, .{ .text = input }, target, .assignment) catch |err| {
+            try testing.expect(err == Error.InvalidValue or err == Error.ValueOutOfRange);
+            try testing.expectEqual(null, expected);
+            continue;
+        };
+        defer value.free(gpa);
+        const output = try format(gpa, value);
+        defer gpa.free(output);
+        try testing.expectEqualStrings(expected orelse return error.NoErrorFound, output);
+    }
+}
+
+test "an old value converts only if it keeps everything" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { ColumnType, Value, ?[]const u8 }{
+        .{ .integer, .{ .text = " 12 " }, "12" },
+        .{ .integer, .{ .text = "0" }, "0" },
+        .{ .integer, .{ .text = "-7" }, "-7" },
+        .{ .integer, .{ .text = "007" }, null },
+        .{ .integer, .{ .text = "1.5" }, null },
+        .{ .integer, .{ .real = 2 }, "2" },
+        .{ .integer, .{ .real = 1.6 }, null },
+        .{ .real, .{ .integer = 5 }, "5" },
+        .{ .real, .{ .integer = (1 << 53) + 1 }, null },
+        .{ .real, .{ .text = "1.50" }, "1.5" },
+        .{ .real, .{ .text = "1e20" }, "100000000000000000000" },
+        .{ .real, .{ .text = "0.12345678901234567890" }, null },
+        .{ .real, .{ .text = "00.5" }, null },
+        .{ .real, .{ .text = "NaN" }, "NaN" },
+        .{ .numeric, .{ .text = "0.50" }, "0.50" },
+        .{ .numeric, .{ .text = "0123" }, null },
+        .{ .numeric, .{ .real = 0.1 }, "0.1" },
+        .{ .boolean, .{ .integer = 1 }, "true" },
+        .{ .boolean, .{ .integer = 7 }, null },
+        .{ .text, .{ .integer = 12 }, "12" },
+        .{ .date, .{ .text = "2024-01-31" }, "2024-01-31" },
+        .{ .date, .{ .text = "2024-01-31 10:00" }, null },
+        .{ .timestamp, .{ .text = "2024-01-31" }, "2024-01-31 00:00:00" },
+        .{ .timestamp, .{ .text = "2024-01-31 10:00+09" }, null },
+        .{ .time, .{ .text = "10:20" }, "10:20:00" },
+        .{ .blob, .{ .text = "a\\\\b" }, "\\x615c5c62" },
+        .{ .blob, .{ .text = "\\x41" }, "\\x5c783431" },
+    };
+    for (cases) |case| {
+        const column_type, const value, const expected = case;
+        errdefer std.debug.print("case: {t} {any}\n", .{ column_type, value });
+        const result = try withoutLoss(gpa, value, .{ .column_type = column_type }) orelse {
+            try testing.expectEqual(null, expected);
+            continue;
+        };
+        defer result.free(gpa);
+        try testing.expect(isOfType(result, column_type));
+        const output = try format(gpa, result);
+        defer gpa.free(output);
+        try testing.expectEqualStrings(expected orelse return error.NoErrorFound, output);
+    }
+}
+
+test "arrays with a type for the elements" {
+    const gpa = testing.allocator;
+    const cases = [_]TextCase{
+        .{ .integer, "{1, 2,NULL}", "{1,2,NULL}" },
+        .{ .integer, "{ }", "{}" },
+        .{ .integer, "{1,a}", null },
+        .{ .integer, "{1,,2}", null },
+        .{ .integer, "{1,2", null },
+        .{ .integer, "1,2", null },
+        .{ .integer, "{1,2}x", null },
+        .{ .text, "{a, b c ,\"d,e\",\"\",\"NULL\"}", "{a,\"b c\",\"d,e\",\"\",\"NULL\"}" },
+        .{ .text, "{\"a\\\"b\",c\\\\d}", "{\"a\\\"b\",\"c\\\\d\"}" },
+        .{ .text, "{a\"b}", null },
+        .{ .boolean, "{true,f}", "{t,f}" },
+        .{ .date, "{2024-1-2}", "{2024-01-02}" },
+        .{ .untyped, "{1,2.5,a}", "{1,2.5,a}" },
+    };
+    for (cases) |case| {
+        const element, const input, const expected = case;
+        errdefer std.debug.print("case: {t} '{s}'\n", .{ element, input });
+        const target: Target = .{ .column_type = .array, .modifier = .{ .element = element } };
+        const value = cast(gpa, .{ .text = input }, target, .assignment) catch |err| {
+            try testing.expectEqual(Error.InvalidValue, err);
+            try testing.expectEqual(null, expected);
+            continue;
+        };
+        defer value.free(gpa);
+        const output = try format(gpa, value);
+        defer gpa.free(output);
+        try testing.expectEqualStrings(expected orelse return error.NoErrorFound, output);
+    }
+}
+
+test "a conversion that fails frees its memory" {
+    const S = struct {
+        fn run(gpa: Allocator) !void {
+            const target: Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
+            const value = try cast(gpa, .{ .text = "{a,\"b c\",NULL}" }, target, .explicit);
+            defer value.free(gpa);
+            const copy = try cast(gpa, value, target, .assignment);
+            defer copy.free(gpa);
+            gpa.free(try format(gpa, copy));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
+}

@@ -94,7 +94,8 @@ pub const ValueType = enum {
 pub const ColumnRef = struct {
     table: []const u8,
     column: []const u8,
-    col_type: ValueType = .text,
+    /// `.null_type` if only the values tell.
+    col_type: ValueType = .null_type,
 };
 
 // ── Aggregate Function ───────────────────────

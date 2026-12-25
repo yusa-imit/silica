@@ -181,6 +181,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **A value is stored with the type of its column, or the statement fails.** Any value went into
+  any column as it was: `'abc'` into INTEGER, `5` into REAL as an integer, `'2024-01-31'` into DATE
+  as a text. Later comparisons, sorting and indexes then had wrong answers. The rules are those of
+  PostgreSQL:
+  - INSERT, UPDATE, `COPY FROM` and defaults convert a value to the type of the column. A text that
+    does not stand for a value of the type is `InvalidValue`, a number that is too big or a text
+    that is too long is `ValueOutOfRange`, and a value that nothing converts is `TypeMismatch`.
+  - `VARCHAR(n)` and `NUMERIC(p, s)` keep their limits. They were read and left out. A table from
+    an older version has no limits. Other types with a number in parentheses are syntax errors.
+  - `CAST` fails where it gave NULL, for example `CAST('abc' AS INTEGER)`.
+  - A comparison of types that have no order, such as `id = TRUE`, is an error. It had an answer.
+    A text in the statement takes the type of the other side: `id = '7'`, `d < '2024-02-01'`.
+  - Numbers of more than 15 digits, and integers over 64 bits, are exact NUMERIC values. They were
+    rounded.
+  - NaN in a comparison ended the process. It is equal to itself and greater than other numbers.
+  - INTERVALs compare by their length: `'1 day'` is equal to `'24:00:00'`.
+- **An old file gets its types once, when it is opened.** Values that an older version stored with
+  another type than their column are converted if that loses nothing, such as `5` in a REAL column
+  or `'2024-01-31'` in a DATE column. The others stay as they are, for example `'abc'` and `'007'`
+  in an INTEGER column, and the log says how many there are in each table. A comparison with one of
+  them is an error. `SELECT * FROM t WHERE typeof(a) = 'text'` finds the texts, and
+  `UPDATE t SET a = CAST(a AS INTEGER) WHERE typeof(a) = 'text'` converts them where you want that.
+- Texts of values follow PostgreSQL: arrays quote their elements where needed, times show fractions
+  of a second, and timestamps before 1970 are right.
 - **UPDATE and DELETE passed over rows with an error.** A row whose `WHERE` or `SET` had an error
   stayed as it was, and the statement said that it was done. Every subquery was such an error:
   `DELETE FROM a WHERE id IN (SELECT id FROM b)` deleted nothing. Subqueries work now, and an error

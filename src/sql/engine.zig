@@ -33,6 +33,7 @@ const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
+const cast = @import("cast.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -294,7 +295,7 @@ fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![
         try columns.append(arena, .{
             .table = "",
             .column = item.alias orelse name.name,
-            .col_type = if (found) |column| column.col_type else .text,
+            .col_type = if (found) |column| column.col_type else .null_type,
         });
     }
     return columns.toOwnedSlice(arena);
@@ -480,66 +481,54 @@ fn arrayIndexKey(allocator: Allocator, arr: []const Value) error{OutOfMemory}![]
     return buf;
 }
 
-/// Encode a literal integer as an index key (same encoding as valueToIndexKey).
-fn integerToIndexKey(allocator: Allocator, i: i64) ![]u8 {
-    return signFlippedKey(u64, allocator, @bitCast(i));
-}
+/// `column = constant`. The value belongs to the statement.
+const EqualityPredicate = struct { column_name: []const u8, constant: Value };
 
-/// Encode a literal string as an index key.
-fn stringToIndexKey(allocator: Allocator, s: []const u8) ![]u8 {
-    return allocator.dupe(u8, s);
-}
-
-// ── Index Selection ────────────────────────
-
-/// Result of extracting an equality predicate `column = literal`.
-const EqualityPredicate = struct {
-    column_name: []const u8,
-    value_type: union(enum) {
-        integer: i64,
-        text: []const u8,
-    },
-};
-
-/// Extract a simple `column_ref = literal` or `literal = column_ref` pattern
-/// from an expression. Returns null for non-equality or complex predicates.
+/// The column and the constant of `column = constant` or `constant = column`. Null for any other
+/// condition.
 fn extractEqualityPredicate(expr: *const ast_mod.Expr) ?EqualityPredicate {
-    if (expr.* != .binary_op) return null;
+    if (expr.* != .binary_op or expr.binary_op.op != .equal) return null;
     const op = expr.binary_op;
-    if (op.op != .equal) return null;
+    const column, const constant = if (op.left.* == .column_ref)
+        .{ op.left.column_ref, op.right }
+    else if (op.right.* == .column_ref)
+        .{ op.right.column_ref, op.left }
+    else
+        return null;
+    // Only handle unqualified column refs (no table prefix) for now
+    if (column.prefix != null) return null;
+    return .{
+        .column_name = column.name,
+        .constant = switch (constant.*) {
+            .integer_literal => |number| .{ .integer = number },
+            .string_literal => |text| .{ .text = text },
+            else => return null,
+        },
+    };
+}
 
-    // Try: column_ref = literal
-    if (op.left.* == .column_ref and op.right.* != .column_ref) {
-        const col = op.left.column_ref;
-        // Only handle unqualified column refs (no table prefix) for now
-        if (col.prefix != null) return null;
-        if (op.right.* == .integer_literal) {
-            return .{
-                .column_name = col.name,
-                .value_type = .{ .integer = op.right.integer_literal },
-            };
-        }
-        if (op.right.* == .string_literal) {
-            return .{ .column_name = col.name, .value_type = .{ .text = op.right.string_literal } };
-        }
+/// The value to look for in an index of the column to find the rows that are equal to the
+/// constant. Null if the index cannot tell. The value belongs to the statement.
+fn indexLookupValue(column: *const catalog_mod.ColumnInfo, constant: Value) ?Value {
+    switch (column.column_type) {
+        .untyped => return constant,
+        .text, .json, .jsonb => return if (constant == .text) constant else null,
+        // These need memory for their value.
+        .blob, .array, .tsvector, .tsquery => return null,
+        // The key begins with the number of decimals, and each row can have another one.
+        .numeric => if (column.modifier.precision == 0) return null,
+        else => {},
     }
-
-    // Try: literal = column_ref
-    if (op.right.* == .column_ref and op.left.* != .column_ref) {
-        const col = op.right.column_ref;
-        if (col.prefix != null) return null;
-        if (op.left.* == .integer_literal) {
-            return .{
-                .column_name = col.name,
-                .value_type = .{ .integer = op.left.integer_literal },
-            };
-        }
-        if (op.left.* == .string_literal) {
-            return .{ .column_name = col.name, .value_type = .{ .text = op.left.string_literal } };
-        }
-    }
-
-    return null;
+    // No type that is left allocates memory.
+    var no_memory: [0]u8 = .{};
+    var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
+    const gpa = no_allocator.allocator();
+    const any: cast.Target = .{ .column_type = column.column_type };
+    const exact = cast.cast(gpa, constant, any, .assignment) catch return null;
+    const value = cast.cast(gpa, exact, .ofColumn(column), .assignment) catch return null;
+    // A number that the column cannot hold, such as 1.5 for an INTEGER, was rounded.
+    const is_same = value.eql(exact) and (constant == .text or value.eql(constant));
+    return if (is_same) value else null;
 }
 
 /// Result of extracting a GIN-indexable predicate `column <op> constant_expr`.
@@ -587,13 +576,7 @@ fn columnsAreCoveredByIndex(
 
 /// Equality predicate with associated index information for bitmap scan planning.
 const BitmapEqualityPredicate = struct {
-    const ValueType = union(enum) {
-        integer: i64,
-        text: []const u8,
-    };
-
-    column_name: []const u8,
-    value_type: ValueType,
+    value: Value,
     idx_info: catalog_mod.IndexInfo,
 };
 
@@ -618,27 +601,23 @@ fn collectAndLeaves(
         return;
     }
 
-    // Try to extract a simple equality predicate from this leaf
-    const eq = extractEqualityPredicate(expr) orelse return;
+    if (indexedEquality(db, expr, scan)) |leaf| try leaves.append(db.allocator, leaf);
+}
 
-    // Look up the table to find index info
-    var table_info = db.catalog.getTable(scan.table) catch return;
-    defer table_info.deinit(db.allocator);
-
-    // Check if there's a .btree index on the referenced column
-    const idx_info = table_info.findIndex(eq.column_name) orelse return;
-    if (idx_info.index_type != .btree) return;
-
-    // Add to leaves
-    const value_type: BitmapEqualityPredicate.ValueType = switch (eq.value_type) {
-        .integer => |v| .{ .integer = v },
-        .text => |v| .{ .text = v },
-    };
-    try leaves.append(db.allocator, .{
-        .column_name = eq.column_name,
-        .value_type = value_type,
-        .idx_info = idx_info,
-    });
+/// `column = constant` with a B+Tree index of the column that can find the constant.
+fn indexedEquality(
+    db: *Database,
+    expr: *const ast_mod.Expr,
+    scan: PlanNode.Scan,
+) ?BitmapEqualityPredicate {
+    const equality = extractEqualityPredicate(expr) orelse return null;
+    var table = db.catalog.getTable(scan.table) catch return null;
+    defer table.deinit(db.allocator);
+    const index = table.findIndex(equality.column_name) orelse return null;
+    if (index.index_type != .btree) return null;
+    const column = &table.columns[index.column_index];
+    const value = indexLookupValue(column, equality.constant) orelse return null;
+    return .{ .value = value, .idx_info = index };
 }
 
 /// Collect all indexed equality predicates from an OR tree.
@@ -667,27 +646,8 @@ fn collectOrLeaves(
         return true;
     }
 
-    // Try to extract a simple equality predicate from this leaf
-    const eq = extractEqualityPredicate(expr) orelse return false;
-
-    // Look up the table to find index info
-    var table_info = db.catalog.getTable(scan.table) catch return false;
-    defer table_info.deinit(db.allocator);
-
-    // Check if there's a .btree index on the referenced column
-    const idx_info = table_info.findIndex(eq.column_name) orelse return false;
-    if (idx_info.index_type != .btree) return false;
-
-    // Add to leaves and succeed
-    const value_type: BitmapEqualityPredicate.ValueType = switch (eq.value_type) {
-        .integer => |v| .{ .integer = v },
-        .text => |v| .{ .text = v },
-    };
-    try leaves.append(db.allocator, .{
-        .column_name = eq.column_name,
-        .value_type = value_type,
-        .idx_info = idx_info,
-    });
+    const leaf = indexedEquality(db, expr, scan) orelse return false;
+    try leaves.append(db.allocator, leaf);
     return true;
 }
 
@@ -736,7 +696,35 @@ pub const EngineError = error{
     CheckConstraintViolation,
     RlsPolicyViolation,
     ConstraintViolation,
+    /// A text does not stand for a value of the type, such as 'abc' for an INTEGER.
+    InvalidValue,
+    /// A number is too big or a text too long for the type.
+    ValueOutOfRange,
+    /// A value of one type stands where another type is needed, and nothing converts it.
+    TypeMismatch,
 };
+
+/// The error of a statement for an error in one of its expressions.
+fn evalError(err: executor_mod.EvalError) EngineError {
+    return switch (err) {
+        error.OutOfMemory => EngineError.OutOfMemory,
+        error.InvalidValue => EngineError.InvalidValue,
+        error.ValueOutOfRange => EngineError.ValueOutOfRange,
+        error.TypeError => EngineError.TypeMismatch,
+        else => EngineError.ExecutionError,
+    };
+}
+
+/// The error of a statement for an error of the rows that it reads.
+fn rowError(err: executor_mod.ExecError) EngineError {
+    return switch (err) {
+        error.StorageError => EngineError.StorageError,
+        error.TableNotFound => EngineError.TableNotFound,
+        error.LockConflict => EngineError.LockConflict,
+        error.InvalidRowData, error.ExecutionError => EngineError.ExecutionError,
+        else => |eval_error| evalError(eval_error),
+    };
+}
 
 /// Free the values of a row and the slice that holds them.
 fn freeValues(allocator: Allocator, values: []Value) void {
@@ -1397,6 +1385,7 @@ pub const Database = struct {
 
         var cat = try Catalog.init(allocator, pool, is_new);
         _ = &cat;
+        if (is_new) try pager.setTypedValues();
         // The catalog can have repaired a file of v1.0.x. A statement that fails goes back to the
         // last commit, so that has to include the repair.
         if (wal_ptr != null) try pool.commit();
@@ -1470,7 +1459,7 @@ pub const Database = struct {
             };
         }
 
-        return .{
+        var db: Database = .{
             .io = io,
             .allocator = allocator,
             .pager = pager,
@@ -1486,6 +1475,178 @@ pub const Database = struct {
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
+        db.convertOldValues(10_000) catch |err| {
+            // The file is as it was. The next `open` tries again.
+            log.warn("cannot give the values of an old file their types: {t}", .{err});
+        };
+        return db;
+    }
+
+    /// Give the values in a file of v1.0.x the types of their columns.
+    ///
+    /// It stored what a statement gave: the text '2024-01-31' in a DATE column, 5 in a REAL column
+    /// and '12' in an INTEGER column. A comparison or an index lookup would not find them now. A
+    /// value stays as it is if it would lose something, such as 1.6 or 'abc' in an INTEGER column.
+    ///
+    /// A transaction converts so many rows at most, so that a big table fits into memory.
+    fn convertOldValues(self: *Database, rows_max: usize) !void {
+        if (self.pager.has_typed_values) return;
+        const names = try self.catalog.listTables(self.allocator);
+        defer {
+            for (names) |name| self.allocator.free(name);
+            self.allocator.free(names);
+        }
+        for (names) |name| {
+            const table = try self.catalog.getTable(name);
+            defer table.deinit(self.allocator);
+            const counts = try self.convertTable(&table, rows_max);
+            if (counts.converted > 0) {
+                log.info("table {s}: {d} rows have the types of their columns now", .{
+                    name,
+                    counts.converted,
+                });
+            }
+            if (counts.left > 0) {
+                log.warn("table {s}: {d} values do not fit the type of their column. " ++
+                    "typeof(column) finds them", .{ name, counts.left });
+            }
+        }
+        try self.pager.setTypedValues();
+        try self.commitWal();
+    }
+
+    const ConversionCounts = struct { converted: usize = 0, left: usize = 0 };
+
+    fn convertTable(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        rows_max: usize,
+    ) !ConversionCounts {
+        var counts: ConversionCounts = .{};
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        var next_key: std.ArrayList(u8) = .empty;
+        defer next_key.deinit(self.allocator);
+        while (true) {
+            _ = arena.reset(.retain_capacity);
+            _ = try self.execSQLUnlocked("BEGIN");
+            errdefer self.rollbackTransaction() catch self.finishAborted();
+            const first_key = next_key.items;
+            const gpa = arena.allocator();
+            const updates = try self.collectConversions(gpa, table, first_key, rows_max);
+            for (updates.items) |update| {
+                const is_unique = try self.convertRow(table, update);
+                if (!is_unique) {
+                    // There is another row with the converted value. Convert the other columns.
+                    counts.left += 1;
+                    const rest = try self.withoutUniqueColumns(gpa, table, update);
+                    if (!try self.convertRow(table, rest)) continue;
+                }
+                counts.converted += 1;
+            }
+            counts.left += updates.left;
+            next_key.clearRetainingCapacity();
+            if (updates.next_key) |key| try next_key.appendSlice(self.allocator, key);
+            _ = try self.execSQLUnlocked("COMMIT");
+            if (updates.next_key == null) return counts;
+        }
+    }
+
+    /// False if a unique index has another row with a value of this one. Then nothing is changed.
+    fn convertRow(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        update: RowUpdate,
+    ) !bool {
+        const mark = self.undoMark();
+        try self.updateRow(table, update);
+        self.indexUpdatedRow(table, update) catch |err| {
+            if (err != error.UniqueConstraintViolation) return err;
+            try self.undoTo(mark);
+            return false;
+        };
+        return true;
+    }
+
+    fn withoutUniqueColumns(
+        self: *Database,
+        gpa: Allocator,
+        table: *const catalog_mod.TableInfo,
+        update: RowUpdate,
+    ) !RowUpdate {
+        const new_values = try gpa.dupe(Value, update.new_values);
+        for (table.indexes) |index| {
+            if (!isUniqueIndex(table, index)) continue;
+            new_values[index.column_index] = update.old_values[index.column_index];
+        }
+        var rest = update;
+        rest.new_values = new_values;
+        rest.new_data = try self.encodeRow(gpa, update.new_header, new_values);
+        return rest;
+    }
+
+    const Conversions = struct {
+        items: []const RowUpdate,
+        /// How many values cannot be converted.
+        left: usize,
+        /// Where the next transaction goes on. Null at the end of the table.
+        next_key: ?[]const u8,
+    };
+
+    fn collectConversions(
+        self: *Database,
+        gpa: Allocator,
+        table: *const catalog_mod.TableInfo,
+        first_key: []const u8,
+        rows_max: usize,
+    ) !Conversions {
+        var updates: std.ArrayList(RowUpdate) = .empty;
+        var left: usize = 0;
+        var scan: WriteScan = undefined;
+        try scan.init(self, table);
+        defer scan.deinit();
+        if (first_key.len > 0) try scan.cursor.seek(first_key);
+        while (try scan.next()) |stored| {
+            if (updates.items.len == rows_max) {
+                const key = try gpa.dupe(u8, stored.key);
+                return .{ .items = updates.items, .left = left, .next_key = key };
+            }
+            if (haveTypesOf(stored.values, table.columns)) continue;
+
+            const old_values = try gpa.alloc(Value, stored.values.len);
+            for (old_values, stored.values) |*to, from| to.* = try from.dupe(gpa);
+            const new_values = try gpa.dupe(Value, old_values);
+            const left_before = left;
+            var converted_count: usize = 0;
+            for (table.columns, new_values) |*column, *value| {
+                if (cast.isOfType(value.*, column.column_type)) continue;
+                if (try cast.withoutLoss(gpa, value.*, .ofColumn(column))) |converted| {
+                    value.* = converted;
+                    converted_count += 1;
+                } else left += 1;
+            }
+            if (converted_count == 0) {
+                assert(left > left_before);
+                continue;
+            }
+            const header = try self.newRowHeader();
+            try updates.append(gpa, .{
+                .key = try gpa.dupe(u8, stored.key),
+                .old_data = try gpa.dupe(u8, stored.data),
+                .old_values = old_values,
+                .new_data = try self.encodeRow(gpa, header, new_values),
+                .new_values = new_values,
+                .new_header = header,
+            });
+        }
+        return .{ .items = updates.items, .left = left, .next_key = null };
+    }
+
+    fn haveTypesOf(values: []const Value, columns: []const catalog_mod.ColumnInfo) bool {
+        for (values, columns) |value, column| {
+            if (!cast.isOfType(value, column.column_type)) return false;
+        }
+        return true;
     }
 
     /// The one name that the open file has for all who use it. The WAL file is next to it: opened
@@ -2902,19 +3063,7 @@ pub const Database = struct {
         };
 
         while ((iter.next() catch |err| {
-            return switch (err) {
-                error.ColumnNotFound => EngineError.ExecutionError,
-                error.ExecutionError => EngineError.ExecutionError,
-                error.OutOfMemory => EngineError.OutOfMemory,
-                error.StorageError => EngineError.StorageError,
-                error.TableNotFound => EngineError.TableNotFound,
-                error.DivisionByZero => EngineError.ExecutionError,
-                error.TypeError => EngineError.ExecutionError,
-                error.UnsupportedExpression => EngineError.ExecutionError,
-                error.InvalidRowData => EngineError.ExecutionError,
-                error.LockConflict => EngineError.LockConflict,
-                error.InvalidPattern => EngineError.ExecutionError,
-            };
+            return rowError(err);
         })) |row| {
             var mutable_row = row;
 
@@ -5109,6 +5258,47 @@ pub const Database = struct {
 
     /// Parse a default expression string into a Value.
     /// Handles: integers, floats, quoted strings, true, false, NULL.
+    /// The DEFAULT of a column, as a value of its type. NULL if it has none.
+    fn defaultValue(
+        self: *Database,
+        gpa: Allocator,
+        table_name: []const u8,
+        column: *const catalog_mod.ColumnInfo,
+    ) EngineError!Value {
+        const sql = self.catalog.getDefaultExpr(table_name, column.name) catch
+            return EngineError.StorageError;
+        const expr_sql = sql orelse return .null_value;
+        defer self.allocator.free(expr_sql);
+        const value = evalDefaultExprToValue(expr_sql, gpa);
+        defer value.free(gpa);
+        return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |err| evalError(err);
+    }
+
+    /// What a column has in rows that are older than the column: its DEFAULT.
+    fn missingValue(
+        self: *Database,
+        gpa: Allocator,
+        table_name: []const u8,
+        column: *const catalog_mod.ColumnInfo,
+    ) EngineError!Value {
+        return self.defaultValue(gpa, table_name, column) catch |err| switch (err) {
+            // v1.0.x took a DEFAULT of any type. The rows have to stay readable.
+            error.InvalidValue, error.ValueOutOfRange, error.TypeMismatch => .null_value,
+            else => err,
+        };
+    }
+
+    /// What the columns have in rows that are older than the column.
+    fn columnDefaults(self: *Database, table: *const catalog_mod.TableInfo) EngineError![]Value {
+        const values = try self.allocator.alloc(Value, table.columns.len);
+        @memset(values, .null_value);
+        errdefer freeValues(self.allocator, values);
+        for (values, table.columns) |*value, *column| {
+            value.* = try self.missingValue(self.allocator, table.name, column);
+        }
+        return values;
+    }
+
     fn evalDefaultExprToValue(expr: []const u8, allocator: std.mem.Allocator) executor_mod.Value {
         // Try parsing as integer
         if (std.fmt.parseInt(i64, expr, 10)) |n| {
@@ -5157,17 +5347,7 @@ pub const Database = struct {
         try self.ssiRegisterRead(table_info.data_root_page_id);
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = self.allocator.alloc(
-            executor_mod.Value,
-            table_info.columns.len,
-        ) catch return EngineError.OutOfMemory;
-        for (col_defaults) |*d| d.* = .null_value;
-        for (table_info.columns, 0..) |col, i| {
-            if (self.catalog.getDefaultExpr(scan.table, col.name) catch null) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                col_defaults[i] = evalDefaultExprToValue(expr_sql, self.allocator);
-            }
-        }
+        const col_defaults = try self.columnDefaults(table_info);
 
         // Check if this is an index-only scan
         if (scan.index_only) {
@@ -5355,10 +5535,9 @@ pub const Database = struct {
         const idx_info = table_info.findIndex(col_name) orelse return null;
 
         // Encode the literal value as an index key
-        const idx_key = switch (eq.value_type) {
-            .integer => |v| integerToIndexKey(self.allocator, v) catch return null,
-            .text => |v| stringToIndexKey(self.allocator, v) catch return null,
-        };
+        const column = &table_info.columns[idx_info.column_index];
+        const lookup_value = indexLookupValue(column, eq.constant) orelse return null;
+        const idx_key = valueToIndexKey(self.allocator, lookup_value) catch return null;
 
         // Build column names for the scan
         const col_names = self.allocator.alloc(
@@ -5371,17 +5550,7 @@ pub const Database = struct {
         }
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = self.allocator.alloc(
-            executor_mod.Value,
-            table_info.columns.len,
-        ) catch return null;
-        for (col_defaults) |*d| d.* = .null_value;
-        for (table_info.columns, 0..) |col, i| {
-            if (self.catalog.getDefaultExpr(scan.table, col.name) catch null) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                col_defaults[i] = evalDefaultExprToValue(expr_sql, self.allocator);
-            }
-        }
+        const col_defaults = self.columnDefaults(&table_info) catch return null;
 
         const idx_op = self.allocator.create(IndexScanOp) catch return null;
         idx_op.* = IndexScanOp.init(
@@ -5435,10 +5604,7 @@ pub const Database = struct {
             }
             idx_op.covering_columns = cov_cols;
             // Store typed key value from the WHERE clause instead of reinterpreting raw bytes
-            idx_op.covering_key_value = switch (eq.value_type) {
-                .integer => |v| executor_mod.Value{ .integer = v },
-                .text => |v| executor_mod.Value{ .text = v },
-            };
+            idx_op.covering_key_value = lookup_value;
         }
 
         ops.index_scan = idx_op;
@@ -5501,17 +5667,7 @@ pub const Database = struct {
         }
 
         // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = self.allocator.alloc(
-            executor_mod.Value,
-            table_info.columns.len,
-        ) catch return null;
-        for (col_defaults) |*d| d.* = .null_value;
-        for (table_info.columns, 0..) |col, i| {
-            if (self.catalog.getDefaultExpr(scan.table, col.name) catch null) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                col_defaults[i] = evalDefaultExprToValue(expr_sql, self.allocator);
-            }
-        }
+        const col_defaults = self.columnDefaults(&table_info) catch return null;
 
         const gin_op = self.allocator.create(executor_mod.GinIndexScanOp) catch return null;
         gin_op.* = executor_mod.GinIndexScanOp.init(
@@ -5604,10 +5760,7 @@ pub const Database = struct {
     ) ?RowIterator {
         // Create one BitmapIndexScanOp per leaf equality
         for (leaves) |leaf| {
-            const idx_key = switch (leaf.value_type) {
-                .integer => |v| integerToIndexKey(self.allocator, v) catch return null,
-                .text => |v| stringToIndexKey(self.allocator, v) catch return null,
-            };
+            const idx_key = valueToIndexKey(self.allocator, leaf.value) catch return null;
 
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
@@ -5675,10 +5828,7 @@ pub const Database = struct {
     ) ?RowIterator {
         // Create one BitmapIndexScanOp per leaf equality
         for (leaves) |leaf| {
-            const idx_key = switch (leaf.value_type) {
-                .integer => |v| integerToIndexKey(self.allocator, v) catch return null,
-                .text => |v| stringToIndexKey(self.allocator, v) catch return null,
-            };
+            const idx_key = valueToIndexKey(self.allocator, leaf.value) catch return null;
 
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
@@ -6129,10 +6279,19 @@ pub const Database = struct {
         expr: *const ast_mod.Expr,
         row: *const Row,
     ) EngineError!Value {
-        return evalExpr(self.io, gpa, expr, row, &self.catalog) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => EngineError.ExecutionError,
-        };
+        return evalExpr(self.io, gpa, expr, row, &self.catalog) catch |err| evalError(err);
+    }
+
+    /// The value of an expression as a value of the type of a column.
+    fn columnValueOf(
+        self: *Database,
+        gpa: Allocator,
+        column: *const catalog_mod.ColumnInfo,
+        expr: *const ast_mod.Expr,
+        row: *const Row,
+    ) EngineError!Value {
+        const value = try self.valueOf(gpa, expr, row);
+        return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |err| evalError(err);
     }
 
     fn isTrue(
@@ -6209,14 +6368,12 @@ pub const Database = struct {
         const no_columns: Row = .{ .columns = &.{}, .values = &.{}, .allocator = arena };
         for (exprs, targets) |expr, index| {
             std.debug.assert(values[index] == .null_value);
-            values[index] = try self.valueOf(arena, expr, &no_columns);
+            values[index] = try self.columnValueOf(arena, &table.columns[index], expr, &no_columns);
         }
 
-        for (table.columns, values) |column, *value| {
+        for (table.columns, values) |*column, *value| {
             if (!column.flags.has_default or value.* != .null_value) continue;
-            const default_sql = self.catalog.getDefaultExpr(table.name, column.name) catch null;
-            defer if (default_sql) |sql| self.allocator.free(sql);
-            if (default_sql) |sql| value.* = evalDefaultExprToValue(sql, arena);
+            value.* = try self.defaultValue(arena, table.name, column);
         }
         for (table.columns, values) |column, *value| {
             if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
@@ -6238,7 +6395,8 @@ pub const Database = struct {
         const row = try self.namedRow(arena, target, old_values);
         const values = try arena.dupe(Value, old_values);
         for (assignments, columns) |assignment, index| {
-            values[index] = try self.valueOf(arena, assignment.expr, &row);
+            const column = &target.table.columns[index];
+            values[index] = try self.columnValueOf(arena, column, assignment.expr, &row);
         }
         try self.generateColumns(arena, target, values);
         return values;
@@ -6252,8 +6410,10 @@ pub const Database = struct {
         values: []Value,
     ) EngineError!void {
         const row = borrowedRow(arena, target.names, values);
-        for (target.generated) |column| {
-            values[column.index] = try self.valueOf(arena, column.expr, &row);
+        for (target.generated) |generated| {
+            const column = &target.table.columns[generated.index];
+            const value = try self.columnValueOf(arena, column, generated.expr, &row);
+            values[generated.index] = value;
         }
     }
 
@@ -6875,10 +7035,7 @@ pub const Database = struct {
         row.values = try allocator.realloc(row.values, table_info.columns.len);
         @memset(row.values[stored_count..], .null_value);
         for (table_info.columns[stored_count..], row.values[stored_count..]) |col, *value| {
-            const default_sql = try self.catalog.getDefaultExpr(table_info.name, col.name) orelse
-                continue;
-            defer self.allocator.free(default_sql);
-            value.* = evalDefaultExprToValue(default_sql, allocator);
+            value.* = try self.missingValue(allocator, table_info.name, &col);
         }
         return row;
     }
@@ -7105,7 +7262,8 @@ pub const Database = struct {
 
         const values = try arena.dupe(Value, existing);
         for (assignments, columns) |assignment, index| {
-            values[index] = try self.valueOf(arena, assignment.value, &row);
+            const column = &target.table.columns[index];
+            values[index] = try self.columnValueOf(arena, column, assignment.value, &row);
         }
         try self.generateColumns(arena, target, values);
         return values;
@@ -8626,18 +8784,13 @@ pub const Database = struct {
             try sql_buf.appendSlice(arena_alloc, " VALUES (");
             for (fields.items, 0..) |field, i| {
                 if (i > 0) try sql_buf.append(arena_alloc, ',');
-                // Check if it looks like a number
-                if (self.isNumericString(field)) {
-                    try sql_buf.appendSlice(arena_alloc, field);
-                } else {
-                    // Quote as string, escape single quotes
-                    try sql_buf.append(arena_alloc, '\'');
-                    for (field) |c| {
-                        if (c == '\'') try sql_buf.append(arena_alloc, '\'');
-                        try sql_buf.append(arena_alloc, c);
-                    }
-                    try sql_buf.append(arena_alloc, '\'');
+                // A text becomes a value of the type of the column.
+                try sql_buf.append(arena_alloc, '\'');
+                for (field) |c| {
+                    if (c == '\'') try sql_buf.append(arena_alloc, '\'');
+                    try sql_buf.append(arena_alloc, c);
                 }
+                try sql_buf.append(arena_alloc, '\'');
             }
             try sql_buf.appendSlice(arena_alloc, ")");
 
@@ -8771,23 +8924,6 @@ pub const Database = struct {
         return .{ .message = "COPY" };
     }
 
-    fn isNumericString(self: *Database, s: []const u8) bool {
-        _ = self;
-        if (s.len == 0) return false;
-        var i: usize = 0;
-        if (s[i] == '-' or s[i] == '+') i += 1;
-        var has_digit = false;
-        var has_dot = false;
-        while (i < s.len) : (i += 1) {
-            if (std.ascii.isDigit(s[i])) {
-                has_digit = true;
-            } else if (s[i] == '.' and !has_dot) {
-                has_dot = true;
-            } else return false;
-        }
-        return has_digit;
-    }
-
     // ── DDL execution ────────────────────────
 
     fn executeCreateTable(
@@ -8825,26 +8961,11 @@ pub const Database = struct {
     fn executeAlterTable(self: *Database, stmt: *const ast_mod.AlterTableStmt) !void {
         switch (stmt.action) {
             .add_column => |ac| {
-                // Convert ColumnDef to ColumnInfo
-                var flags = catalog_mod.constraintFlagsFromAst(ac.col_def.constraints);
-
-                // Handle SERIAL/BIGSERIAL
-                if (ac.col_def.data_type) |dt| {
-                    if (dt == .type_serial or dt == .type_bigserial) {
-                        flags.autoincrement = true;
-                        flags.not_null = true;
-                    }
-                }
-
-                // Dupe the column name to persist it beyond the arena lifetime
+                // The name has to live longer than the statement.
                 const col_name = try self.allocator.dupe(u8, ac.col_def.name);
                 defer self.allocator.free(col_name);
-
-                const col_info = catalog_mod.ColumnInfo{
-                    .name = col_name,
-                    .column_type = catalog_mod.columnTypeFromAst(ac.col_def.data_type),
-                    .flags = flags,
-                };
+                var col_info: catalog_mod.ColumnInfo = .fromAst(&ac.col_def);
+                col_info.name = col_name;
 
                 // Extract default expression if present
                 var default_expr: ?[]const u8 = null;
@@ -8938,7 +9059,7 @@ pub const Database = struct {
         allocator: Allocator,
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const executor_mod.Row,
-        needle: executor_mod.Value,
+        needle: executor_mod.Operand,
     ) executor_mod.EvalError!executor_mod.Truth {
         const self: *Database = @ptrCast(@alignCast(ptr));
         return self.runSubqueryContains(
@@ -9028,7 +9149,7 @@ pub const Database = struct {
         allocator: Allocator,
         stmt: *const ast_mod.SelectStmt,
         outer_row: *const executor_mod.Row,
-        needle: executor_mod.Value,
+        needle: executor_mod.Operand,
     ) !executor_mod.Truth {
         var sq_arena = try self.allocator.create(AstArena);
         sq_arena.* = AstArena.init(self.allocator);
@@ -9057,8 +9178,8 @@ pub const Database = struct {
             var row = next_row;
             defer row.deinit();
             if (row.values.len == 0) continue;
-            const is_equal =
-                try executor_mod.compareTruth(allocator, .equal, needle, row.values[0]);
+            const value: executor_mod.Operand = .{ .value = row.values[0] };
+            const is_equal = try executor_mod.compareOperands(allocator, .equal, needle, value);
             found = executor_mod.truthOr(found, is_equal);
             if (found == true) break;
         }
@@ -13142,7 +13263,7 @@ test "extractEqualityPredicate: column = integer" {
     const result = extractEqualityPredicate(&expr);
     try testing.expect(result != null);
     try testing.expectEqualStrings("id", result.?.column_name);
-    try testing.expectEqual(@as(i64, 42), result.?.value_type.integer);
+    try testing.expectEqual(@as(i64, 42), result.?.constant.integer);
 }
 
 test "extractEqualityPredicate: integer = column (reversed)" {
@@ -13153,7 +13274,7 @@ test "extractEqualityPredicate: integer = column (reversed)" {
     const result = extractEqualityPredicate(&expr);
     try testing.expect(result != null);
     try testing.expectEqualStrings("age", result.?.column_name);
-    try testing.expectEqual(@as(i64, 7), result.?.value_type.integer);
+    try testing.expectEqual(@as(i64, 7), result.?.constant.integer);
 }
 
 test "extractEqualityPredicate: column = string" {
@@ -13164,7 +13285,7 @@ test "extractEqualityPredicate: column = string" {
     const result = extractEqualityPredicate(&expr);
     try testing.expect(result != null);
     try testing.expectEqualStrings("name", result.?.column_name);
-    try testing.expectEqualStrings("Alice", result.?.value_type.text);
+    try testing.expectEqualStrings("Alice", result.?.constant.text);
 }
 
 test "extractEqualityPredicate: returns null for non-equality" {
@@ -13190,11 +13311,11 @@ test "extractEqualityPredicate: returns null for qualified column" {
 test "valueToIndexKey: integer ordering" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     // Verify that encoding preserves lexicographic order for integers
-    const k1 = try integerToIndexKey(testing.allocator, -10);
+    const k1 = try valueToIndexKey(testing.allocator, .{ .integer = -10 });
     defer testing.allocator.free(k1);
-    const k2 = try integerToIndexKey(testing.allocator, 0);
+    const k2 = try valueToIndexKey(testing.allocator, .{ .integer = 0 });
     defer testing.allocator.free(k2);
-    const k3 = try integerToIndexKey(testing.allocator, 10);
+    const k3 = try valueToIndexKey(testing.allocator, .{ .integer = 10 });
     defer testing.allocator.free(k3);
 
     try testing.expect(std.mem.order(u8, k1, k2) == .lt);
@@ -25447,7 +25568,7 @@ test "NUMERIC type: CAST integer to numeric" {
     try testing.expectEqual(@as(u8, 0), row.values[0].numeric.scale);
 }
 
-test "NUMERIC type: CAST numeric to integer (truncation)" {
+test "NUMERIC type: CAST numeric to integer rounds" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -25465,7 +25586,7 @@ test "NUMERIC type: CAST numeric to integer (truncation)" {
     var row = (try r.rows.?.next()).?;
     defer row.deinit();
     try testing.expect(row.values[0] == .integer);
-    try testing.expectEqual(@as(i64, 99), row.values[0].integer);
+    try testing.expectEqual(@as(i64, 100), row.values[0].integer);
 }
 
 test "DECIMAL type: alias for NUMERIC" {
@@ -50379,7 +50500,7 @@ test "valueToIndexKey: signed 64-bit keys sort bytewise and match flip encoding"
     try testing.expectEqualSlices(u8, &.{ 0x80, 0, 0, 0, 0, 0, 0, 0 }, b);
     try testing.expect(std.mem.order(u8, a, b) == .lt);
     try testing.expect(std.mem.order(u8, b, c) == .lt);
-    const same = try integerToIndexKey(testing.allocator, 7);
+    const same = try valueToIndexKey(testing.allocator, .{ .integer = 7 });
     defer testing.allocator.free(same);
     try testing.expectEqualSlices(u8, c, same);
 }
@@ -50425,4 +50546,113 @@ test "valueToIndexKey: array encodes count then length-prefixed elements, leak-f
             error.OutOfMemory => {},
         }
     }
+}
+
+/// Store a row as v1.0.x did, with values of any type.
+fn insertUntyped(db: *Database, table_name: []const u8, values: []const Value) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const table = try db.catalog.getTable(table_name);
+    defer table.deinit(testing.allocator);
+    _ = try db.exec("BEGIN");
+    const header = try db.newRowHeader();
+    const data = try db.encodeRow(arena.allocator(), header, values);
+    var tree = BTree.init(db.pool, table.data_root_page_id);
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, try db.findNextRowKey(&tree), .big);
+    try db.insertRow(&table, &key, data, values, header);
+    _ = try db.exec("COMMIT");
+}
+
+fn expectRows(db: *Database, expected: []const []const u8, sql: []const u8) !void {
+    var result = try db.exec(sql);
+    defer result.close(testing.allocator);
+    for (expected) |text| {
+        var row = try result.rows.?.next() orelse return error.TooFewRows;
+        defer row.deinit();
+        const actual = try cast.format(testing.allocator, row.values[0]);
+        defer testing.allocator.free(actual);
+        try testing.expectEqualStrings(text, actual);
+    }
+    try testing.expectEqual(null, try result.rows.?.next());
+}
+
+test "the values of an old file get the types of their columns" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/old.db", .{dir_path});
+    defer testing.allocator.free(path);
+
+    {
+        var db = try Database.open(testing.io, testing.allocator, path, .{});
+        defer db.close();
+        for ([_][]const u8{
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, r REAL, b BOOLEAN)",
+            "CREATE INDEX t_d ON t (d)",
+            "CREATE INDEX t_r ON t (r)",
+        }) |sql| _ = try db.exec(sql);
+        const date: Value = .{ .text = "2024-01-31" };
+        const rows = [_][4]Value{
+            .{ .{ .integer = 1 }, date, .{ .integer = 5 }, .{ .integer = 1 } },
+            .{ .{ .text = "2" }, date, .{ .text = "0.5" }, .null_value },
+            .{ .{ .text = "1" }, date, .{ .integer = 7 }, .{ .integer = 7 } },
+            .{ .{ .integer = 4 }, .{ .text = "?" }, .{ .real = 2 }, .{ .boolean = true } },
+        };
+        for (&rows) |*row| try insertUntyped(&db, "t", row);
+        db.pager.has_typed_values = false;
+        try db.pager.setNextXid(db.pager.next_xid);
+        try db.commitWal();
+    }
+
+    for (0..2) |_| {
+        var db = try Database.open(testing.io, testing.allocator, path, .{});
+        defer db.close();
+        try testing.expect(db.pager.has_typed_values);
+        // Of row "1", only the key stays as it was: 1 is there already.
+        try expectRows(&db, &.{ "1", "2", "1" }, "SELECT id FROM t WHERE d = '2024-01-31' " ++
+            "ORDER BY typeof(id), id");
+        try expectRows(&db, &.{"5"}, "SELECT r FROM t WHERE r = 5 AND typeof(r) = 'real'");
+        try expectRows(&db, &.{"7"}, "SELECT r FROM t WHERE r = 7");
+        try expectRows(&db, &.{"2"}, "SELECT id FROM t WHERE id = 2");
+        try expectRows(&db, &.{"1"}, "SELECT id FROM t WHERE id = 1");
+        try expectRows(&db, &.{"text"}, "SELECT typeof(id) FROM t WHERE r = 7");
+        // What does not fit stays.
+        try expectRows(&db, &.{"?"}, "SELECT d FROM t WHERE typeof(d) = 'text'");
+        try expectRows(&db, &.{"7"}, "SELECT b FROM t WHERE typeof(b) = 'integer'");
+        try expectRows(&db, &.{ "1", "4" }, "SELECT id FROM t WHERE typeof(b) = 'boolean' AND b " ++
+            "ORDER BY id");
+        // There is no answer to 7 = TRUE.
+        var result = try db.exec("SELECT id FROM t WHERE b = TRUE");
+        defer result.close(testing.allocator);
+        var rows = result.rows.?;
+        for (0..2) |_| {
+            var row = (rows.next() catch |err| {
+                try testing.expectEqual(error.TypeError, err);
+                break;
+            }) orelse return error.MissingError;
+            row.deinit();
+        } else return error.MissingError;
+    }
+
+    var db = try Database.open(testing.io, testing.allocator, path, .{});
+    defer db.close();
+    _ = try db.exec("UPDATE t SET b = CAST(b AS BOOLEAN) WHERE typeof(b) = 'integer'");
+    try expectRows(&db, &.{ "1", "4", "1" }, "SELECT id FROM t WHERE b = TRUE " ++
+        "ORDER BY typeof(id), id");
+}
+
+test "the values of an old file are converted in small transactions" {
+    var db = try Database.open(testing.io, testing.allocator, ":memory:", .{});
+    defer db.close();
+    _ = try db.exec("CREATE TABLE t (id INTEGER, r REAL)");
+    for (0..10) |i| {
+        const id: Value = .{ .integer = @intCast(i) };
+        try insertUntyped(&db, "t", &.{ id, if (i % 4 == 3) .{ .real = 1 } else id });
+    }
+    db.pager.has_typed_values = false;
+    try db.convertOldValues(3);
+    try expectRows(&db, &.{"10"}, "SELECT count(*) FROM t WHERE typeof(r) = 'real'");
+    try expectRows(&db, &.{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" }, "SELECT id FROM t");
 }

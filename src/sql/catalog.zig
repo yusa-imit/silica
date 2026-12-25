@@ -94,6 +94,22 @@ pub const ColumnType = enum(u8) {
     tsquery = 0x10,
     /// Column has no explicit type declaration.
     untyped = 0x00,
+
+    /// Whether values of the two types can be compared, as in PostgreSQL. True if one of the types
+    /// is not known.
+    pub fn isComparableWith(left: ColumnType, right: ColumnType) bool {
+        if (left == .untyped or right == .untyped) return true;
+        return left.comparisonClass() == right.comparisonClass();
+    }
+
+    fn comparisonClass(column_type: ColumnType) ColumnType {
+        return switch (column_type) {
+            .integer, .real, .numeric => .numeric,
+            .date, .timestamp => .timestamp,
+            .text, .json, .jsonb => .text,
+            else => column_type,
+        };
+    }
 };
 
 /// Convert from AST DataType to catalog ColumnType.
@@ -131,7 +147,47 @@ pub const ConstraintFlags = packed struct(u8) {
     has_default: bool = false,
     is_generated: bool = false,
     has_check: bool = false,
-    _padding: u1 = 0,
+    has_modifier: bool = false,
+};
+
+/// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, and the type
+/// of the elements of an array. Zero stands for no limit.
+pub const TypeModifier = struct {
+    element: ColumnType = .untyped,
+    length: u32 = 0,
+    precision: u8 = 0,
+    scale: u8 = 0,
+
+    const size = 7;
+
+    pub fn fromAst(modifier: ast.TypeModifier) TypeModifier {
+        return .{
+            .element = columnTypeFromAst(modifier.element),
+            .length = modifier.length,
+            .precision = modifier.precision,
+            .scale = modifier.scale,
+        };
+    }
+
+    fn toBytes(modifier: TypeModifier) [size]u8 {
+        var bytes: [size]u8 = undefined;
+        std.mem.writeInt(u32, bytes[0..4], modifier.length, .little);
+        bytes[4] = modifier.precision;
+        bytes[5] = modifier.scale;
+        bytes[6] = @backingInt(modifier.element);
+        return bytes;
+    }
+
+    fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
+        if (bytes.len != size) return error.InvalidSchemaData;
+        return .{
+            .length = std.mem.readInt(u32, bytes[0..4], .little),
+            .precision = bytes[4],
+            .scale = bytes[5],
+            .element = std.enums.fromInt(ColumnType, bytes[6]) orelse
+                return error.InvalidSchemaData,
+        };
+    }
 };
 
 /// Extract constraint flags from AST column constraints.
@@ -162,8 +218,31 @@ pub const ColumnInfo = struct {
     name: []const u8,
     column_type: ColumnType,
     flags: ConstraintFlags,
+    modifier: TypeModifier = .{},
     generated_expr: []const u8 = "",
     check_expr: []const u8 = "",
+
+    /// The column of a definition in CREATE TABLE or ALTER TABLE.
+    pub fn fromAst(definition: *const ast.ColumnDef) ColumnInfo {
+        var flags = constraintFlagsFromAst(definition.constraints);
+        const is_serial = if (definition.data_type) |data_type| switch (data_type) {
+            .type_serial, .type_bigserial => true,
+            else => false,
+        } else false;
+        if (is_serial) {
+            flags.autoincrement = true;
+            flags.not_null = true;
+        }
+        flags.is_generated = definition.generated_expr_sql != null;
+        const modifier: TypeModifier = .fromAst(definition.modifier);
+        flags.has_modifier = !std.meta.eql(modifier, .{});
+        return .{
+            .name = definition.name,
+            .column_type = columnTypeFromAst(definition.data_type),
+            .flags = flags,
+            .modifier = modifier,
+        };
+    }
 };
 
 /// Composite table-level constraint stored in the catalog.
@@ -516,6 +595,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
         pos += 1;
         col.flags = @bitCast(data[pos]);
         pos += 1;
+        col.modifier = .{}; // Populated by getTable if needed
         col.generated_expr = ""; // Initialize to empty string; populated by getTable if needed
         col.check_expr = ""; // Initialize to empty string; populated by getTable if needed
         cols_initialized += 1;
@@ -885,25 +965,7 @@ pub const Catalog = struct {
         const columns = try self.allocator.alloc(ColumnInfo, stmt.columns.len);
         defer self.allocator.free(columns);
 
-        for (stmt.columns, 0..) |col_def, i| {
-            var flags = constraintFlagsFromAst(col_def.constraints);
-            // SERIAL/BIGSERIAL implies NOT NULL + AUTOINCREMENT
-            if (col_def.data_type) |dt| {
-                if (dt == .type_serial or dt == .type_bigserial) {
-                    flags.autoincrement = true;
-                    flags.not_null = true;
-                }
-            }
-            // Check for GENERATED ALWAYS AS
-            if (col_def.generated_expr_sql != null) {
-                flags.is_generated = true;
-            }
-            columns[i] = .{
-                .name = col_def.name,
-                .column_type = columnTypeFromAst(col_def.data_type),
-                .flags = flags,
-            };
-        }
+        for (stmt.columns, columns) |*definition, *column| column.* = .fromAst(definition);
 
         // Convert AST table constraints
         var tc_list = std.ArrayListUnmanaged(TableConstraintInfo).empty;
@@ -1003,6 +1065,10 @@ pub const Catalog = struct {
             data_root_id,
         );
 
+        for (columns) |column| {
+            if (column.flags.has_modifier) try self.storeModifier(stmt.name, column);
+        }
+
         // Store generated column expressions in catalog
         for (stmt.columns) |col_def| {
             if (col_def.generated_expr_sql) |expr_sql| {
@@ -1078,6 +1144,8 @@ pub const Catalog = struct {
         // Now we can deinit the old table_info (it held pointers to the old schema data)
         table_info.deinit(self.allocator);
 
+        if (col.flags.has_modifier) try self.storeModifier(table_name, col);
+
         // Store default expression if provided
         if (default_expr) |expr_sql| {
             try self.storeDefaultExpr(table_name, col.name, expr_sql);
@@ -1110,6 +1178,9 @@ pub const Catalog = struct {
 
         const idx = col_index.?;
 
+        const dropped_name = try self.allocator.dupe(u8, table_info.columns[idx].name);
+        defer self.allocator.free(dropped_name);
+
         // Build new columns slice without the dropped column
         const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len - 1);
         defer self.allocator.free(new_cols);
@@ -1140,22 +1211,7 @@ pub const Catalog = struct {
         // Now we can deinit the old table_info
         table_info.deinit(self.allocator);
 
-        // Delete associated metadata keys
-        {
-            const k = try self.makeDefaultKey(table_name, col_name);
-            defer self.allocator.free(k);
-            self.tree.delete(k) catch {};
-        }
-        {
-            const k = try self.makeGeneratedKey(table_name, col_name);
-            defer self.allocator.free(k);
-            self.tree.delete(k) catch {};
-        }
-        {
-            const k = try self.makeCheckKey(table_name, col_name);
-            defer self.allocator.free(k);
-            self.tree.delete(k) catch {};
-        }
+        try self.deleteColumnEntries(table_name, dropped_name);
     }
 
     /// Rename a column in an existing table.
@@ -1182,6 +1238,9 @@ pub const Catalog = struct {
         }
 
         const idx = col_index.?;
+
+        const stored_name = try self.allocator.dupe(u8, table_info.columns[idx].name);
+        defer self.allocator.free(stored_name);
 
         // Build new columns with renamed column
         const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len);
@@ -1214,36 +1273,7 @@ pub const Catalog = struct {
         // Now we can deinit the old table_info
         table_info.deinit(self.allocator);
 
-        // Rename associated metadata keys
-        if (self.getDefaultExpr(table_name, old_name)) |maybe_expr| {
-            if (maybe_expr) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                const k = try self.makeDefaultKey(table_name, old_name);
-                defer self.allocator.free(k);
-                self.tree.delete(k) catch {};
-                try self.storeDefaultExpr(table_name, new_name, expr_sql);
-            }
-        } else |_| {}
-
-        if (self.getGeneratedExpr(table_name, old_name)) |maybe_expr| {
-            if (maybe_expr) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                const k = try self.makeGeneratedKey(table_name, old_name);
-                defer self.allocator.free(k);
-                self.tree.delete(k) catch {};
-                try self.storeGeneratedExpr(table_name, new_name, expr_sql);
-            }
-        } else |_| {}
-
-        if (self.getCheckExpr(table_name, old_name)) |maybe_expr| {
-            if (maybe_expr) |expr_sql| {
-                defer self.allocator.free(expr_sql);
-                const k = try self.makeCheckKey(table_name, old_name);
-                defer self.allocator.free(k);
-                self.tree.delete(k) catch {};
-                try self.storeCheckExpr(table_name, new_name, expr_sql);
-            }
-        } else |_| {}
+        try self.moveColumnEntries(table_name, stored_name, table_name, new_name);
     }
 
     /// Alter a column's constraints or default expression.
@@ -1342,45 +1372,69 @@ pub const Catalog = struct {
         // Delete old table entry
         try self.tree.delete(old_name);
 
-        // Rename metadata keys (default, generated, check)
-        var table_info = try self.getTable(new_name);
-
-        for (table_info.columns) |col| {
-            // Handle DEFAULT metadata
-            if (self.getDefaultExpr(old_name, col.name)) |maybe_expr| {
-                if (maybe_expr) |expr_sql| {
-                    defer self.allocator.free(expr_sql);
-                    const k = try self.makeDefaultKey(old_name, col.name);
-                    defer self.allocator.free(k);
-                    self.tree.delete(k) catch {};
-                    try self.storeDefaultExpr(new_name, col.name, expr_sql);
-                }
-            } else |_| {}
-
-            // Handle GENERATED metadata
-            if (self.getGeneratedExpr(old_name, col.name)) |maybe_expr| {
-                if (maybe_expr) |expr_sql| {
-                    defer self.allocator.free(expr_sql);
-                    const k = try self.makeGeneratedKey(old_name, col.name);
-                    defer self.allocator.free(k);
-                    self.tree.delete(k) catch {};
-                    try self.storeGeneratedExpr(new_name, col.name, expr_sql);
-                }
-            } else |_| {}
-
-            // Handle CHECK metadata
-            if (self.getCheckExpr(old_name, col.name)) |maybe_expr| {
-                if (maybe_expr) |expr_sql| {
-                    defer self.allocator.free(expr_sql);
-                    const k = try self.makeCheckKey(old_name, col.name);
-                    defer self.allocator.free(k);
-                    self.tree.delete(k) catch {};
-                    try self.storeCheckExpr(new_name, col.name, expr_sql);
-                }
-            } else |_| {}
+        const columns = try deserializeTable(self.allocator, new_name, value);
+        defer columns.deinit(self.allocator);
+        for (columns.columns) |column| {
+            try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
+    }
 
-        table_info.deinit(self.allocator);
+    /// What a column has beside its entry in the table, each under a key of its own.
+    const column_entry_kinds = [_][]const u8{ "default", "generated", "check", "modifier" };
+
+    fn columnEntryKey(
+        self: *Catalog,
+        kind: []const u8,
+        table: []const u8,
+        column: []const u8,
+    ) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}:{s}:{s}", .{ kind, table, column });
+    }
+
+    fn moveColumnEntries(
+        self: *Catalog,
+        old_table: []const u8,
+        old_column: []const u8,
+        new_table: []const u8,
+        new_column: []const u8,
+    ) !void {
+        for (column_entry_kinds) |kind| {
+            const old_key = try self.columnEntryKey(kind, old_table, old_column);
+            defer self.allocator.free(old_key);
+            const value = try self.tree.get(self.allocator, old_key) orelse continue;
+            defer self.allocator.free(value);
+            const new_key = try self.columnEntryKey(kind, new_table, new_column);
+            defer self.allocator.free(new_key);
+            try self.tree.delete(old_key);
+            try self.tree.insert(new_key, value);
+        }
+    }
+
+    fn deleteColumnEntries(self: *Catalog, table: []const u8, column: []const u8) !void {
+        for (column_entry_kinds) |kind| {
+            const key = try self.columnEntryKey(kind, table, column);
+            defer self.allocator.free(key);
+            const value = try self.tree.get(self.allocator, key) orelse continue;
+            self.allocator.free(value);
+            try self.tree.delete(key);
+        }
+    }
+
+    fn storeModifier(self: *Catalog, table: []const u8, column: ColumnInfo) !void {
+        std.debug.assert(column.flags.has_modifier);
+        const key = try self.columnEntryKey("modifier", table, column.name);
+        defer self.allocator.free(key);
+        const bytes = column.modifier.toBytes();
+        try self.tree.insert(key, &bytes);
+    }
+
+    fn getModifier(self: *Catalog, table: []const u8, column: []const u8) !TypeModifier {
+        const key = try self.columnEntryKey("modifier", table, column);
+        defer self.allocator.free(key);
+        const bytes = try self.tree.get(self.allocator, key) orelse
+            return error.InvalidSchemaData;
+        defer self.allocator.free(bytes);
+        return TypeModifier.fromBytes(bytes);
     }
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
@@ -1393,8 +1447,12 @@ pub const Catalog = struct {
 
         // Populate generated_expr and check_expr for columns
         // Need to cast away const since we're populating the fields
+        errdefer result.deinit(self.allocator);
         const cols: []ColumnInfo = @constCast(result.columns);
         for (cols) |*col| {
+            if (col.flags.has_modifier) {
+                col.modifier = try self.getModifier(result.name, col.name);
+            }
             if (col.flags.is_generated) {
                 if (self.getGeneratedExpr(result.name, col.name)) |maybe_expr| {
                     if (maybe_expr) |expr_sql| {
@@ -1430,9 +1488,9 @@ pub const Catalog = struct {
     /// stored for them cannot be read as a table.
     fn isTableKey(key: []const u8) bool {
         const object_prefixes = [_][]const u8{
-            VIEW_KEY_PREFIX, STATS_KEY_PREFIX, "generated:",  "default:", "check:",
-            "seq:",          "type:",          "domain:",     "func:",    "trig:",
-            "policy:",       "rls_enabled:",   "rolemember:", "role:",    "perm:",
+            VIEW_KEY_PREFIX, STATS_KEY_PREFIX, "generated:", "default:", "check:", "modifier:",
+            "seq:",          "type:",          "domain:",    "func:",    "trig:",  "policy:",
+            "rls_enabled:",  "rolemember:",    "role:",      "perm:",
         };
         for (object_prefixes) |prefix| {
             if (std.mem.startsWith(u8, key, prefix)) return false;
