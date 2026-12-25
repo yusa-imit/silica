@@ -312,3 +312,181 @@ test "hash and GIN indexes find the rows that another process has written" {
         \\rows 2
     );
 }
+
+// ── Transactions that did not succeed ───────────
+
+test "ROLLBACK of changes to many rows brings back exactly the old rows" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var script: Script = .{};
+    defer script.deinit();
+    try script.add("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT)", .{});
+    try script.add("CREATE INDEX by_k ON t (k)", .{});
+    try script.addForEach("INSERT INTO t VALUES ({0d}, {0d}, 'some text to fill pages')", 1, 1000);
+    try script.add("BEGIN", .{});
+    try script.add("DELETE FROM t WHERE id <= 900", .{});
+    try script.add("INSERT INTO t VALUES (5000, 5, 'new')", .{});
+    try script.add("UPDATE t SET k = 0, id = id + 7000 WHERE id > 950", .{});
+    try script.add("ROLLBACK", .{});
+
+    const check =
+        \\SELECT count(*), count(DISTINCT id), min(id), max(id), sum(k) FROM t
+        \\SELECT id FROM t WHERE id = 5
+        \\SELECT id FROM t WHERE k = 960
+        \\SELECT id FROM t WHERE k = 0
+    ;
+    try script.add("{s}", .{check});
+    try fixture.sessionLast(&.{}, script.text.items, "rows ");
+    try fixture.session(&.{}, check,
+        \\rows 1000|1000|1|1000|500500
+        \\rows 5
+        \\rows 960
+        \\rows 
+    );
+}
+
+test "a rejected INSERT leaves no row behind" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    try fixture.session(&.{},
+        \\CREATE TABLE t (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)
+        \\INSERT INTO t VALUES (1, 'a')
+        \\INSERT INTO t VALUES (1, 'b')
+        \\INSERT INTO t VALUES (2, 'b'), (3, 'a')
+        \\BEGIN
+        \\INSERT INTO t VALUES (4, 'd')
+        \\INSERT INTO t VALUES (5, 'e'), (6, 'a')
+        \\COMMIT
+        \\SELECT id, mail FROM t
+    ,
+        \\ok 0
+        \\ok 1
+        \\err UniqueConstraintViolation
+        \\err UniqueConstraintViolation
+        \\ok 0
+        \\ok 1
+        \\err UniqueConstraintViolation
+        \\ok 0
+        \\rows 1|a;4|d
+    );
+    // Neither the rows nor their index entries: the values are free.
+    try fixture.session(&.{},
+        \\SELECT id, mail FROM t
+        \\INSERT INTO t VALUES (2, 'b'), (5, 'e')
+    ,
+        \\rows 1|a;4|d
+        \\ok 2
+    );
+}
+
+test "a transaction that is open when the database is closed is rolled back" {
+    for ([_][]const []const u8{ &.{}, &.{"wal"}, &.{ "wal", "kill" } }) |options| {
+        var fixture = try Fixture.init();
+        defer fixture.deinit();
+
+        try fixture.session(options,
+            \\CREATE TABLE t (id INTEGER PRIMARY KEY)
+            \\INSERT INTO t VALUES (1), (2)
+            \\BEGIN
+            \\INSERT INTO t VALUES (3)
+            \\DELETE FROM t WHERE id = 1
+            \\UPDATE t SET id = 9 WHERE id = 2
+        ,
+            \\ok 0
+            \\ok 2
+            \\ok 0
+            \\ok 1
+            \\ok 1
+            \\ok 1
+        );
+        try fixture.session(options,
+            \\SELECT id FROM t
+            \\SELECT id FROM t WHERE id = 2
+            \\SELECT id FROM t WHERE id = 9
+        ,
+            \\rows 1;2
+            \\rows 2
+            \\rows 
+        );
+    }
+}
+
+// ── Indexes ─────────────────────────────────────
+
+test "UPDATE checks UNIQUE and PRIMARY KEY" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    try fixture.session(&.{},
+        \\CREATE TABLE t (id INTEGER PRIMARY KEY, mail TEXT UNIQUE)
+        \\INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')
+        \\UPDATE t SET id = 1 WHERE id = 2
+        \\UPDATE t SET mail = 'c' WHERE id < 3
+        \\UPDATE t SET mail = 'b' WHERE id = 2
+        \\UPDATE t SET id = id + 1
+        \\UPDATE t SET mail = NULL WHERE id > 2
+        \\SELECT id, mail FROM t
+    ,
+        \\ok 0
+        \\ok 3
+        \\err UniqueConstraintViolation
+        \\err UniqueConstraintViolation
+        \\ok 1
+        \\ok 3
+        \\ok 2
+        \\rows 2|a;3|NULL;4|NULL
+    );
+    try fixture.session(&.{},
+        \\SELECT id, mail FROM t WHERE id = 3
+        \\SELECT id, mail FROM t WHERE mail = 'a'
+        \\SELECT id, mail FROM t WHERE mail = 'b'
+        \\INSERT INTO t VALUES (1, 'b')
+        \\INSERT INTO t VALUES (4, 'd')
+    ,
+        \\rows 3|NULL
+        \\rows 2|a
+        \\rows 
+        \\ok 1
+        \\err UniqueConstraintViolation
+    );
+}
+
+test "CREATE INDEX takes in the rows that the table has" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    try fixture.session(&.{},
+        \\CREATE TABLE t (id INTEGER, k INTEGER)
+        \\INSERT INTO t VALUES (1, 10), (2, 20), (3, 20)
+    ,
+        \\ok 0
+        \\ok 3
+    );
+    try fixture.session(&.{},
+        \\CREATE INDEX by_k ON t (k)
+        \\SELECT id FROM t WHERE k = 20
+        \\CREATE UNIQUE INDEX by_id ON t (id)
+        \\INSERT INTO t VALUES (3, 30)
+        \\SELECT id FROM t WHERE id = 3
+    ,
+        \\ok 0
+        \\rows 2;3
+        \\ok 0
+        \\err UniqueConstraintViolation
+        \\rows 3
+    );
+    // The rows break this one, so it is not created, and the table stays as it is.
+    try fixture.session(&.{},
+        \\DROP INDEX by_k
+        \\CREATE UNIQUE INDEX by_k ON t (k)
+        \\INSERT INTO t VALUES (4, 20)
+        \\SELECT id FROM t WHERE k = 20
+    ,
+        \\ok 0
+        \\err UniqueConstraintViolation
+        \\ok 1
+        \\rows 2;3;4
+    );
+}

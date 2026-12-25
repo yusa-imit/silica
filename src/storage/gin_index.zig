@@ -890,10 +890,15 @@ pub const GIN = struct {
             self.allocator.free(keys);
         }
 
-        // Remove tuple_id from each key's posting list
+        // Remove tuple_id from each key's posting list, also after one that does not have it
+        var is_missing = false;
         for (keys) |key| {
-            try self.deleteKey(key, tuple_id);
+            self.deleteKey(key, tuple_id) catch |err| switch (err) {
+                error.EntryNotFound => is_missing = true,
+                else => return err,
+            };
         }
+        if (is_missing) return error.EntryNotFound;
     }
 
     /// Search for rows matching a query predicate.
@@ -1192,10 +1197,6 @@ pub const GIN = struct {
         }
 
         const current_count = posting_info & 0x7FFFFFFF;
-
-        if (current_count == 0) {
-            return error.InvalidPostingList; // Should not append to empty list
-        }
 
         // Sanity check: prevent infinite loops on corrupted data
         if (current_count > MAX_INLINE_TUPLES) {
@@ -4370,7 +4371,7 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
     try std.testing.expect((new_posting_info & 0x80000000) != 0);
 }
 
-test "GIN appendToPostingList returns InvalidPostingList for empty list" {
+test "GIN appendToPostingList returns InvalidOffset for an entry without a block" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4394,7 +4395,7 @@ test "GIN appendToPostingList returns InvalidPostingList for empty list" {
     const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
-    // Create an entry with 0 tuples
+    // Create an entry with 0 tuples that points to no block of the page
     writeEntryCount(root_frame.data, 1);
 
     // Write key_size and posting_info
@@ -4405,7 +4406,7 @@ test "GIN appendToPostingList returns InvalidPostingList for empty list" {
 
     const tuple_id = ItemPointer{ .page_id = 1, .tuple_offset = 1 };
     const result = gin.appendToPostingList(root_frame.data, 0, tuple_id);
-    try std.testing.expectError(error.InvalidPostingList, result);
+    try std.testing.expectError(error.InvalidOffset, result);
 }
 
 test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_tid" {
@@ -5049,4 +5050,26 @@ test "GIN index keeps its entries when its pages leave the buffer pool" {
     const rows = try gin.search(&array, 0);
     defer allocator.free(rows);
     try std.testing.expectEqualSlices(ItemPointer, &.{row}, rows);
+}
+
+test "GIN index lists a row under a key whose rows were all deleted" {
+    const allocator = std.testing.allocator;
+    var fixture: buffer_pool_mod.TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+
+    const root_id = try GIN.create(&fixture.pool);
+    var gin = try GIN.init(allocator, &fixture.pool, root_id, ArrayInt32OpClass.getOpClass());
+    const array = std.mem.toBytes(@as(u32, 1)) ++ std.mem.toBytes(@as(i32, 7));
+    const old_row: ItemPointer = .{ .page_id = 3, .tuple_offset = 4 };
+    const new_row: ItemPointer = .{ .page_id = 5, .tuple_offset = 6 };
+
+    try gin.insert(&array, old_row);
+    try gin.delete(&array, old_row);
+    try std.testing.expectError(error.EntryNotFound, gin.delete(&array, old_row));
+    try gin.insert(&array, new_row);
+
+    const rows = try gin.search(&array, 0);
+    defer allocator.free(rows);
+    try std.testing.expectEqualSlices(ItemPointer, &.{new_row}, rows);
 }

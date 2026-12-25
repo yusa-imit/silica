@@ -68,20 +68,22 @@ pub fn encodeIndexEntry(
     return buf;
 }
 
+/// The row key of a covering index entry, borrowed from `bytes`.
+pub fn entryRowKey(bytes: []const u8) IndexEntryError![]const u8 {
+    if (bytes.len < 2) return IndexEntryError.InvalidIndexEntry;
+    const row_key_end = 2 + @as(usize, std.mem.readInt(u16, bytes[0..2], .little));
+    if (bytes.len < row_key_end) return IndexEntryError.InvalidIndexEntry;
+    return bytes[2..row_key_end];
+}
+
 /// Decode a covering index entry from bytes.
 /// Returns owned DecodedIndexEntry; caller must free row_key, each value in values array,
 /// and the values array itself.
 pub fn decodeIndexEntry(allocator: Allocator, bytes: []const u8) IndexEntryError!DecodedIndexEntry {
-    if (bytes.len < 2) return IndexEntryError.InvalidIndexEntry;
-    const row_key_len = std.mem.readInt(u16, bytes[0..2], .little);
-
-    const row_key_end = 2 + @as(usize, row_key_len);
-    if (bytes.len < row_key_end) return IndexEntryError.InvalidIndexEntry;
-
-    const row_key = allocator.dupe(u8, bytes[2..row_key_end]) catch
-        return IndexEntryError.OutOfMemory;
+    const row_key = try allocator.dupe(u8, try entryRowKey(bytes));
     errdefer allocator.free(row_key);
 
+    const row_key_end = 2 + row_key.len;
     const header_end = row_key_end + TUPLE_HEADER_SIZE;
     if (bytes.len < header_end) return IndexEntryError.InvalidIndexEntry;
 

@@ -734,6 +734,38 @@ pub const UndoRecord = struct {
     row_key: []const u8,
     before_data: ?[]const u8,
     after_data: ?[]const u8,
+
+    fn deinit(self: UndoRecord, allocator: Allocator) void {
+        allocator.free(self.table_name);
+        allocator.free(self.row_key);
+        if (self.before_data) |data| allocator.free(data);
+        if (self.after_data) |data| allocator.free(data);
+    }
+};
+
+/// A row as read from the data B+Tree. Rows written outside a transaction have no MVCC header.
+const StoredRow = struct {
+    header: TupleHeader,
+    values: []Value,
+
+    fn decode(allocator: Allocator, data: []const u8) !StoredRow {
+        const is_versioned = isVersionedRowData(data);
+        return .{
+            .header = if (is_versioned)
+                TupleHeader.deserialize(data[1..][0..mvcc_mod.TUPLE_HEADER_SIZE])
+            else
+                TupleHeader.forInsert(0, 0),
+            .values = try executor_mod.deserializeRow(
+                allocator,
+                if (is_versioned) data[mvcc_mod.MVCC_ROW_OVERHEAD..] else data,
+            ),
+        };
+    }
+
+    fn deinit(self: StoredRow, allocator: Allocator) void {
+        for (self.values) |v| v.free(allocator);
+        allocator.free(self.values);
+    }
 };
 
 /// A named savepoint within a transaction.
@@ -762,12 +794,7 @@ pub const TransactionContext = struct {
         if (self.allocator) |alloc| {
             for (self.savepoints.items) |sp| alloc.free(sp.name);
             self.savepoints.deinit(alloc);
-            for (self.undo_log.items) |rec| {
-                alloc.free(rec.table_name);
-                alloc.free(rec.row_key);
-                if (rec.before_data) |bd| alloc.free(bd);
-                if (rec.after_data) |ad| alloc.free(ad);
-            }
+            for (self.undo_log.items) |record| record.deinit(alloc);
             self.undo_log.deinit(alloc);
         }
     }
@@ -1469,12 +1496,9 @@ pub const Database = struct {
 
     /// Close the database, flushing all dirty pages.
     pub fn close(self: *Database) void {
-        // Abort any active transaction and release its locks
-        if (self.current_txn) |*txn| {
-            self.lock_manager.releaseAllLocks(txn.xid);
-            self.tm.abort(self.io, txn.xid) catch {};
-            txn.deinit();
-            self.current_txn = null;
+        // A transaction that is still open ends here. Its changes are in the pages already.
+        if (self.current_txn != null) {
+            self.rollbackTransaction() catch self.finishAborted();
         }
 
         self.auto_vacuum.deinit();
@@ -2266,8 +2290,6 @@ pub const Database = struct {
     pub fn commitTransaction(self: *Database) EngineError!void {
         const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
 
-        // Release all locks held by this transaction
-        self.lock_manager.releaseAllLocks(txn.xid);
         // For RR/SERIALIZABLE: tm.commit() frees the snapshot in TransactionManager,
         // so clear our copy first to prevent double-free in ctx.deinit().
         if (txn.isolation != .read_committed) {
@@ -2277,15 +2299,12 @@ pub const Database = struct {
         self.tm.commit(self.io, txn.xid) catch |err| {
             if (err == error.SerializationFailure) {
                 // Serialization failure — abort instead of commit
-                self.current_txn.?.snapshot = null;
-                // abort() should not fail here since txn is known active
-                self.tm.abort(self.io, txn.xid) catch return EngineError.TransactionError;
-                self.current_txn.?.deinit();
-                self.current_txn = null;
+                self.rollbackTransaction() catch self.finishAborted();
                 return EngineError.SerializationFailure;
             }
             return EngineError.TransactionError;
         };
+        self.lock_manager.releaseAllLocks(txn.xid);
         self.commitWal() catch {};
         // Clean up savepoints and other transaction resources
         self.current_txn.?.deinit();
@@ -2296,24 +2315,27 @@ pub const Database = struct {
         self.runAutoVacuumIfNeeded();
     }
 
-    /// Rollback the current transaction.
+    /// Rollback the current transaction. If its changes cannot be taken back, for example because
+    /// the disk is full, the transaction stays open and the call can be repeated.
     pub fn rollbackTransaction(self: *Database) EngineError!void {
-        const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
+        if (self.current_txn == null) return EngineError.NoActiveTransaction;
         // Replay undo log to physically revert all mutations (issue #125 step 8/8)
-        self.replayUndoTo(txn, 0) catch return EngineError.TransactionError;
-        // Release all locks held by this transaction
-        self.lock_manager.releaseAllLocks(txn.xid);
-        // For RR/SERIALIZABLE: tm.abort() frees the snapshot in TransactionManager,
-        // so clear our copy first to prevent double-free in ctx.deinit().
-        if (txn.isolation != .read_committed) {
-            self.current_txn.?.snapshot = null;
-        }
-        self.tm.abort(self.io, txn.xid) catch return EngineError.TransactionError;
+        try self.undoTo(0);
         // Not `Wal.rollback`: the undone pages replace those that the pool wrote to the WAL during
         // the transaction. Without either, the file would have older ones.
         self.commitWal() catch {};
-        // Clean up savepoints and other transaction resources
-        self.current_txn.?.deinit();
+        self.finishAborted();
+    }
+
+    /// Forget the current transaction and mark it as aborted. Its changes are not taken back.
+    fn finishAborted(self: *Database) void {
+        const txn = &(self.current_txn orelse return);
+        self.lock_manager.releaseAllLocks(txn.xid);
+        // For RR/SERIALIZABLE: tm.abort() frees the snapshot in TransactionManager,
+        // so clear our copy first to prevent double-free in ctx.deinit().
+        if (txn.isolation != .read_committed) txn.snapshot = null;
+        self.tm.abort(self.io, txn.xid) catch {};
+        txn.deinit();
         self.current_txn = null;
     }
 
@@ -2395,10 +2417,9 @@ pub const Database = struct {
         // visibility rules (cid-based filtering in isTupleVisible).
         self.tm.resetCid(self.io, txn.xid, saved_cid) catch return EngineError.TransactionError;
 
-        // Replay undo records to physically revert mutations after the savepoint.
-        // This ensures that rolled-back rows are actually removed from storage,
-        // not just hidden by visibility rules.
-        self.replayUndoTo(txn, saved_undo_len) catch return EngineError.TransactionError;
+        // Physically revert mutations after the savepoint. This ensures that rolled-back rows
+        // are actually removed from storage, not just hidden by visibility rules.
+        try self.undoTo(saved_undo_len);
     }
 
     /// Record an undo entry for physical rollback (issue #125 fix).
@@ -2422,77 +2443,146 @@ pub const Database = struct {
         try txn.undo_log.append(alloc, undo_record);
     }
 
+    /// The position in the undo log to give to `undoTo` when what follows has to be taken back.
+    fn undoMark(self: *const Database) usize {
+        return if (self.current_txn) |txn| txn.undo_log.items.len else 0;
+    }
+
+    /// Take back what the current transaction changed since `mark`. The transaction stays open.
+    fn undoTo(self: *Database, mark: usize) EngineError!void {
+        const txn = &(self.current_txn orelse return);
+        self.replayUndoTo(txn, mark) catch |err| return switch (err) {
+            error.OutOfMemory => EngineError.OutOfMemory,
+            else => EngineError.StorageError,
+        };
+    }
+
     /// Replay undo log from the end down to a watermark, physically reverting changes.
-    /// Used for ROLLBACK TO SAVEPOINT (watermark from Savepoint.undo_len).
+    /// Used for ROLLBACK, ROLLBACK TO SAVEPOINT (watermark from Savepoint.undo_len) and for a
+    /// statement or row that failed.
+    ///
+    /// After an error the log is still complete, and replaying it again is safe.
     pub fn replayUndoTo(self: *Database, txn: *TransactionContext, watermark: usize) !void {
         const alloc = txn.allocator orelse return;
+        if (txn.undo_log.items.len <= watermark) return;
+        const records = txn.undo_log.items[watermark..];
 
-        while (txn.undo_log.items.len > watermark) {
-            const record = txn.undo_log.pop() orelse break;
-            defer {
-                alloc.free(record.table_name);
-                alloc.free(record.row_key);
-                if (record.before_data) |bd| alloc.free(bd);
-                if (record.after_data) |ad| alloc.free(ad);
-            }
-
-            // Deserialize before/after data to recover headers and values
-            const before_result = blk_before: {
-                if (record.before_data) |bd| {
-                    break :blk_before mvcc_mod.deserializeVersionedRow(alloc, bd) catch null;
-                }
-                break :blk_before null;
-            };
-            defer if (before_result) |br| {
-                for (br.values) |v| v.free(alloc);
-                alloc.free(br.values);
-            };
-
-            const after_result = blk_after: {
-                if (record.after_data) |ad| {
-                    break :blk_after mvcc_mod.deserializeVersionedRow(alloc, ad) catch null;
-                }
-                break :blk_after null;
-            };
-            defer if (after_result) |ar| {
-                for (ar.values) |v| v.free(alloc);
-                alloc.free(ar.values);
-            };
-
-            // Get table info for index maintenance
-            var table_info = self.catalog.getTable(record.table_name) catch continue;
-            defer table_info.deinit(alloc);
-
-            // Get data B+Tree for this table
-            var tree = BTree.init(self.pool, table_info.data_root_page_id);
-
-            // If after_data exists (this was an insert/update), remove current index entries first
-            if (after_result) |ar| {
-                self.deleteIndexEntries(
-                    &table_info,
-                    ar.values,
-                    record.row_key,
-                );
-            }
-
-            // Apply the before state
-            if (before_result) |br| {
-                // Delete any existing entry (needed for update case)
-                tree.delete(record.row_key) catch {};
-                // Insert/restore the before state
-                try tree.insert(record.row_key, record.before_data.?);
-                // Re-insert index entries for the before state
-                try self.insertIndexEntries(
-                    &table_info,
-                    br.values,
-                    record.row_key,
-                    br.header,
-                );
-            } else {
-                // before_data is null => this was a delete, physically remove from tree
-                tree.delete(record.row_key) catch {};
-            }
+        var rest = records;
+        while (rest.len > 0) {
+            const run = lastTableRecords(rest);
+            try self.undoRows(run);
+            rest.len -= run.len;
         }
+        // Index entries wait until all rows are back: rows may have handed a unique value on to
+        // each other, and then the entry of the first one needs that of the last one to be gone.
+        rest = records;
+        while (rest.len > 0) {
+            const run = lastTableRecords(rest);
+            try self.undoIndexEntries(run);
+            rest.len -= run.len;
+        }
+
+        for (records) |record| record.deinit(alloc);
+        txn.undo_log.shrinkRetainingCapacity(watermark);
+    }
+
+    /// The records at the end of `records` that belong to the same table.
+    fn lastTableRecords(records: []const UndoRecord) []const UndoRecord {
+        assert(records.len > 0);
+        const table_name = records[records.len - 1].table_name;
+        var start = records.len - 1;
+        while (start > 0 and std.mem.eql(u8, records[start - 1].table_name, table_name)) {
+            start -= 1;
+        }
+        return records[start..];
+    }
+
+    /// Put the rows of one table back, newest change first, and remove the index entries that
+    /// the changes added.
+    fn undoRows(self: *Database, records: []const UndoRecord) !void {
+        var table_info = self.catalog.getTable(records[0].table_name) catch |err| switch (err) {
+            error.TableNotFound => return, // DROP TABLE takes effect even if it is rolled back.
+            else => return err,
+        };
+        defer table_info.deinit(self.allocator);
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var i = records.len;
+        while (i > 0) {
+            i -= 1;
+            const record = records[i];
+            if (record.after_data) |after_data| {
+                try self.undoIndexEntriesOfRow(&table_info, record.row_key, after_data, .remove);
+            }
+            tree.delete(record.row_key) catch |err| {
+                if (err != error.KeyNotFound) return err;
+            };
+            if (record.before_data) |before_data| try tree.insert(record.row_key, before_data);
+        }
+    }
+
+    /// Add the index entries of the rows that `undoRows` has put back.
+    fn undoIndexEntries(self: *Database, records: []const UndoRecord) !void {
+        var table_info = self.catalog.getTable(records[0].table_name) catch |err| switch (err) {
+            error.TableNotFound => return,
+            else => return err,
+        };
+        defer table_info.deinit(self.allocator);
+        if (table_info.indexes.len == 0) return;
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        for (records) |record| {
+            const before_data = record.before_data orelse continue;
+            // A row that changed several times has a record per change, and only the oldest one
+            // holds what is in the table again.
+            const row_data = try tree.get(self.allocator, record.row_key) orelse continue;
+            defer self.allocator.free(row_data);
+            if (!std.mem.eql(u8, row_data, before_data)) continue;
+
+            try self.undoIndexEntriesOfRow(&table_info, record.row_key, before_data, .restore);
+        }
+    }
+
+    /// Remove or add the index entries of one row for `replayUndoTo`.
+    ///
+    /// An index that cannot be changed is no reason to stop: the rows matter more, and REINDEX
+    /// can repair an index from them.
+    fn undoIndexEntriesOfRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        row_key: []const u8,
+        row_data: []const u8,
+        action: enum { remove, restore },
+    ) !void {
+        if (table_info.indexes.len == 0) return;
+        const row = try self.readRow(self.allocator, table_info, row_data);
+        defer row.deinit(self.allocator);
+
+        for (table_info.indexes) |idx| {
+            const result = switch (action) {
+                .remove => self.deleteIndexEntry(idx, row.values, row_key),
+                .restore => self.replaceIndexEntry(table_info, idx, row, row_key),
+            };
+            result catch |err| switch (err) {
+                // v1.0.x let UPDATE break UNIQUE. Then the entry belongs to the other row.
+                error.UniqueConstraintViolation, error.DuplicateKey => {},
+                else => log.warn("the index on {s}.{s} needs a REINDEX after a rollback: {t}", .{
+                    table_info.name, idx.column_name, err,
+                }),
+            };
+        }
+    }
+
+    /// Add the entry of a row to an index. If the row has one already, it is replaced.
+    fn replaceIndexEntry(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        idx: catalog_mod.IndexInfo,
+        row: StoredRow,
+        row_key: []const u8,
+    ) !void {
+        try self.deleteIndexEntry(idx, row.values, row_key);
+        try self.insertIndexEntry(table_info, idx, row.values, row_key, row.header);
     }
 
     /// Get MVCC context for the current statement.
@@ -2851,24 +2941,10 @@ pub const Database = struct {
     }
 
     fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
-        // Determine if this is a DML statement that needs implicit transaction in auto-commit mode
-        const is_dml = switch (plan.plan_type) {
-            .insert, .update, .delete => true,
-            else => false,
+        const statement: ?WriteStatement = switch (plan.plan_type) {
+            .insert, .update, .delete => try self.beginWrite(),
+            else => null,
         };
-
-        // Auto-commit DML: Create implicit transaction with READ COMMITTED isolation
-        // This ensures all writes go through TransactionManager with proper MVCC headers
-        const implicit_txn = self.current_txn == null and is_dml;
-        if (implicit_txn) {
-            try self.beginTransaction(.read_committed);
-        }
-        errdefer {
-            // If execution fails and we created implicit txn, roll it back
-            if (implicit_txn) {
-                self.rollbackTransaction() catch {};
-            }
-        }
 
         // Advance CID in explicit transactions (one CID per statement)
         if (self.current_txn != null) {
@@ -2887,26 +2963,45 @@ pub const Database = struct {
                 self.allocator.destroy(arena);
                 return .{ .message = "OK" };
             },
+        } catch |err| {
+            if (statement) |started| try self.undoWrite(started);
+            return err;
         };
 
-        // Auto-commit implicit transaction: commit it now
-        if (implicit_txn) {
-            if (result) |_| {
-                try self.commitTransaction();
-            } else |err| {
-                self.rollbackTransaction() catch {};
-                return err;
-            }
-        } else if (self.current_txn == null) {
+        if (statement) |started| {
+            try self.finishWrite(started);
+        } else if (self.current_txn == null and result.rows == null) {
             // Non-DML auto-commit (DDL): commit WAL immediately
-            if (result) |r| {
-                if (r.rows == null) {
-                    self.commitWal() catch {};
-                }
-            } else |_| {}
+            self.commitWal() catch {};
         }
 
         return result;
+    }
+
+    /// A statement that changes rows. It takes effect as a whole or, after an error, not at all.
+    const WriteStatement = struct {
+        /// In auto-commit mode, the statement is a transaction of its own. This ensures that all
+        /// writes go through TransactionManager with proper MVCC headers.
+        implicit_txn: bool,
+        undo_mark: usize,
+    };
+
+    fn beginWrite(self: *Database) EngineError!WriteStatement {
+        const implicit_txn = self.current_txn == null;
+        if (implicit_txn) try self.beginTransaction(.read_committed);
+        return .{ .implicit_txn = implicit_txn, .undo_mark = self.undoMark() };
+    }
+
+    fn finishWrite(self: *Database, statement: WriteStatement) EngineError!void {
+        if (statement.implicit_txn) try self.commitTransaction();
+    }
+
+    fn undoWrite(self: *Database, statement: WriteStatement) EngineError!void {
+        if (statement.implicit_txn) {
+            self.rollbackTransaction() catch self.finishAborted();
+        } else {
+            try self.undoTo(statement.undo_mark);
+        }
     }
 
     /// Flush dirty buffer pool pages and commit the WAL transaction.
@@ -6438,284 +6533,39 @@ pub const Database = struct {
                     return EngineError.LockConflict;
             }
 
-            // Insert into B+Tree
-            tree.insert(key, row_data) catch return EngineError.StorageError;
-
-            // Maintain secondary indexes — handle conflicts if needed
-            var insert_succeeded = true;
-            // Tracks whether this row ended up persisted via the ON CONFLICT DO
-            // UPDATE path (at conflicting_key) rather than the plain insert path
-            // (at key_buf) — undo-log wiring for issue #125 only covers the plain
-            // path here; ON CONFLICT gets its own undo entry in a later step.
-            var via_on_conflict_update = false;
-            self.insertIndexEntries(
-                &table_info,
-                vals,
-                &key_buf,
-                row_header,
-            ) catch |err| {
-                if (err != error.UniqueConstraintViolation) {
-                    return EngineError.StorageError;
+            // Insert into the table and its indexes — handle conflicts if needed
+            const undo_mark = self.undoMark();
+            self.insertRow(&table_info, key, row_data, vals, row_header) catch |err| {
+                const on_conflict = values_node.on_conflict;
+                if (err != error.UniqueConstraintViolation or on_conflict == null) {
+                    return rowWriteError(err);
                 }
+                // The row and the index entries that it got before the conflict have to go again.
+                try self.undoTo(undo_mark);
+                next_key -= 1;
 
-                insert_succeeded = false;
-
-                // Unique constraint violation — handle ON CONFLICT clause
-                if (values_node.on_conflict) |oc| {
-                    // Remove the just-inserted row from the B+Tree
-                    tree.delete(key) catch return EngineError.StorageError;
-
-                    switch (oc.action) {
-                        .nothing => {
-                            // DO NOTHING: skip this row entirely
-                            next_key -= 1;
-                            continue;
-                        },
-                        .update => {
-                            // Find the existing conflicting row key from the unique index.
-                            const conflicting_key: []u8 = blk: {
-                                for (table_info.indexes) |idx| {
-                                    if (!idx.is_unique) continue;
-                                    if (idx.column_index >= vals.len) continue;
-                                    const idx_key = valueToIndexKey(
-                                        self.allocator,
-                                        vals[idx.column_index],
-                                    ) catch continue;
-                                    defer self.allocator.free(idx_key);
-                                    switch (idx.index_type) {
-                                        .btree => {
-                                            var idx_tree = BTree.init(self.pool, idx.root_page_id);
-                                            if (idx_tree.get(
-                                                self.allocator,
-                                                idx_key,
-                                            ) catch null) |existing| {
-                                                break :blk existing;
-                                            }
-                                        },
-                                        .hash => {
-                                            var idx_hash = HashIndex.init(
-                                                self.pool,
-                                                idx.root_page_id,
-                                            );
-                                            if (idx_hash.get(
-                                                self.allocator,
-                                                idx_key,
-                                            ) catch null) |existing| {
-                                                break :blk existing;
-                                            }
-                                        },
-                                        else => {},
-                                    }
-                                }
-                                return EngineError.StorageError;
-                            };
-                            defer self.allocator.free(conflicting_key);
-
-                            // Read existing row from main table.
-                            const existing_data = (tree.get(self.allocator, conflicting_key) catch
-                                return EngineError.StorageError) orelse
-                                return EngineError.StorageError;
-                            defer self.allocator.free(existing_data);
-
-                            const existing_raw = if (isVersionedRowData(existing_data))
-                                existing_data[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                            else
-                                existing_data;
-
-                            const existing_vals = deserializeRow(self.allocator, existing_raw) catch
-                                return EngineError.StorageError;
-                            defer {
-                                for (existing_vals) |v| v.free(self.allocator);
-                                self.allocator.free(existing_vals);
-                            }
-
-                            const n_cols = table_info.columns.len;
-
-                            // Build column names for this table.
-                            const upsert_col_names = self.allocator.alloc([]const u8, n_cols) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(upsert_col_names);
-                            for (table_info.columns, 0..) |col, i| {
-                                upsert_col_names[i] = col.name;
-                            }
-
-                            // Build "excluded.<col>" names for the combined evaluation row.
-                            const excluded_names = self.allocator.alloc([]u8, n_cols) catch
-                                return EngineError.OutOfMemory;
-                            var excluded_inited: usize = 0;
-                            defer {
-                                for (excluded_names[0..excluded_inited]) |en| self.allocator.free(
-                                    en,
-                                );
-                                self.allocator.free(excluded_names);
-                            }
-                            for (upsert_col_names, 0..) |cn, i| {
-                                excluded_names[i] = std.fmt.allocPrint(
-                                    self.allocator,
-                                    "excluded.{s}",
-                                    .{cn},
-                                ) catch
-                                    return EngineError.OutOfMemory;
-                                excluded_inited += 1;
-                            }
-
-                            // Combined row: existing values first, then excluded values.
-                            // EXCLUDED.col → new row value; col / table.col → existing row
-                            // value.
-                            const combined_cols = self.allocator.alloc([]const u8, n_cols * 2) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(combined_cols);
-                            const combined_values = self.allocator.alloc(Value, n_cols * 2) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(combined_values);
-
-                            for (0..n_cols) |i| {
-                                combined_cols[i] = upsert_col_names[i];
-                                combined_values[i] =
-                                    if (i < existing_vals.len) existing_vals[i] else .null_value;
-                                combined_cols[n_cols + i] = excluded_names[i];
-                                combined_values[n_cols + i] =
-                                    if (i < vals.len) vals[i] else .null_value;
-                            }
-
-                            var combined_row = Row{
-                                .columns = combined_cols,
-                                .values = combined_values,
-                                .allocator = self.allocator,
-                            };
-
-                            // Start with a copy of the existing row, then apply SET assignments.
-                            const updated_vals = self.allocator.alloc(Value, n_cols) catch
-                                return EngineError.OutOfMemory;
-                            var updated_inited: usize = 0;
-                            defer {
-                                for (updated_vals[0..updated_inited]) |v| v.free(self.allocator);
-                                self.allocator.free(updated_vals);
-                            }
-                            for (existing_vals, 0..) |v, i| {
-                                updated_vals[i] = v.dupe(
-                                    self.allocator,
-                                ) catch return EngineError.OutOfMemory;
-                                updated_inited += 1;
-                            }
-
-                            for (oc.assignments) |assign| {
-                                const new_val = evalExpr(
-                                    self.io,
-                                    self.allocator,
-                                    assign.value,
-                                    &combined_row,
-                                    null,
-                                ) catch continue;
-                                var found_col = false;
-                                for (upsert_col_names, 0..) |cn, ci| {
-                                    if (std.ascii.eqlIgnoreCase(cn, assign.column)) {
-                                        updated_vals[ci].free(self.allocator);
-                                        updated_vals[ci] = new_val;
-                                        combined_values[ci] = new_val;
-                                        found_col = true;
-                                        break;
-                                    }
-                                }
-                                if (!found_col) new_val.free(self.allocator);
-                            }
-
-                            // Remove old index entries, update the row, re-insert index entries.
-                            self.deleteIndexEntries(
-                                &table_info,
-                                existing_vals,
-                                conflicting_key,
-                            );
-                            tree.delete(conflicting_key) catch return EngineError.StorageError;
-
-                            // Compute MVCC header for the updated row
-                            const new_header = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(
-                                    self.io,
-                                    txn.xid,
-                                ) catch return EngineError.TransactionError;
-                                break :blk TupleHeader.forInsert(txn.xid, cid);
-                                // Fallback: dummy header for no-txn case.
-                            } else TupleHeader.forInsert(0, 0);
-
-                            const new_row_data = if (self.current_txn) |_| blk: {
-                                break :blk mvcc_mod.serializeVersionedRow(
-                                    self.allocator,
-                                    new_header,
-                                    updated_vals,
-                                ) catch return EngineError.OutOfMemory;
-                            } else serializeRow(self.allocator, updated_vals) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(new_row_data);
-
-                            tree.insert(
-                                conflicting_key,
-                                new_row_data,
-                            ) catch return EngineError.StorageError;
-
-                            self.insertIndexEntries(
-                                &table_info,
-                                updated_vals,
-                                conflicting_key,
-                                new_header,
-                            ) catch |ie| {
-                                return if (ie == error.UniqueConstraintViolation)
-                                    EngineError.UniqueConstraintViolation
-                                else
-                                    EngineError.StorageError;
-                            };
-
-                            // Record physical undo for this ON CONFLICT DO UPDATE
-                            // (issue #125 fix, step 5/8). existing_data/new_row_data
-                            // are still in scope here (their defers fire at the end
-                            // of this switch arm) and recordUndo dupes both buffers
-                            // internally, so it's safe to pass them directly.
-                            self.recordUndo(
-                                actual_table,
-                                conflicting_key,
-                                existing_data,
-                                new_row_data,
-                            ) catch return EngineError.OutOfMemory;
-
-                            next_key -= 1;
-                            insert_succeeded = true;
-                            via_on_conflict_update = true;
-                        },
-                    }
-                } else {
-                    return EngineError.UniqueConstraintViolation;
+                switch (on_conflict.?.action) {
+                    .nothing => continue, // Skip this row entirely
+                    .update => self.updateConflictingRow(
+                        &table_info,
+                        on_conflict.?.assignments,
+                        vals,
+                    ) catch |update_err| return rowWriteError(update_err),
                 }
             };
 
-            // For successful inserts (no conflict or conflict handled), add to collection and
-            // increment count
-            if (insert_succeeded) {
-                // Record physical undo for plain inserts (issue #125 fix, step
-                // 2/8). ON CONFLICT DO UPDATE already recorded its own undo entry
-                // above (step 5/8); ON CONFLICT DO NOTHING never reaches this block
-                // (it `continue`s after retracting the row), so no entry is left
-                // behind for it either.
-                if (!via_on_conflict_update) {
-                    self.recordUndo(
-                        actual_table,
-                        &key_buf,
-                        null,
-                        row_data,
-                    ) catch return EngineError.OutOfMemory;
-                }
-
-                // Always collect row for RETURNING and trigger evaluation
-                const row_copy = self.allocator.alloc(
-                    Value,
-                    vals.len,
-                ) catch return EngineError.OutOfMemory;
-                for (vals, 0..) |v, i| {
-                    row_copy[i] = try v.dupe(self.allocator);
-                }
-                try inserted_rows.append(self.allocator, row_copy);
-
-                rows_inserted += 1;
+            // The row was inserted, or it changed the one that it conflicted with.
+            // Always collect row for RETURNING and trigger evaluation
+            const row_copy = self.allocator.alloc(
+                Value,
+                vals.len,
+            ) catch return EngineError.OutOfMemory;
+            for (vals, 0..) |v, i| {
+                row_copy[i] = try v.dupe(self.allocator);
             }
+            try inserted_rows.append(self.allocator, row_copy);
+
+            rows_inserted += 1;
         }
 
         // Track inserts for auto-vacuum
@@ -6977,86 +6827,107 @@ pub const Database = struct {
         row_key: []const u8,
         header: TupleHeader,
     ) !void {
-        // A row written before ALTER TABLE ADD COLUMN has no value for the column.
-        if (idx.column_index >= vals.len) return;
+        if (!indexHasRow(table_info, idx, vals)) return;
+
+        // Native GIN posting lists key on an 8-byte ItemPointer, so restrict native routing to
+        // rowid tables (row_key.len == 8). Otherwise a GIN index behaves as a plain B+Tree
+        // index, like one on a column type without a native opclass (e.g. GIN on INTEGER).
+        if (idx.gin_opclass != .none and row_key.len == 8) {
+            return self.insertGinEntry(idx, vals[idx.column_index], row_key[0..8]);
+        }
 
         const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
         defer self.allocator.free(idx_key);
 
-        switch (idx.index_type) {
-            .btree => {
-                // Non-unique indexes opted into composite-key storage embed the row_key
-                // into the B+Tree key itself (idx_key ++ row_key, length-prefixed) so that
-                // multiple rows can share the same indexed-column value without colliding
-                // in the B+Tree's key space. See buildCompositeIndexKey.
-                const btree_key = if (idx.composite_key)
-                    try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key)
-                else
-                    idx_key;
-                defer if (idx.composite_key) self.allocator.free(btree_key);
-
-                if (!idx.covering_storage) {
-                    return self.insertIndexTreeEntry(idx, idx_key, btree_key, row_key);
-                }
-                const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
-                defer self.allocator.free(entry);
-
-                return self.insertIndexTreeEntry(idx, idx_key, btree_key, entry);
-            },
-            .hash => {
-                var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-
-                // Check UNIQUE constraint before inserting
-                if (idx.is_unique) {
-                    if (try idx_hash.get(self.allocator, idx_key)) |existing| {
-                        self.allocator.free(existing);
-                        return error.UniqueConstraintViolation;
-                    }
-                }
-
-                // Hash index always stores plain row_key.
-                try idx_hash.insert(idx_key, row_key);
-            },
-            // GiST pages are initialized as B+Tree leaf pages at CREATE INDEX time.
-            // GiST always stores plain row_key (no covering storage support).
-            .gist => return self.insertIndexTreeEntry(idx, idx_key, idx_key, row_key),
-            .gin => {
-                // Native GIN posting lists key on an 8-byte ItemPointer, so restrict
-                // native routing to rowid tables (row_key.len == 8); any other row_key
-                // width falls back to B+Tree semantics like a scalar-column GIN index.
-                if (idx.gin_opclass != .none and row_key.len == 8) {
-                    return self.insertGinEntry(idx, vals[idx.column_index], row_key[0..8]);
-                }
-                // Fallback: GIN on a column type without a native opclass behaves
-                // as a plain B+Tree index (pre-existing behavior, e.g. GIN on INTEGER).
-                // GIN fallback always stores plain row_key (no covering storage support).
-                return self.insertIndexTreeEntry(idx, idx_key, idx_key, row_key);
-            },
-        }
-    }
-
-    /// Insert into an index stored as a B+Tree.
-    /// `idx_key` is the encoded column value that UNIQUE is checked on; `btree_key` is the
-    /// key to store, which differs from it for composite-key indexes.
-    fn insertIndexTreeEntry(
-        self: *Database,
-        idx: catalog_mod.IndexInfo,
-        idx_key: []const u8,
-        btree_key: []const u8,
-        entry: []const u8,
-    ) !void {
-        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-
-        // Check UNIQUE constraint before inserting
-        if (idx.is_unique) {
-            const existing = idx_tree.get(self.allocator, idx_key) catch null;
-            if (existing) |val| {
-                self.allocator.free(val);
+        if (isUniqueIndex(table_info, idx)) {
+            if (try self.findIndexedRow(idx, idx_key)) |owner| {
+                self.allocator.free(owner);
                 return error.UniqueConstraintViolation;
             }
         }
 
-        try idx_tree.insert(btree_key, entry);
+        if (idx.index_type == .hash) {
+            // Hash index always stores plain row_key.
+            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
+            return idx_hash.insert(idx_key, row_key);
+        }
+
+        // Non-unique indexes opted into composite-key storage embed the row_key
+        // into the B+Tree key itself (idx_key ++ row_key, length-prefixed) so that
+        // multiple rows can share the same indexed-column value without colliding
+        // in the B+Tree's key space. See buildCompositeIndexKey.
+        const btree_key = if (idx.composite_key)
+            try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key)
+        else
+            idx_key;
+        defer if (idx.composite_key) self.allocator.free(btree_key);
+
+        // GiST pages are initialized as B+Tree leaf pages at CREATE INDEX time.
+        var idx_tree = BTree.init(self.pool, idx.root_page_id);
+        if (!idx.covering_storage) return idx_tree.insert(btree_key, row_key);
+
+        assert(idx.index_type == .btree);
+        const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
+        defer self.allocator.free(entry);
+        return idx_tree.insert(btree_key, entry);
+    }
+
+    /// Whether an index keeps one row per value and rejects a second one with
+    /// `UniqueConstraintViolation`. The catalog has no `is_unique` for the index of a PRIMARY KEY.
+    fn isUniqueIndex(table_info: *const catalog_mod.TableInfo, idx: catalog_mod.IndexInfo) bool {
+        if (idx.composite_key) return false;
+        if (idx.is_unique) return true;
+        return idx.column_index < table_info.columns.len and
+            table_info.columns[idx.column_index].flags.primary_key;
+    }
+
+    /// Whether a row has an entry in an index.
+    fn indexHasRow(
+        table_info: *const catalog_mod.TableInfo,
+        idx: catalog_mod.IndexInfo,
+        vals: []const Value,
+    ) bool {
+        if (idx.column_index >= vals.len) return false;
+        if (vals[idx.column_index] != .null_value) return true;
+        // NULL contains nothing that a native GIN index could list.
+        if (idx.gin_opclass != .none) return false;
+        // NULL is not equal to NULL, so many rows of a unique column can have it. Nothing looks
+        // NULL up in an index, but an index-only scan reads every row from a covering index.
+        return idx.covering_storage or !isUniqueIndex(table_info, idx);
+    }
+
+    /// The key of the row that an index has for a value, or null. Only for indexes that keep one
+    /// row per value: all but composite-key ones and native GIN. Caller owns the returned slice.
+    fn findIndexedRow(self: *Database, idx: catalog_mod.IndexInfo, idx_key: []const u8) !?[]u8 {
+        assert(!idx.composite_key);
+
+        if (idx.index_type == .hash) {
+            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
+            return idx_hash.get(self.allocator, idx_key);
+        }
+        var idx_tree = BTree.init(self.pool, idx.root_page_id);
+        const entry = try idx_tree.get(self.allocator, idx_key) orelse return null;
+        if (!idx.covering_storage) return entry;
+
+        defer self.allocator.free(entry);
+        return try self.allocator.dupe(u8, try index_entry_mod.entryRowKey(entry));
+    }
+
+    /// The key of a row that has one of `vals` in a unique index already, or null. Caller owns
+    /// the returned slice.
+    fn findConflictingRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        vals: []const Value,
+    ) !?[]u8 {
+        for (table_info.indexes) |idx| {
+            if (!isUniqueIndex(table_info, idx) or !indexHasRow(table_info, idx, vals)) continue;
+
+            const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
+            defer self.allocator.free(idx_key);
+            if (try self.findIndexedRow(idx, idx_key)) |row_key| return row_key;
+        }
+        return null;
     }
 
     /// Encode the leaf value of a covering index: row_key, tuple header and INCLUDE columns.
@@ -7127,14 +6998,15 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         vals: []const Value,
         row_key: []const u8,
-    ) void {
+    ) !void {
         for (table_info.indexes) |idx| {
-            // An entry that is missing already is no reason to keep the others.
-            self.deleteIndexEntry(idx, vals, row_key) catch continue;
+            try self.deleteIndexEntry(idx, vals, row_key);
         }
     }
 
-    /// Remove one row's entry from a single index; see `insertIndexEntry`.
+    /// Remove one row's entry from a single index; see `insertIndexEntry`. It is no error if the
+    /// row has none, or if the entry of its value belongs to another row: in a file of v1.0.x,
+    /// UPDATE may have given two rows the same value in a unique column.
     fn deleteIndexEntry(
         self: *Database,
         idx: catalog_mod.IndexInfo,
@@ -7143,44 +7015,306 @@ pub const Database = struct {
     ) !void {
         if (idx.column_index >= vals.len) return;
 
+        // See insertIndexEntry: native GIN only applies to 8-byte rowid keys.
+        if (idx.gin_opclass != .none and row_key.len == 8) {
+            if (vals[idx.column_index] == .null_value) return;
+            return self.deleteGinEntry(idx, vals[idx.column_index], row_key[0..8]);
+        }
+
         const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
         defer self.allocator.free(idx_key);
 
-        if (idx.index_type == .hash) {
-            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-            try idx_hash.delete(idx_key);
-            return;
-        }
-        // See insertIndexEntry: native GIN only applies to 8-byte rowid keys.
-        if (idx.gin_opclass != .none and row_key.len == 8) {
-            assert(idx.index_type == .gin);
-            var gin = try gin_index_mod.GIN.init(
-                self.allocator,
-                self.pool,
-                idx.root_page_id,
-                ginOpClassImpl(idx.gin_opclass),
-            );
-            const col_bytes =
-                try executor_mod.serializeValueBytes(self.allocator, vals[idx.column_index]);
-            defer self.allocator.free(col_bytes);
-
-            const row_key_u64 = std.mem.readInt(u64, row_key[0..8], .big);
-            try gin.delete(col_bytes, gin_index_mod.ItemPointer.fromU64(row_key_u64));
-            return;
-        }
-
-        var idx_tree = BTree.init(self.pool, idx.root_page_id);
         if (idx.composite_key) {
-            assert(idx.index_type == .btree);
             const btree_key =
                 try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key);
             defer self.allocator.free(btree_key);
 
-            try idx_tree.delete(btree_key);
-        } else {
-            try idx_tree.delete(idx_key);
+            var idx_tree = BTree.init(self.pool, idx.root_page_id);
+            idx_tree.delete(btree_key) catch |err| {
+                if (err != error.KeyNotFound) return err;
+            };
+            return;
+        }
+
+        const owner = try self.findIndexedRow(idx, idx_key) orelse return;
+        defer self.allocator.free(owner);
+        if (!std.mem.eql(u8, owner, row_key)) return;
+
+        if (idx.index_type == .hash) {
+            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
+            return idx_hash.delete(idx_key);
+        }
+        var idx_tree = BTree.init(self.pool, idx.root_page_id);
+        return idx_tree.delete(idx_key);
+    }
+
+    /// Remove a row from a native GIN index (`gin_opclass` is not `.none`).
+    fn deleteGinEntry(
+        self: *Database,
+        idx: catalog_mod.IndexInfo,
+        val: Value,
+        row_key: *const [8]u8,
+    ) !void {
+        assert(idx.index_type == .gin);
+
+        var gin = try gin_index_mod.GIN.init(
+            self.allocator,
+            self.pool,
+            idx.root_page_id,
+            ginOpClassImpl(idx.gin_opclass),
+        );
+        const col_bytes = try executor_mod.serializeValueBytes(self.allocator, val);
+        defer self.allocator.free(col_bytes);
+
+        const tid = gin_index_mod.ItemPointer.fromU64(std.mem.readInt(u64, row_key, .big));
+        gin.delete(col_bytes, tid) catch |err| {
+            if (err != error.EntryNotFound) return err;
+        };
+    }
+
+    /// Decode a row of a table. Columns that were added to the table after the row was written
+    /// get their default value, as in a scan. Caller owns the row.
+    fn readRow(
+        self: *Database,
+        allocator: Allocator,
+        table_info: *const catalog_mod.TableInfo,
+        data: []const u8,
+    ) !StoredRow {
+        var row = try StoredRow.decode(allocator, data);
+        errdefer row.deinit(allocator);
+
+        const stored_count = row.values.len;
+        if (stored_count >= table_info.columns.len) return row;
+
+        row.values = try allocator.realloc(row.values, table_info.columns.len);
+        @memset(row.values[stored_count..], .null_value);
+        for (table_info.columns[stored_count..], row.values[stored_count..]) |col, *value| {
+            const default_sql = try self.catalog.getDefaultExpr(table_info.name, col.name) orelse
+                continue;
+            defer self.allocator.free(default_sql);
+            value.* = evalDefaultExprToValue(default_sql, allocator);
+        }
+        return row;
+    }
+
+    // ── Row Writes ────────────────────────
+
+    /// One row that UPDATE, ON CONFLICT DO UPDATE or MERGE changes. All fields are borrowed.
+    const RowUpdate = struct {
+        key: []const u8,
+        old_data: []const u8,
+        old_values: []const Value,
+        new_data: []const u8,
+        new_values: []const Value,
+        new_header: TupleHeader,
+    };
+
+    /// Write a new row and its index entries. After `UniqueConstraintViolation` the row is still
+    /// there: use `undoTo`.
+    fn insertRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        row_key: []const u8,
+        row_data: []const u8,
+        vals: []const Value,
+        header: TupleHeader,
+    ) !void {
+        try self.recordUndo(table_info.name, row_key, null, row_data);
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        try tree.insert(row_key, row_data);
+        try self.insertIndexEntries(table_info, vals, row_key, header);
+    }
+
+    /// Remove a row and its index entries.
+    fn deleteRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        row_key: []const u8,
+        row_data: []const u8,
+        vals: []const Value,
+    ) !void {
+        try self.recordUndo(table_info.name, row_key, row_data, null);
+        try self.deleteIndexEntries(table_info, vals, row_key);
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        try tree.delete(row_key);
+    }
+
+    /// Remove all rows of a table.
+    fn truncateTable(self: *Database, table_name: []const u8) !void {
+        const table_info = try self.catalog.getTable(table_name);
+        defer table_info.deinit(self.allocator);
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        while (true) {
+            // A cursor does not survive a change of the tree.
+            var cursor = Cursor.init(self.allocator, &tree);
+            defer cursor.deinit();
+            try cursor.seekFirst();
+            const entry = try cursor.next() orelse return;
+            defer {
+                self.allocator.free(entry.key);
+                self.allocator.free(entry.value);
+            }
+
+            // A damaged row goes too, although its index entries cannot be found.
+            const row: ?StoredRow =
+                self.readRow(self.allocator, &table_info, entry.value) catch null;
+            defer if (row) |r| r.deinit(self.allocator);
+            const values: []const Value = if (row) |r| r.values else &.{};
+            try self.deleteRow(&table_info, entry.key, entry.value, values);
         }
     }
+
+    /// First half of an update: write the new version of a row and remove the index entries of
+    /// the old one. Follow with `indexUpdatedRow`.
+    ///
+    /// A statement that changes many rows does the first half for all of them before the second:
+    /// `UPDATE t SET id = id + 1` gives each row a value that the next one still has.
+    fn updateRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        update: RowUpdate,
+    ) !void {
+        try self.recordUndo(table_info.name, update.key, update.old_data, update.new_data);
+        for (table_info.indexes) |idx| {
+            if (try self.indexEntryStays(idx, update)) continue;
+            try self.deleteIndexEntry(idx, update.old_values, update.key);
+        }
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        try tree.delete(update.key);
+        try tree.insert(update.key, update.new_data);
+    }
+
+    /// Second half of an update: add the index entries of the new version of a row.
+    fn indexUpdatedRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        update: RowUpdate,
+    ) !void {
+        for (table_info.indexes) |idx| {
+            if (try self.indexEntryStays(idx, update)) continue;
+            try self.insertIndexEntry(
+                table_info,
+                idx,
+                update.new_values,
+                update.key,
+                update.new_header,
+            );
+        }
+    }
+
+    /// Both halves of an update for a single row.
+    fn rewriteRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        row_key: []const u8,
+        old_data: []const u8,
+        old_values: []const Value,
+        new_values: []const Value,
+    ) !void {
+        const txn = self.current_txn orelse return error.NoActiveTransaction;
+        const cid = try self.tm.getCurrentCid(self.io, txn.xid);
+        const header = TupleHeader.forInsert(txn.xid, cid);
+        const new_data = try mvcc_mod.serializeVersionedRow(self.allocator, header, new_values);
+        defer self.allocator.free(new_data);
+
+        const update: RowUpdate = .{
+            .key = row_key,
+            .old_data = old_data,
+            .old_values = old_values,
+            .new_data = new_data,
+            .new_values = new_values,
+            .new_header = header,
+        };
+        try self.updateRow(table_info, update);
+        try self.indexUpdatedRow(table_info, update);
+    }
+
+    /// Whether an update leaves a row's entry in an index as it is.
+    fn indexEntryStays(self: *Database, idx: catalog_mod.IndexInfo, update: RowUpdate) !bool {
+        // The entry contains the tuple header, which every update changes.
+        if (idx.covering_storage) return false;
+        if (idx.column_index >= update.old_values.len) return false;
+        if (idx.column_index >= update.new_values.len) return false;
+
+        const old_value = update.old_values[idx.column_index];
+        const old_bytes = try executor_mod.serializeValueBytes(self.allocator, old_value);
+        defer self.allocator.free(old_bytes);
+        const new_value = update.new_values[idx.column_index];
+        const new_bytes = try executor_mod.serializeValueBytes(self.allocator, new_value);
+        defer self.allocator.free(new_bytes);
+        return std.mem.eql(u8, old_bytes, new_bytes);
+    }
+
+    /// ON CONFLICT DO UPDATE: change the row that has one of `vals` in a unique column already.
+    fn updateConflictingRow(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        assignments: []const ast_mod.Assignment,
+        vals: []const Value,
+    ) !void {
+        const row_key = try self.findConflictingRow(table_info, vals) orelse
+            return error.StorageError;
+        defer self.allocator.free(row_key);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        const old_data = try tree.get(allocator, row_key) orelse return error.StorageError;
+        const old_row = try self.readRow(allocator, table_info, old_data);
+
+        const new_values =
+            try self.assignOnConflict(allocator, table_info, assignments, old_row.values, vals);
+        try self.rewriteRow(table_info, row_key, old_data, old_row.values, new_values);
+    }
+
+    /// The values of a row after ON CONFLICT DO UPDATE. In the assignments, a column name stands
+    /// for the value of the existing row, and `excluded.<column>` for the one of the new row.
+    /// `arena` owns the returned values.
+    fn assignOnConflict(
+        self: *Database,
+        arena: Allocator,
+        table_info: *const catalog_mod.TableInfo,
+        assignments: []const ast_mod.Assignment,
+        existing: []const Value,
+        excluded: []const Value,
+    ) ![]Value {
+        const column_count = table_info.columns.len;
+        const names = try arena.alloc([]const u8, column_count * 2);
+        const values = try arena.alloc(Value, column_count * 2);
+        for (table_info.columns, 0..) |col, i| {
+            names[i] = col.name;
+            values[i] = if (i < existing.len) existing[i] else .null_value;
+            names[column_count + i] = try std.fmt.allocPrint(arena, "excluded.{s}", .{col.name});
+            values[column_count + i] = if (i < excluded.len) excluded[i] else .null_value;
+        }
+
+        const row: Row = .{ .columns = names, .values = values, .allocator = arena };
+        for (assignments) |assign| {
+            for (table_info.columns, 0..) |col, i| {
+                if (!std.ascii.eqlIgnoreCase(col.name, assign.column)) continue;
+                values[i] = evalExpr(self.io, arena, assign.value, &row, null) catch continue;
+                break;
+            }
+        }
+        return values[0..column_count];
+    }
+
+    /// The error of a statement for an error of a row write.
+    fn rowWriteError(err: anyerror) EngineError {
+        return switch (err) {
+            error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
+            error.OutOfMemory => EngineError.OutOfMemory,
+            else => EngineError.StorageError,
+        };
+    }
+
+    // ── Triggers ────────────────────────
 
     const TriggerRowContext = struct {
         col_names: []const []const u8,
@@ -7626,7 +7760,7 @@ pub const Database = struct {
                 key: []u8,
                 value: []u8,
                 old_values: []Value,
-                original_xmin: u32,
+                new_values: []Value,
                 header: TupleHeader,
                 raw_before: []u8,
             };
@@ -7639,6 +7773,8 @@ pub const Database = struct {
                 self.allocator.free(item.value);
                 for (item.old_values) |v| v.free(self.allocator);
                 self.allocator.free(item.old_values);
+                for (item.new_values) |v| v.free(self.allocator);
+                self.allocator.free(item.new_values);
                 self.allocator.free(item.raw_before);
             }
             updates.deinit(self.allocator);
@@ -7652,11 +7788,10 @@ pub const Database = struct {
             }
         };
 
-        while (cursor.next() catch null) |entry| {
+        while (cursor.next() catch return EngineError.StorageError) |entry| {
             defer self.allocator.free(entry.key);
 
             // Deserialize row (handle MVCC header if present)
-            var values: []Value = undefined;
             var original_xmin: u32 = mvcc_mod.INVALID_XID;
             if (isVersionedRowData(entry.value)) {
                 // MVCC row: check visibility first
@@ -7715,19 +7850,12 @@ pub const Database = struct {
                         }
                     }
                 }
-                values = executor_mod.deserializeRow(
-                    self.allocator,
-                    entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                ) catch {
-                    self.allocator.free(entry.value);
-                    continue;
-                };
-            } else {
-                values = executor_mod.deserializeRow(self.allocator, entry.value) catch {
-                    self.allocator.free(entry.value);
-                    continue;
-                };
             }
+            const stored_row = self.readRow(self.allocator, &table_info, entry.value) catch {
+                self.allocator.free(entry.value);
+                continue;
+            };
+            const values = stored_row.values;
             self.allocator.free(entry.value);
 
             var row = Row{
@@ -7787,8 +7915,6 @@ pub const Database = struct {
             };
             defer self.allocator.free(fresh_value_bytes);
 
-            // Deserialize the fresh row values
-            var fresh_values: []Value = undefined;
             if (isVersionedRowData(fresh_value_bytes)) {
                 // MVCC row: check visibility of the fresh version
                 if (mvcc_ctx) |ctx| {
@@ -7833,29 +7959,17 @@ pub const Database = struct {
                         }
                     }
                 }
-                fresh_values = executor_mod.deserializeRow(
-                    self.allocator,
-                    fresh_value_bytes[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                ) catch {
-                    for (row.values) |v| v.free(self.allocator);
-                    self.allocator.free(row.values);
-                    continue;
-                };
-            } else {
-                fresh_values = executor_mod.deserializeRow(
-                    self.allocator,
-                    fresh_value_bytes,
-                ) catch {
-                    for (row.values) |v| v.free(self.allocator);
-                    self.allocator.free(row.values);
-                    continue;
-                };
             }
+            const fresh_row = self.readRow(self.allocator, &table_info, fresh_value_bytes) catch {
+                for (row.values) |v| v.free(self.allocator);
+                self.allocator.free(row.values);
+                continue;
+            };
 
             // Free the old stale values and replace with fresh ones
             for (row.values) |v| v.free(self.allocator);
             self.allocator.free(row.values);
-            row.values = fresh_values;
+            row.values = fresh_row.values;
 
             // Duplicate the pre-update raw row bytes for the undo log (issue #125
             // step 4/8). fresh_value_bytes itself is freed by the defer above;
@@ -7995,7 +8109,7 @@ pub const Database = struct {
                     .key = key_copy,
                     .value = new_data,
                     .old_values = old_values,
-                    .original_xmin = original_xmin,
+                    .new_values = row.values,
                     .header = update_header,
                     .raw_before = raw_before,
                 },
@@ -8009,46 +8123,23 @@ pub const Database = struct {
                 self.allocator.free(row.values);
                 return EngineError.OutOfMemory;
             };
-
-            for (row.values) |v| v.free(self.allocator);
-            self.allocator.free(row.values);
         }
 
         // Apply updates (delete + re-insert) and maintain indexes
         const rows_updated = updates.items.len;
-        for (updates.items) |item| {
-            // Record physical undo before applying the change (issue #125 fix,
-            // step 4/8): before_data is the raw pre-update row bytes, after_data
-            // is the raw post-update row bytes that get written into the tree.
-            self.recordUndo(
-                actual_table,
-                item.key,
-                item.raw_before,
-                item.value,
-            ) catch return EngineError.OutOfMemory;
-
-            // Remove old index entries
-            self.deleteIndexEntries(&table_info, item.old_values, item.key);
-
-            tree.delete(item.key) catch {};
-            tree.insert(item.key, item.value) catch {};
-
-            // Add new index entries: deserialize new row values for index
-            const idx_data = if (isVersionedRowData(item.value))
-                item.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-            else
-                item.value;
-            const new_values = executor_mod.deserializeRow(self.allocator, idx_data) catch continue;
-            defer {
-                for (new_values) |v| v.free(self.allocator);
-                self.allocator.free(new_values);
+        // All rows get their new values before any of them is checked against a unique index.
+        inline for (.{ updateRow, indexUpdatedRow }) |step| {
+            for (updates.items) |item| {
+                const update: RowUpdate = .{
+                    .key = item.key,
+                    .old_data = item.raw_before,
+                    .old_values = item.old_values,
+                    .new_data = item.value,
+                    .new_values = item.new_values,
+                    .new_header = item.header,
+                };
+                step(self, &table_info, update) catch |err| return rowWriteError(err);
             }
-            self.insertIndexEntries(
-                &table_info,
-                new_values,
-                item.key,
-                item.header,
-            ) catch {};
         }
 
         // Track updates for auto-vacuum (each update creates a dead tuple)
@@ -8437,9 +8528,8 @@ pub const Database = struct {
             }
         };
 
-        while (cursor.next() catch null) |entry| {
+        while (cursor.next() catch return EngineError.StorageError) |entry| {
             // Deserialize row for predicate check and index maintenance
-            var values: []Value = undefined;
             if (isVersionedRowData(entry.value)) {
                 // MVCC row: check visibility first
                 if (mvcc_ctx_del) |ctx| {
@@ -8470,21 +8560,13 @@ pub const Database = struct {
                         }
                     }
                 }
-                values = executor_mod.deserializeRow(
-                    self.allocator,
-                    entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                ) catch {
-                    self.allocator.free(entry.value);
-                    self.allocator.free(entry.key);
-                    continue;
-                };
-            } else {
-                values = executor_mod.deserializeRow(self.allocator, entry.value) catch {
-                    self.allocator.free(entry.value);
-                    self.allocator.free(entry.key);
-                    continue;
-                };
             }
+            const stored_row = self.readRow(self.allocator, &table_info, entry.value) catch {
+                self.allocator.free(entry.value);
+                self.allocator.free(entry.key);
+                continue;
+            };
+            const values = stored_row.values;
             // Note: entry.value (raw pre-delete row bytes) is kept alive here —
             // it's needed for the undo-log before_data (issue #125 step 3/8) and
             // is freed either below on early-exit or via DeleteEntry.raw_value.
@@ -8542,25 +8624,14 @@ pub const Database = struct {
                 self.allocator.free(values);
                 self.allocator.free(entry.key);
                 self.allocator.free(entry.value);
-                continue;
+                return EngineError.OutOfMemory;
             };
         }
 
         const rows_deleted = deletes.items.len;
         for (deletes.items) |d| {
-            // Record physical undo before removing the row (issue #125 fix,
-            // step 3/8): before_data is the raw pre-delete row bytes,
-            // after_data is null since the row no longer exists.
-            self.recordUndo(
-                actual_table,
-                d.key,
-                d.raw_value,
-                null,
-            ) catch return EngineError.OutOfMemory;
-
-            // Remove index entries before deleting the row
-            self.deleteIndexEntries(&table_info, d.values, d.key);
-            tree.delete(d.key) catch {};
+            self.deleteRow(&table_info, d.key, d.raw_value, d.values) catch |err|
+                return rowWriteError(err);
         }
 
         // Track deletes for auto-vacuum (each delete creates a dead tuple)
@@ -8778,16 +8849,6 @@ pub const Database = struct {
                 else => EngineError.ExecutionError,
             };
         };
-
-        const implicit_txn = self.current_txn == null;
-        if (implicit_txn) {
-            try self.beginTransaction(.read_committed);
-        }
-        errdefer {
-            if (implicit_txn) {
-                self.rollbackTransaction() catch {};
-            }
-        }
 
         var target_info = self.catalog.getTable(
             merge.target,
@@ -9173,15 +9234,18 @@ pub const Database = struct {
                             defer self.allocator.free(del_entry.key);
                             defer self.allocator.free(del_entry.value);
 
-                            // Record undo before deleting (issue #125 step 6/8)
-                            self.recordUndo(
-                                merge.target,
-                                del_entry.key,
+                            const row = self.readRow(
+                                self.allocator,
+                                &target_info,
                                 del_entry.value,
-                                null,
-                            ) catch return EngineError.OutOfMemory;
-
-                            target_tree.delete(key) catch return EngineError.StorageError;
+                            ) catch return EngineError.ExecutionError;
+                            defer row.deinit(self.allocator);
+                            self.deleteRow(
+                                &target_info,
+                                key,
+                                del_entry.value,
+                                row.values,
+                            ) catch |err| return rowWriteError(err);
                             rows_affected += 1;
                         },
                         .update => |upd| {
@@ -9195,23 +9259,20 @@ pub const Database = struct {
                             defer self.allocator.free(cur_entry.key);
                             defer self.allocator.free(cur_entry.value);
 
-                            const upd_raw_bytes = if (mvcc_mod.isVersionedRow(cur_entry.value))
-                                cur_entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                            else
-                                cur_entry.value;
-                            const tgt_vals = deserializeRow(self.allocator, upd_raw_bytes) catch
-                                return EngineError.ExecutionError;
-                            defer {
-                                for (tgt_vals) |v| v.free(self.allocator);
-                                self.allocator.free(tgt_vals);
-                            }
+                            const tgt_row = self.readRow(
+                                self.allocator,
+                                &target_info,
+                                cur_entry.value,
+                            ) catch return EngineError.ExecutionError;
+                            defer tgt_row.deinit(self.allocator);
+                            const tgt_vals = tgt_row.values;
 
                             var updated = self.allocator.alloc(
                                 Value,
                                 tgt_vals.len,
                             ) catch return EngineError.OutOfMemory;
                             var updated_inited: usize = 0;
-                            errdefer {
+                            defer {
                                 for (updated[0..updated_inited]) |v| v.free(self.allocator);
                                 self.allocator.free(updated);
                             }
@@ -9221,11 +9282,6 @@ pub const Database = struct {
                                 ) catch return EngineError.OutOfMemory;
                                 updated_inited += 1;
                             }
-                            defer {
-                                for (updated) |v| v.free(self.allocator);
-                                self.allocator.free(updated);
-                            }
-
                             for (upd.assignments) |assign| {
                                 var col_idx: ?usize = null;
                                 for (target_info.columns, 0..) |col, i| {
@@ -9248,33 +9304,13 @@ pub const Database = struct {
                                 }
                             }
 
-                            const new_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(
-                                    self.io,
-                                    txn.xid,
-                                ) catch return EngineError.TransactionError;
-                                const hdr = TupleHeader.forInsert(txn.xid, cid);
-                                break :blk mvcc_mod.serializeVersionedRow(
-                                    self.allocator,
-                                    hdr,
-                                    updated,
-                                ) catch return EngineError.OutOfMemory;
-                            } else serializeRow(self.allocator, updated) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(new_data);
-                            target_tree.delete(key) catch return EngineError.StorageError;
-                            target_tree.insert(key, new_data) catch return EngineError.StorageError;
-
-                            // Record undo after mutations succeed (issue #125 step 6/8)
-                            // cur_entry.value and new_data are still in scope (defers fire at end
-                            // of block)
-                            self.recordUndo(
-                                merge.target,
+                            self.rewriteRow(
+                                &target_info,
                                 key,
                                 cur_entry.value,
-                                new_data,
-                            ) catch return EngineError.OutOfMemory;
-
+                                tgt_vals,
+                                updated,
+                            ) catch |err| return rowWriteError(err);
                             rows_affected += 1;
                         },
                         .insert => {}, // INSERT is not valid for WHEN MATCHED
@@ -9356,43 +9392,27 @@ pub const Database = struct {
                                 }
                             }
 
-                            const row_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(
-                                    self.io,
-                                    txn.xid,
-                                ) catch return EngineError.TransactionError;
-                                const hdr = TupleHeader.forInsert(txn.xid, cid);
-                                break :blk mvcc_mod.serializeVersionedRow(
-                                    self.allocator,
-                                    hdr,
-                                    row_vals.items,
-                                ) catch return EngineError.OutOfMemory;
-                            } else serializeRow(self.allocator, row_vals.items) catch
-                                return EngineError.OutOfMemory;
+                            const txn = self.current_txn orelse
+                                return EngineError.TransactionError;
+                            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
+                                return EngineError.TransactionError;
+                            const header = TupleHeader.forInsert(txn.xid, cid);
+                            const row_data = mvcc_mod.serializeVersionedRow(
+                                self.allocator,
+                                header,
+                                row_vals.items,
+                            ) catch return EngineError.OutOfMemory;
                             defer self.allocator.free(row_data);
 
                             var key_buf: [8]u8 = undefined;
                             std.mem.writeInt(u64, &key_buf, next_key_num, .big);
-                            const ins_key = self.allocator.dupe(
-                                u8,
+                            self.insertRow(
+                                &target_info,
                                 &key_buf,
-                            ) catch return EngineError.OutOfMemory;
-                            defer self.allocator.free(ins_key);
-
-                            target_tree.insert(
-                                ins_key,
                                 row_data,
-                            ) catch return EngineError.StorageError;
-
-                            // Record undo after insert succeeds (issue #125 step 6/8)
-                            // row_data is still in scope (defer fires at end of block)
-                            self.recordUndo(
-                                merge.target,
-                                ins_key,
-                                null,
-                                row_data,
-                            ) catch return EngineError.OutOfMemory;
-
+                                row_vals.items,
+                                header,
+                            ) catch |err| return rowWriteError(err);
                             rows_affected += 1;
                         },
                         else => {}, // UPDATE/DELETE not valid for WHEN NOT MATCHED
@@ -9490,15 +9510,18 @@ pub const Database = struct {
                             defer self.allocator.free(del_entry.key);
                             defer self.allocator.free(del_entry.value);
 
-                            // Record undo before deleting (issue #125 step 6/8)
-                            self.recordUndo(
-                                merge.target,
-                                del_entry.key,
+                            const row = self.readRow(
+                                self.allocator,
+                                &target_info,
                                 del_entry.value,
-                                null,
-                            ) catch return EngineError.OutOfMemory;
-
-                            target_tree.delete(key) catch return EngineError.StorageError;
+                            ) catch return EngineError.ExecutionError;
+                            defer row.deinit(self.allocator);
+                            self.deleteRow(
+                                &target_info,
+                                key,
+                                del_entry.value,
+                                row.values,
+                            ) catch |err| return rowWriteError(err);
                             rows_affected += 1;
                         },
                         .update => |upd| {
@@ -9512,23 +9535,20 @@ pub const Database = struct {
                             defer self.allocator.free(upd_entry.key);
                             defer self.allocator.free(upd_entry.value);
 
-                            const upd_raw = if (mvcc_mod.isVersionedRow(upd_entry.value))
-                                upd_entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                            else
-                                upd_entry.value;
-                            const upd_tgt_vals = deserializeRow(self.allocator, upd_raw) catch
-                                return EngineError.ExecutionError;
-                            defer {
-                                for (upd_tgt_vals) |v| v.free(self.allocator);
-                                self.allocator.free(upd_tgt_vals);
-                            }
+                            const upd_tgt_row = self.readRow(
+                                self.allocator,
+                                &target_info,
+                                upd_entry.value,
+                            ) catch return EngineError.ExecutionError;
+                            defer upd_tgt_row.deinit(self.allocator);
+                            const upd_tgt_vals = upd_tgt_row.values;
 
                             var updated = self.allocator.alloc(
                                 Value,
                                 upd_tgt_vals.len,
                             ) catch return EngineError.OutOfMemory;
                             var updated_inited: usize = 0;
-                            errdefer {
+                            defer {
                                 for (updated[0..updated_inited]) |v| v.free(self.allocator);
                                 self.allocator.free(updated);
                             }
@@ -9538,11 +9558,6 @@ pub const Database = struct {
                                 ) catch return EngineError.OutOfMemory;
                                 updated_inited += 1;
                             }
-                            defer {
-                                for (updated) |v| v.free(self.allocator);
-                                self.allocator.free(updated);
-                            }
-
                             // Evaluate assignments using target row as context.
                             // Use unqualified names so bare refs (e.g. "priority") resolve;
                             // getQualifiedColumn falls back to getColumn so qualified refs also
@@ -9581,33 +9596,13 @@ pub const Database = struct {
                                 }
                             }
 
-                            const new_data = if (self.current_txn) |txn| blk: {
-                                const cid = self.tm.getCurrentCid(
-                                    self.io,
-                                    txn.xid,
-                                ) catch return EngineError.TransactionError;
-                                const hdr = TupleHeader.forInsert(txn.xid, cid);
-                                break :blk mvcc_mod.serializeVersionedRow(
-                                    self.allocator,
-                                    hdr,
-                                    updated,
-                                ) catch return EngineError.OutOfMemory;
-                            } else serializeRow(self.allocator, updated) catch
-                                return EngineError.OutOfMemory;
-                            defer self.allocator.free(new_data);
-                            target_tree.delete(key) catch return EngineError.StorageError;
-                            target_tree.insert(key, new_data) catch return EngineError.StorageError;
-
-                            // Record undo after mutations succeed (issue #125 step 6/8)
-                            // upd_entry.value and new_data are still in scope (defers fire at end
-                            // of block)
-                            self.recordUndo(
-                                merge.target,
+                            self.rewriteRow(
+                                &target_info,
                                 key,
                                 upd_entry.value,
-                                new_data,
-                            ) catch return EngineError.OutOfMemory;
-
+                                upd_tgt_vals,
+                                updated,
+                            ) catch |err| return rowWriteError(err);
                             rows_affected += 1;
                         },
                         .insert => {}, // not valid
@@ -9616,11 +9611,6 @@ pub const Database = struct {
                 }
             }
         }
-
-        if (implicit_txn) {
-            try self.commitTransaction();
-        }
-        self.commitWal() catch {};
 
         return .{ .rows_affected = rows_affected, .message = "MERGE" };
     }
@@ -10252,46 +10242,17 @@ pub const Database = struct {
                     };
                 };
 
-                for (tr.names) |tbl_name| {
-                    var table_info = self.catalog.getTable(tbl_name) catch {
-                        return EngineError.TableNotFound;
-                    };
-                    defer table_info.deinit(self.allocator);
-
-                    var tree = BTree.init(self.pool, table_info.data_root_page_id);
-                    var cursor = Cursor.init(self.allocator, &tree);
-                    defer cursor.deinit();
-                    cursor.seekFirst() catch {
-                        continue;
-                    };
-
-                    var keys_to_delete = std.ArrayListUnmanaged([]u8).empty;
-                    defer {
-                        for (keys_to_delete.items) |k| self.allocator.free(k);
-                        keys_to_delete.deinit(self.allocator);
-                    }
-
-                    while (cursor.next() catch null) |entry| {
-                        defer self.allocator.free(entry.value);
-                        const raw = if (isVersionedRowData(entry.value))
-                            entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
+                const statement = try self.beginWrite();
+                for (tr.names) |table_name| {
+                    self.truncateTable(table_name) catch |err| {
+                        try self.undoWrite(statement);
+                        return if (err == error.TableNotFound)
+                            EngineError.TableNotFound
                         else
-                            entry.value;
-                        if (deserializeRow(self.allocator, raw)) |vals| {
-                            self.deleteIndexEntries(&table_info, vals, entry.key);
-                            for (vals) |v| v.free(self.allocator);
-                            self.allocator.free(vals);
-                        } else |_| {}
-                        keys_to_delete.append(self.allocator, entry.key) catch {
-                            self.allocator.free(entry.key);
-                            continue;
-                        };
-                    }
-
-                    for (keys_to_delete.items) |k| {
-                        tree.delete(k) catch {};
-                    }
+                            rowWriteError(err);
+                    };
                 }
+                try self.finishWrite(statement);
 
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
@@ -10317,6 +10278,7 @@ pub const Database = struct {
             .transaction => |txn| {
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
+                arena = null; // Prevent errdefer from double-freeing
                 switch (txn) {
                     .begin => |begin_stmt| {
                         const isolation: mvcc_mod.IsolationLevel =
@@ -10334,8 +10296,11 @@ pub const Database = struct {
                         return .{ .message = "BEGIN" };
                     },
                     .commit => {
-                        self.commitTransaction() catch {
-                            return .{ .message = "WARNING: there is no transaction in progress" };
+                        self.commitTransaction() catch |err| switch (err) {
+                            EngineError.NoActiveTransaction => return .{
+                                .message = "WARNING: there is no transaction in progress",
+                            },
+                            else => return err,
                         };
                         return .{ .message = "COMMIT" };
                     },
@@ -10355,10 +10320,11 @@ pub const Database = struct {
                             };
                             return .{ .message = "ROLLBACK" };
                         } else {
-                            self.rollbackTransaction() catch {
-                                return .{
+                            self.rollbackTransaction() catch |err| switch (err) {
+                                EngineError.NoActiveTransaction => return .{
                                     .message = "WARNING: there is no transaction in progress",
-                                };
+                                },
+                                else => return err,
                             };
                             return .{ .message = "ROLLBACK" };
                         }
@@ -10742,227 +10708,10 @@ pub const Database = struct {
                 return .{ .message = "ALTER TABLE" };
             },
             .create_index => |ci| {
-                // Check if write operations are allowed (standby mode check)
-                self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
-                    return switch (err) {
-                        error.WriteOperationNotAllowed => EngineError.TransactionError,
-                        else => EngineError.ExecutionError,
-                    };
-                };
-
-                // Get the table
-                var table_info = self.catalog.getTable(ci.table) catch |err| {
-                    return switch (err) {
-                        error.TableNotFound => EngineError.TableNotFound,
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
-                defer table_info.deinit(self.allocator);
-
-                // Extract column name from the first OrderByItem
-                if (ci.columns.len == 0) return EngineError.ExecutionError;
-                const col_name = if (ci.columns[0].expr.* == .column_ref)
-                    ci.columns[0].expr.column_ref.name
-                else
-                    return EngineError.ExecutionError;
-
-                // Check if index already exists
-                if (table_info.findIndex(col_name) != null) {
-                    if (ci.if_not_exists) {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        const message =
-                            if (ci.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
-                        return .{ .message = message };
-                    }
-                    return EngineError.TableAlreadyExists;
-                }
-
-                // Find the column index in the table
-                var col_idx: u16 = 0;
-                var found = false;
-                for (table_info.columns, 0..) |col, i| {
-                    if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
-                        col_idx = @intCast(i);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) return EngineError.ExecutionError;
-
-                // Determine index type BEFORE allocating page
-                var idx_type = catalog_mod.IndexType.btree;
-                if (ci.index_type) |type_str| {
-                    if (std.ascii.eqlIgnoreCase(type_str, "hash")) {
-                        idx_type = catalog_mod.IndexType.hash;
-                    } else if (std.ascii.eqlIgnoreCase(type_str, "gist")) {
-                        idx_type = catalog_mod.IndexType.gist;
-                    } else if (std.ascii.eqlIgnoreCase(type_str, "gin")) {
-                        idx_type = catalog_mod.IndexType.gin;
-                    } else if (std.ascii.eqlIgnoreCase(type_str, "btree")) {
-                        idx_type = catalog_mod.IndexType.btree;
-                    }
-                }
-
-                // Resolve GIN operator class for native storage (if applicable)
-                var gin_opclass = catalog_mod.GinOpClass.none;
-                if (idx_type == .gin) {
-                    gin_opclass = resolveGinOpClass(table_info.columns[col_idx].column_type);
-                }
-
-                const idx_root_id = try self.createIndexRootPage(idx_type, gin_opclass);
-
-                // Build a new indexes array with the new index added
-                const new_indexes = self.allocator.alloc(
-                    catalog_mod.IndexInfo,
-                    table_info.indexes.len + 1,
-                ) catch {
-                    return EngineError.OutOfMemory;
-                };
-                defer self.allocator.free(new_indexes);
-
-                @memcpy(new_indexes[0..table_info.indexes.len], table_info.indexes);
-
-                // Allocate and duplicate included_columns
-                const included_dup = self.allocator.alloc(
-                    []const u8,
-                    ci.included_columns.len,
-                ) catch {
-                    return EngineError.OutOfMemory;
-                };
-                for (ci.included_columns, 0..) |inc_col, i| {
-                    included_dup[i] = self.allocator.dupe(u8, inc_col) catch {
-                        return EngineError.OutOfMemory;
-                    };
-                }
-
-                // idx_type already determined above before page allocation
-                // Set initial state: BUILDING if concurrent, VALID otherwise
-                const initial_state: catalog_mod.IndexState =
-                    if (ci.concurrently) .building else .valid;
-                new_indexes[table_info.indexes.len] = .{
-                    .index_name = self.allocator.dupe(u8, ci.name) catch {
-                        return EngineError.OutOfMemory;
-                    },
-                    .column_name = self.allocator.dupe(u8, col_name) catch {
-                        return EngineError.OutOfMemory;
-                    },
-                    .column_index = col_idx,
-                    .root_page_id = idx_root_id,
-                    .included_columns = included_dup,
-                    .index_type = idx_type,
-                    .is_unique = ci.unique,
-                    .state = initial_state,
-                    .gin_opclass = gin_opclass,
-                    .covering_storage = ci.included_columns.len > 0 and idx_type == .btree,
-                    .composite_key = idx_type == .btree and !ci.unique,
-                };
-
-                // Serialize the updated table and store in catalog
-                const value = catalog_mod.serializeTableFull(
-                    self.allocator,
-                    table_info.columns,
-                    table_info.table_constraints,
-                    new_indexes,
-                    table_info.data_root_page_id,
-                ) catch {
-                    // Free the allocated strings for the new index since we're bailing out
-                    self.allocator.free(new_indexes[table_info.indexes.len].index_name);
-                    self.allocator.free(new_indexes[table_info.indexes.len].column_name);
-                    for (included_dup) |incl| self.allocator.free(incl);
-                    self.allocator.free(included_dup);
-                    return EngineError.OutOfMemory;
-                };
-                defer self.allocator.free(value);
-
-                // Free the allocated strings for the new index since they're now in the serialized
-                // buffer
-                self.allocator.free(new_indexes[table_info.indexes.len].index_name);
-                self.allocator.free(new_indexes[table_info.indexes.len].column_name);
-                for (included_dup) |incl| self.allocator.free(incl);
-                self.allocator.free(included_dup);
-
-                self.catalog.tree.delete(ci.table) catch {
-                    return EngineError.StorageError;
-                };
-                self.catalog.tree.insert(ci.table, value) catch {
-                    return EngineError.StorageError;
-                };
-
-                // If index was created CONCURRENTLY, transition from BUILDING to VALID
-                // after the synchronous index build completes
-                if (ci.concurrently) {
-                    // Fetch the updated table info to get the newly added index
-                    var updated_table_info = self.catalog.getTable(ci.table) catch |err| {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        return switch (err) {
-                            error.TableNotFound => EngineError.TableNotFound,
-                            error.OutOfMemory => EngineError.OutOfMemory,
-                            else => EngineError.StorageError,
-                        };
-                    };
-                    defer updated_table_info.deinit(self.allocator);
-
-                    // Find the newly created index and transition it from BUILDING to VALID
-                    const new_indexes_updated = self.allocator.alloc(
-                        catalog_mod.IndexInfo,
-                        updated_table_info.indexes.len,
-                    ) catch {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        return EngineError.OutOfMemory;
-                    };
-                    defer self.allocator.free(new_indexes_updated);
-
-                    @memcpy(new_indexes_updated, updated_table_info.indexes);
-
-                    // Find the index we just created and update its state to VALID
-                    for (new_indexes_updated) |*idx| {
-                        if (std.ascii.eqlIgnoreCase(idx.index_name, ci.name)) {
-                            idx.state = .valid;
-                            break;
-                        }
-                    }
-
-                    // Serialize and update the catalog with the new state
-                    const updated_value = catalog_mod.serializeTableFull(
-                        self.allocator,
-                        updated_table_info.columns,
-                        updated_table_info.table_constraints,
-                        new_indexes_updated,
-                        updated_table_info.data_root_page_id,
-                    ) catch {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        return EngineError.OutOfMemory;
-                    };
-                    defer self.allocator.free(updated_value);
-
-                    self.catalog.tree.delete(ci.table) catch {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        return EngineError.StorageError;
-                    };
-                    self.catalog.tree.insert(ci.table, updated_value) catch {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
-                        return EngineError.StorageError;
-                    };
-                }
-
+                const result = try self.executeCreateIndex(&ci);
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
-
-                // Return appropriate message based on concurrently flag
-                const message =
-                    if (ci.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
-                return .{ .message = message };
+                return result;
             },
             .drop_index => |di| {
                 // Check if write operations are allowed (standby mode check)
@@ -11300,7 +11049,12 @@ pub const Database = struct {
             },
             .merge => |m| {
                 // MERGE is executed directly as a special DML operation
-                const result = try self.executeMerge(arena.?, &m);
+                const statement = try self.beginWrite();
+                const result = self.executeMerge(arena.?, &m) catch |err| {
+                    try self.undoWrite(statement);
+                    return err;
+                };
+                try self.finishWrite(statement);
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
                 arena = null; // prevent errdefer from double-freeing
@@ -11538,6 +11292,99 @@ pub const Database = struct {
 
     // ── REINDEX ──────────────────────────
 
+    fn executeCreateIndex(
+        self: *Database,
+        stmt: *const ast_mod.CreateIndexStmt,
+    ) EngineError!QueryResult {
+        self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
+            error.WriteOperationNotAllowed => EngineError.TransactionError,
+            else => EngineError.ExecutionError,
+        };
+        const message =
+            if (stmt.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
+
+        const table_info = self.catalog.getTable(stmt.table) catch |err| return switch (err) {
+            error.TableNotFound => EngineError.TableNotFound,
+            error.OutOfMemory => EngineError.OutOfMemory,
+            else => EngineError.StorageError,
+        };
+        defer table_info.deinit(self.allocator);
+
+        // Only the first column is indexed.
+        if (stmt.columns.len == 0) return EngineError.ExecutionError;
+        const column_name = switch (stmt.columns[0].expr.*) {
+            .column_ref => |ref| ref.name,
+            else => return EngineError.ExecutionError,
+        };
+        if (table_info.findIndex(column_name) != null) {
+            if (stmt.if_not_exists) return .{ .message = message };
+            return EngineError.TableAlreadyExists;
+        }
+        const column_index = for (table_info.columns, 0..) |col, i| {
+            if (std.ascii.eqlIgnoreCase(col.name, column_name)) break i;
+        } else return EngineError.ExecutionError;
+
+        const index_type = if (stmt.index_type) |name| indexTypeFromName(name) else .btree;
+        const gin_opclass: catalog_mod.GinOpClass = if (index_type == .gin)
+            resolveGinOpClass(table_info.columns[column_index].column_type)
+        else
+            .none;
+
+        const index: catalog_mod.IndexInfo = .{
+            .index_name = stmt.name,
+            .column_name = column_name,
+            .column_index = @intCast(column_index),
+            .root_page_id = try self.createIndexRootPage(index_type, gin_opclass),
+            .included_columns = stmt.included_columns,
+            .index_type = index_type,
+            .is_unique = stmt.unique,
+            .state = .valid,
+            .gin_opclass = gin_opclass,
+            .covering_storage = stmt.included_columns.len > 0 and index_type == .btree,
+            .composite_key = index_type == .btree and !stmt.unique,
+        };
+        // The table gets the index only once the entries of all rows are in it. Until then,
+        // nothing can use it, so CONCURRENTLY needs no other way of building it.
+        try self.fillIndex(&table_info, index);
+        try self.addIndexToTable(&table_info, index);
+        self.commitWal() catch {};
+
+        return .{ .message = message };
+    }
+
+    fn indexTypeFromName(name: []const u8) catalog_mod.IndexType {
+        for (std.enums.values(catalog_mod.IndexType)) |index_type| {
+            if (std.ascii.eqlIgnoreCase(name, @tagName(index_type))) return index_type;
+        }
+        return .btree;
+    }
+
+    /// Store a table with one more index in the catalog.
+    fn addIndexToTable(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        index: catalog_mod.IndexInfo,
+    ) EngineError!void {
+        const indexes = try std.mem.concat(
+            self.allocator,
+            catalog_mod.IndexInfo,
+            &.{ table_info.indexes, &.{index} },
+        );
+        defer self.allocator.free(indexes);
+
+        const value = catalog_mod.serializeTableFull(
+            self.allocator,
+            table_info.columns,
+            table_info.table_constraints,
+            indexes,
+            table_info.data_root_page_id,
+        ) catch return EngineError.OutOfMemory;
+        defer self.allocator.free(value);
+
+        self.catalog.tree.delete(table_info.name) catch return EngineError.StorageError;
+        self.catalog.tree.insert(table_info.name, value) catch return EngineError.StorageError;
+    }
+
     fn executeReindex(self: *Database, stmt: ast_mod.ReindexStmt) EngineError!QueryResult {
         switch (stmt) {
             .index => |index_name| try self.reindexIndex(index_name),
@@ -11657,9 +11504,7 @@ pub const Database = struct {
     /// Add an entry for every row of the table to `index`.
     ///
     /// Rows of running transactions get their entry too, as in the write path: index scans
-    /// check visibility themselves. Dead rows get none. A rejected INSERT leaves its row in the
-    /// table until VACUUM removes it, and in a unique index that row would clash with the one
-    /// it was rejected for.
+    /// check visibility themselves. Dead rows get none. Only a ROLLBACK that failed leaves any.
     fn fillIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
@@ -11678,35 +11523,19 @@ pub const Database = struct {
                 self.allocator.free(entry.value);
             }
 
-            // Rows written outside a transaction have no MVCC header.
-            const is_versioned = isVersionedRowData(entry.value);
-            const header = if (is_versioned)
-                TupleHeader.deserialize(entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE])
-            else
-                TupleHeader.forInsert(0, 0);
-            if (is_versioned) {
-                if (vacuum_mod.isDeadTuple(self.io, header, self.tm, vacuum_horizon)) continue;
-            }
-            const row_bytes = if (is_versioned)
-                entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-            else
-                entry.value;
-
-            const values = executor_mod.deserializeRow(
-                self.allocator,
-                row_bytes,
-            ) catch return EngineError.StorageError;
-            defer {
-                for (values) |v| v.free(self.allocator);
-                self.allocator.free(values);
+            const row = self.readRow(self.allocator, table_info, entry.value) catch
+                return EngineError.StorageError;
+            defer row.deinit(self.allocator);
+            if (isVersionedRowData(entry.value)) {
+                if (vacuum_mod.isDeadTuple(self.io, row.header, self.tm, vacuum_horizon)) continue;
             }
 
             self.insertIndexEntry(
                 table_info,
                 index,
-                values,
+                row.values,
                 entry.key,
-                header,
+                row.header,
             ) catch |err| return switch (err) {
                 error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
                 // Indexes that keep one row per value, like the one of a PRIMARY KEY.
@@ -50149,7 +49978,7 @@ test "phase 0b: deleteIndexEntries with composite_key=true removes only the spec
     try db.insertIndexEntries(&composite_table_info, &vals_2, &row_key_2_buf, header_2);
 
     // Delete the first row by calling deleteIndexEntries with its row_key and values
-    db.deleteIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf);
+    try db.deleteIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf);
 
     // Verify exactly one entry remains for "fruit"
     const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;

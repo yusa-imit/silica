@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
+  was `StorageError`.
+- Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
 - **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
   wherever there is a buffer pool. `BTree.create`, `HashIndex.create` and `GIN.create` make a new
   tree or index. The root of a tree keeps its page for good. `BufferPool.setWal` can fail.
@@ -178,6 +181,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows failed with `StorageError`.
 - An indexed value of more than about 2,000 bytes (half a page) fails with `StorageError`. Before, it
   damaged the index or crashed.
+- **Changes that failed or were rolled back stayed in the file**: a row that UNIQUE rejected was
+  there after a reopen, a statement that failed in the middle kept the rows it had already changed,
+  and so did a transaction that was open when the database was closed. A statement now takes effect
+  as a whole or not at all. ROLLBACK also takes back TRUNCATE, and index entries.
+- **UPDATE did not check UNIQUE and PRIMARY KEY**, and left the index without the row.
+  `UPDATE t SET id = id + 1` works in any row order.
+- **CREATE INDEX left out the rows that the table had**, so lookups missed them. It fills the index
+  now, and CREATE UNIQUE INDEX fails with `UniqueConstraintViolation` if there are duplicates.
+- MERGE and ON CONFLICT DO UPDATE did not update all indexes, and ON CONFLICT did not work on a
+  PRIMARY KEY.
+- `UPDATE t SET c = ...` crashed if ALTER TABLE had added the column `c` after the row was written.
+- COMMIT and ROLLBACK reported "no transaction in progress" for every error.
 - `ANALYZE`, `REINDEX DATABASE` and `VACUUM` without a table name crashed when the database had
   a view, a function, a DEFAULT, a CHECK or another object that is not a table (part of #195).
 - **REINDEX emptied the index** (#193): `REINDEX TABLE` and `REINDEX DATABASE` skipped every row

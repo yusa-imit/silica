@@ -160,6 +160,14 @@ pub fn build(b: *std.Build) void {
     const reopen_test_step = b.step("test-reopen", "Run the tests of reopened databases only");
     reopen_test_step.dependOn(&run_reopen_tests.step);
 
+    // The same with random statements, compared with SQLite. Needs Python 3.
+    const compare_sqlite = b.addSystemCommand(&.{"python3"});
+    compare_sqlite.addFileArg(b.path("tests/reopen/compare_sqlite.py"));
+    compare_sqlite.addArtifactArg(session_exe);
+    compare_sqlite.addPassthruArgs();
+    const sqlite_test_step = b.step("test-sqlite", "Compare random sessions with SQLite");
+    sqlite_test_step.dependOn(&compare_sqlite.step);
+
     // Add lib-only test step for debugging
     const lib_test_step = b.step("test-lib", "Run library tests only");
     lib_test_step.dependOn(&run_lib_unit_tests.step);
