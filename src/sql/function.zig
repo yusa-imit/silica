@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const array_function = @import("array_function.zig");
 const cast = @import("cast.zig");
 const math_function = @import("math_function.zig");
+const regexp_function = @import("regexp_function.zig");
 const text_function = @import("text_function.zig");
 const time_function = @import("time_function.zig");
 const Value = @import("executor.zig").Value;
@@ -15,6 +16,9 @@ const ColumnType = @FieldType(cast.Target, "column_type");
 pub const Error = @import("arithmetic.zig").Error || error{
     /// The function has no value there, such as the logarithm of 0.
     InvalidArgument,
+    /// Not a regular expression.
+    InvalidPattern,
+    UnsupportedPattern,
 };
 
 /// What a function takes at one place. Other types are errors, as in PostgreSQL.
@@ -98,8 +102,8 @@ pub const Function = struct {
 pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
-    array_function.functions ++ math_function.functions ++ text_function.functions ++
-        time_function.functions,
+    array_function.functions ++ math_function.functions ++ regexp_function.functions ++
+        text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

@@ -48,7 +48,11 @@ fn describeStatement(err: anyerror) ?Failure {
             .sqlstate = "22P04",
             .message = "the CSV has a quote without an end or a wrong number of fields in a row",
         },
-        error.InvalidPattern => .{ .sqlstate = "2201B", .message = "invalid regular expression" },
+        error.InvalidPattern => .{ .sqlstate = "2201B", .message = "the pattern is not valid" },
+        error.UnsupportedPattern => .{
+            .sqlstate = "0A000",
+            .message = "the regular expression has a part that is not supported, or is too large",
+        },
         error.ValueOutOfRange => .{
             .sqlstate = "22003",
             .message = "the value is too big or too long for the type",
