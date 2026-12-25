@@ -193,7 +193,18 @@ pub const Parser = struct {
 
     // ── Public API ─────────────────────────
 
-    /// Parse a single SQL statement. Returns null if at EOF.
+    /// Parse a text that holds one statement. A second statement is an error: the caller runs one,
+    /// and the other would be lost without a word. Returns null if there is no statement.
+    pub fn parseOnlyStatement(self: *Parser) Error!?ast.Stmt {
+        const stmt = try self.parseStatement() orelse return null;
+        while (self.match(.semicolon)) {}
+        if (self.check(.eof)) return stmt;
+        try self.addError(self.peek(), "expected one statement");
+        return error.ParseFailed;
+    }
+
+    /// Parse the next statement, up to its semicolon or the end of the text. Returns null if there
+    /// is no statement left.
     pub fn parseStatement(self: *Parser) Error!?ast.Stmt {
         while (self.match(.semicolon)) {}
 
@@ -236,8 +247,11 @@ pub const Parser = struct {
             },
         };
 
-        _ = self.match(.semicolon);
-        return stmt;
+        // Text that is left over is a mistake in the statement. `DELETE FROM t WEHRE id = 1` must
+        // not delete every row.
+        if (self.match(.semicolon) or self.check(.eof)) return stmt;
+        try self.addError(self.peek(), "expected ';' or the end of the statement");
+        return error.ParseFailed;
     }
 
     // ── SELECT ──────────────────────────
@@ -339,59 +353,7 @@ pub const Parser = struct {
             stmt.order_by = items.toOwnedSlice(a) catch return error.OutOfMemory;
         }
 
-        if (self.match(.kw_limit)) {
-            stmt.limit = try self.parseExpr(0);
-            if (self.match(.kw_offset)) {
-                stmt.offset = try self.parseExpr(0);
-            }
-        }
-
-        // SQL standard: OFFSET n [ROW|ROWS] (before FETCH or standalone)
-        if (stmt.offset == null and self.match(.kw_offset)) {
-            stmt.offset = try self.parseExpr(0);
-            // consume optional ROW or ROWS (kw_row/kw_rows are real keywords, not identifiers)
-            if (self.peek().type == .kw_row or self.peek().type == .kw_rows) {
-                _ = self.advance();
-            }
-        }
-
-        // Parse FETCH [FIRST|NEXT] n [ROW|ROWS] ONLY/WITH TIES (SQL standard LIMIT alternative)
-        if (self.peek().type == .identifier and
-            std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "fetch"))
-        {
-            _ = self.advance(); // consume "fetch"
-            // consume FIRST or NEXT (contextual keywords, tokenized as identifiers)
-            if (self.peek().type == .identifier and
-                (std.ascii.eqlIgnoreCase(
-                    self.lexeme(self.peek()),
-                    "first",
-                ) or std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "next")))
-            {
-                _ = self.advance();
-            }
-            stmt.limit = try self.parseExpr(0); // parse the count expression
-            // consume ROW or ROWS (real keywords kw_row/kw_rows)
-            if (self.peek().type == .kw_row or self.peek().type == .kw_rows) {
-                _ = self.advance();
-            }
-            // consume ONLY or WITH TIES
-            if (self.peek().type == .identifier and
-                std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "only"))
-            {
-                // ONLY is a contextual keyword, tokenized as identifier
-                _ = self.advance(); // consume ONLY
-            } else if (self.match(.kw_with)) {
-                // WITH is a real keyword (kw_with)
-                if (self.peek().type == .identifier and
-                    std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "ties"))
-                {
-                    _ = self.advance(); // consume TIES
-                    stmt.with_ties = true;
-                } else {
-                    return error.ParseFailed;
-                }
-            }
-        }
+        try self.parseSelectLimit(&stmt);
 
         // Parse FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE
         var locking_clauses = std.ArrayListUnmanaged(ast.LockingClause).empty;
@@ -439,9 +401,44 @@ pub const Parser = struct {
         }
         if (locking_clauses.items.len > 0) {
             stmt.locking_clauses = locking_clauses.toOwnedSlice(a) catch return error.OutOfMemory;
+            // PostgreSQL takes the limit after the lock too: FOR UPDATE SKIP LOCKED LIMIT 1.
+            try self.parseSelectLimit(&stmt);
         }
 
         return stmt;
+    }
+
+    /// Parse LIMIT n, OFFSET n and FETCH FIRST n ROWS, each at most once, in any order.
+    fn parseSelectLimit(self: *Parser, stmt: *ast.SelectStmt) Error!void {
+        while (true) {
+            if (stmt.limit == null and self.match(.kw_limit)) {
+                stmt.limit = try self.parseExpr(0);
+            } else if (stmt.offset == null and self.match(.kw_offset)) {
+                stmt.offset = try self.parseExpr(0);
+                if (!self.match(.kw_row)) _ = self.match(.kw_rows);
+            } else if (stmt.limit == null and self.matchWord("fetch")) {
+                if (!self.matchWord("first")) _ = self.matchWord("next");
+                stmt.limit = try self.parseExpr(0);
+                if (!self.match(.kw_row)) _ = self.match(.kw_rows);
+                if (self.match(.kw_with)) {
+                    if (!self.matchWord("ties")) return error.ParseFailed;
+                    stmt.with_ties = true;
+                } else {
+                    _ = self.matchWord("only");
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Match a word that is a keyword only in one place, so the tokenizer gives an identifier.
+    fn matchWord(self: *Parser, word: []const u8) bool {
+        const token = self.peek();
+        if (token.type != .identifier) return false;
+        if (!std.ascii.eqlIgnoreCase(self.lexeme(token), word)) return false;
+        _ = self.advance();
+        return true;
     }
 
     /// Parse the body of a SELECT (without CTEs, ORDER BY, LIMIT).
@@ -5650,6 +5647,24 @@ test "parse chained set operations" {
     try std.testing.expect(right.set_operation != null);
     try std.testing.expectEqual(ast.SetOpType.intersect, right.set_operation.?.op);
     try std.testing.expectEqualStrings("t3", right.set_operation.?.right.from.?.table_name.name);
+}
+
+test "parse LIMIT, OFFSET, FETCH and FOR UPDATE in every order" {
+    const texts = [_][]const u8{
+        "SELECT * FROM t LIMIT 2 OFFSET 3 FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t OFFSET 3 LIMIT 2 FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t OFFSET 3 ROWS FETCH FIRST 2 ROWS ONLY FOR UPDATE SKIP LOCKED",
+        "SELECT * FROM t FOR UPDATE SKIP LOCKED LIMIT 2 OFFSET 3;",
+        "SELECT * FROM t OFFSET 3 FOR UPDATE SKIP LOCKED FETCH NEXT 2 ROW ONLY",
+    };
+    for (texts) |text| {
+        var r = try testParseWithArena(text);
+        defer r.deinit();
+        const select = r.stmt.select;
+        try std.testing.expectEqual(2, select.limit.?.integer_literal);
+        try std.testing.expectEqual(3, select.offset.?.integer_literal);
+        try std.testing.expectEqual(1, select.locking_clauses.len);
+    }
 }
 
 test "parse set operation with ORDER BY and LIMIT" {
