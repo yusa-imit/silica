@@ -564,7 +564,10 @@ const App = struct {
 
         // Add table names
         const tables = self.db.catalog.listTables(self.allocator) catch &[_][]const u8{};
-        defer self.allocator.free(tables);
+        defer {
+            for (tables) |table| self.allocator.free(table);
+            self.allocator.free(tables);
+        }
 
         for (tables) |table_name| {
             if (std.ascii.startsWithIgnoreCase(table_name, prefix)) {
@@ -609,7 +612,10 @@ const App = struct {
         self.clearSchema();
 
         const tables = self.db.catalog.listTables(self.allocator) catch return;
-        defer self.allocator.free(tables);
+        defer {
+            for (tables) |table| self.allocator.free(table);
+            self.allocator.free(tables);
+        }
 
         for (tables) |table_name| {
             // Record that this index is a table name
@@ -685,105 +691,76 @@ const App = struct {
         entry.title_len = copy_len;
     }
 
+    /// Keep the texts of all rows for the result pane, and return how many there are.
+    fn collectRows(self: *App, rows: *silica.executor.RowIterator) !usize {
+        std.debug.assert(self.result_rows.items.len == 0);
+        while (try rows.next()) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            if (self.result_columns.items.len == 0) {
+                try self.result_columns.ensureTotalCapacity(self.allocator, row.columns.len);
+                for (row.columns) |column| {
+                    const name = try self.allocator.dupe(u8, column);
+                    self.result_columns.appendAssumeCapacity(name);
+                }
+            }
+            try self.result_rows.ensureUnusedCapacity(self.allocator, 1);
+            const cells = try self.allocator.alloc([]const u8, row.values.len);
+            var count: usize = 0;
+            errdefer {
+                for (cells[0..count]) |cell| self.allocator.free(cell);
+                self.allocator.free(cells);
+            }
+            for (cells, row.values) |*cell, value| {
+                cell.* = try valueToString(self.allocator, value);
+                count += 1;
+            }
+            self.result_rows.appendAssumeCapacity(cells);
+        }
+        return self.result_rows.items.len;
+    }
+
     fn executeSQL(self: *App) void {
         if (self.input_text.items.len == 0) return;
 
         self.clearResults();
-
         const start = Io.Clock.awake.now(self.io);
-        var result = self.db.exec(self.input_text.items) catch |err| {
-            const elapsed: u64 = @intCast(start.untilNow(self.io, .awake).toMilliseconds());
-            self.recordQueryTime(elapsed);
-            self.recordQueryHistory(self.input_text.items, false, elapsed);
-            self.recordActivity(self.input_text.items, false);
-            const msg = switch (err) {
-                error.ParseError => "SQL parse error.",
-                error.AnalysisError => "Semantic analysis error.",
-                error.PlanError => "Query planning error.",
-                error.ExecutionError => "Execution error.",
-                error.TableNotFound => "Table not found.",
-                error.TableAlreadyExists => "Table already exists.",
-                error.InvalidData => "Invalid data.",
-                else => "Database error.",
-            };
-            self.result_message = self.allocator.dupe(u8, msg) catch "";
-            self.updateStatus();
-            return;
-        };
-        defer result.close(self.allocator);
+        const failure: ?silica.failure.Failure =
+            if (self.runStatement()) null else |err| silica.failure.describe(err);
         const elapsed: u64 = @intCast(start.untilNow(self.io, .awake).toMilliseconds());
+        if (failure) |reason| {
+            self.clearResults(); // A part of an answer looks like a whole one.
+            self.result_message = self.allocator.dupe(u8, reason.message) catch "";
+        }
         self.recordQueryTime(elapsed);
-        self.recordQueryHistory(self.input_text.items, true, elapsed);
-        self.recordActivity(self.input_text.items, true);
+        self.recordQueryHistory(self.input_text.items, failure == null, elapsed);
+        self.recordActivity(self.input_text.items, failure == null);
+        self.updateStatus();
+    }
+
+    /// Execute the text of the input pane and keep its rows or its message.
+    fn runStatement(self: *App) !void {
+        var result = try self.db.exec(self.input_text.items);
+        defer result.close(self.allocator);
 
         // Copy SQL to plan buffer for bracket viewer
         const copy_len = @min(self.input_text.items.len, 512);
         @memcpy(self.plan_sql_buf[0..copy_len], self.input_text.items[0..copy_len]);
         self.plan_sql_len = copy_len;
 
-        if (result.rows != null) {
-            // Collect result rows
-            var row_count: usize = 0;
-            while (true) {
-                const maybe_row = result.rows.?.next() catch break;
-                if (maybe_row) |row| {
-                    // Copy column names from first row
-                    if (self.result_columns.items.len == 0 and row.columns.len > 0) {
-                        for (row.columns) |col| {
-                            const c = self.allocator.dupe(u8, col) catch continue;
-                            self.result_columns.append(self.allocator, c) catch {
-                                self.allocator.free(c);
-                                continue;
-                            };
-                        }
-                    }
-
-                    // Convert values to strings
-                    const cells = self.allocator.alloc([]const u8, row.values.len) catch continue;
-                    var valid = true;
-                    for (row.values, 0..) |val, i| {
-                        cells[i] = valueToString(self.allocator, val) catch {
-                            valid = false;
-                            for (cells[0..i]) |c| self.allocator.free(c);
-                            break;
-                        };
-                    }
-                    if (!valid) {
-                        self.allocator.free(cells);
-                        continue;
-                    }
-                    self.result_rows.append(self.allocator, cells) catch {
-                        for (cells) |c| self.allocator.free(c);
-                        self.allocator.free(cells);
-                        continue;
-                    };
-                    row_count += 1;
-                } else break;
-            }
-
-            self.result_message = std.fmt.allocPrint(
-                self.allocator,
-                "{d} row(s) returned",
-                .{row_count},
-            ) catch "";
-        } else if (result.message.len > 0) {
-            self.result_message = self.allocator.dupe(u8, result.message) catch "";
-            // Refresh schema after DDL
-            self.refreshSchema();
-        }
-
-        if (result.rows_affected > 0) {
-            if (self.result_message.len > 0) self.allocator.free(self.result_message);
-            self.result_message = std.fmt.allocPrint(
+        const row_count: ?usize = if (result.rows) |*rows| try self.collectRows(rows) else null;
+        self.result_message = if (result.rows_affected > 0)
+            try std.fmt.allocPrint(
                 self.allocator,
                 "{d} row(s) affected",
                 .{result.rows_affected},
-            ) catch "";
-            // Refresh schema after DML
-            self.refreshSchema();
-        }
-
-        self.updateStatus();
+            )
+        else if (row_count) |count|
+            try std.fmt.allocPrint(self.allocator, "{d} row(s) returned", .{count})
+        else
+            try self.allocator.dupe(u8, result.message);
+        // The statement can have changed the tables or the number of their rows.
+        if (row_count == null or result.rows_affected > 0) self.refreshSchema();
     }
 
     fn updateStatus(self: *App) void {
@@ -4281,6 +4258,30 @@ test "App init and deinit" {
 
     try std.testing.expectEqual(Pane.input, app.focus);
     try std.testing.expect(!app.should_quit);
+}
+
+test "the result pane has all rows of a statement or its error" {
+    const allocator = std.testing.allocator;
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    var app = App.init(std.testing.io, allocator, &db, ":memory:");
+    defer app.deinit();
+
+    const cases = [_]struct { sql: []const u8, rows: usize, message: []const u8 }{
+        .{ .sql = "CREATE TABLE t (a INTEGER)", .rows = 0, .message = "CREATE TABLE" },
+        .{ .sql = "INSERT INTO t VALUES (1), (0), (2)", .rows = 0, .message = "3 row(s) affected" },
+        .{ .sql = "SELECT a FROM t", .rows = 3, .message = "3 row(s) returned" },
+        .{ .sql = "SELECT 10 / a FROM t", .rows = 0, .message = "division by zero" },
+        .{ .sql = "SELECT a FROM t t t", .rows = 0, .message = "syntax error" },
+    };
+    for (cases) |case| {
+        app.input_text.clearRetainingCapacity();
+        try app.input_text.appendSlice(allocator, case.sql);
+        app.executeSQL();
+        try std.testing.expectEqual(case.rows, app.result_rows.items.len);
+        try std.testing.expectEqualStrings(case.message, app.result_message);
+    }
+    try std.testing.expectEqual(1, app.schema_table_indices.items.len);
 }
 
 test "App handleKey Tab cycles focus" {
