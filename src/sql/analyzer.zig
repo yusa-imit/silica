@@ -734,6 +734,21 @@ pub const Analyzer = struct {
                 self.analyzeExpr(val);
             }
         }
+        if (!self.addTableToScope(stmt.table, null)) return;
+        self.analyzeReturning(stmt.returning);
+    }
+
+    /// The names in RETURNING. The table that changes is in scope.
+    fn analyzeReturning(self: *Analyzer, returning: ?[]const ast.ResultColumn) void {
+        for (returning orelse return) |column| switch (column) {
+            .all_columns => {},
+            .table_all_columns => |name| {
+                for (self.currentTables()) |table| {
+                    if (std.ascii.eqlIgnoreCase(table.alias, name)) break;
+                } else self.addError(.table_not_found, "table not found: '{s}'", .{name});
+            },
+            .expr => |e| self.analyzeExpr(e.value),
+        };
     }
 
     fn analyzeUpdate(self: *Analyzer, stmt: *const ast.UpdateStmt) void {
@@ -773,6 +788,7 @@ pub const Analyzer = struct {
         }
 
         if (stmt.where) |w| self.analyzeExpr(w);
+        self.analyzeReturning(stmt.returning);
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
@@ -784,6 +800,7 @@ pub const Analyzer = struct {
         _ = self.addTableToScope(stmt.table, null);
 
         if (stmt.where) |w| self.analyzeExpr(w);
+        self.analyzeReturning(stmt.returning);
     }
 
     fn analyzeMerge(self: *Analyzer, stmt: *const ast.MergeStmt) void {
