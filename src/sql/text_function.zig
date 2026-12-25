@@ -1,0 +1,772 @@
+//! The functions for texts and bytes, as PostgreSQL has them. They count characters, not bytes.
+//!
+//! `upper`, `lower` and `initcap` change the letters A to Z only. All characters beyond ASCII are
+//! letters for `initcap`, as they are in PostgreSQL with a UTF-8 locale.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const base64 = std.base64.standard;
+
+const cast = @import("cast.zig");
+const function_mod = @import("function.zig");
+const tokenizer = @import("tokenizer.zig");
+const Argument = function_mod.Argument;
+const Entry = function_mod.Entry;
+const Error = function_mod.Error;
+const Function = function_mod.Function;
+const Value = @import("executor.zig").Value;
+
+/// A longer text is an error, as in PostgreSQL. `repeat('x', 1000000000000)` ends no process.
+const bytes_max = 1 << 30;
+
+pub const functions = [_]Entry{
+    .{ "array_to_string", Function{
+        .arguments = &.{ .array, .text, .text },
+        .required = 2,
+        .takes_null = true,
+        .call = arrayToString,
+    } },
+    .{ "ascii", fixed(&.{.text}, ascii) },
+    .{ "btrim", optional(&.{ .text, .text }, 1, trimBoth) },
+    .{ "char_length", fixed(&.{.text}, length) },
+    .{ "character_length", fixed(&.{.text}, length) },
+    .{ "chr", fixed(&.{.integer}, chr) },
+    .{ "concat", variadic(&.{.any}, concat) },
+    .{ "concat_ws", variadic(&.{ .text, .any }, concatWithSeparator) },
+    .{ "decode", fixed(&.{ .text, .text }, decode) },
+    .{ "encode", fixed(&.{ .bytes, .text }, encode) },
+    .{ "format", Function{
+        .arguments = &.{ .text, .any },
+        .required = 1,
+        .is_variadic = true,
+        .takes_null = true,
+        .call = format,
+    } },
+    .{ "initcap", fixed(&.{.text}, initcap) },
+    .{ "left", fixed(&.{ .text, .integer }, left) },
+    .{ "length", fixed(&.{.text_or_bytes}, length) },
+    .{ "lower", fixed(&.{.text}, lower) },
+    .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
+    .{ "ltrim", optional(&.{ .text, .text }, 1, trimStart) },
+    .{ "md5", fixed(&.{.text_or_bytes}, md5) },
+    .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
+    .{ "overlay", optional(&.{ .text, .text, .integer, .integer }, 3, overlay) },
+    .{ "quote_ident", fixed(&.{.text}, quoteIdentifier) },
+    .{ "quote_literal", fixed(&.{.any}, quoteLiteral) },
+    .{ "quote_nullable", Function{
+        .arguments = &.{.any},
+        .required = 1,
+        .takes_null = true,
+        .call = quoteNullable,
+    } },
+    .{ "repeat", fixed(&.{ .text, .integer }, repeat) },
+    .{ "replace", fixed(&.{ .text, .text, .text }, replace) },
+    .{ "reverse", fixed(&.{.text}, reverse) },
+    .{ "right", fixed(&.{ .text, .integer }, right) },
+    .{ "rpad", optional(&.{ .text, .integer, .text }, 2, padRight) },
+    .{ "rtrim", optional(&.{ .text, .text }, 1, trimEnd) },
+    .{ "split_part", fixed(&.{ .text, .text, .integer }, splitPart) },
+    .{ "starts_with", fixed(&.{ .text, .text }, startsWith) },
+    .{ "string_to_array", Function{
+        .arguments = &.{ .text, .text, .text },
+        .required = 2,
+        .takes_null = true,
+        .call = stringToArray,
+    } },
+    .{ "strpos", fixed(&.{ .text, .text }, strpos) },
+    .{ "substr", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
+    .{ "substring", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
+    .{ "to_hex", fixed(&.{.integer}, toHex) },
+    .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
+    .{ "trim", optional(&.{ .text, .text }, 1, trimBoth) },
+    .{ "upper", fixed(&.{.text}, upper) },
+};
+
+const Call = fn (Allocator, []const Value) Error!Value;
+
+fn fixed(comptime arguments: []const Argument, comptime call: Call) Function {
+    return .{ .arguments = arguments, .required = arguments.len, .call = call };
+}
+
+fn optional(
+    comptime arguments: []const Argument,
+    comptime required: usize,
+    comptime call: Call,
+) Function {
+    return .{ .arguments = arguments, .required = required, .call = call };
+}
+
+/// A function that shows values of all types. A NULL is left out and does not make the result NULL.
+fn variadic(comptime arguments: []const Argument, comptime call: Call) Function {
+    return .{
+        .arguments = arguments,
+        .required = arguments.len,
+        .is_variadic = true,
+        .takes_null = true,
+        .call = call,
+    };
+}
+
+// ── Characters ──
+
+/// A byte that is not inside of a character of UTF-8.
+fn isStart(byte: u8) bool {
+    return byte & 0xc0 != 0x80;
+}
+
+fn countCharacters(text: []const u8) usize {
+    var count: usize = 0;
+    for (text) |byte| count += @intFromBool(isStart(byte));
+    return count;
+}
+
+/// Where the character with this index begins, or the end of the text.
+fn offsetOf(text: []const u8, index: usize) usize {
+    if (index >= text.len) return text.len;
+    var count: usize = 0;
+    for (text, 0..) |byte, at| {
+        if (!isStart(byte)) continue;
+        if (count == index) return at;
+        count += 1;
+    }
+    return text.len;
+}
+
+const Characters = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *Characters) ?[]const u8 {
+        if (self.at == self.text.len) return null;
+        const start = self.at;
+        self.at += 1;
+        while (self.at < self.text.len and !isStart(self.text[self.at])) self.at += 1;
+        return self.text[start..self.at];
+    }
+};
+
+fn copyOf(gpa: Allocator, text: []const u8) Error!Value {
+    return .{ .text = try gpa.dupe(u8, text) };
+}
+
+/// Where `i` is in a text with `count` characters: not before the start, and not after the end.
+fn clamped(i: i128, count: usize) usize {
+    return @intCast(std.math.clamp(i, 0, count));
+}
+
+// ── Lengths and parts ──
+
+fn length(_: Allocator, arguments: []const Value) Error!Value {
+    return switch (arguments[0]) {
+        .text => |text| .{ .integer = @intCast(countCharacters(text)) },
+        .blob => |bytes| .{ .integer = @intCast(bytes.len) },
+        else => unreachable, // The table lets nothing else through.
+    };
+}
+
+fn octetLength(_: Allocator, arguments: []const Value) Error!Value {
+    return .{ .integer = @intCast(bytesOf(arguments[0]).len) };
+}
+
+fn bytesOf(value: Value) []const u8 {
+    return switch (value) {
+        .text => |text| text,
+        .blob => |bytes| bytes,
+        else => unreachable, // The table lets nothing else through.
+    };
+}
+
+/// A negative count takes all but so many at the end.
+fn left(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const count: i128 = arguments[1].integer;
+    const total = countCharacters(text);
+    const kept = if (count < 0) total + count else count;
+    return copyOf(gpa, text[0..offsetOf(text, clamped(kept, total))]);
+}
+
+/// A negative count takes all but so many at the start.
+fn right(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const count: i128 = arguments[1].integer;
+    const total = countCharacters(text);
+    const skipped = if (count < 0) -count else total - count;
+    return copyOf(gpa, text[offsetOf(text, clamped(skipped, total))..]);
+}
+
+/// `substring(text, start, count)`. The first character is 1. A start before it counts too:
+/// `substring('abc', 0, 2)` is `a`.
+fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
+    const start: i128 = arguments[1].integer;
+    const count: i128 = if (arguments.len == 3) arguments[2].integer else std.math.maxInt(i64);
+    if (count < 0) return error.InvalidArgument;
+    const whole = bytesOf(arguments[0]);
+    const from = clamped(start - 1, whole.len);
+    const to = @max(from, clamped(start - 1 + count, whole.len));
+    if (arguments[0] == .blob) return .{ .blob = try gpa.dupe(u8, whole[from..to]) };
+    return copyOf(gpa, whole[offsetOf(whole, from)..offsetOf(whole, to)]);
+}
+
+/// `overlay(text, new, start, count)`: `new` in place of so many characters. Without a count, of as
+/// many as it has.
+fn overlay(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const new = arguments[1].text;
+    const start: i128 = arguments[2].integer;
+    const count: i128 = if (arguments.len == 4) arguments[3].integer else countCharacters(new);
+    if (start < 1) return error.InvalidArgument;
+    const before = text[0..offsetOf(text, clamped(start - 1, text.len))];
+    const after = text[offsetOf(text, clamped(start - 1 + count, text.len))..];
+    return .{ .text = try std.mem.concat(gpa, u8, &.{ before, new, after }) };
+}
+
+fn strpos(_: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const at = std.mem.find(u8, text, arguments[1].text) orelse return .{ .integer = 0 };
+    return .{ .integer = @intCast(countCharacters(text[0..at]) + 1) };
+}
+
+fn startsWith(_: Allocator, arguments: []const Value) Error!Value {
+    return .{ .boolean = std.mem.startsWith(u8, arguments[0].text, arguments[1].text) };
+}
+
+/// The part with a number, which is 1 for the first one and -1 for the last one. An empty text if
+/// there is no such part.
+fn splitPart(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const separator = arguments[1].text;
+    const number = arguments[2].integer;
+    if (number == 0) return error.InvalidArgument;
+    if (separator.len == 0) return copyOf(gpa, if (number == 1 or number == -1) text else "");
+    const total = std.mem.count(u8, text, separator) + 1;
+    const index = if (number > 0) @as(i128, number) - 1 else @as(i128, total) + number;
+    if (index < 0 or index >= total) return copyOf(gpa, "");
+    var parts = std.mem.splitSequence(u8, text, separator);
+    for (0..@intCast(index)) |_| _ = parts.next();
+    return copyOf(gpa, parts.next().?);
+}
+
+// ── Changes ──
+
+fn upper(gpa: Allocator, arguments: []const Value) Error!Value {
+    return .{ .text = try std.ascii.allocUpperString(gpa, arguments[0].text) };
+}
+
+fn lower(gpa: Allocator, arguments: []const Value) Error!Value {
+    return .{ .text = try std.ascii.allocLowerString(gpa, arguments[0].text) };
+}
+
+/// The first letter of each word as a capital, and the others small.
+fn initcap(gpa: Allocator, arguments: []const Value) Error!Value {
+    const result = try gpa.dupe(u8, arguments[0].text);
+    var is_in_word = false;
+    for (result) |*byte| {
+        byte.* = if (is_in_word) std.ascii.toLower(byte.*) else std.ascii.toUpper(byte.*);
+        is_in_word = std.ascii.isAlphanumeric(byte.*) or !std.ascii.isAscii(byte.*);
+    }
+    return .{ .text = result };
+}
+
+fn reverse(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const result = try gpa.alloc(u8, text.len);
+    var characters: Characters = .{ .text = text };
+    while (characters.next()) |character| {
+        @memcpy(result[text.len - characters.at ..][0..character.len], character);
+    }
+    return .{ .text = result };
+}
+
+fn repeat(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text = arguments[0].text;
+    const count: usize = @intCast(@max(0, arguments[1].integer));
+    if (text.len == 0 or count == 0) return copyOf(gpa, "");
+    if (count > bytes_max / text.len) return error.ValueOutOfRange;
+    const result = try gpa.alloc(u8, text.len * count);
+    for (0..count) |i| @memcpy(result[i * text.len ..][0..text.len], text);
+    return .{ .text = result };
+}
+
+fn padLeft(gpa: Allocator, arguments: []const Value) Error!Value {
+    return pad(gpa, arguments, .left);
+}
+
+fn padRight(gpa: Allocator, arguments: []const Value) Error!Value {
+    return pad(gpa, arguments, .right);
+}
+
+/// Exactly so many characters: filled at one side, or cut off at the end.
+fn pad(gpa: Allocator, arguments: []const Value, side: enum { left, right }) Error!Value {
+    const text = arguments[0].text;
+    const count: usize = @intCast(@max(0, arguments[1].integer));
+    const fill = if (arguments.len == 3) arguments[2].text else " ";
+    const total = countCharacters(text);
+    if (count <= total) return copyOf(gpa, text[0..offsetOf(text, count)]);
+    if (fill.len == 0) return copyOf(gpa, text);
+
+    const missing = count - total;
+    const fill_count = countCharacters(fill);
+    if (missing / fill_count > bytes_max / fill.len) return error.ValueOutOfRange;
+    const rest = fill[0..offsetOf(fill, missing % fill_count)];
+    const filling = try gpa.alloc(u8, missing / fill_count * fill.len + rest.len);
+    defer gpa.free(filling);
+    for (filling, 0..) |*byte, i| byte.* = fill[i % fill.len];
+    const parts: [2][]const u8 = if (side == .left) .{ filling, text } else .{ text, filling };
+    return .{ .text = try std.mem.concat(gpa, u8, &parts) };
+}
+
+fn trimStart(gpa: Allocator, arguments: []const Value) Error!Value {
+    return copyOf(gpa, withoutStart(arguments[0].text, trimmedBy(arguments)));
+}
+
+fn trimEnd(gpa: Allocator, arguments: []const Value) Error!Value {
+    return copyOf(gpa, withoutEnd(arguments[0].text, trimmedBy(arguments)));
+}
+
+fn trimBoth(gpa: Allocator, arguments: []const Value) Error!Value {
+    const set = trimmedBy(arguments);
+    return copyOf(gpa, withoutEnd(withoutStart(arguments[0].text, set), set));
+}
+
+/// The characters that a trim takes away.
+fn trimmedBy(arguments: []const Value) []const u8 {
+    return if (arguments.len == 2) arguments[1].text else " ";
+}
+
+fn withoutStart(text: []const u8, set: []const u8) []const u8 {
+    var characters: Characters = .{ .text = text };
+    var start: usize = 0;
+    while (characters.next()) |character| : (start = characters.at) {
+        if (std.mem.find(u8, set, character) == null) break;
+    }
+    return text[start..];
+}
+
+fn withoutEnd(text: []const u8, set: []const u8) []const u8 {
+    var end = text.len;
+    while (end > 0) {
+        var start = end - 1;
+        while (start > 0 and !isStart(text[start])) start -= 1;
+        if (std.mem.find(u8, set, text[start..end]) == null) break;
+        end = start;
+    }
+    return text[0..end];
+}
+
+fn replace(gpa: Allocator, arguments: []const Value) Error!Value {
+    const text, const old, const new = .{ arguments[0].text, arguments[1].text, arguments[2].text };
+    if (old.len == 0) return copyOf(gpa, text);
+    const count = std.mem.count(u8, text, old);
+    if (new.len > 0 and count > bytes_max / new.len) return error.ValueOutOfRange;
+    return .{ .text = try std.mem.replaceOwned(u8, gpa, text, old, new) };
+}
+
+/// Each character of `from` becomes the one of `to` at the same place, or goes if there is none.
+fn translate(gpa: Allocator, arguments: []const Value) Error!Value {
+    const from, const to = .{ arguments[1].text, arguments[2].text };
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var characters: Characters = .{ .text = arguments[0].text };
+    while (characters.next()) |character| {
+        const at = std.mem.find(u8, from, character) orelse {
+            try result.appendSlice(gpa, character);
+            continue;
+        };
+        const index = countCharacters(from[0..at]);
+        try result.appendSlice(gpa, to[offsetOf(to, index)..offsetOf(to, index + 1)]);
+    }
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+// ── Codes ──
+
+/// The number of the first character in Unicode, and 0 for an empty text.
+fn ascii(_: Allocator, arguments: []const Value) Error!Value {
+    var characters: Characters = .{ .text = arguments[0].text };
+    const first = characters.next() orelse return .{ .integer = 0 };
+    return .{ .integer = std.unicode.utf8Decode(first) catch first[0] };
+}
+
+fn chr(gpa: Allocator, arguments: []const Value) Error!Value {
+    const code = std.math.cast(u21, arguments[0].integer) orelse return error.InvalidArgument;
+    var buffer: [4]u8 = undefined;
+    const bytes_count = std.unicode.utf8Encode(code, &buffer) catch return error.InvalidArgument;
+    if (code == 0) return error.InvalidArgument; // No text of PostgreSQL can have it.
+    return copyOf(gpa, buffer[0..bytes_count]);
+}
+
+fn toHex(gpa: Allocator, arguments: []const Value) Error!Value {
+    const bits: u64 = @bitCast(arguments[0].integer);
+    return .{ .text = try std.fmt.allocPrint(gpa, "{x}", .{bits}) };
+}
+
+fn md5(gpa: Allocator, arguments: []const Value) Error!Value {
+    var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+    std.crypto.hash.Md5.hash(bytesOf(arguments[0]), &digest, .{});
+    return copyOf(gpa, &std.fmt.bytesToHex(digest, .lower));
+}
+
+const Encoding = enum { hex, base64, escape };
+
+fn encodingOf(name: []const u8) Error!Encoding {
+    inline for (@typeInfo(Encoding).@"enum".field_names) |field_name| {
+        if (std.ascii.eqlIgnoreCase(name, field_name)) return @field(Encoding, field_name);
+    }
+    return error.InvalidArgument;
+}
+
+fn encode(gpa: Allocator, arguments: []const Value) Error!Value {
+    const bytes = arguments[0].blob;
+    if (bytes.len > bytes_max / 4) return error.ValueOutOfRange;
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    switch (try encodingOf(arguments[1].text)) {
+        .hex => for (bytes) |byte| try result.print(gpa, "{x:0>2}", .{byte}),
+        .base64 => {
+            // 57 bytes are the 76 characters of a line.
+            var line: [76]u8 = undefined;
+            var chunks = std.mem.window(u8, bytes, 57, 57);
+            while (chunks.next()) |chunk| {
+                if (result.items.len > 0) try result.append(gpa, '\n');
+                try result.appendSlice(gpa, base64.Encoder.encode(&line, chunk));
+            }
+        },
+        .escape => for (bytes) |byte| switch (byte) {
+            '\\' => try result.appendSlice(gpa, "\\\\"),
+            0, 0x80...0xff => try result.print(gpa, "\\{o:0>3}", .{byte}),
+            else => try result.append(gpa, byte),
+        },
+    }
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+fn decode(gpa: Allocator, arguments: []const Value) Error!Value {
+    const encoding = try encodingOf(arguments[1].text);
+    if (encoding == .escape) return decodeEscapes(gpa, arguments[0].text);
+    const digits = try gpa.dupe(u8, arguments[0].text);
+    defer gpa.free(digits);
+    var count: usize = 0;
+    for (digits) |digit| {
+        if (std.ascii.isWhitespace(digit)) continue;
+        digits[count] = digit;
+        count += 1;
+    }
+    if (encoding == .hex) return .{ .blob = try cast.parseHex(gpa, digits[0..count]) };
+
+    const size = base64.Decoder.calcSizeForSlice(digits[0..count]) catch return error.InvalidValue;
+    const bytes = try gpa.alloc(u8, size);
+    errdefer gpa.free(bytes);
+    base64.Decoder.decode(bytes, digits[0..count]) catch return error.InvalidValue;
+    return .{ .blob = bytes };
+}
+
+/// Two backslashes are one, and a backslash with three octal digits is a byte.
+fn decodeEscapes(gpa: Allocator, text: []const u8) Error!Value {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var at: usize = 0;
+    while (at < text.len) {
+        const rest = text[at..];
+        if (rest[0] != '\\') {
+            try result.append(gpa, rest[0]);
+            at += 1;
+        } else if (rest.len > 1 and rest[1] == '\\') {
+            try result.append(gpa, '\\');
+            at += 2;
+        } else {
+            if (rest.len < 4) return error.InvalidValue;
+            const byte = std.fmt.parseInt(u8, rest[1..4], 8) catch return error.InvalidValue;
+            try result.append(gpa, byte);
+            at += 4;
+        }
+    }
+    return .{ .blob = try result.toOwnedSlice(gpa) };
+}
+
+// ── Showing values ──
+
+/// The text that a client gets for a value. A BOOLEAN is `t` or `f` there, and `true` or `false`
+/// when it is cast to TEXT.
+fn appendShown(gpa: Allocator, out: *std.ArrayList(u8), value: Value) Allocator.Error!void {
+    if (value == .boolean) return out.append(gpa, if (value.boolean) 't' else 'f');
+    const text = try cast.format(gpa, value);
+    defer gpa.free(text);
+    try out.appendSlice(gpa, text);
+}
+
+fn concat(gpa: Allocator, arguments: []const Value) Error!Value {
+    return joinShown(gpa, arguments, "");
+}
+
+fn concatWithSeparator(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[0] == .null_value) return .null_value;
+    return joinShown(gpa, arguments[1..], arguments[0].text);
+}
+
+fn joinShown(gpa: Allocator, values: []const Value, separator: []const u8) Error!Value {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var is_first = true;
+    for (values) |value| {
+        if (value == .null_value) continue;
+        if (!is_first) try result.appendSlice(gpa, separator);
+        try appendShown(gpa, &result, value);
+        is_first = false;
+    }
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+/// `array_to_string(array, separator, null_text)`. NULLs are left out if they have no text.
+fn arrayToString(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[0] == .null_value or arguments[1] == .null_value) return .null_value;
+    const has_null_text = arguments.len == 3 and arguments[2] == .text;
+    const null_text = if (has_null_text) arguments[2].text else null;
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var is_first = true;
+    try appendElements(gpa, &result, arguments[0].array, arguments[1].text, null_text, &is_first);
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+fn appendElements(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    elements: []const Value,
+    separator: []const u8,
+    null_text: ?[]const u8,
+    is_first: *bool,
+) Allocator.Error!void {
+    for (elements) |element| {
+        if (element == .array) {
+            try appendElements(gpa, out, element.array, separator, null_text, is_first);
+            continue;
+        }
+        if (element == .null_value and null_text == null) continue;
+        if (!is_first.*) try out.appendSlice(gpa, separator);
+        is_first.* = false;
+        if (element == .null_value) {
+            try out.appendSlice(gpa, null_text.?);
+        } else {
+            try appendShown(gpa, out, element);
+        }
+    }
+}
+
+/// `string_to_array(text, separator, null_text)`. A part that is `null_text` becomes NULL. If the
+/// separator is NULL, each character is an element.
+fn stringToArray(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[0] == .null_value) return .null_value;
+    const text = arguments[0].text;
+    const has_null_text = arguments.len == 3 and arguments[2] == .text;
+    const null_text = if (has_null_text) arguments[2].text else null;
+    var elements: std.ArrayList(Value) = .empty;
+    errdefer {
+        for (elements.items) |element| element.free(gpa);
+        elements.deinit(gpa);
+    }
+    if (text.len == 0) return .{ .array = try elements.toOwnedSlice(gpa) };
+    if (arguments[1] == .null_value) {
+        var characters: Characters = .{ .text = text };
+        while (characters.next()) |part| try appendPart(gpa, &elements, part, null_text);
+    } else if (arguments[1].text.len == 0) {
+        try appendPart(gpa, &elements, text, null_text);
+    } else {
+        var parts = std.mem.splitSequence(u8, text, arguments[1].text);
+        while (parts.next()) |part| try appendPart(gpa, &elements, part, null_text);
+    }
+    return .{ .array = try elements.toOwnedSlice(gpa) };
+}
+
+fn appendPart(
+    gpa: Allocator,
+    elements: *std.ArrayList(Value),
+    part: []const u8,
+    null_text: ?[]const u8,
+) Allocator.Error!void {
+    try elements.ensureUnusedCapacity(gpa, 1);
+    const is_null = null_text != null and std.mem.eql(u8, part, null_text.?);
+    const element: Value = if (is_null) .null_value else .{ .text = try gpa.dupe(u8, part) };
+    elements.appendAssumeCapacity(element);
+}
+
+// ── Quotes ──
+
+fn quoteIdentifier(gpa: Allocator, arguments: []const Value) Error!Value {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    try appendIdentifier(gpa, &result, arguments[0].text);
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+/// A name with quotes if it needs some: `a b`, `Name`, `select`.
+fn appendIdentifier(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    name: []const u8,
+) Allocator.Error!void {
+    if (isPlainName(name)) return out.appendSlice(gpa, name);
+    try appendQuoted(gpa, out, name, '"');
+}
+
+fn isPlainName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |byte| switch (byte) {
+        'a'...'z', '0'...'9', '_' => {},
+        else => return false,
+    };
+    return !tokenizer.isKeyword(name);
+}
+
+fn appendQuoted(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+    quote: u8,
+) Allocator.Error!void {
+    try out.append(gpa, quote);
+    for (text) |byte| {
+        if (byte == quote) try out.append(gpa, quote);
+        try out.append(gpa, byte);
+    }
+    try out.append(gpa, quote);
+}
+
+fn quoteLiteral(gpa: Allocator, arguments: []const Value) Error!Value {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    try appendLiteral(gpa, &result, arguments[0]);
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+fn quoteNullable(gpa: Allocator, arguments: []const Value) Error!Value {
+    return if (arguments[0] == .null_value) copyOf(gpa, "NULL") else quoteLiteral(gpa, arguments);
+}
+
+fn appendLiteral(gpa: Allocator, out: *std.ArrayList(u8), value: Value) Allocator.Error!void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try appendShown(gpa, &text, value);
+    try appendQuoted(gpa, out, text.items, '\'');
+}
+
+// ── format() ──
+
+/// `format(template, values...)` with `%s` for a value, `%I` for a name, `%L` for a literal, and
+/// `%%`. There can be the number of the argument, a minus and a width: `%2$-10s`.
+fn format(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[0] == .null_value) return .null_value;
+    var formatter: Formatter = .{
+        .gpa = gpa,
+        .template = arguments[0].text,
+        .values = arguments[1..],
+    };
+    errdefer formatter.out.deinit(gpa);
+    while (formatter.take()) |byte| {
+        if (byte != '%') {
+            try formatter.out.append(gpa, byte);
+        } else if (formatter.peek() == '%') {
+            try formatter.out.append(gpa, formatter.take().?);
+        } else {
+            try formatter.writeValue();
+        }
+    }
+    return .{ .text = try formatter.out.toOwnedSlice(gpa) };
+}
+
+const Formatter = struct {
+    gpa: Allocator,
+    template: []const u8,
+    at: usize = 0,
+    values: []const Value,
+    /// The argument that comes next, if the template does not name one.
+    next_index: usize = 0,
+    out: std.ArrayList(u8) = .empty,
+
+    fn peek(self: *const Formatter) ?u8 {
+        return if (self.at < self.template.len) self.template[self.at] else null;
+    }
+
+    fn take(self: *Formatter) ?u8 {
+        const byte = self.peek() orelse return null;
+        self.at += 1;
+        return byte;
+    }
+
+    fn takeNumber(self: *Formatter) Error!?usize {
+        const start = self.at;
+        while (self.peek()) |byte| : (self.at += 1) if (!std.ascii.isDigit(byte)) break;
+        if (self.at == start) return null;
+        const digits = self.template[start..self.at];
+        const number = std.fmt.parseInt(u31, digits, 10) catch return error.ValueOutOfRange;
+        return number;
+    }
+
+    /// The argument with a number, which is 1 for the first one after the template.
+    fn valueAt(self: *Formatter, number: ?usize) Error!Value {
+        const index = if (number) |one| blk: {
+            if (one == 0) return error.InvalidArgument;
+            break :blk one - 1;
+        } else self.next_index;
+        if (index >= self.values.len) return error.InvalidArgument;
+        self.next_index = index + 1;
+        return self.values[index];
+    }
+
+    fn writeValue(self: *Formatter) Error!void {
+        var position: ?usize = null;
+        const start = self.at;
+        if (try self.takeNumber()) |number| {
+            if (self.peek() == '$') {
+                self.at += 1;
+                position = number;
+            } else self.at = start; // It is the width.
+        }
+        var is_left = false;
+        while (self.peek() == '-') : (self.at += 1) is_left = true;
+        var width: i64 = @intCast(try self.takeNumber() orelse 0);
+        if (width == 0 and self.peek() == '*') width = try self.takeWidth();
+        if (width < 0) is_left = true;
+
+        const kind = self.take() orelse return error.InvalidArgument;
+        const value = try self.valueAt(position);
+        var shown: std.ArrayList(u8) = .empty;
+        defer shown.deinit(self.gpa);
+        try self.appendAs(&shown, kind, value);
+        const count = countCharacters(shown.items);
+        const missing = @as(usize, @intCast(@abs(width))) -| count;
+        if (missing > bytes_max) return error.ValueOutOfRange;
+        if (!is_left) try self.out.appendNTimes(self.gpa, ' ', missing);
+        try self.out.appendSlice(self.gpa, shown.items);
+        if (is_left) try self.out.appendNTimes(self.gpa, ' ', missing);
+    }
+
+    /// `*` or `*2$`: the width is an argument.
+    fn takeWidth(self: *Formatter) Error!i64 {
+        assert(self.peek() == '*');
+        self.at += 1;
+        const number = try self.takeNumber();
+        if (number != null and self.take() != '$') return error.InvalidArgument;
+        const value = try self.valueAt(number);
+        if (value == .null_value) return 0;
+        return if (value == .integer) value.integer else error.TypeError;
+    }
+
+    fn appendAs(self: *Formatter, out: *std.ArrayList(u8), kind: u8, value: Value) Error!void {
+        switch (kind) {
+            's' => if (value != .null_value) try appendShown(self.gpa, out, value),
+            'I' => {
+                if (value == .null_value) return error.InvalidArgument;
+                var name: std.ArrayList(u8) = .empty;
+                defer name.deinit(self.gpa);
+                try appendShown(self.gpa, &name, value);
+                try appendIdentifier(self.gpa, out, name.items);
+            },
+            'L' => {
+                if (value == .null_value) return out.appendSlice(self.gpa, "NULL");
+                try appendLiteral(self.gpa, out, value);
+            },
+            else => return error.InvalidArgument,
+        }
+    }
+};

@@ -8,81 +8,80 @@
 //! the number is shown as.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const arithmetic = @import("arithmetic.zig");
 const cast = @import("cast.zig");
+const function_mod = @import("function.zig");
 const numeric = @import("numeric.zig");
+const Argument = function_mod.Argument;
+const Entry = function_mod.Entry;
+const Error = function_mod.Error;
+const Function = function_mod.Function;
 const Value = @import("executor.zig").Value;
-const ColumnType = @FieldType(cast.Target, "column_type");
 
-pub const Error = arithmetic.Error || error{
-    /// The function has no value there, such as the logarithm of 0.
-    InvalidArgument,
-};
-
-pub const Function = struct {
-    count_min: u8 = 1,
-    count_max: u8 = 1,
-    /// What a text of the statement is as an argument: `round('2.5')`.
-    text_type: ColumnType = .real,
-    /// Takes as many values as the statement has arguments. None of them is NULL.
-    call: *const fn ([]const Value) Error!Value,
-};
-
-pub fn find(name: []const u8) ?Function {
-    var buffer: [16]u8 = undefined;
-    if (name.len > buffer.len) return null;
-    return functions.get(std.ascii.lowerString(&buffer, name));
-}
-
-const functions = std.StaticStringMap(Function).initComptime(.{
-    .{ "abs", Function{ .call = abs } },
+pub const functions = [_]Entry{
+    .{ "abs", numeral(&.{.number}, 1, abs) },
     .{ "acos", ofReal(acos) },
     .{ "asin", ofReal(asin) },
     .{ "atan", ofReal(atan) },
     .{ "atan2", ofReals(atan2) },
-    .{ "ceil", Function{ .call = ceil } },
-    .{ "ceiling", Function{ .call = ceil } },
+    .{ "ceil", numeral(&.{.number}, 1, ceil) },
+    .{ "ceiling", numeral(&.{.number}, 1, ceil) },
     .{ "cos", ofReal(cos) },
     .{ "cot", ofReal(cot) },
     .{ "degrees", ofReal(degrees) },
     .{ "exp", ofReal(exp) },
-    .{ "floor", Function{ .call = floor } },
+    .{ "floor", numeral(&.{.number}, 1, floor) },
     .{ "ln", ofReal(ln) },
-    .{ "log", Function{ .count_max = 2, .call = log } },
-    .{ "mod", Function{ .count_min = 2, .count_max = 2, .text_type = .numeric, .call = mod } },
-    .{ "pi", Function{ .count_min = 0, .count_max = 0, .call = pi } },
+    .{ "log", numeral(&.{ .number, .number }, 1, log) },
+    .{ "mod", numeral(&.{ .decimal, .decimal }, 2, mod) },
+    .{ "pi", numeral(&.{}, 0, pi) },
     .{ "pow", ofReals(power) },
     .{ "power", ofReals(power) },
     .{ "radians", ofReal(radians) },
-    .{ "round", Function{ .count_max = 2, .call = round } },
-    .{ "sign", Function{ .call = sign } },
+    .{ "round", numeral(&.{ .number, .integer }, 1, round) },
+    .{ "sign", numeral(&.{.number}, 1, sign) },
     .{ "sin", ofReal(sin) },
     .{ "sqrt", ofReal(sqrt) },
     .{ "tan", ofReal(tan) },
-    .{ "trunc", Function{ .count_max = 2, .call = trunc } },
-    .{ "width_bucket", Function{ .count_min = 4, .count_max = 4, .call = widthBucket } },
-});
+    .{ "trunc", numeral(&.{ .number, .integer }, 1, trunc) },
+    .{ "width_bucket", numeral(&.{ .number, .number, .number, .integer }, 4, widthBucket) },
+};
+
+/// A function that needs no memory. The arguments after `required` can be left out.
+fn numeral(
+    comptime arguments: []const Argument,
+    comptime required: usize,
+    comptime function: fn ([]const Value) Error!Value,
+) Function {
+    const Wrapper = struct {
+        fn call(_: Allocator, values: []const Value) Error!Value {
+            return function(values);
+        }
+    };
+    return .{ .arguments = arguments, .required = required, .call = Wrapper.call };
+}
 
 /// A function from a REAL to a REAL.
 fn ofReal(comptime function: fn (f64) Error!f64) Function {
     const Wrapper = struct {
         fn call(arguments: []const Value) Error!Value {
-            return .{ .real = try function(try realArgument(arguments[0])) };
+            return .{ .real = try function(try cast.toReal(arguments[0])) };
         }
     };
-    return .{ .call = Wrapper.call };
+    return numeral(&.{.number}, 1, Wrapper.call);
 }
 
 fn ofReals(comptime function: fn (f64, f64) Error!f64) Function {
     const Wrapper = struct {
         fn call(arguments: []const Value) Error!Value {
-            const a = try realArgument(arguments[0]);
-            return .{ .real = try function(a, try realArgument(arguments[1])) };
+            const a = try cast.toReal(arguments[0]);
+            return .{ .real = try function(a, try cast.toReal(arguments[1])) };
         }
     };
-    return .{ .count_min = 2, .count_max = 2, .call = Wrapper.call };
+    return numeral(&.{ .number, .number }, 2, Wrapper.call);
 }
 
 // ── Rounding ──
@@ -102,7 +101,7 @@ fn sign(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
         return .{ .numeric = numeric.ofInteger(std.math.sign(arguments[0].numeric.value)) };
     }
-    const number = try realArgument(arguments[0]);
+    const number = try cast.toReal(arguments[0]);
     return .{ .real = if (std.math.isNan(number)) number else std.math.sign(number) };
 }
 
@@ -110,14 +109,14 @@ fn ceil(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
         return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .up) };
     }
-    return .{ .real = @ceil(try realArgument(arguments[0])) };
+    return .{ .real = @ceil(try cast.toReal(arguments[0])) };
 }
 
 fn floor(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
         return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .down) };
     }
-    return .{ .real = @floor(try realArgument(arguments[0])) };
+    return .{ .real = @floor(try cast.toReal(arguments[0])) };
 }
 
 fn round(arguments: []const Value) Error!Value {
@@ -125,7 +124,7 @@ fn round(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
         return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .nearest) };
     }
-    return .{ .real = arithmetic.halfToEven(try realArgument(arguments[0])) };
+    return .{ .real = arithmetic.halfToEven(try cast.toReal(arguments[0])) };
 }
 
 fn trunc(arguments: []const Value) Error!Value {
@@ -133,11 +132,10 @@ fn trunc(arguments: []const Value) Error!Value {
     if (arguments[0] == .numeric) {
         return .{ .numeric = try numeric.rounded(arguments[0].numeric, 0, .toward_zero) };
     }
-    return .{ .real = @trunc(try realArgument(arguments[0])) };
+    return .{ .real = @trunc(try cast.toReal(arguments[0])) };
 }
 
 fn withPlaces(number: Value, places: Value, rounding: numeric.Rounding) Error!Value {
-    if (places != .integer) return error.TypeError;
     const count = places.integer;
     switch (number) {
         .integer => |v| {
@@ -159,14 +157,6 @@ fn withPlaces(number: Value, places: Value, rounding: numeric.Rounding) Error!Va
 
 fn mod(arguments: []const Value) Error!Value {
     return arithmetic.apply(.remainder, arguments[0], arguments[1]);
-}
-
-/// A BOOLEAN or a TEXT is no number, though it can be cast to one.
-fn realArgument(value: Value) Error!f64 {
-    return switch (value) {
-        .integer, .real, .numeric => cast.toReal(value),
-        else => error.TypeError,
-    };
 }
 
 // ── Powers and logarithms ──
@@ -194,10 +184,10 @@ fn ln(number: f64) Error!f64 {
 
 /// `log(x)` has the base 10. `log(b, x)` has the base first.
 fn log(arguments: []const Value) Error!Value {
-    const number = try realArgument(arguments[arguments.len - 1]);
+    const number = try cast.toReal(arguments[arguments.len - 1]);
     if (number <= 0) return error.InvalidArgument;
     if (arguments.len == 1) return .{ .real = @log10(number) };
-    const base = try realArgument(arguments[0]);
+    const base = try cast.toReal(arguments[0]);
     if (base <= 0) return error.InvalidArgument;
     if (base == 1) return error.DivisionByZero;
     if (base == 2) return .{ .real = @log2(number) };
@@ -272,14 +262,13 @@ fn atan2(y: f64, x: f64) Error!f64 {
 /// `width_bucket(number, low, high, count)`: which one of `count` parts of the same width between
 /// `low` and `high` a number is in. It is 0 before the first part, and `count + 1` after the last.
 fn widthBucket(arguments: []const Value) Error!Value {
-    if (arguments[3] != .integer) return error.TypeError;
     const count = arguments[3].integer;
     if (count <= 0 or count >= std.math.maxInt(i32)) return error.InvalidArgument;
 
     const number, const low, const high = .{ arguments[0], arguments[1], arguments[2] };
-    if (std.math.isNan(try realArgument(number))) return error.InvalidArgument;
+    if (std.math.isNan(try cast.toReal(number))) return error.InvalidArgument;
     for ([_]Value{ low, high }) |bound| {
-        if (!std.math.isFinite(try realArgument(bound))) return error.InvalidArgument;
+        if (!std.math.isFinite(try cast.toReal(bound))) return error.InvalidArgument;
     }
     const direction = low.compare(high);
     if (direction == .eq) return error.InvalidArgument;

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
   INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
+- **`length` counts characters** and not bytes, as in PostgreSQL: `length('가나다')` is 3 and was 9.
+  `CHECK (length(name) <= 20)` lets longer names in now. `octet_length` counts bytes.
+- `decode` gives a BLOB, and `encode` takes one. Both were a text.
 - The JSON modes of the shell print a NUMERIC as a number. It was a string.
 - **Commits survive a crash by default.** `OpenOptions.wal_mode` is `true` now, in the library, the
   shell and the server. Before, a commit was only in memory until the database was closed, and a
@@ -188,6 +191,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Functions for texts keep characters whole.** `left`, `right`, `substr`, `reverse`, `lpad`, `rpad`,
+  `overlay` and `translate` counted bytes. With text that is not ASCII, they cut characters apart, and
+  statements stored the pieces: `left('가나다', 2)` was two bytes of `가`. If you have used them in an
+  UPDATE or an INSERT, look at those columns. What was cut off is not in the database.
+  - `left` and `right` take a negative length, and `split_part` a negative position. A position before
+    the first character counts: `substr('abcdef', 0, 3)` is `ab`.
+  - `trim(text, characters)` takes away these characters. It took away only spaces.
+  - `format` shows values of all types, and has positions and widths. It left out what it did not
+    know. A template that is wrong is an error.
+  - `string_to_array('', ',')` has no elements, and an empty separator does not split. `quote_ident`
+    puts quotes only around names that need them.
+  - An argument of a type that a function does not take is an error, as in `length(5)`. It gave NULL.
+    So did `chr(0)` and `decode('zz', 'hex')`, which are `InvalidArgument`.
+  - `btrim`, `starts_with` and `quote_nullable` are new. The documentation had `starts_with` already.
 - **Calculations give the answers of PostgreSQL, or an error.** They gave wrong numbers or NULL, and
   some ended the process. Rows that a statement has computed this way are stored: look at columns that
   were filled with `*`, `/` or `%` of NUMERIC, or with integers beyond 2^63.

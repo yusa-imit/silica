@@ -27,8 +27,9 @@ const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
+const function_mod = @import("function.zig");
+const Function = function_mod.Function;
 const joining = @import("joining.zig");
-const math_function = @import("math_function.zig");
 const numeric_math = @import("numeric.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
@@ -1276,7 +1277,7 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
 
 // ── Expression Evaluator ───────────────────────
 
-pub const EvalError = cast.Error || math_function.Error || error{
+pub const EvalError = cast.Error || function_mod.Error || error{
     ColumnNotFound,
     UnsupportedExpression,
     InvalidPattern,
@@ -1461,15 +1462,6 @@ fn evalOperands(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand)
     if (left.isUntyped()) return evalWithText(gpa, operator, left.value, right.value, .left);
     if (right.isUntyped()) return evalWithText(gpa, operator, right.value, left.value, .right);
     return evalBinaryOp(gpa, op, left.value, right.value);
-}
-
-/// The text that a client gets for a value. A BOOLEAN is `t` or `f` there, and `true` or `false`
-/// when it is cast to TEXT.
-fn appendShown(gpa: Allocator, out: *std.ArrayList(u8), value: Value) Allocator.Error!void {
-    if (value == .boolean) return out.append(gpa, if (value.boolean) 't' else 'f');
-    const text = try cast.format(gpa, value);
-    defer gpa.free(text);
-    try out.appendSlice(gpa, text);
 }
 
 fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
@@ -3784,34 +3776,37 @@ fn evalFunctionCall(
 }
 
 /// The value of a built-in function.
-fn evalMath(
+fn evalNamed(
     io: Io,
     gpa: Allocator,
-    function: math_function.Function,
+    function: Function,
     args: []const *const ast.Expr,
     row: *const Row,
     catalog: ?*Catalog,
 ) EvalError!Value {
-    if (args.len < function.count_min or args.len > function.count_max) {
-        return EvalError.TypeError;
-    }
-    var buffer: [4]Value = undefined;
-    const values = buffer[0..args.len];
+    if (args.len < function.required) return EvalError.TypeError;
+    const values = try gpa.alloc(Value, args.len);
+    defer gpa.free(values);
     var count: usize = 0;
     defer for (values[0..count]) |value| value.free(gpa);
     var has_null = false;
-    for (values, args) |*value, arg| {
+    for (values, args, 0..) |*value, arg, i| {
+        const argument = function.argument(i) orelse return EvalError.TypeError;
         value.* = try evalExpr(io, gpa, arg, row, catalog);
         count += 1;
-        has_null = has_null or value.* == .null_value;
-        const operand: Operand = .{ .value = value.*, .expr = arg };
-        if (operand.isUntyped()) {
-            const target: cast.Target = .{ .column_type = function.text_type };
-            value.* = try cast.cast(gpa, value.*, target, .assignment);
-            operand.value.free(gpa);
+        if (value.* == .null_value) {
+            has_null = true;
+            continue;
         }
+        const operand: Operand = .{ .value = value.*, .expr = arg };
+        if (operand.isUntyped()) if (argument.typeOfText()) |column_type| {
+            value.* = try cast.cast(gpa, value.*, .{ .column_type = column_type }, .assignment);
+            operand.value.free(gpa);
+        };
+        if (!argument.takes(value.*)) return EvalError.TypeError;
     }
-    return if (has_null) .null_value else function.call(values);
+    if (has_null and !function.takes_null) return .null_value;
+    return function.call(gpa, values);
 }
 
 fn evalBuiltin(
@@ -3821,44 +3816,8 @@ fn evalBuiltin(
     row: *const Row,
     catalog: ?*Catalog,
 ) (EvalError || error{UnknownFunction})!Value {
-    if (math_function.find(fc.name)) |function| {
-        return evalMath(io, allocator, function, fc.args, row, catalog);
-    }
-    if (std.ascii.eqlIgnoreCase(fc.name, "length")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .text => |v| Value{ .integer = @intCast(v.len) },
-            .blob => |v| Value{ .integer = @intCast(v.len) },
-            else => .null_value,
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(fc.name, "upper")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .text => |v| blk: {
-                const upper = allocator.alloc(u8, v.len) catch return EvalError.OutOfMemory;
-                for (v, 0..) |c, i| upper[i] = std.ascii.toUpper(c);
-                break :blk Value{ .text = upper };
-            },
-            else => .null_value,
-        };
-    }
-    if (std.ascii.eqlIgnoreCase(fc.name, "lower")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .text => |v| blk: {
-                const lower = allocator.alloc(u8, v.len) catch return EvalError.OutOfMemory;
-                for (v, 0..) |c, i| lower[i] = std.ascii.toLower(c);
-                break :blk Value{ .text = lower };
-            },
-            else => .null_value,
-        };
+    if (function_mod.find(fc.name)) |function| {
+        return evalNamed(io, allocator, function, fc.args, row, catalog);
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "coalesce")) {
         for (fc.args) |arg| {
@@ -4893,386 +4852,7 @@ fn evalBuiltin(
         return Value{ .text = try buf.toOwnedSlice(allocator) };
     }
 
-    // ── String functions ───────────────────────
-
-    // substring(str, from) / substring(str, from, len) — 1-based position
-    if (std.ascii.eqlIgnoreCase(fc.name, "substring") or
-        std.ascii.eqlIgnoreCase(fc.name, "substr"))
-    {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const str = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const from_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer from_val.free(allocator);
-        const from_1based: i64 = switch (from_val) {
-            .integer => |v| v,
-            else => return Value.null_value,
-        };
-        const start: usize = if (from_1based <= 1) 0 else @intCast(from_1based - 1);
-        if (start >= str.len) return Value{ .text = try allocator.dupe(u8, "") };
-        if (fc.args.len >= 3) {
-            const len_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-            defer len_val.free(allocator);
-            const len: i64 = switch (len_val) {
-                .integer => |v| v,
-                else => return Value.null_value,
-            };
-            const end = if (len <= 0) start else @min(str.len, start + @as(usize, @intCast(len)));
-            return Value{ .text = try allocator.dupe(u8, str[start..end]) };
-        }
-        return Value{ .text = try allocator.dupe(u8, str[start..]) };
-    }
-
-    // trim(str) — remove leading+trailing whitespace
-    if (std.ascii.eqlIgnoreCase(fc.name, "trim")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const s = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const trimmed = std.mem.trim(u8, s, &std.ascii.whitespace);
-        return Value{ .text = try allocator.dupe(u8, trimmed) };
-    }
-
-    // ltrim(str) / ltrim(str, chars) — remove leading chars
-    if (std.ascii.eqlIgnoreCase(fc.name, "ltrim")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const s = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        if (fc.args.len >= 2) {
-            const chars_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer chars_val.free(allocator);
-            const chars = switch (chars_val) {
-                .text => |t| t,
-                else => &std.ascii.whitespace,
-            };
-            return Value{ .text = try allocator.dupe(u8, std.mem.trimStart(u8, s, chars)) };
-        }
-        return Value{ .text = try allocator.dupe(
-            u8,
-            std.mem.trimStart(u8, s, &std.ascii.whitespace),
-        ) };
-    }
-
-    // rtrim(str) / rtrim(str, chars) — remove trailing chars
-    if (std.ascii.eqlIgnoreCase(fc.name, "rtrim")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const s = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        if (fc.args.len >= 2) {
-            const chars_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer chars_val.free(allocator);
-            const chars = switch (chars_val) {
-                .text => |t| t,
-                else => &std.ascii.whitespace,
-            };
-            return Value{ .text = try allocator.dupe(u8, std.mem.trimEnd(u8, s, chars)) };
-        }
-        return Value{ .text = try allocator.dupe(
-            u8,
-            std.mem.trimEnd(u8, s, &std.ascii.whitespace),
-        ) };
-    }
-
-    // replace(str, from, to) — replace all occurrences
-    if (std.ascii.eqlIgnoreCase(fc.name, "replace")) {
-        if (fc.args.len < 3) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const from_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer from_val.free(allocator);
-        const from_str = switch (from_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const to_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer to_val.free(allocator);
-        const to_str = switch (to_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        if (from_str.len == 0) return Value{ .text = try allocator.dupe(u8, s) };
-        const result_str = try std.mem.replaceOwned(u8, allocator, s, from_str, to_str);
-        return Value{ .text = result_str };
-    }
-
-    // strpos(str, substr) — 1-based position, 0 if not found
-    if (std.ascii.eqlIgnoreCase(fc.name, "strpos")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const sub_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer sub_val.free(allocator);
-        const sub = switch (sub_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        if (std.mem.find(u8, s, sub)) |idx| {
-            return Value{ .integer = @intCast(idx + 1) };
-        }
-        return Value{ .integer = 0 };
-    }
-
-    // lpad(str, len) / lpad(str, len, fill) — left pad to length
-    if (std.ascii.eqlIgnoreCase(fc.name, "lpad")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const len_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer len_val.free(allocator);
-        const total_len: usize = switch (len_val) {
-            .integer => |v| if (v <= 0) 0 else @intCast(v),
-            else => return Value.null_value,
-        };
-        if (s.len >= total_len) return Value{ .text = try allocator.dupe(u8, s[0..total_len]) };
-        const pad_len = total_len - s.len;
-        var buf = try allocator.alloc(u8, total_len);
-        errdefer allocator.free(buf);
-        // Evaluate fill before writing — keep fill_val alive until buf is filled
-        const fill_val: Value = if (fc.args.len >= 3) try evalExpr(
-            io,
-            allocator,
-            fc.args[2],
-            row,
-            catalog,
-        ) else .null_value;
-        defer fill_val.free(allocator);
-        const fill: []const u8 = switch (fill_val) {
-            .text => |t| if (t.len > 0) t else " ",
-            else => " ",
-        };
-        var i: usize = 0;
-        while (i < pad_len) : (i += 1) {
-            buf[i] = fill[i % fill.len];
-        }
-        @memcpy(buf[pad_len..], s);
-        return Value{ .text = buf };
-    }
-
-    // rpad(str, len) / rpad(str, len, fill) — right pad to length
-    if (std.ascii.eqlIgnoreCase(fc.name, "rpad")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const len_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer len_val.free(allocator);
-        const total_len: usize = switch (len_val) {
-            .integer => |v| if (v <= 0) 0 else @intCast(v),
-            else => return Value.null_value,
-        };
-        if (s.len >= total_len) return Value{ .text = try allocator.dupe(u8, s[0..total_len]) };
-        const pad_len = total_len - s.len;
-        var buf = try allocator.alloc(u8, total_len);
-        errdefer allocator.free(buf);
-        @memcpy(buf[0..s.len], s);
-        // Evaluate fill before writing — keep fill_val alive until buf is filled
-        const fill_val: Value = if (fc.args.len >= 3) try evalExpr(
-            io,
-            allocator,
-            fc.args[2],
-            row,
-            catalog,
-        ) else .null_value;
-        defer fill_val.free(allocator);
-        const fill: []const u8 = switch (fill_val) {
-            .text => |t| if (t.len > 0) t else " ",
-            else => " ",
-        };
-        var i: usize = 0;
-        while (i < pad_len) : (i += 1) {
-            buf[s.len + i] = fill[i % fill.len];
-        }
-        return Value{ .text = buf };
-    }
-
-    // repeat(str, count) — repeat string N times
-    if (std.ascii.eqlIgnoreCase(fc.name, "repeat")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const cnt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer cnt_val.free(allocator);
-        const n: usize = switch (cnt_val) {
-            .integer => |v| if (v <= 0) 0 else @intCast(v),
-            else => return Value.null_value,
-        };
-        if (n == 0 or s.len == 0) return Value{ .text = try allocator.dupe(u8, "") };
-        const buf = try allocator.alloc(u8, s.len * n);
-        for (0..n) |i| @memcpy(buf[i * s.len .. (i + 1) * s.len], s);
-        return Value{ .text = buf };
-    }
-
-    // split_part(str, delim, field) — 1-based split field
-    if (std.ascii.eqlIgnoreCase(fc.name, "split_part")) {
-        if (fc.args.len < 3) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer delim_val.free(allocator);
-        const delim = switch (delim_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const field_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer field_val.free(allocator);
-        const field: usize = switch (field_val) {
-            .integer => |v| if (v <= 0) return Value{ .text = try allocator.dupe(
-                u8,
-                "",
-            ) } else @intCast(v),
-            else => return Value.null_value,
-        };
-        if (delim.len == 0) return Value{ .text = try allocator.dupe(u8, s) };
-        var it = std.mem.splitSequence(u8, s, delim);
-        var idx: usize = 1;
-        while (it.next()) |part| {
-            if (idx == field) return Value{ .text = try allocator.dupe(u8, part) };
-            idx += 1;
-        }
-        return Value{ .text = try allocator.dupe(u8, "") };
-    }
-
-    // left(str, n) — first N characters
-    if (std.ascii.eqlIgnoreCase(fc.name, "left")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const n_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer n_val.free(allocator);
-        const n: usize = switch (n_val) {
-            .integer => |v| if (v <= 0) 0 else @intCast(v),
-            else => return Value.null_value,
-        };
-        const end = @min(s.len, n);
-        return Value{ .text = try allocator.dupe(u8, s[0..end]) };
-    }
-
-    // right(str, n) — last N characters
-    if (std.ascii.eqlIgnoreCase(fc.name, "right")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        if (str_val == .null_value) return Value.null_value;
-        const s = switch (str_val) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const n_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer n_val.free(allocator);
-        const n: usize = switch (n_val) {
-            .integer => |v| if (v <= 0) 0 else @intCast(v),
-            else => return Value.null_value,
-        };
-        const start = if (n >= s.len) 0 else s.len - n;
-        return Value{ .text = try allocator.dupe(u8, s[start..]) };
-    }
-
-    // reverse(str) — reverse characters
-    if (std.ascii.eqlIgnoreCase(fc.name, "reverse")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const s = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const buf = try allocator.dupe(u8, s);
-        std.mem.reverse(u8, buf);
-        return Value{ .text = buf };
-    }
-
-    // concat(args...) — concatenate, silently ignoring NULLs
-    if (std.ascii.eqlIgnoreCase(fc.name, "concat")) {
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        errdefer buf.deinit(allocator);
-        for (fc.args) |arg_expr| {
-            const v = try evalExpr(io, allocator, arg_expr, row, catalog);
-            defer v.free(allocator);
-            if (v != .null_value) try appendShown(allocator, &buf, v);
-        }
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
-    }
-
-    // initcap(str) — capitalize first letter of each word
-    if (std.ascii.eqlIgnoreCase(fc.name, "initcap")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const s = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-        const buf = try allocator.dupe(u8, s);
-        var new_word = true;
-        for (buf, 0..) |c, i| {
-            if (std.ascii.isWhitespace(c)) {
-                new_word = true;
-            } else if (new_word) {
-                buf[i] = std.ascii.toUpper(c);
-                new_word = false;
-            } else {
-                buf[i] = std.ascii.toLower(c);
-            }
-        }
-        return Value{ .text = buf };
-    }
-
-    // ── Math functions ───────────────────────
+    // ── Date functions ───────────────────────
 
     // date_part(field, source) — extract date/time component
     if (std.ascii.eqlIgnoreCase(fc.name, "date_part")) {
@@ -5641,475 +5221,6 @@ fn evalBuiltin(
         return .{ .interval = .{ .months = 0, .days = diff_days, .micros = rem_micros } };
     }
 
-    // chr(n) — return character from codepoint
-    if (std.ascii.eqlIgnoreCase(fc.name, "chr")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-
-        const code: i64 = switch (arg) {
-            .integer => |v| v,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-
-        if (code <= 0) return .null_value;
-
-        // Simple UTF-8 encoding
-        var buf: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(@intCast(code), &buf) catch return .null_value;
-        const result = try allocator.dupe(u8, buf[0..len]);
-        return Value{ .text = result };
-    }
-
-    // ascii(str) — return code of first character
-    if (std.ascii.eqlIgnoreCase(fc.name, "ascii")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-
-        switch (arg) {
-            .text => |s| {
-                if (s.len == 0) return .null_value;
-                return Value{ .integer = s[0] };
-            },
-            .null_value => return .null_value,
-            else => return .null_value,
-        }
-    }
-
-    // octet_length(str) — return byte count
-    if (std.ascii.eqlIgnoreCase(fc.name, "octet_length")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-
-        switch (arg) {
-            .text => |s| return Value{ .integer = @intCast(s.len) },
-            .blob => |b| return Value{ .integer = @intCast(b.len) },
-            .null_value => return .null_value,
-            else => return .null_value,
-        }
-    }
-
-    // char_length(str) / character_length(str) — return character count
-    if (std.ascii.eqlIgnoreCase(fc.name, "char_length") or
-        std.ascii.eqlIgnoreCase(fc.name, "character_length"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-
-        switch (arg) {
-            .text => |s| {
-                // Count UTF-8 characters, not bytes
-                var count: i64 = 0;
-                var i: usize = 0;
-                while (i < s.len) {
-                    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-                    i += len;
-                    count += 1;
-                }
-                return Value{ .integer = count };
-            },
-            .null_value => return .null_value,
-            else => return .null_value,
-        }
-    }
-
-    // translate(str, from, to) — replace characters
-    if (std.ascii.eqlIgnoreCase(fc.name, "translate")) {
-        if (fc.args.len != 3) return EvalError.TypeError;
-
-        const str_expr = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_expr.free(allocator);
-        const str = switch (str_expr) {
-            .text => |s| s,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-
-        const from_expr = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer from_expr.free(allocator);
-        const from = switch (from_expr) {
-            .text => |s| s,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-
-        const to_expr = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer to_expr.free(allocator);
-        const to = switch (to_expr) {
-            .text => |s| s,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-
-        // Build result by replacing/deleting characters
-        var result = std.ArrayListUnmanaged(u8).empty;
-        defer result.deinit(allocator);
-
-        for (str) |c| {
-            if (std.mem.findScalar(u8, from, c)) |idx| {
-                // Character found in 'from'
-                if (idx < to.len) {
-                    try result.append(allocator, to[idx]);
-                }
-                // else: delete (don't append)
-            } else {
-                // Character not in 'from', keep it
-                try result.append(allocator, c);
-            }
-        }
-
-        return Value{ .text = try result.toOwnedSlice(allocator) };
-    }
-
-    // md5(text) → 32-char lowercase hex MD5 hash
-    if (std.ascii.eqlIgnoreCase(fc.name, "md5")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        const s = switch (str_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        var h = std.crypto.hash.Md5.init(.{});
-        h.update(s);
-        var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
-        h.final(&digest);
-        const hex = try allocator.alloc(u8, digest.len * 2);
-        for (digest, 0..) |b, i| {
-            // SAFETY: buffer is exactly 2 bytes
-            _ = std.fmt.bufPrint(hex[i * 2 .. i * 2 + 2], "{x:0>2}", .{b}) catch unreachable;
-        }
-        return Value{ .text = hex };
-    }
-
-    // encode(data, format) → text  formats: 'hex', 'base64', 'escape'
-    if (std.ascii.eqlIgnoreCase(fc.name, "encode")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const data_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer data_val.free(allocator);
-        const data = switch (data_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer fmt_val.free(allocator);
-        const fmt = switch (fmt_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        if (std.ascii.eqlIgnoreCase(fmt, "hex")) {
-            const out = try allocator.alloc(u8, data.len * 2);
-            for (data, 0..) |b, i| {
-                // SAFETY: 2-byte buffer
-                _ = std.fmt.bufPrint(out[i * 2 .. i * 2 + 2], "{x:0>2}", .{b}) catch unreachable;
-            }
-            return Value{ .text = out };
-        } else if (std.ascii.eqlIgnoreCase(fmt, "base64")) {
-            const out_len = std.base64.standard.Encoder.calcSize(data.len);
-            const out = try allocator.alloc(u8, out_len);
-            _ = std.base64.standard.Encoder.encode(out, data);
-            return Value{ .text = out };
-        } else if (std.ascii.eqlIgnoreCase(fmt, "escape")) {
-            var buf = std.ArrayListUnmanaged(u8).empty;
-            defer buf.deinit(allocator);
-            for (data) |b| {
-                if (b == '\\') {
-                    try buf.appendSlice(allocator, "\\\\");
-                } else if (b >= 0x20 and b < 0x7f) {
-                    try buf.append(allocator, b);
-                } else {
-                    var tmp: [5]u8 = undefined;
-                    // SAFETY: octal fits in 4 bytes + backslash
-                    const written = std.fmt.bufPrint(&tmp, "\\{o:0>3}", .{b}) catch unreachable;
-                    try buf.appendSlice(allocator, written);
-                }
-            }
-            return Value{ .text = try buf.toOwnedSlice(allocator) };
-        }
-        return .null_value;
-    }
-
-    // decode(data, format) → text  formats: 'hex', 'base64'
-    if (std.ascii.eqlIgnoreCase(fc.name, "decode")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const data_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer data_val.free(allocator);
-        const data = switch (data_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        const fmt_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer fmt_val.free(allocator);
-        const fmt = switch (fmt_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        if (std.ascii.eqlIgnoreCase(fmt, "hex")) {
-            if (data.len % 2 != 0) return .null_value;
-            const out = try allocator.alloc(u8, data.len / 2);
-            for (0..data.len / 2) |i| {
-                out[i] = std.fmt.parseInt(u8, data[i * 2 .. i * 2 + 2], 16) catch {
-                    allocator.free(out);
-                    return .null_value;
-                };
-            }
-            return Value{ .text = out };
-        } else if (std.ascii.eqlIgnoreCase(fmt, "base64")) {
-            const out_len =
-                std.base64.standard.Decoder.calcSizeForSlice(data) catch return .null_value;
-            const out = try allocator.alloc(u8, out_len);
-            std.base64.standard.Decoder.decode(out, data) catch {
-                allocator.free(out);
-                return .null_value;
-            };
-            return Value{ .text = out };
-        }
-        return .null_value;
-    }
-
-    // quote_ident(text) → double-quoted identifier with internal double-quotes doubled
-    if (std.ascii.eqlIgnoreCase(fc.name, "quote_ident")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        const s = switch (str_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
-        try buf.append(allocator, '"');
-        for (s) |c| {
-            try buf.append(allocator, c);
-            if (c == '"') try buf.append(allocator, '"');
-        }
-        try buf.append(allocator, '"');
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
-    }
-
-    // quote_literal(text) → single-quoted string with internal single-quotes doubled
-    if (std.ascii.eqlIgnoreCase(fc.name, "quote_literal")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        const s = switch (str_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
-        try buf.append(allocator, '\'');
-        for (s) |c| {
-            try buf.append(allocator, c);
-            if (c == '\'') try buf.append(allocator, '\'');
-        }
-        try buf.append(allocator, '\'');
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
-    }
-
-    // concat_ws(sep, val1, val2, ...) — concatenate with separator
-    // If sep is NULL → return NULL
-    // Concatenate non-NULL values with sep between them
-    // If no value args or all NULL → return empty string
-    if (std.ascii.eqlIgnoreCase(fc.name, "concat_ws")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const sep_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer sep_val.free(allocator);
-        const sep = switch (sep_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        var result = std.ArrayListUnmanaged(u8).empty;
-        defer result.deinit(allocator);
-        var first = true;
-        for (fc.args[1..]) |arg_expr| {
-            const val = try evalExpr(io, allocator, arg_expr, row, catalog);
-            defer val.free(allocator);
-            if (val == .null_value) continue;
-            if (!first) try result.appendSlice(allocator, sep);
-            try appendShown(allocator, &result, val);
-            first = false;
-        }
-        const text_copy = try allocator.dupe(u8, result.items);
-        return .{ .text = text_copy };
-    }
-
-    // format(fmt_text, arg1, arg2, ...) — printf-style string formatting
-    // If fmt is NULL → return NULL
-    // %s → next arg as text, %I → identifier (double-quoted), %L → literal (single-quoted)
-    // %% → literal %, %N$s/etc → positional (1-based)
-    if (std.ascii.eqlIgnoreCase(fc.name, "format")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const fmt_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer fmt_val.free(allocator);
-        const fmt = switch (fmt_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-
-        var result = std.ArrayListUnmanaged(u8).empty;
-        defer result.deinit(allocator);
-
-        var i: usize = 0;
-        var seq_arg_idx: usize = 1;
-        while (i < fmt.len) {
-            if (fmt[i] == '%') {
-                if (i + 1 >= fmt.len) {
-                    try result.append(allocator, '%');
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-                if (fmt[i] == '%') {
-                    try result.append(allocator, '%');
-                    i += 1;
-                    continue;
-                }
-
-                // Parse positional (N$) or sequential specifier
-                var pos_num: usize = 0;
-                var is_positional = false;
-                while (i < fmt.len and std.ascii.isDigit(fmt[i])) {
-                    pos_num = pos_num * 10 + (fmt[i] - '0');
-                    i += 1;
-                }
-                if (i < fmt.len and fmt[i] == '$') {
-                    is_positional = true;
-                    i += 1;
-                } else {
-                    pos_num = 0;
-                }
-
-                // Parse specifier: s, I, L
-                if (i >= fmt.len) break;
-                const spec = fmt[i];
-                i += 1;
-
-                // Determine which argument to use
-                const arg_idx = if (is_positional) pos_num else blk: {
-                    const idx = seq_arg_idx;
-                    seq_arg_idx += 1;
-                    break :blk idx;
-                };
-
-                if (arg_idx >= fc.args.len) continue;
-
-                const arg_val = try evalExpr(io, allocator, fc.args[arg_idx], row, catalog);
-                defer arg_val.free(allocator);
-
-                switch (spec) {
-                    's' => {
-                        const text = switch (arg_val) {
-                            .text => |t| t,
-                            .null_value => "",
-                            .integer => |n| blk: {
-                                var buf: [32]u8 = undefined;
-                                const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "";
-                                break :blk try allocator.dupe(u8, s);
-                            },
-                            else => "",
-                        };
-                        try result.appendSlice(allocator, text);
-                        if (arg_val == .integer) allocator.free(text);
-                    },
-                    'I' => {
-                        const text = switch (arg_val) {
-                            .text => |t| t,
-                            .null_value => "",
-                            else => "",
-                        };
-                        try result.append(allocator, '"');
-                        for (text) |c| {
-                            try result.append(allocator, c);
-                            if (c == '"') try result.append(allocator, '"');
-                        }
-                        try result.append(allocator, '"');
-                    },
-                    'L' => {
-                        const text = switch (arg_val) {
-                            .text => |t| t,
-                            .null_value => "",
-                            else => "",
-                        };
-                        try result.append(allocator, '\'');
-                        for (text) |c| {
-                            try result.append(allocator, c);
-                            if (c == '\'') try result.append(allocator, '\'');
-                        }
-                        try result.append(allocator, '\'');
-                    },
-                    else => {},
-                }
-            } else {
-                try result.append(allocator, fmt[i]);
-                i += 1;
-            }
-        }
-
-        const text_copy = try allocator.dupe(u8, result.items);
-        return .{ .text = text_copy };
-    }
-
-    // overlay(string, placing, from [, for]) — SQL string overlay
-    // Replaces `for` bytes starting at `from` (1-based) with `placing`.
-    // Default for = length(placing).
-    if (std.ascii.eqlIgnoreCase(fc.name, "overlay")) {
-        if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const str_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer str_val.free(allocator);
-        const s = switch (str_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        const placing_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer placing_val.free(allocator);
-        const placing = switch (placing_val) {
-            .text => |t| t,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        const from_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer from_val.free(allocator);
-        const from_pos = switch (from_val) {
-            .integer => |n| n,
-            .null_value => return .null_value,
-            else => return .null_value,
-        };
-        const for_len: i64 = if (fc.args.len == 4) blk: {
-            const for_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
-            defer for_val.free(allocator);
-            break :blk switch (for_val) {
-                .integer => |n| n,
-                .null_value => return .null_value,
-                else => return .null_value,
-            };
-        } else @intCast(placing.len);
-        // 0-based start index; clamp to [0, s.len]
-        const start: usize = @intCast(@min(@as(i64, @intCast(s.len)), @max(0, from_pos - 1)));
-        const del: usize =
-            @intCast(@min(@as(i64, @intCast(s.len)) - @as(i64, @intCast(start)), @max(0, for_len)));
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
-        try buf.appendSlice(allocator, s[0..start]);
-        try buf.appendSlice(allocator, placing);
-        try buf.appendSlice(allocator, s[start + del ..]);
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
-    }
-
     // random() — random float in [0, 1)
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
@@ -6219,154 +5330,6 @@ fn evalBuiltin(
         };
         const result = toNumber(text_str, fmt_str) orelse return Value.null_value;
         return Value{ .real = result };
-    }
-
-    // string_to_array(text, delimiter [, null_string]) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "string_to_array")) {
-        if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const text_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer text_val.free(allocator);
-        if (text_val == .null_value) return Value.null_value;
-        const text = switch (text_val) {
-            .text => |s| s,
-            else => return Value.null_value,
-        };
-
-        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer delim_val.free(allocator);
-        // NULL delimiter or empty string delimiter → split into chars
-        const char_split =
-            delim_val == .null_value or (delim_val == .text and delim_val.text.len == 0);
-
-        const null_str: ?[]const u8 = if (fc.args.len == 3) blk: {
-            const nsv = try evalExpr(io, allocator, fc.args[2], row, catalog);
-            if (nsv == .null_value) {
-                nsv.free(allocator);
-                break :blk null;
-            }
-            if (nsv != .text) {
-                nsv.free(allocator);
-                break :blk null;
-            }
-            const duped = try allocator.dupe(u8, nsv.text);
-            nsv.free(allocator);
-            break :blk duped;
-        } else null;
-        defer if (null_str) |ns| allocator.free(ns);
-
-        var elements = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (elements.items) |elem| elem.free(allocator);
-            elements.deinit(allocator);
-        }
-
-        if (char_split) {
-            // Split into individual UTF-8 codepoints (or bytes for simplicity)
-            var i: usize = 0;
-            while (i < text.len) {
-                const byte = text[i];
-                const char_len: usize = if (byte < 0x80)
-                    1
-                else if (byte & 0xE0 == 0xC0)
-                    2
-                else if (byte & 0xF0 == 0xE0)
-                    3
-                else
-                    4;
-                const end = @min(i + char_len, text.len);
-                const ch = text[i..end];
-                if (null_str != null and std.mem.eql(u8, ch, null_str.?)) {
-                    try elements.append(allocator, .null_value);
-                } else {
-                    const s = try allocator.dupe(u8, ch);
-                    try elements.append(allocator, .{ .text = s });
-                }
-                i = end;
-            }
-        } else {
-            const delim = delim_val.text;
-            var rest = text;
-            while (true) {
-                if (std.mem.find(u8, rest, delim)) |pos| {
-                    const part = rest[0..pos];
-                    if (null_str != null and std.mem.eql(u8, part, null_str.?)) {
-                        try elements.append(allocator, .null_value);
-                    } else {
-                        const s = try allocator.dupe(u8, part);
-                        try elements.append(allocator, .{ .text = s });
-                    }
-                    rest = rest[pos + delim.len ..];
-                } else {
-                    // Last part
-                    if (null_str != null and std.mem.eql(u8, rest, null_str.?)) {
-                        try elements.append(allocator, .null_value);
-                    } else {
-                        const s = try allocator.dupe(u8, rest);
-                        try elements.append(allocator, .{ .text = s });
-                    }
-                    break;
-                }
-            }
-        }
-
-        return Value{ .array = try elements.toOwnedSlice(allocator) };
-    }
-
-    // array_to_string(anyarray, delimiter [, null_string]) → text
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_to_string")) {
-        if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const delim_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer delim_val.free(allocator);
-        if (delim_val == .null_value) return Value.null_value;
-        const delim = switch (delim_val) {
-            .text => |s| s,
-            else => return Value.null_value,
-        };
-
-        const null_str: ?[]const u8 = if (fc.args.len == 3) blk: {
-            const nsv = try evalExpr(io, allocator, fc.args[2], row, catalog);
-            if (nsv == .null_value) {
-                nsv.free(allocator);
-                break :blk null;
-            }
-            if (nsv != .text) {
-                nsv.free(allocator);
-                break :blk null;
-            }
-            // Dupe to avoid use-after-free: nsv is freed, but we need the text alive
-            const duped = try allocator.dupe(u8, nsv.text);
-            nsv.free(allocator);
-            break :blk duped;
-        } else null;
-        defer if (null_str) |ns| allocator.free(ns);
-
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        errdefer buf.deinit(allocator);
-        var first = true;
-        for (arr) |elem| {
-            if (elem == .null_value) {
-                if (null_str) |ns| {
-                    if (!first) try buf.appendSlice(allocator, delim);
-                    try buf.appendSlice(allocator, ns);
-                    first = false;
-                }
-                // 2-arg form: skip NULL elements
-                continue;
-            }
-            if (!first) try buf.appendSlice(allocator, delim);
-            first = false;
-            try appendShown(allocator, &buf, elem);
-        }
-
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
     }
 
     // array_append(anyarray, anyelement) → array
@@ -6657,23 +5620,6 @@ fn evalBuiltin(
         }
 
         return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // to_hex(bigint) → text
-    if (std.ascii.eqlIgnoreCase(fc.name, "to_hex")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer val.free(allocator);
-        if (val == .null_value) return Value.null_value;
-        const n: i64 = switch (val) {
-            .integer => |i| i,
-            .real => |r| @intFromFloat(r),
-            else => return Value.null_value,
-        };
-        // Use @bitCast for negative numbers (two's complement hex)
-        const u: u64 = @bitCast(n);
-        const s = try std.fmt.allocPrint(allocator, "{x}", .{u});
-        return Value{ .text = s };
     }
 
     // ─ regexp_like ─
@@ -20412,23 +19358,6 @@ test "repeat with negative count returns empty string" {
     try std.testing.expectEqualSlices(u8, "", result.text);
 }
 
-test "substring with position zero treated as position one" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // substring('hello', 0, 3) → 'hel'
-    const str_expr = ast.Expr{ .string_literal = "hello" };
-    const from_expr = ast.Expr{ .integer_literal = 0 };
-    const len_expr = ast.Expr{ .integer_literal = 3 };
-    const args = [_]*const ast.Expr{ &str_expr, &from_expr, &len_expr };
-    const fc = .{ .name = "substring", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualSlices(u8, "hel", result.text);
-}
-
 test "initcap normalizes uppercase input to title case" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -20644,34 +19573,6 @@ test "chr returns character from ASCII code" {
     try std.testing.expectEqualSlices(u8, "A", result.text);
 }
 
-test "chr with code 0 returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // chr(0) → NULL
-    const code_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{&code_expr};
-    const fc = .{ .name = "chr", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "chr with negative code returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // chr(-1) → NULL
-    const code_expr = ast.Expr{ .integer_literal = -1 };
-    const args = [_]*const ast.Expr{&code_expr};
-    const fc = .{ .name = "chr", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
 test "chr with NULL code returns NULL" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -20700,20 +19601,6 @@ test "ascii returns code of first character" {
     defer result.free(allocator);
     try std.testing.expect(result == .integer);
     try std.testing.expectEqual(@as(i64, 65), result.integer);
-}
-
-test "ascii with empty string returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // ascii('') → NULL
-    const str_expr = ast.Expr{ .string_literal = "" };
-    const args = [_]*const ast.Expr{&str_expr};
-    const fc = .{ .name = "ascii", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
 }
 
 test "ascii with NULL string returns NULL" {
@@ -21021,37 +19908,6 @@ test "encode NULL data returns NULL" {
     try std.testing.expect(result == .null_value);
 }
 
-// decode tests
-test "decode hex 616263" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const data_expr = ast.Expr{ .string_literal = "616263" };
-    const format_expr = ast.Expr{ .string_literal = "hex" };
-    const args = [_]*const ast.Expr{ &data_expr, &format_expr };
-    const fc = .{ .name = "decode", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualSlices(u8, "abc", result.text);
-}
-
-test "decode base64 YWJj" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const data_expr = ast.Expr{ .string_literal = "YWJj" };
-    const format_expr = ast.Expr{ .string_literal = "base64" };
-    const args = [_]*const ast.Expr{ &data_expr, &format_expr };
-    const fc = .{ .name = "decode", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualSlices(u8, "abc", result.text);
-}
-
 test "decode NULL data returns NULL" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -21064,21 +19920,6 @@ test "decode NULL data returns NULL" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
     try std.testing.expect(result == .null_value);
-}
-
-// quote_ident tests
-test "quote_ident simple identifier" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const str_expr = ast.Expr{ .string_literal = "hello" };
-    const args = [_]*const ast.Expr{&str_expr};
-    const fc = .{ .name = "quote_ident", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualSlices(u8, "\"hello\"", result.text);
 }
 
 test "quote_ident with space" {
@@ -21321,21 +20162,6 @@ test "concat_ws with all NULL values returns empty string" {
     try std.testing.expectEqualStrings("", result.text);
 }
 
-test "concat_ws with no value arguments returns empty string" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // concat_ws('-') → ''
-    const sep_expr = ast.Expr{ .string_literal = "-" };
-    const args = [_]*const ast.Expr{&sep_expr};
-    const fc = .{ .name = "concat_ws", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("", result.text);
-}
-
 // ────────────────────────────────
 // format tests
 // ────────────────────────────────
@@ -21354,23 +20180,6 @@ test "format with %s replaces with text argument" {
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("Hello world", result.text);
-}
-
-test "format with %I wraps identifier in double quotes" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // format('%I is %L', 'name', 'Alice') → '"name" is ''Alice'''
-    const fmt_expr = ast.Expr{ .string_literal = "%I is %L" };
-    const id_expr = ast.Expr{ .string_literal = "name" };
-    const lit_expr = ast.Expr{ .string_literal = "Alice" };
-    const args = [_]*const ast.Expr{ &fmt_expr, &id_expr, &lit_expr };
-    const fc = .{ .name = "format", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("\"name\" is 'Alice'", result.text);
 }
 
 test "format with %% escapes to single percent" {
@@ -22322,27 +21131,6 @@ test "string_to_array splits by delimiter" {
     try std.testing.expectEqualStrings("a", result.array[0].text);
     try std.testing.expectEqualStrings("b", result.array[1].text);
     try std.testing.expectEqualStrings("c", result.array[2].text);
-}
-
-test "string_to_array with empty delimiter splits into characters" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // string_to_array('hello', '') → {h,e,l,l,o}
-    const str_expr = ast.Expr{ .string_literal = "hello" };
-    const delim_expr = ast.Expr{ .string_literal = "" };
-    const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
-    const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .array);
-    try std.testing.expectEqual(@as(usize, 5), result.array.len);
-    try std.testing.expectEqualStrings("h", result.array[0].text);
-    try std.testing.expectEqualStrings("e", result.array[1].text);
-    try std.testing.expectEqualStrings("l", result.array[2].text);
-    try std.testing.expectEqualStrings("l", result.array[3].text);
-    try std.testing.expectEqualStrings("o", result.array[4].text);
 }
 
 test "string_to_array with NULL text returns NULL" {
@@ -23374,23 +22162,6 @@ test "array_to_string with single element" {
     defer result.free(allocator);
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("single", result.text);
-}
-
-test "string_to_array with empty string input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // string_to_array('', ',') → {''}
-    const str_expr = ast.Expr{ .string_literal = "" };
-    const delim_expr = ast.Expr{ .string_literal = "," };
-    const args = [_]*const ast.Expr{ &str_expr, &delim_expr };
-    const fc = .{ .name = "string_to_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .array);
-    try std.testing.expectEqual(@as(usize, 1), result.array.len);
-    try std.testing.expectEqualStrings("", result.array[0].text);
 }
 
 test "string_to_array with multi-character delimiter" {

@@ -901,21 +901,39 @@ SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
 
 ### String Functions
 
+Lengths and positions count characters, from 1. An argument of another type is an error, except in
+`concat`, `concat_ws`, `format` and `quote_literal`, which show values of all types.
+
 | Function | Description | Example |
 |----------|-------------|---------|
-| `length(str)` | String length | `length('hello')` → 5 |
-| `lower(str)` | Lowercase | `lower('HELLO')` → 'hello' |
-| `upper(str)` | Uppercase | `upper('hello')` → 'HELLO' |
-| `trim(str)` | Remove leading/trailing spaces | `trim(' hello ')` → 'hello' |
-| `ltrim(str)` | Remove leading spaces | `ltrim(' hello')` → 'hello' |
-| `rtrim(str)` | Remove trailing spaces | `rtrim('hello ')` → 'hello' |
-| `substring(str, start, len)` | Extract substring | `substring('hello', 2, 3)` → 'ell' |
-| `position(substr IN str)` | Find position | `position('ll' IN 'hello')` → 3 |
-| `replace(str, from, to)` | Replace substring | `replace('hello', 'l', 'r')` → 'herro' |
-| `concat(str1, str2, ...)` | Concatenate | `concat('a', 'b', 'c')` → 'abc' |
-| `concat_ws(sep, str1, ...)` | Concat with separator | `concat_ws(',', 'a', 'b')` → 'a,b' |
-| `split_part(str, delim, n)` | Split and get part | `split_part('a-b-c', '-', 2)` → 'b' |
+| `length(str)` | Number of characters | `length('가나다')` → 3 |
+| `octet_length(str)` | Number of bytes | `octet_length('가나다')` → 9 |
+| `lower(str)`, `upper(str)` | Change the case of ASCII letters | `upper('hello')` → 'HELLO' |
+| `initcap(str)` | Capitalize each word | `initcap('hello world')` → 'Hello World' |
+| `trim(str, chars)` | Remove characters (spaces) on both sides | `trim('xaxx', 'x')` → 'a' |
+| `ltrim(str, chars)` | Remove characters on the left | `ltrim('  hello')` → 'hello' |
+| `rtrim(str, chars)` | Remove characters on the right | `rtrim('hello  ')` → 'hello' |
+| `lpad(str, n, fill)` | Make n characters long on the left | `lpad('7', 3, '0')` → '007' |
+| `rpad(str, n, fill)` | Make n characters long on the right | `rpad('a', 3, '.')` → 'a..' |
+| `left(str, n)` | First n characters, or all but the last -n | `left('hello', -1)` → 'hell' |
+| `right(str, n)` | Last n characters, or all but the first -n | `right('hello', 2)` → 'lo' |
+| `substring(str, start, len)` | A part, also as `substr` | `substring('hello', 2, 3)` → 'ell' |
+| `overlay(str, new, start, len)` | Replace a part | `overlay('hello', 'ipp', 3, 2)` → 'heippo' |
+| `strpos(str, part)` | Position of a part, or 0 | `strpos('hello', 'll')` → 3 |
 | `starts_with(str, prefix)` | Check prefix | `starts_with('hello', 'he')` → true |
+| `replace(str, from, to)` | Replace all of a part | `replace('hello', 'l', 'r')` → 'herro' |
+| `translate(str, from, to)` | Replace characters | `translate('hello', 'el', 'ip')` → 'hippo' |
+| `repeat(str, n)`, `reverse(str)` | Repeat, turn around | `reverse('abc')` → 'cba' |
+| `split_part(str, delim, n)` | Nth part, from the end if negative | `split_part('a-b', '-', -1)` → 'b' |
+| `concat(value1, ...)` | Join, without NULLs | `concat('a', 1, NULL)` → 'a1' |
+| `concat_ws(sep, value1, ...)` | Join with a separator | `concat_ws(',', 'a', 2)` → 'a,2' |
+| `format(template, value1, ...)` | Put values in for `%s`, `%I`, `%L` | `format('%s!', 'hi')` → 'hi!' |
+| `quote_ident(str)` | A name with quotes if it needs them | `quote_ident('My t')` → "My t" |
+| `quote_literal(value)` | A literal with quotes | `quote_literal(5)` → '5' with the quotes |
+| `ascii(str)`, `chr(n)` | Code of a character and back | `chr(44032)` → '가' |
+| `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
+| `encode(blob, format)` | As `hex`, `base64` or `escape` | `encode(x'01ff', 'hex')` → '01ff' |
+| `decode(str, format)` | A BLOB from such a text | `decode('01ff', 'hex')` → x'01ff' |
 | `regexp_match(str, pattern)` | Regex match (first) | `regexp_match('hello123', '[0-9]+')` → '123' |
 | `regexp_replace(str, pat, repl)` | Regex replace | `regexp_replace('hello', 'l+', 'r')` → 'hero' |
 
