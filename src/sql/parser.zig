@@ -69,6 +69,11 @@ pub const Parser = struct {
         return self.arena.allocator();
     }
 
+    /// The text of the statement from `start` up to the next token.
+    fn sourceSince(self: *const Parser, start: usize) []const u8 {
+        return std.mem.trim(u8, self.source[start..self.peek().start], " \t\n\r");
+    }
+
     // ── Token helpers ────────────────────────
 
     fn peek(self: *const Parser) Token {
@@ -1372,22 +1377,18 @@ pub const Parser = struct {
             columns = cols.toOwnedSlice(a) catch return error.OutOfMemory;
         }
 
-        _ = try self.expect(.kw_values);
-
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-        while (true) {
-            _ = try self.expect(.left_paren);
-            var vals = std.ArrayListUnmanaged(*const ast.Expr).empty;
+        if (columns == null and self.match(.kw_default)) {
+            // One row without any value of its own.
+            _ = try self.expect(.kw_values);
+            columns = &.{};
+            try rows.append(a, &.{});
+        } else {
+            _ = try self.expect(.kw_values);
             while (true) {
-                vals.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
+                try rows.append(a, try self.parseInsertRow());
                 if (!self.match(.comma)) break;
             }
-            _ = try self.expect(.right_paren);
-            rows.append(
-                a,
-                vals.toOwnedSlice(a) catch return error.OutOfMemory,
-            ) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
         }
 
         var on_conflict: ?*const ast.OnConflictClause = null;
@@ -1423,7 +1424,7 @@ pub const Parser = struct {
                 while (true) {
                     const col = try self.expectIdentifier();
                     _ = try self.expect(.equals);
-                    const val = try self.parseExpr(0);
+                    const val = try self.parseNewValue();
                     assign_list.append(
                         a,
                         .{ .column = col, .value = val },
@@ -1457,6 +1458,26 @@ pub const Parser = struct {
         };
     }
 
+    fn parseInsertRow(self: *Parser) Error![]const *const ast.Expr {
+        const a = self.alloc();
+        _ = try self.expect(.left_paren);
+        var values: std.ArrayList(*const ast.Expr) = .empty;
+        while (true) {
+            try values.append(a, try self.parseNewValue());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return values.toOwnedSlice(a);
+    }
+
+    /// The value that INSERT or UPDATE gives to a column: an expression, or DEFAULT.
+    fn parseNewValue(self: *Parser) Error!*const ast.Expr {
+        if (!self.match(.kw_default)) return self.parseExpr(0);
+        const expr = try self.alloc().create(ast.Expr);
+        expr.* = .column_default;
+        return expr;
+    }
+
     // ── UPDATE ──────────────────────────
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
@@ -1469,7 +1490,7 @@ pub const Parser = struct {
         while (true) {
             const col = try self.expectIdentifier();
             _ = try self.expect(.equals);
-            const val = try self.parseExpr(0);
+            const val = try self.parseNewValue();
             assignments.append(a, .{ .column = col, .value = val }) catch return error.OutOfMemory;
             if (!self.match(.comma)) break;
         }
@@ -1982,13 +2003,10 @@ pub const Parser = struct {
         }
 
         if (self.match(.kw_default)) {
-            if (self.match(.left_paren)) {
-                const expr = try self.parseExpr(0);
-                _ = try self.expect(.right_paren);
-                return .{ .default = expr };
-            }
-            const expr = try self.parsePrimary();
-            return .{ .default = expr };
+            // Without AND, OR, NOT and the like, as in PostgreSQL: NOT NULL can follow.
+            const start = self.peek().start;
+            const expr = try self.parseExpr(comparison_precedence);
+            return .{ .default = .{ .expr = expr, .sql = self.sourceSince(start) } };
         }
 
         if (self.match(.kw_check)) {
@@ -2803,15 +2821,12 @@ pub const Parser = struct {
         if (self.match(.kw_add)) {
             // Optional COLUMN keyword
             _ = self.match(.kw_column);
-            // Parse column definition
-            const col_def = try self.parseColumnDef();
-            var if_not_exists = false;
-            // Note: IF NOT EXISTS can come after the column definition in some dialects
-            if (self.match(.kw_if)) {
+            const if_not_exists = self.match(.kw_if);
+            if (if_not_exists) {
                 _ = try self.expect(.kw_not);
                 _ = try self.expect(.kw_exists);
-                if_not_exists = true;
             }
+            const col_def = try self.parseColumnDef();
             return .{ .alter_table = .{
                 .table_name = table_name,
                 .action = .{ .add_column = .{
@@ -2912,18 +2927,14 @@ pub const Parser = struct {
             if (self.match(.kw_set)) {
                 if (self.match(.kw_default)) {
                     // SET DEFAULT expr — capture the SQL source text
-                    const expr_start = self.peek().start;
+                    const start = self.peek().start;
                     const expr = try self.parseExpr(0);
-                    _ = expr; // we only need the source text
-                    const expr_end = self.peek().start;
-                    // Capture source text of expression
-                    const expr_sql = std.mem.trim(u8, self.source[expr_start..expr_end], " \t\n\r");
+                    const sql = self.sourceSince(start);
                     return .{ .alter_table = .{
                         .table_name = table_name,
                         .action = .{ .alter_column = .{
                             .col_name = col_name,
-                            .action = .set_default,
-                            .default_sql = expr_sql,
+                            .action = .{ .set_default = .{ .expr = expr, .sql = sql } },
                         } },
                     } };
                 } else if (self.match(.kw_not)) {
@@ -4077,10 +4088,33 @@ pub const Parser = struct {
             } }) catch return error.OutOfMemory;
         }
 
+        if (t.type == .identifier) if (functionWithoutParens(name_text)) |function| {
+            const call: ast.Expr = .{ .function_call = .{ .name = function, .args = &.{} } };
+            return self.arena.create(ast.Expr, call) catch return error.OutOfMemory;
+        };
         return self.arena.create(
             ast.Expr,
             .{ .column_ref = .{ .name = name_text } },
         ) catch return error.OutOfMemory;
+    }
+
+    /// The function that a name stands for, for those that the SQL standard writes without `()`.
+    fn functionWithoutParens(name: []const u8) ?[]const u8 {
+        const functions = [_]struct { name: []const u8, function: []const u8 }{
+            .{ .name = "current_date", .function = "current_date" },
+            .{ .name = "current_time", .function = "current_time" },
+            .{ .name = "current_timestamp", .function = "current_timestamp" },
+            .{ .name = "localtime", .function = "current_time" },
+            .{ .name = "localtimestamp", .function = "current_timestamp" },
+            .{ .name = "current_user", .function = "current_user" },
+            .{ .name = "session_user", .function = "current_user" },
+            .{ .name = "current_schema", .function = "current_schema" },
+            .{ .name = "current_catalog", .function = "current_database" },
+        };
+        for (functions) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.function;
+        }
+        return null;
     }
 
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
@@ -4618,6 +4652,8 @@ pub const Parser = struct {
 
     // ── Operator precedence ──────────────────────
 
+    const comparison_precedence = 5;
+
     fn currentPrecedence(self: *const Parser) u8 {
         const t = self.peek().type;
         return switch (t) {
@@ -4632,7 +4668,7 @@ pub const Parser = struct {
             .greater_than,
             .less_than_or_equal,
             .greater_than_or_equal,
-            => 5,
+            => comparison_precedence,
             .bitwise_and, .bitwise_or => 6,
             .left_shift, .right_shift => 7,
             .plus, .minus => 8,

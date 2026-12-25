@@ -252,6 +252,7 @@ pub const Optimizer = struct {
             .blob_literal,
             .boolean_literal,
             .null_literal,
+            .column_default,
             .bind_parameter,
             => {},
 

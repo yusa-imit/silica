@@ -221,8 +221,10 @@ pub const ColumnInfo = struct {
     modifier: TypeModifier = .{},
     generated_expr: []const u8 = "",
     check_expr: []const u8 = "",
+    /// Empty with `has_default` in a table of v1.0.x: CREATE TABLE did not keep the expression.
+    default_expr: []const u8 = "",
 
-    /// The column of a definition in CREATE TABLE or ALTER TABLE.
+    /// The column of a definition in CREATE TABLE or ALTER TABLE. It borrows from the definition.
     pub fn fromAst(definition: *const ast.ColumnDef) ColumnInfo {
         var flags = constraintFlagsFromAst(definition.constraints);
         const is_serial = if (definition.data_type) |data_type| switch (data_type) {
@@ -236,12 +238,19 @@ pub const ColumnInfo = struct {
         flags.is_generated = definition.generated_expr_sql != null;
         const modifier: TypeModifier = .fromAst(definition.modifier);
         flags.has_modifier = !std.meta.eql(modifier, .{});
-        return .{
+        var column: ColumnInfo = .{
             .name = definition.name,
             .column_type = columnTypeFromAst(definition.data_type),
             .flags = flags,
             .modifier = modifier,
+            .generated_expr = definition.generated_expr_sql orelse "",
         };
+        for (definition.constraints) |constraint| switch (constraint) {
+            .check => |check| column.check_expr = check.sql,
+            .default => |default| column.default_expr = default.sql,
+            else => {},
+        };
+        return column;
     }
 };
 
@@ -297,6 +306,14 @@ pub const TableInfo = struct {
     /// Secondary indexes on this table.
     indexes: []const IndexInfo = &.{},
 
+    /// The place of a column.
+    pub fn columnIndex(self: *const TableInfo, name: []const u8) ?u16 {
+        for (self.columns, 0..) |column, i| {
+            if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
     /// Free all heap-allocated memory owned by this TableInfo.
     pub fn deinit(self: *const TableInfo, allocator: Allocator) void {
         for (self.indexes) |idx| {
@@ -323,6 +340,7 @@ pub const TableInfo = struct {
             allocator.free(col.name);
             if (col.generated_expr.len > 0) allocator.free(col.generated_expr);
             if (col.check_expr.len > 0) allocator.free(col.check_expr);
+            if (col.default_expr.len > 0) allocator.free(col.default_expr);
         }
         allocator.free(self.columns);
         allocator.free(self.name);
@@ -596,8 +614,10 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
         col.flags = @bitCast(data[pos]);
         pos += 1;
         col.modifier = .{}; // Populated by getTable if needed
-        col.generated_expr = ""; // Initialize to empty string; populated by getTable if needed
-        col.check_expr = ""; // Initialize to empty string; populated by getTable if needed
+        // `getTable` reads the expressions.
+        col.generated_expr = "";
+        col.check_expr = "";
+        col.default_expr = "";
         cols_initialized += 1;
     }
 
@@ -1065,299 +1085,78 @@ pub const Catalog = struct {
             data_root_id,
         );
 
-        for (columns) |column| {
-            if (column.flags.has_modifier) try self.storeModifier(stmt.name, column);
-        }
-
-        // Store generated column expressions in catalog
-        for (stmt.columns) |col_def| {
-            if (col_def.generated_expr_sql) |expr_sql| {
-                try self.storeGeneratedExpr(stmt.name, col_def.name, expr_sql);
-            }
-        }
-
-        // Store column-level CHECK expressions in catalog
-        for (stmt.columns) |col_def| {
-            for (col_def.constraints) |c| {
-                switch (c) {
-                    .check => |ch| if (ch.sql.len > 0) {
-                        try self.storeCheckExpr(stmt.name, col_def.name, ch.sql);
-                    },
-                    else => {},
-                }
-            }
-        }
+        for (columns) |*column| try self.storeColumnEntries(stmt.name, column);
     }
 
     /// Drop a table from the catalog.
     /// Returns error.TableNotFound if the table doesn't exist (unless if_exists is true).
     pub fn dropTable(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const existing = try self.tree.get(self.allocator, name);
-        if (existing) |v| {
-            self.allocator.free(v);
-        } else {
-            if (if_exists) return;
-            return CatalogError.TableNotFound;
-        }
-
-        self.tree.delete(name) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => CatalogError.OutOfMemory,
-                else => err,
-            };
+        const table: ?TableInfo = self.getTable(name) catch |err| switch (err) {
+            error.TableNotFound => if (if_exists) return else return err,
+            error.InvalidSchemaData => null, // A damaged table can go too.
+            else => return err,
         };
+        defer if (table) |info| info.deinit(self.allocator);
+
+        // Another table with this name must not take over anything.
+        for (if (table) |info| info.columns else &.{}) |column| {
+            try self.deleteColumnEntries(name, column.name);
+            try self.dropColumnStats(name, column.name);
+        }
+        try self.dropTableStats(name);
+        try self.disableRLS(name);
+        try self.dropPoliciesOf(name);
+        try self.dropTriggersOf(name);
+        try self.tree.delete(name);
     }
 
-    /// Add a column to an existing table.
-    pub fn addColumn(
-        self: *Catalog,
-        table_name: []const u8,
-        col: ColumnInfo,
-        default_expr: ?[]const u8,
-    ) !void {
-        var table_info = try self.getTable(table_name);
-
-        // Build new columns slice = old columns + new col
-        const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len + 1);
-        defer self.allocator.free(new_cols);
-
-        for (table_info.columns, 0..) |oc, i| {
-            new_cols[i] = oc;
+    /// Whether there are triggers or row security policies for a table.
+    pub fn hasRules(self: *Catalog, arena: Allocator, table_name: []const u8) !bool {
+        if (try self.isRLSEnabled(table_name)) return true;
+        if ((try self.listPoliciesForTable(arena, table_name)).len > 0) return true;
+        for (try self.listTriggers(arena)) |name| {
+            const trigger = try self.getTrigger(name);
+            defer trigger.deinit();
+            if (std.mem.eql(u8, trigger.table_name, table_name)) return true;
         }
-        new_cols[table_info.columns.len] = col;
+        return false;
+    }
 
-        // Delete old table entry
-        try self.tree.delete(table_name);
+    fn dropPoliciesOf(self: *Catalog, table_name: []const u8) !void {
+        const names = try self.listPoliciesForTable(self.allocator, table_name);
+        defer {
+            for (names) |name| self.allocator.free(name);
+            self.allocator.free(names);
+        }
+        for (names) |name| try self.dropPolicy(table_name, name, true);
+    }
 
-        // Re-insert with new schema (must do this before deinit)
-        const value = try serializeTableFull(
-            self.allocator,
-            new_cols,
-            table_info.table_constraints,
-            table_info.indexes,
-            table_info.data_root_page_id,
-        );
-        defer self.allocator.free(value);
-
-        try self.tree.insert(table_name, value);
-
-        // Now we can deinit the old table_info (it held pointers to the old schema data)
-        table_info.deinit(self.allocator);
-
-        if (col.flags.has_modifier) try self.storeModifier(table_name, col);
-
-        // Store default expression if provided
-        if (default_expr) |expr_sql| {
-            try self.storeDefaultExpr(table_name, col.name, expr_sql);
+    fn dropTriggersOf(self: *Catalog, table_name: []const u8) !void {
+        const names = try self.listTriggers(self.allocator);
+        defer {
+            for (names) |name| self.allocator.free(name);
+            self.allocator.free(names);
+        }
+        for (names) |name| {
+            const trigger = try self.getTrigger(name);
+            defer trigger.deinit();
+            if (std.mem.eql(u8, trigger.table_name, table_name)) try self.dropTrigger(name, true);
         }
     }
 
-    /// Drop a column from an existing table.
-    pub fn dropColumn(
-        self: *Catalog,
-        table_name: []const u8,
-        col_name: []const u8,
-        if_exists: bool,
-    ) !void {
-        var table_info = try self.getTable(table_name);
-
-        // Find column index (case-insensitive)
-        var col_index: ?usize = null;
-        for (table_info.columns, 0..) |col, i| {
-            if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
-                col_index = i;
-                break;
-            }
-        }
-
-        if (col_index == null) {
-            table_info.deinit(self.allocator);
-            if (if_exists) return;
-            return CatalogError.ColumnNotFound;
-        }
-
-        const idx = col_index.?;
-
-        const dropped_name = try self.allocator.dupe(u8, table_info.columns[idx].name);
-        defer self.allocator.free(dropped_name);
-
-        // Build new columns slice without the dropped column
-        const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len - 1);
-        defer self.allocator.free(new_cols);
-
-        var new_i: usize = 0;
-        for (table_info.columns, 0..) |col, i| {
-            if (i != idx) {
-                new_cols[new_i] = col;
-                new_i += 1;
-            }
-        }
-
-        // Delete old table entry
-        try self.tree.delete(table_name);
-
-        // Re-insert with new schema (must do this before deinit)
+    /// Store a new definition of a table under its name. What the columns have beside it stays, see
+    /// `storeColumnEntries` and `deleteColumnEntries`.
+    pub fn replaceTable(self: *Catalog, table: *const TableInfo) !void {
         const value = try serializeTableFull(
             self.allocator,
-            new_cols,
-            table_info.table_constraints,
-            table_info.indexes,
-            table_info.data_root_page_id,
+            table.columns,
+            table.table_constraints,
+            table.indexes,
+            table.data_root_page_id,
         );
         defer self.allocator.free(value);
-
-        try self.tree.insert(table_name, value);
-
-        // Now we can deinit the old table_info
-        table_info.deinit(self.allocator);
-
-        try self.deleteColumnEntries(table_name, dropped_name);
-    }
-
-    /// Rename a column in an existing table.
-    pub fn renameColumn(
-        self: *Catalog,
-        table_name: []const u8,
-        old_name: []const u8,
-        new_name: []const u8,
-    ) !void {
-        var table_info = try self.getTable(table_name);
-
-        // Find old column (case-insensitive)
-        var col_index: ?usize = null;
-        for (table_info.columns, 0..) |col, i| {
-            if (std.ascii.eqlIgnoreCase(col.name, old_name)) {
-                col_index = i;
-                break;
-            }
-        }
-
-        if (col_index == null) {
-            table_info.deinit(self.allocator);
-            return CatalogError.ColumnNotFound;
-        }
-
-        const idx = col_index.?;
-
-        const stored_name = try self.allocator.dupe(u8, table_info.columns[idx].name);
-        defer self.allocator.free(stored_name);
-
-        // Build new columns with renamed column
-        const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len);
-        defer self.allocator.free(new_cols);
-
-        for (table_info.columns, 0..) |col, i| {
-            if (i == idx) {
-                new_cols[i] = col;
-                new_cols[i].name = new_name;
-            } else {
-                new_cols[i] = col;
-            }
-        }
-
-        // Delete old table entry
-        try self.tree.delete(table_name);
-
-        // Re-insert with new schema (must do this before deinit)
-        const value = try serializeTableFull(
-            self.allocator,
-            new_cols,
-            table_info.table_constraints,
-            table_info.indexes,
-            table_info.data_root_page_id,
-        );
-        defer self.allocator.free(value);
-
-        try self.tree.insert(table_name, value);
-
-        // Now we can deinit the old table_info
-        table_info.deinit(self.allocator);
-
-        try self.moveColumnEntries(table_name, stored_name, table_name, new_name);
-    }
-
-    /// Alter a column's constraints or default expression.
-    pub fn alterColumn(
-        self: *Catalog,
-        table_name: []const u8,
-        col_name: []const u8,
-        action: ast.AlterColumnAction,
-        default_sql: ?[]const u8,
-    ) !void {
-        var table_info = try self.getTable(table_name);
-
-        // Find column (case-insensitive)
-        var col_index: ?usize = null;
-        for (table_info.columns, 0..) |col, i| {
-            if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
-                col_index = i;
-                break;
-            }
-        }
-
-        if (col_index == null) {
-            table_info.deinit(self.allocator);
-            return CatalogError.ColumnNotFound;
-        }
-
-        const idx = col_index.?;
-
-        // Build new columns slice with updated flags
-        const new_cols = try self.allocator.alloc(ColumnInfo, table_info.columns.len);
-        defer self.allocator.free(new_cols);
-
-        for (table_info.columns, 0..) |col, i| {
-            new_cols[i] = col;
-        }
-
-        // Apply the action
-        switch (action) {
-            .set_default => {
-                new_cols[idx].flags.has_default = true;
-            },
-            .drop_default => {
-                new_cols[idx].flags.has_default = false;
-            },
-            .set_not_null => {
-                new_cols[idx].flags.not_null = true;
-            },
-            .drop_not_null => {
-                new_cols[idx].flags.not_null = false;
-            },
-        }
-
-        // Delete old table entry
-        try self.tree.delete(table_name);
-
-        // Re-insert with updated schema
-        const value = try serializeTableFull(
-            self.allocator,
-            new_cols,
-            table_info.table_constraints,
-            table_info.indexes,
-            table_info.data_root_page_id,
-        );
-        defer self.allocator.free(value);
-
-        try self.tree.insert(table_name, value);
-
-        // Clean up old table info
-        table_info.deinit(self.allocator);
-
-        // Handle default expression storage
-        switch (action) {
-            .set_default => {
-                if (default_sql) |sql| {
-                    try self.storeDefaultExpr(table_name, col_name, sql);
-                }
-            },
-            .drop_default => {
-                const k = try self.makeDefaultKey(table_name, col_name);
-                defer self.allocator.free(k);
-                self.tree.delete(k) catch {};
-            },
-            else => {},
-        }
+        try self.tree.delete(table.name);
+        try self.tree.insert(table.name, value);
     }
 
     /// Rename a table.
@@ -1380,7 +1179,45 @@ pub const Catalog = struct {
     }
 
     /// What a column has beside its entry in the table, each under a key of its own.
-    const column_entry_kinds = [_][]const u8{ "default", "generated", "check", "modifier" };
+    const column_entry_kinds = [_][]const u8{ "default", "generated", "check", "modifier", "seq" };
+
+    /// Store what a new column has beside its entry in the table.
+    pub fn storeColumnEntries(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
+        const modifier = column.modifier.toBytes();
+        const entries = [_]struct { kind: []const u8, value: []const u8 }{
+            .{ .kind = "default", .value = column.default_expr },
+            .{ .kind = "generated", .value = column.generated_expr },
+            .{ .kind = "check", .value = column.check_expr },
+            .{ .kind = "modifier", .value = if (column.flags.has_modifier) &modifier else "" },
+        };
+        for (entries) |entry| {
+            if (entry.value.len == 0) continue;
+            const key = try self.columnEntryKey(entry.kind, table, column.name);
+            defer self.allocator.free(key);
+            try self.deleteEntry(key);
+            try self.tree.insert(key, entry.value);
+        }
+    }
+
+    pub fn storeDefault(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
+        const key = try self.columnEntryKey("default", table, column.name);
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+        if (column.default_expr.len > 0) try self.tree.insert(key, column.default_expr);
+    }
+
+    /// What `storeColumnEntries` stored, or an empty text. The caller owns it.
+    fn columnEntry(self: *Catalog, kind: []const u8, table: []const u8, column: []const u8) ![]u8 {
+        const key = try self.columnEntryKey(kind, table, column);
+        defer self.allocator.free(key);
+        return try self.tree.get(self.allocator, key) orelse &.{};
+    }
+
+    fn deleteEntry(self: *Catalog, key: []const u8) !void {
+        const value = try self.tree.get(self.allocator, key) orelse return;
+        self.allocator.free(value);
+        try self.tree.delete(key);
+    }
 
     fn columnEntryKey(
         self: *Catalog,
@@ -1391,7 +1228,7 @@ pub const Catalog = struct {
         return std.fmt.allocPrint(self.allocator, "{s}:{s}:{s}", .{ kind, table, column });
     }
 
-    fn moveColumnEntries(
+    pub fn moveColumnEntries(
         self: *Catalog,
         old_table: []const u8,
         old_column: []const u8,
@@ -1410,22 +1247,12 @@ pub const Catalog = struct {
         }
     }
 
-    fn deleteColumnEntries(self: *Catalog, table: []const u8, column: []const u8) !void {
+    pub fn deleteColumnEntries(self: *Catalog, table: []const u8, column: []const u8) !void {
         for (column_entry_kinds) |kind| {
             const key = try self.columnEntryKey(kind, table, column);
             defer self.allocator.free(key);
-            const value = try self.tree.get(self.allocator, key) orelse continue;
-            self.allocator.free(value);
-            try self.tree.delete(key);
+            try self.deleteEntry(key);
         }
-    }
-
-    fn storeModifier(self: *Catalog, table: []const u8, column: ColumnInfo) !void {
-        std.debug.assert(column.flags.has_modifier);
-        const key = try self.columnEntryKey("modifier", table, column.name);
-        defer self.allocator.free(key);
-        const bytes = column.modifier.toBytes();
-        try self.tree.insert(key, &bytes);
     }
 
     fn getModifier(self: *Catalog, table: []const u8, column: []const u8) !TypeModifier {
@@ -1445,7 +1272,7 @@ pub const Catalog = struct {
 
         const result = try deserializeTable(self.allocator, name, value);
 
-        // Populate generated_expr and check_expr for columns
+        // Populate the expressions of the columns
         // Need to cast away const since we're populating the fields
         errdefer result.deinit(self.allocator);
         const cols: []ColumnInfo = @constCast(result.columns);
@@ -1454,20 +1281,13 @@ pub const Catalog = struct {
                 col.modifier = try self.getModifier(result.name, col.name);
             }
             if (col.flags.is_generated) {
-                if (self.getGeneratedExpr(result.name, col.name)) |maybe_expr| {
-                    if (maybe_expr) |expr_sql| {
-                        defer self.allocator.free(expr_sql);
-                        col.generated_expr = try self.allocator.dupe(u8, expr_sql);
-                    }
-                } else |_| {}
+                col.generated_expr = try self.columnEntry("generated", result.name, col.name);
             }
             if (col.flags.has_check) {
-                if (self.getCheckExpr(result.name, col.name)) |maybe_expr| {
-                    if (maybe_expr) |expr_sql| {
-                        defer self.allocator.free(expr_sql);
-                        col.check_expr = try self.allocator.dupe(u8, expr_sql);
-                    }
-                } else |_| {}
+                col.check_expr = try self.columnEntry("check", result.name, col.name);
+            }
+            if (col.flags.has_default) {
+                col.default_expr = try self.columnEntry("default", result.name, col.name);
             }
         }
 
@@ -1775,82 +1595,6 @@ pub const Catalog = struct {
         }
 
         return names.toOwnedSlice(allocator);
-    }
-
-    // ── Generated Columns ──────────────────────
-
-    fn makeGeneratedKey(self: *Catalog, table: []const u8, col: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "generated:{s}:{s}", .{ table, col });
-    }
-
-    pub fn storeGeneratedExpr(
-        self: *Catalog,
-        table: []const u8,
-        col: []const u8,
-        expr_sql: []const u8,
-    ) !void {
-        const key = try self.makeGeneratedKey(table, col);
-        defer self.allocator.free(key);
-        // tree.insert copies the value, so we don't need to dupe it
-        try self.tree.insert(key, expr_sql);
-    }
-
-    pub fn getGeneratedExpr(self: *Catalog, table: []const u8, col: []const u8) !?[]u8 {
-        const key = try self.makeGeneratedKey(table, col);
-        defer self.allocator.free(key);
-        return self.tree.get(self.allocator, key);
-    }
-
-    pub fn deleteGeneratedExprs(self: *Catalog, table: []const u8) void {
-        _ = self;
-        _ = table;
-        // TODO: implement when DROP TABLE is implemented with generated cols
-    }
-
-    // ── DEFAULT Values ───────────────────────
-
-    fn makeDefaultKey(self: *Catalog, table: []const u8, col: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "default:{s}:{s}", .{ table, col });
-    }
-
-    pub fn storeDefaultExpr(
-        self: *Catalog,
-        table: []const u8,
-        col: []const u8,
-        expr_sql: []const u8,
-    ) !void {
-        const key = try self.makeDefaultKey(table, col);
-        defer self.allocator.free(key);
-        try self.tree.insert(key, expr_sql);
-    }
-
-    pub fn getDefaultExpr(self: *Catalog, table: []const u8, col: []const u8) !?[]u8 {
-        const key = try self.makeDefaultKey(table, col);
-        defer self.allocator.free(key);
-        return self.tree.get(self.allocator, key);
-    }
-
-    // ── CHECK Constraints ──────────────────────
-
-    fn makeCheckKey(self: *Catalog, table: []const u8, col: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "check:{s}:{s}", .{ table, col });
-    }
-
-    pub fn storeCheckExpr(
-        self: *Catalog,
-        table: []const u8,
-        col: []const u8,
-        expr_sql: []const u8,
-    ) !void {
-        const key = try self.makeCheckKey(table, col);
-        defer self.allocator.free(key);
-        try self.tree.insert(key, expr_sql);
-    }
-
-    pub fn getCheckExpr(self: *Catalog, table: []const u8, col: []const u8) !?[]u8 {
-        const key = try self.makeCheckKey(table, col);
-        defer self.allocator.free(key);
-        return self.tree.get(self.allocator, key);
     }
 
     // ── Sequences (SERIAL / BIGSERIAL) ──────────────────
@@ -4763,8 +4507,13 @@ test "Catalog listTables returns nothing but tables" {
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     }, &.{}, 0);
     try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, 0);
-    try tc.catalog.storeDefaultExpr("t", "id", "1");
-    try tc.catalog.storeCheckExpr("t", "id", "id > 0");
+    try tc.catalog.storeColumnEntries("t", &.{
+        .name = "id",
+        .column_type = .integer,
+        .flags = .{},
+        .default_expr = "1",
+        .check_expr = "id > 0",
+    });
 
     const names = try tc.catalog.listTables(allocator);
     defer {
