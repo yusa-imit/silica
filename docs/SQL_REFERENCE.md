@@ -209,6 +209,32 @@ DELETE FROM users WHERE id = 1 RETURNING username, email;
 
 ---
 
+### COPY
+
+Reads the rows of a CSV file into a table, or writes them to one.
+
+**Syntax:**
+```sql
+COPY table_name [(column1, column2, ...)] { FROM | TO } 'path' [[WITH] (option, ...)];
+COPY (SELECT ...) TO 'path' [[WITH] (option, ...)];
+```
+
+**Options:**
+- `HEADER [TRUE | FALSE]`: the first line has the names of the columns. COPY FROM passes over it.
+- `DELIMITER 'x'`: one byte. The default is a comma.
+- `NULL 'text'`: what stands for NULL. The default is an empty field.
+- `FORMAT CSV`: the only format, and the default. PostgreSQL has `text` as its default.
+
+The files are those of PostgreSQL. A field in quotes is never NULL, so `""` is an empty text. It can
+have delimiters and line breaks, and a doubled quote stands for one. Blanks belong to the value.
+Generated columns are left out. An error leaves no rows of the file in the table.
+
+**Example:**
+```sql
+COPY users TO '/tmp/users.csv' WITH (HEADER);
+COPY users (id, name) FROM '/tmp/names.csv' WITH (DELIMITER ';');
+```
+
 ## Data Query Language (DQL)
 
 ### SELECT

@@ -181,6 +181,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **COPY and `.import` read and write CSV as PostgreSQL does.** Values changed on the way without a
+  word:
+  - `COPY ... TO` left BOOLEAN, DATE, TIME, TIMESTAMP, UUID, NUMERIC and array values empty, and
+    wrote texts with a comma, a quote or a line break without quotes. An empty text was a NULL.
+  - `COPY ... FROM` and `.import` split a field in quotes at its commas and line breaks. `.import`
+    took the blanks around each field away.
+  - An empty field is NULL, and `""` is an empty text. Both were an empty text.
+  - COPY takes a list of columns and the options `NULL` and `FORMAT CSV`. An option that it does not
+    have is a syntax error. It was passed over.
+  - A row with too many or too few fields, a quote without an end and an empty line in a file with
+    more than one column are errors in COPY, and leave no rows. `.import` names the line and goes on
+    after a row that does not fit.
+  - The CSV of the shell has quotes around a field with the character of `.separator`, and writes a
+    BLOB as `\x00ff`, which a BLOB column takes.
 - **`.dump` writes the whole database, or says that it cannot.** It is a backup, but UUID, DATE,
   TIME, TIMESTAMP, INTERVAL, NUMERIC and array values were `NULL` in it. DEFAULT, CHECK, generated
   columns, lengths of types, views, functions, triggers, row security policies, types and roles

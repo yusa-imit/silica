@@ -775,44 +775,38 @@ fn formatCsv(
     null_display: []const u8,
     writer: anytype,
 ) void {
-    // Write headers (if enabled)
+    const format: silica.csv.Format = .{ .delimiter = separator, .null_text = null_display };
     if (show_headers) {
         for (headers, 0..) |h, i| {
             if (i > 0) writer.writeAll(separator) catch return;
-            writeCsvField(writer, h) catch return;
+            silica.csv.writeField(writer, format, h) catch return;
         }
         writer.writeByte('\n') catch return;
     }
 
-    // Write rows
     for (rows) |row| {
         for (row.values, 0..) |val, i| {
             if (i > 0) writer.writeAll(separator) catch return;
-            const text = valueToText(allocator, val, null_display) orelse null_display;
-            defer if (text.ptr != null_display.ptr) allocator.free(text);
-            writeCsvField(writer, text) catch return;
+            writeCsvValue(allocator, format, val, writer) catch return;
         }
         writer.writeByte('\n') catch return;
     }
 }
 
-fn writeCsvField(writer: anytype, field: []const u8) !void {
-    // Quote field if it contains separator, quotes, or newlines
-    const needs_quoting = std.mem.findAny(u8, field, ",\"\n\r") != null;
-
-    if (needs_quoting) {
-        try writer.writeByte('"');
-        for (field) |ch| {
-            if (ch == '"') {
-                try writer.writeAll("\"\""); // Escape quotes by doubling
-            } else {
-                try writer.writeByte(ch);
-            }
-        }
-        try writer.writeByte('"');
-    } else {
-        try writer.writeAll(field);
-    }
+fn writeCsvValue(
+    allocator: std.mem.Allocator,
+    format: silica.csv.Format,
+    value: Value,
+    writer: anytype,
+) !void {
+    if (value == .null_value) return silica.csv.writeField(writer, format, null);
+    const text = switch (value) {
+        // A BLOB column takes this text, unlike X'00'.
+        .blob => try silica.cast.format(allocator, value),
+        else => valueToText(allocator, value, "") orelse return error.OutOfMemory,
+    };
+    defer allocator.free(text);
+    try silica.csv.writeField(writer, format, text);
 }
 
 // ── JSON Format ──────────────────────────
@@ -1225,7 +1219,7 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
                 .to => "TO",
             };
             const source_str = switch (c.source) {
-                .table => |t| t,
+                .table => |t| t.name,
                 .query => "query",
             };
             writer.print("Parsed: COPY {s} {s} {s}\n", .{ source_str, dir_str, c.path }) catch {};
@@ -1769,15 +1763,15 @@ fn importCsvFile(
     if (is_own_transaction) {
         _ = db.exec("BEGIN;") catch return printError(stderr, "Cannot begin a transaction");
     }
-    const row_count = importCsvLines(
-        allocator,
-        db,
-        csv_content,
-        table_name,
-        csv_separator,
-        stderr,
-    ) catch {
-        printError(stderr, "Out of memory while importing. No row was imported");
+    var reader: silica.csv.Reader = .init(csv_content, .{ .delimiter = csv_separator });
+    const row_count = importCsvRows(allocator, db, &reader, table_name, stderr) catch |err| {
+        printError(stderr, switch (err) {
+            error.InvalidCsv => "A quote has no end, or the lines end in different ways. " ++
+                "No row was imported",
+            error.OutOfMemory => "Out of memory while importing. No row was imported",
+            else => csvInsertErrorMessage(err),
+        });
+        if (err == error.InvalidCsv) stderr.print("  in line {d}\n", .{reader.line}) catch {};
         if (is_own_transaction) _ = db.exec("ROLLBACK;") catch {};
         return;
     };
@@ -1791,42 +1785,52 @@ fn importCsvFile(
     ) catch {};
 }
 
-/// Insert a row for every line and return their number. A row that is rejected is reported and left
-/// out.
-fn importCsvLines(
+/// Insert a row for every record and return their number. A row that is rejected is reported and
+/// left out.
+fn importCsvRows(
     allocator: std.mem.Allocator,
     db: *Database,
-    csv_content: []const u8,
+    reader: *silica.csv.Reader,
     table_name: []const u8,
-    csv_separator: []const u8,
     stderr: anytype,
-) error{OutOfMemory}!u64 {
-    var lines = std.mem.splitScalar(u8, csv_content, '\n');
+) !u64 {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const table = try db.catalog.getTable(table_name);
+    defer table.deinit(db.allocator);
+    var columns: std.ArrayList([]const u8) = .empty;
+    defer columns.deinit(allocator);
+    for (table.columns) |column| {
+        if (!column.flags.is_generated) try columns.append(allocator, column.name);
+    }
+
     var row_count: u64 = 0;
     // After an error of the disk, the transaction takes no more rows.
     while (!db.isTransactionFailed()) {
-        const line = lines.next() orelse break;
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-
-        // Parse CSV fields (simple split by separator)
-        var values: std.ArrayList([]const u8) = .empty;
-        defer values.deinit(allocator);
-
-        var field_iter = std.mem.splitSequence(u8, trimmed, csv_separator);
-        while (field_iter.next()) |field| try values.append(allocator, cleanCsvField(field));
-
-        var sql_buf: std.ArrayList(u8) = .empty;
-        defer sql_buf.deinit(allocator);
-        try buildCsvInsert(allocator, &sql_buf, table_name, values.items);
-
-        const sql = sql_buf.items;
-        _ = db.exec(sql) catch |err| {
-            const msg = csvInsertErrorMessage(err);
-            stderr.print("Error importing row: {s}\n", .{msg}) catch {};
+        _ = arena.reset(.retain_capacity);
+        const record = try reader.next(arena.allocator()) orelse break;
+        // An empty line is a NULL only if there is one column.
+        const is_empty = record.len == 1 and record[0] == null;
+        if (is_empty and columns.items.len > 1) continue;
+        if (record.len != columns.items.len) {
+            stderr.print("Error importing line {d}: it has {d} fields, and the table has {d}\n", .{
+                reader.line, record.len, columns.items.len,
+            }) catch {};
+            continue;
+        }
+        const sql = try silica.csv.insertStatement(
+            arena.allocator(),
+            table_name,
+            columns.items,
+            record,
+        );
+        var result = db.exec(sql) catch |err| {
+            const message = csvInsertErrorMessage(err);
+            stderr.print("Error importing line {d}: {s}\n", .{ reader.line, message }) catch {};
             stderr.print("SQL: {s}\n", .{sql}) catch {};
             continue;
         };
+        result.close(allocator);
         row_count += 1;
     }
     return row_count;
@@ -1847,57 +1851,8 @@ fn csvInsertErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.TableNotFound => "Table not found. Create the table first",
         error.UniqueConstraintViolation => "Duplicate key error. Row already exists",
-        else => "Failed to insert row",
+        else => silica.failure.describe(err).message,
     };
-}
-
-/// Build `INSERT INTO table VALUES ('a', 'b', ...);` into `sql_buf`; every value is quoted text.
-/// Precondition: `values` is non-empty and `sql_buf` is empty.
-fn buildCsvInsert(
-    allocator: std.mem.Allocator,
-    sql_buf: *std.ArrayList(u8),
-    table_name: []const u8,
-    values: []const []const u8,
-) error{OutOfMemory}!void {
-    std.debug.assert(values.len > 0);
-    std.debug.assert(sql_buf.items.len == 0);
-    try sql_buf.print(allocator, "INSERT INTO {s} VALUES (", .{table_name});
-    for (values, 0..) |value, i| {
-        if (i > 0) sql_buf.appendSlice(allocator, ", ") catch {};
-        appendQuotedSqlText(allocator, sql_buf, value);
-    }
-    sql_buf.appendSlice(allocator, ");") catch {};
-}
-
-/// Trim blanks and one pair of surrounding double quotes from a CSV field.
-fn cleanCsvField(field: []const u8) []const u8 {
-    var cleaned_field = std.mem.trim(u8, field, " \t");
-    if (cleaned_field.len >= 2 and cleaned_field[0] == '"' and
-        cleaned_field[cleaned_field.len - 1] == '"')
-    {
-        cleaned_field = cleaned_field[1 .. cleaned_field.len - 1];
-    }
-    std.debug.assert(cleaned_field.len <= field.len);
-    return cleaned_field;
-}
-
-/// Append `value` as a single-quoted SQL string, doubling embedded quotes.
-fn appendQuotedSqlText(
-    allocator: std.mem.Allocator,
-    sql_buf: *std.ArrayList(u8),
-    value: []const u8,
-) void {
-    std.debug.assert(value.len <= std.math.maxInt(u32));
-    sql_buf.append(allocator, '\'') catch {};
-    var j: usize = 0;
-    while (j < value.len) : (j += 1) {
-        if (value[j] == '\'') {
-            sql_buf.appendSlice(allocator, "''") catch {};
-        } else {
-            sql_buf.append(allocator, value[j]) catch {};
-        }
-    }
-    sql_buf.append(allocator, '\'') catch {};
 }
 
 const DotCommandResult = union(enum) {
@@ -7999,6 +7954,51 @@ test "handleDotCommand .import imports CSV data" {
     }
 }
 
+test "an import reads quotes, keeps blanks and names the lines that do not fit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const path = try std.fs.path.join(gpa, &.{ dir, "t.csv" });
+    defer gpa.free(path);
+    var db = try Database.open(io, gpa, ":memory:", .{});
+    defer db.close();
+    var created = try db.exec(
+        "CREATE TABLE t (id INTEGER, a TEXT, twice INTEGER GENERATED ALWAYS AS (id * 2) STORED)",
+    );
+    created.close(gpa);
+
+    const rows = "1;\"x;y\n\"\"z\"\"\"\n2; b \n\n3;\nfour;c\n5\n6;\"\"\n";
+    var out_buf: [512]u8 = undefined;
+    var err_buf: [512]u8 = undefined;
+    for ([_][]const u8{ rows, "7;d\n8;\"e\n" }) |text| {
+        var out: Io.Writer = .fixed(&out_buf);
+        var err: Io.Writer = .fixed(&err_buf);
+        try tmp.dir.writeFile(io, .{ .sub_path = "t.csv", .data = text });
+        importCsvFile(io, gpa, &db, path, "t", ";", &out, &err);
+        const has_quote_error = std.mem.find(u8, err.buffered(), "quote has no end") != null;
+        if (text.ptr == rows.ptr) {
+            try std.testing.expect(std.mem.find(u8, out.buffered(), "Imported 4 rows") != null);
+            try std.testing.expect(std.mem.find(u8, err.buffered(), "line 6: invalid") != null);
+            try std.testing.expect(std.mem.find(u8, err.buffered(), "line 7: it has 1") != null);
+        } else {
+            try std.testing.expect(has_quote_error);
+            try std.testing.expectEqualStrings("", out.buffered());
+        }
+    }
+
+    var out: Io.Writer = .fixed(&out_buf);
+    var result = try db.exec("SELECT * FROM t");
+    defer result.close(gpa);
+    try displayRows(gpa, &result, .csv, false, ";", "", &out);
+    try std.testing.expectEqualStrings(
+        "1;\"x;y\n\"\"z\"\"\";2\n2; b ;4\n3;;6\n6;\"\";12\n",
+        out.buffered(),
+    );
+}
+
 test "handleDotCommand .import with custom separator" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -11695,29 +11695,9 @@ test "csvInsertErrorMessage - maps known errors and falls back" {
         csvInsertErrorMessage(error.UniqueConstraintViolation),
     );
     try std.testing.expectEqualStrings(
-        "Failed to insert row",
-        csvInsertErrorMessage(error.OutOfMemory),
+        silica.failure.describe(error.ValueOutOfRange).message,
+        csvInsertErrorMessage(error.ValueOutOfRange),
     );
-}
-
-test "buildCsvInsert - quotes values and doubles embedded quotes" {
-    const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .empty;
-    defer sql_buf.deinit(gpa);
-
-    const values = [_][]const u8{ "1", "it's", "" };
-    try buildCsvInsert(gpa, &sql_buf, "t", &values);
-    try std.testing.expectEqualStrings("INSERT INTO t VALUES ('1', 'it''s', '');", sql_buf.items);
-}
-
-test "buildCsvInsert - single value has no separator" {
-    const gpa = std.testing.allocator;
-    var sql_buf: std.ArrayList(u8) = .empty;
-    defer sql_buf.deinit(gpa);
-
-    const values = [_][]const u8{"x"};
-    try buildCsvInsert(gpa, &sql_buf, "tbl", &values);
-    try std.testing.expectEqualStrings("INSERT INTO tbl VALUES ('x');", sql_buf.items);
 }
 
 test "reportScriptEnd - unterminated statement warns" {

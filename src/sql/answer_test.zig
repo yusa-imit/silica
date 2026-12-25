@@ -1162,3 +1162,73 @@ test "CREATE INDEX takes the method before the columns, or behind them" {
     try std.testing.expectEqual(2, table.indexes.len);
     for (table.indexes) |index| try std.testing.expectEqual(.hash, index.index_type);
 }
+
+/// What PostgreSQL 16 wrote with `COPY every TO '...' CSV`, HEADER and all.
+const postgres_csv =
+    "i,r,t,b,o,d,m,s,v,n,u,j,a,x\n" ++
+    "-5,0.1,\"a,b \"\"c\"\" d\",\\x00ff,t,2024-02-29,23:59:59.123456,1999-12-31 23:59:59.5," ++
+    "1 year 2 mons -3 days +04:05:06.7,-0.00100,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11," ++
+    "\"{\"\"a\"\": [1, \"\"x'y\"\"]}\",\"{1,NULL,-3}\"," ++
+    "\"{\"\"NULL\"\",NULL,\"\"\"\",\"\"a\\\"\"b\"\",\"\"c,d\"\"}\"\n" ++
+    "1,,\"\",,f,,,,,,,,,\n" ++
+    "2,,\"line\nbreak\",,,,,,,,,,,\n" ++
+    "3,,NULL,,,,,,,,,,,\n" ++
+    "4,, blanks ,,,,,,,,,,,\n" ++
+    "5,,\\.,,,,,,,,,,,\n" ++
+    "8,NaN,,,,,,,,,,,,\n" ++
+    "9,-Infinity,,,,,,,,,,,,\n";
+
+test "COPY reads a CSV of PostgreSQL and writes the same" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.csv", .data = postgres_csv });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+
+    var session = try Session.init(&.{
+        "CREATE TABLE every (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN, d DATE, m TIME, " ++
+            "s TIMESTAMP, v INTERVAL, n NUMERIC, u UUID, j JSON, a INTEGER[], x TEXT[])",
+        "CREATE TABLE some (i INTEGER, k TEXT DEFAULT 'k', " ++
+            "g INTEGER GENERATED ALWAYS AS (i + 1) STORED)",
+        "INSERT INTO some (i) VALUES (1)",
+    });
+    defer session.deinit();
+    var sql_buf: [1024]u8 = undefined;
+    const statements = [_][]const u8{
+        "COPY every FROM '{s}/in.csv' WITH (FORMAT csv, HEADER)",
+        "COPY every TO '{s}/out.csv' (HEADER TRUE)",
+        "COPY some TO '{s}/some.csv' WITH (DELIMITER ';', NULL 'none')",
+        "COPY some (i) TO '{s}/i.csv'",
+        "COPY some (i) FROM '{s}/i.csv'",
+    };
+    inline for (statements) |sql| {
+        try session.run(try std.fmt.bufPrint(&sql_buf, sql, .{dir}));
+    }
+    var content: [2048]u8 = undefined;
+    const written = try tmp.dir.readFile(io, "out.csv", &content);
+    try std.testing.expectEqualStrings(postgres_csv, written);
+    try std.testing.expectEqualStrings("1;k\n", try tmp.dir.readFile(io, "some.csv", &content));
+    try session.expect("SELECT * FROM some", "1|k|2;1|k|2");
+
+    // Nothing of a file with an error stays.
+    for ([_][]const u8{ "5\n6,7\n", "5\n\"6\n", "5\n\n\r\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "in.csv", .data = text });
+        const sql = try std.fmt.bufPrint(&sql_buf, "COPY some (i) FROM '{s}/in.csv'", .{dir});
+        try session.expectError(error.InvalidCsv, sql);
+    }
+    try session.expect("SELECT count(*) FROM some", "2");
+}
+
+test "COPY refuses options that it does not have" {
+    var session = try Session.init(&.{"CREATE TABLE t (a INTEGER)"});
+    defer session.deinit();
+    const options = [_][]const u8{
+        "FORMAT text", "FORMAT binary", "DELIMITER 'ab'", "DELIMITER ''", "DELIMITER '\"'",
+        "NULL 'a,b'",  "HEADER match",  "FORCE_QUOTE *",  "QUOTE '#'",    "",
+    };
+    inline for (options) |option| {
+        try session.expectError(error.ParseError, "COPY t TO '/nowhere/t.csv' (" ++ option ++ ")");
+    }
+    try session.expectError(error.ParseError, "COPY (SELECT 1) FROM '/nowhere/t.csv'");
+}

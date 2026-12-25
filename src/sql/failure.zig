@@ -40,6 +40,10 @@ fn describeStatement(err: anyerror) ?Failure {
         error.UnboundParameter => .{ .sqlstate = "42P02", .message = "a parameter has no value" },
         error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
         error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
+        error.InvalidCsv => .{
+            .sqlstate = "22P04",
+            .message = "the CSV has a quote without an end or a wrong number of fields in a row",
+        },
         error.InvalidPattern => .{ .sqlstate = "2201B", .message = "invalid regular expression" },
         error.ValueOutOfRange => .{
             .sqlstate = "22003",

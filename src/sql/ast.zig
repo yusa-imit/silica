@@ -1188,12 +1188,15 @@ pub const ResetStmt = struct {
 pub const CopyDirection = enum { from, to };
 
 pub const CopySource = union(enum) {
-    table: []const u8,
-    query: *const SelectStmt,
+    /// All columns that are not generated if there are none in the list.
+    table: struct { name: []const u8, columns: []const []const u8 },
+    query: struct { select: *const SelectStmt, sql: []const u8 },
 };
 
 pub const CopyOptions = struct {
-    delimiter: u8 = ',',
+    /// One byte.
+    delimiter: []const u8 = ",",
+    null_text: []const u8 = "",
     header: bool = false,
 };
 
