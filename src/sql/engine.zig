@@ -47,12 +47,13 @@ const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const executor_mod = @import("executor.zig");
 const index_entry_mod = @import("index_entry.zig");
+const table_index = @import("table_index.zig");
+const value_key = @import("value_key.zig");
 const merge_mod = @import("merge.zig");
 const policy_mod = @import("policy.zig");
 const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
 const btree_mod = @import("../storage/btree.zig");
-const hash_index_mod = @import("../storage/hash_index.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
 const buffer_pool_mod = @import("../storage/buffer_pool.zig");
 const page_mod = @import("../storage/page.zig");
@@ -72,7 +73,6 @@ const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
 const BTree = btree_mod.BTree;
-const HashIndex = hash_index_mod.HashIndex;
 const Cursor = btree_mod.Cursor;
 const BufferPool = buffer_pool_mod.BufferPool;
 const Pager = page_mod.Pager;
@@ -311,103 +311,6 @@ fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
     };
 }
 
-/// Encode a Value as an index key for B+Tree storage.
-/// Integer values use 8-byte big-endian encoding with sign flip for correct
-/// lexicographic ordering. Text values use raw bytes. NULL encodes as empty.
-fn valueToIndexKey(allocator: Allocator, val: Value) error{OutOfMemory}![]u8 {
-    return switch (val) {
-        .integer => |i| signFlippedKey(u64, allocator, @bitCast(i)),
-        .text => |t| try allocator.dupe(u8, t),
-        .real => |r| {
-            const buf = try allocator.alloc(u8, 8);
-            const bits: u64 = @bitCast(r);
-            // For floats: if positive, flip sign bit; if negative, flip all bits
-            const flipped = if (r >= 0) bits ^ (@as(u64, 1) << 63) else ~bits;
-            std.mem.writeInt(u64, buf[0..8], flipped, .big);
-            return buf;
-        },
-        .boolean => |b| {
-            const buf = try allocator.alloc(u8, 1);
-            buf[0] = if (b) 1 else 0;
-            return buf;
-        },
-        .date => |d| signFlippedKey(u32, allocator, @bitCast(d)),
-        .time => |t| signFlippedKey(u64, allocator, @bitCast(t)),
-        .timestamp => |ts| signFlippedKey(u64, allocator, @bitCast(ts)),
-        .interval => |iv| intervalIndexKey(allocator, iv),
-        .numeric => |n| {
-            // Encode as 17 bytes: scale(1) + sign-flipped i128(16) for correct ordering
-            const buf = try allocator.alloc(u8, 17);
-            buf[0] = n.scale;
-            const unsigned: u128 = @bitCast(n.value);
-            const flipped = unsigned ^ (@as(u128, 1) << 127);
-            std.mem.writeInt(u128, buf[1..17], flipped, .big);
-            return buf;
-        },
-        .uuid => |u| {
-            const buf = try allocator.alloc(u8, 16);
-            @memcpy(buf, &u);
-            return buf;
-        },
-        .array => |arr| arrayIndexKey(allocator, arr),
-        .tsvector => |t| try allocator.dupe(u8, t),
-        .tsquery => |t| try allocator.dupe(u8, t),
-        .null_value => try allocator.alloc(u8, 0),
-        .blob => |b| try allocator.dupe(u8, b),
-    };
-}
-
-/// Big-endian key of an unsigned integer with its sign bit flipped, so signed
-/// values sort correctly as byte sequences (-3, -2, -1, 0, 1, 2, 3).
-fn signFlippedKey(comptime T: type, allocator: Allocator, unsigned: T) ![]u8 {
-    const bits = @typeInfo(T).int.bits;
-    comptime assert(@typeInfo(T).int.signedness == .unsigned);
-    const width = @divExact(bits, 8);
-    const buf = try allocator.alloc(u8, width);
-    const flipped = unsigned ^ (@as(T, 1) << (bits - 1));
-    std.mem.writeInt(T, buf[0..width], flipped, .big);
-    return buf;
-}
-
-/// Encode an interval as 16 bytes: months(4) + days(4) + micros(8), sign-flipped for ordering.
-fn intervalIndexKey(allocator: Allocator, iv: Value.Interval) ![]u8 {
-    const buf = try allocator.alloc(u8, 16);
-    const m_unsigned: u32 = @bitCast(iv.months);
-    std.mem.writeInt(u32, buf[0..4], m_unsigned ^ (@as(u32, 1) << 31), .big);
-    const d_unsigned: u32 = @bitCast(iv.days);
-    std.mem.writeInt(u32, buf[4..8], d_unsigned ^ (@as(u32, 1) << 31), .big);
-    const us_unsigned: u64 = @bitCast(iv.micros);
-    std.mem.writeInt(u64, buf[8..16], us_unsigned ^ (@as(u64, 1) << 63), .big);
-    return buf;
-}
-
-/// Array index key: element count, then each element key behind a u32 length prefix.
-fn arrayIndexKey(allocator: Allocator, arr: []const Value) error{OutOfMemory}![]u8 {
-    var total_size: usize = 4; // u32 element count
-    var elem_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (elem_keys.items) |k| allocator.free(k);
-        elem_keys.deinit(allocator);
-    }
-    for (arr) |elem| {
-        const ek = try valueToIndexKey(allocator, elem);
-        errdefer allocator.free(ek);
-        total_size += 4 + ek.len; // u32 length prefix + key data
-        try elem_keys.append(allocator, ek);
-    }
-    const buf = try allocator.alloc(u8, total_size);
-    var pos: usize = 0;
-    std.mem.writeInt(u32, buf[pos..][0..4], @intCast(arr.len), .big);
-    pos += 4;
-    for (elem_keys.items) |ek| {
-        std.mem.writeInt(u32, buf[pos..][0..4], @intCast(ek.len), .big);
-        pos += 4;
-        @memcpy(buf[pos..][0..ek.len], ek);
-        pos += ek.len;
-    }
-    return buf;
-}
-
 /// `column = constant`. The value belongs to the statement.
 const EqualityPredicate = struct { column_name: []const u8, constant: Value };
 
@@ -541,7 +444,7 @@ fn indexedEquality(
     var table = db.catalog.getTable(scan.table) catch return null;
     defer table.deinit(db.allocator);
     const index = table.findIndex(equality.column_name) orelse return null;
-    if (index.index_type != .btree) return null;
+    if (!index.hasRowEntries()) return null;
     const column = &table.columns[index.column_index];
     const value = indexLookupValue(column, equality.constant) orelse return null;
     return .{ .value = value, .idx_info = index };
@@ -975,20 +878,12 @@ const OperatorChain = struct {
                 for (defaults) |val| val.free(allocator);
                 allocator.free(defaults);
             }
-            if (is.covering_columns.len > 0) {
-                for (is.covering_columns) |name| allocator.free(@constCast(name));
-                allocator.free(is.covering_columns);
-            }
             allocator.free(is.lookup_key);
             allocator.destroy(is);
         }
         if (self.index_only_scan) |ios| {
             for (ios.col_names) |name| allocator.free(@constCast(name));
             allocator.free(ios.col_names);
-            if (ios.col_defaults) |defaults| {
-                for (defaults) |val| val.free(allocator);
-                allocator.free(defaults);
-            }
             for (ios.covering_columns) |name| allocator.free(@constCast(name));
             allocator.free(ios.covering_columns);
             allocator.destroy(ios);
@@ -1028,6 +923,10 @@ const OperatorChain = struct {
         for (self.bitmap_heap_scans.items) |bhs| {
             for (bhs.col_names) |name| allocator.free(@constCast(name));
             allocator.free(bhs.col_names);
+            if (bhs.col_defaults) |defaults| {
+                for (defaults) |val| val.free(allocator);
+                allocator.free(defaults);
+            }
             allocator.destroy(bhs);
         }
         self.bitmap_heap_scans.deinit(allocator);
@@ -1415,11 +1314,38 @@ pub const Database = struct {
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
+        db.rebuildOldIndexes() catch |err| {
+            log.warn("cannot rebuild the indexes of an old file: {t}", .{err});
+            return err;
+        };
         db.convertOldValues(10_000) catch |err| {
             // The file is as it was. The next `open` tries again.
             log.warn("cannot give the values of an old file their types: {t}", .{err});
         };
         return db;
+    }
+
+    /// Rebuild the indexes of a file of v1.0.x, which had other keys. A lookup would miss rows
+    /// until then, so a file is not opened if that fails. It is as it was, and v1.0.x can read it.
+    fn rebuildOldIndexes(self: *Database) !void {
+        if (self.pager.format_version == page_mod.FORMAT_VERSION) return;
+        errdefer if (self.wal != null) self.discardChanges();
+        const failure_count = self.pool.failure_count;
+        const names = try self.catalog.listTables(self.allocator);
+        defer {
+            for (names) |name| self.allocator.free(name);
+            self.allocator.free(names);
+        }
+        for (names) |name| {
+            const table = try self.catalog.getTable(name);
+            defer table.deinit(self.allocator);
+            for (table.indexes) |index| try self.replaceIndex(&table, index, .keep_duplicates);
+        }
+        // Without a WAL, the header is written at once.
+        if (self.wal == null) try self.pool.flushAll();
+        if (self.hasPoolFailed(failure_count)) return error.StorageError;
+        try self.pager.setFormatVersion();
+        try self.commitWal();
     }
 
     /// Give the values in a file of v1.0.x the types of their columns.
@@ -2386,12 +2312,10 @@ pub const Database = struct {
                 .remove => self.deleteIndexEntry(idx, row.values, row_key),
                 .restore => self.replaceIndexEntry(table_info, idx, row, row_key),
             };
-            result catch |err| switch (err) {
-                // v1.0.x let UPDATE break UNIQUE. Then the entry belongs to the other row.
-                error.UniqueConstraintViolation, error.DuplicateKey => {},
-                else => log.warn("the index on {s}.{s} needs a REINDEX after a rollback: {t}", .{
+            result catch |err| {
+                log.warn("the index on {s}.{s} needs a REINDEX after a rollback: {t}", .{
                     table_info.name, idx.column_name, err,
-                }),
+                });
             };
         }
     }
@@ -4167,31 +4091,13 @@ pub const Database = struct {
         vals: []const Value,
         col_indices: []const usize,
     ) EngineError![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        const alloc = self.allocator;
-        for (col_indices, 0..) |idx, i| {
-            // null-byte separator
-            if (i > 0) buf.append(alloc, 0) catch return EngineError.OutOfMemory;
-            if (idx >= vals.len) {
-                buf.appendSlice(alloc, "\xff") catch return EngineError.OutOfMemory;
-                continue;
-            }
-            switch (vals[idx]) {
-                .null_value => buf.appendSlice(alloc, "\xfe") catch return EngineError.OutOfMemory,
-                .integer => |n| buf.print(alloc, "{d}", .{n}) catch
-                    return EngineError.OutOfMemory,
-                .real => |r| buf.print(alloc, "{d}", .{r}) catch
-                    return EngineError.OutOfMemory,
-                .text => |t| buf.appendSlice(alloc, t) catch return EngineError.OutOfMemory,
-                .blob => |b| buf.appendSlice(alloc, b) catch return EngineError.OutOfMemory,
-                else => |value| {
-                    const text = try cast.format(alloc, value);
-                    defer alloc.free(text);
-                    try buf.appendSlice(alloc, text);
-                },
-            }
+        const gpa = self.allocator;
+        var key: std.ArrayList(u8) = .empty;
+        errdefer key.deinit(gpa);
+        for (col_indices) |i| {
+            try value_key.append(gpa, &key, if (i < vals.len) vals[i] else .null_value);
         }
-        return buf.toOwnedSlice(alloc) catch return EngineError.OutOfMemory;
+        return key.toOwnedSlice(gpa);
     }
 
     /// Append a cycle marker value to a base row's values array.
@@ -4376,15 +4282,12 @@ pub const Database = struct {
         // Register SSI read for SERIALIZABLE transactions
         try self.ssiRegisterRead(table_info.data_root_page_id);
 
-        // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = try self.columnDefaults(table_info);
-
         // Check if this is an index-only scan
         if (scan.index_only) {
             // Find the covering index that matches the columns we need
             var covering_idx: ?*const catalog_mod.IndexInfo = null;
             for (table_info.indexes) |*idx| {
-                if (idx.state != .valid or !idx.covering_storage) continue;
+                if (idx.state != .valid or !idx.isCovering()) continue;
                 if (columnsAreCoveredByIndex(scan.columns, idx.column_name, idx.included_columns)) {
                     covering_idx = idx;
                     break;
@@ -4397,9 +4300,8 @@ pub const Database = struct {
             }
             const idx = covering_idx.?;
 
-            // Build covering_columns: index key first, then INCLUDE columns
-            // Use same alias formatting as requested_col_names for correct matching in
-            // buildCoveringRow
+            // The columns of the entries, as `encodeCoveringEntry` has them. Use same alias
+            // formatting as requested_col_names for correct matching in buildCoveringRow
             const cov_cols = self.allocator.alloc(
                 []const u8,
                 1 + idx.included_columns.len,
@@ -4431,15 +4333,16 @@ pub const Database = struct {
                 cov_cols,
                 requested_col_names,
             );
-            index_scan_op.col_defaults = col_defaults;
             // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
             index_scan_op.mvcc_ctx = try self.getMvccContextWithOps(ops);
-            index_scan_op.composite_key = idx.composite_key;
             index_scan_op.initCursor(); // Must be called after heap placement
 
             ops.index_only_scan = index_scan_op;
             return index_scan_op.iterator();
         }
+
+        // Build default values for columns (needed when old rows have fewer columns than schema)
+        const col_defaults = try self.columnDefaults(table_info);
 
         // Build column names for the scan
         const col_names = self.allocator.alloc(
@@ -4569,11 +4472,13 @@ pub const Database = struct {
         // Check if there's an index on the referenced column
         const col_name = eq.column_name;
         const idx_info = table_info.findIndex(col_name) orelse return null;
+        if (!idx_info.hasRowEntries()) return null;
 
         // Encode the literal value as an index key
         const column = &table_info.columns[idx_info.column_index];
         const lookup_value = indexLookupValue(column, eq.constant) orelse return null;
-        const idx_key = valueToIndexKey(self.allocator, lookup_value) catch return null;
+        const idx_key = table_index.keyOf(self.allocator, self.pool, &.{lookup_value}) catch
+            return null;
 
         // Build column names for the scan
         const col_names = self.allocator.alloc(
@@ -4594,54 +4499,12 @@ pub const Database = struct {
             self.pool,
             table_info.data_root_page_id,
             idx_info.root_page_id,
-            idx_info.index_type,
             idx_key,
             col_names,
         );
         idx_op.col_defaults = col_defaults;
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
         idx_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
-
-        // Whenever the index uses covering storage, its leaf values are ALWAYS
-        // index-entry-encoded (never a plain row_key) — IndexScanOp.next() must
-        // decode them regardless of whether this particular query can skip the
-        // heap fetch. See `insertIndexEntries` for the storage-format invariant.
-        idx_op.covering = idx_info.covering_storage;
-
-        // Composite-key indexes store `idx_key ++ row_key` B+Tree keys and can match
-        // multiple rows per equality lookup — IndexScanOp.next() switches from a single
-        // point `.get()` to iterating all matches. See `insertIndexEntries`/
-        // `collectRowKeysForEquality` for the storage-format invariant.
-        idx_op.composite_key = idx_info.composite_key;
-
-        // Additionally, if every requested column is covered by the index, we can
-        // skip the heap fetch entirely and build the row straight from the entry.
-        if (idx_info.covering_storage and
-            columnsAreCoveredByIndex(scan.columns, idx_info.column_name, idx_info.included_columns))
-        {
-            // Build covering_columns: index key column first, then INCLUDE columns
-            // Use same alias formatting as col_names for correct matching in buildCoveringRow
-            const cov_cols = self.allocator.alloc(
-                []const u8,
-                1 + idx_info.included_columns.len,
-            ) catch return null;
-            cov_cols[0] = scanColumn(self.allocator, scan, idx_info.column_name) catch
-                return null;
-            for (idx_info.included_columns, 0..) |incl_col, i| {
-                if (scan.alias) |alias| {
-                    cov_cols[1 + i] = std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}.{s}",
-                        .{ alias, incl_col },
-                    ) catch return null;
-                } else {
-                    cov_cols[1 + i] = self.allocator.dupe(u8, incl_col) catch return null;
-                }
-            }
-            idx_op.covering_columns = cov_cols;
-            // Store typed key value from the WHERE clause instead of reinterpreting raw bytes
-            idx_op.covering_key_value = lookup_value;
-        }
 
         ops.index_scan = idx_op;
         return idx_op.iterator();
@@ -4796,7 +4659,8 @@ pub const Database = struct {
     ) ?RowIterator {
         // Create one BitmapIndexScanOp per leaf equality
         for (leaves) |leaf| {
-            const idx_key = valueToIndexKey(self.allocator, leaf.value) catch return null;
+            const idx_key = table_index.keyOf(self.allocator, self.pool, &.{leaf.value}) catch
+                return null;
 
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
@@ -4805,7 +4669,6 @@ pub const Database = struct {
                 leaf.idx_info.root_page_id,
                 idx_key,
             );
-            bis_op.composite_key = leaf.idx_info.composite_key;
             ops.bitmap_index_scans.append(self.allocator, bis_op) catch return null;
         }
 
@@ -4848,6 +4711,7 @@ pub const Database = struct {
             or_op.asBitmapPlan(),
             col_names,
         );
+        heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
         heap_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
@@ -4864,7 +4728,8 @@ pub const Database = struct {
     ) ?RowIterator {
         // Create one BitmapIndexScanOp per leaf equality
         for (leaves) |leaf| {
-            const idx_key = valueToIndexKey(self.allocator, leaf.value) catch return null;
+            const idx_key = table_index.keyOf(self.allocator, self.pool, &.{leaf.value}) catch
+                return null;
 
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
@@ -4873,7 +4738,6 @@ pub const Database = struct {
                 leaf.idx_info.root_page_id,
                 idx_key,
             );
-            bis_op.composite_key = leaf.idx_info.composite_key;
             ops.bitmap_index_scans.append(self.allocator, bis_op) catch return null;
         }
 
@@ -4916,6 +4780,7 @@ pub const Database = struct {
             and_op.asBitmapPlan(),
             col_names,
         );
+        heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
         heap_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
@@ -5852,7 +5717,7 @@ pub const Database = struct {
 
     // ── Index Maintenance ──────────────────────
 
-    /// Insert index entries for all indexed columns of a newly inserted row.
+    /// Add a new row to the indexes of its table, or fail with `error.UniqueConstraintViolation`.
     fn insertIndexEntries(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
@@ -5861,15 +5726,13 @@ pub const Database = struct {
         header: TupleHeader,
     ) !void {
         for (table_info.indexes) |idx| {
+            if (try self.hasValue(table_info, idx, vals)) return error.UniqueConstraintViolation;
             try self.insertIndexEntry(table_info, idx, vals, row_key, header);
         }
     }
 
-    /// Insert one row's entry into a single index, in the storage format the index was
-    /// created with. Every writer of index entries goes through here (INSERT, UPDATE, undo
-    /// and REINDEX), so a rebuilt index cannot differ from a maintained one.
-    ///
-    /// Returns `error.UniqueConstraintViolation` when a unique index already holds the value.
+    /// Add the entry of a row to an index. Every writer of entries goes through here (INSERT,
+    /// UPDATE, undo and REINDEX), so a rebuilt index cannot differ from a maintained one.
     fn insertIndexEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
@@ -5878,90 +5741,53 @@ pub const Database = struct {
         row_key: []const u8,
         header: TupleHeader,
     ) !void {
-        if (!indexHasRow(table_info, idx, vals)) return;
-
-        // Native GIN posting lists key on an 8-byte ItemPointer, so restrict native routing to
-        // rowid tables (row_key.len == 8). Otherwise a GIN index behaves as a plain B+Tree
-        // index, like one on a column type without a native opclass (e.g. GIN on INTEGER).
-        if (idx.gin_opclass != .none and row_key.len == 8) {
-            return self.insertGinEntry(idx, vals[idx.column_index], row_key[0..8]);
+        const value = vals[idx.column_index];
+        if (!idx.hasRowEntries()) {
+            // NULL contains nothing that the index could list.
+            if (value == .null_value) return;
+            return self.insertGinEntry(idx, value, row_key[0..8]);
         }
-
-        const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
-        defer self.allocator.free(idx_key);
-
-        if (isUniqueIndex(table_info, idx)) {
-            if (try self.findIndexedRow(idx, idx_key)) |owner| {
-                self.allocator.free(owner);
-                return error.UniqueConstraintViolation;
-            }
+        const gpa = self.allocator;
+        const key = try table_index.keyOf(gpa, self.pool, &.{value});
+        defer gpa.free(key);
+        if (!idx.isCovering()) {
+            return table_index.insert(gpa, self.pool, idx.root_page_id, key, row_key, "");
         }
-
-        if (idx.index_type == .hash) {
-            // Hash index always stores plain row_key.
-            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-            return idx_hash.insert(idx_key, row_key);
-        }
-
-        // Non-unique indexes opted into composite-key storage embed the row_key
-        // into the B+Tree key itself (idx_key ++ row_key, length-prefixed) so that
-        // multiple rows can share the same indexed-column value without colliding
-        // in the B+Tree's key space. See buildCompositeIndexKey.
-        const btree_key = if (idx.composite_key)
-            try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key)
-        else
-            idx_key;
-        defer if (idx.composite_key) self.allocator.free(btree_key);
-
-        // GiST pages are initialized as B+Tree leaf pages at CREATE INDEX time.
-        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-        if (!idx.covering_storage) return idx_tree.insert(btree_key, row_key);
-
-        assert(idx.index_type == .btree);
         const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
-        defer self.allocator.free(entry);
-        return idx_tree.insert(btree_key, entry);
+        defer gpa.free(entry);
+        try table_index.insert(gpa, self.pool, idx.root_page_id, key, row_key, entry);
     }
 
-    /// Whether an index keeps one row per value and rejects a second one with
-    /// `UniqueConstraintViolation`. The catalog has no `is_unique` for the index of a PRIMARY KEY.
+    /// Whether two rows may not have the same value. The catalog has no `is_unique` for the index
+    /// of a PRIMARY KEY.
     fn isUniqueIndex(table_info: *const catalog_mod.TableInfo, idx: catalog_mod.IndexInfo) bool {
-        if (idx.composite_key) return false;
+        // CREATE INDEX of today refuses a unique index that only lists what is in the values.
+        if (!idx.hasRowEntries()) return false;
         if (idx.is_unique) return true;
-        return idx.column_index < table_info.columns.len and
-            table_info.columns[idx.column_index].flags.primary_key;
+        return table_info.columns[idx.column_index].flags.primary_key;
     }
 
-    /// Whether a row has an entry in an index.
-    fn indexHasRow(
+    /// Whether there is a row already with the value that `vals` have in a unique index.
+    fn hasValue(
+        self: *Database,
         table_info: *const catalog_mod.TableInfo,
         idx: catalog_mod.IndexInfo,
         vals: []const Value,
-    ) bool {
-        if (idx.column_index >= vals.len) return false;
-        if (vals[idx.column_index] != .null_value) return true;
-        // NULL contains nothing that a native GIN index could list.
-        if (idx.gin_opclass != .none) return false;
-        // NULL is not equal to NULL, so many rows of a unique column can have it. Nothing looks
-        // NULL up in an index, but an index-only scan reads every row from a covering index.
-        return idx.covering_storage or !isUniqueIndex(table_info, idx);
+    ) !bool {
+        if (!isUniqueIndex(table_info, idx)) return false;
+        const row_key = try self.findRowWithValue(idx, vals[idx.column_index]) orelse return false;
+        self.allocator.free(row_key);
+        return true;
     }
 
-    /// The key of the row that an index has for a value, or null. Only for indexes that keep one
-    /// row per value: all but composite-key ones and native GIN. Caller owns the returned slice.
-    fn findIndexedRow(self: *Database, idx: catalog_mod.IndexInfo, idx_key: []const u8) !?[]u8 {
-        assert(!idx.composite_key);
-
-        if (idx.index_type == .hash) {
-            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-            return idx_hash.get(self.allocator, idx_key);
-        }
-        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-        const entry = try idx_tree.get(self.allocator, idx_key) orelse return null;
-        if (!idx.covering_storage) return entry;
-
-        defer self.allocator.free(entry);
-        return try self.allocator.dupe(u8, try index_entry_mod.entryRowKey(entry));
+    /// The key of a row that has a value, or null. No row has NULL, because NULL is not equal to
+    /// NULL. Caller owns the returned slice.
+    fn findRowWithValue(self: *Database, idx: catalog_mod.IndexInfo, value: Value) !?[]u8 {
+        assert(idx.hasRowEntries());
+        if (value == .null_value) return null;
+        const key = try table_index.keyOf(self.allocator, self.pool, &.{value});
+        defer self.allocator.free(key);
+        return table_index.findRow(self.allocator, self.pool, idx.root_page_id, key);
     }
 
     /// The key of a row that has one of `vals` in a unique index already, or null. Caller owns
@@ -5974,7 +5800,7 @@ pub const Database = struct {
         conflict_target: ?[]const []const u8,
     ) !?[]u8 {
         for (table_info.indexes) |idx| {
-            if (!isUniqueIndex(table_info, idx) or !indexHasRow(table_info, idx, vals)) continue;
+            if (!isUniqueIndex(table_info, idx)) continue;
             const column_name = table_info.columns[idx.column_index].name;
             if (conflict_target) |names| {
                 const is_named = for (names) |name| {
@@ -5982,16 +5808,14 @@ pub const Database = struct {
                 } else false;
                 if (!is_named) continue;
             }
-
-            const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
-            defer self.allocator.free(idx_key);
-            if (try self.findIndexedRow(idx, idx_key)) |row_key| return row_key;
+            const found = try self.findRowWithValue(idx, vals[idx.column_index]);
+            if (found) |row_key| return row_key;
         }
         return null;
     }
 
-    /// Encode the leaf value of a covering index: row_key, tuple header and INCLUDE columns.
-    /// Caller owns the returned slice.
+    /// What an index-only scan needs of a row: its header, the value of the indexed column and
+    /// those of the included ones. Caller owns the returned slice.
     fn encodeCoveringEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
@@ -6000,30 +5824,14 @@ pub const Database = struct {
         row_key: []const u8,
         header: TupleHeader,
     ) ![]u8 {
-        assert(idx.covering_storage);
-
-        // Resolve included_columns to their values
-        var included_vals_list = std.ArrayListUnmanaged(Value).empty;
-        defer included_vals_list.deinit(self.allocator);
-
-        for (idx.included_columns) |included_name| {
-            // Linear search for the column in table_info.columns
-            for (table_info.columns, 0..) |col, col_idx| {
-                if (std.mem.eql(u8, col.name, included_name)) {
-                    if (col_idx < vals.len) {
-                        try included_vals_list.append(self.allocator, vals[col_idx]);
-                    }
-                    break;
-                }
-            }
+        assert(idx.isCovering());
+        const values = try self.allocator.alloc(Value, 1 + idx.included_columns.len);
+        defer self.allocator.free(values);
+        values[0] = vals[idx.column_index];
+        for (values[1..], idx.included_columns) |*value, name| {
+            value.* = vals[table_info.columnIndex(name) orelse return error.InvalidSchemaData];
         }
-
-        return index_entry_mod.encodeIndexEntry(
-            self.allocator,
-            row_key,
-            header,
-            included_vals_list.items,
-        );
+        return index_entry_mod.encodeIndexEntry(self.allocator, row_key, header, values);
     }
 
     /// Add a row to a native GIN index (`gin_opclass` is not `.none`).
@@ -6064,48 +5872,21 @@ pub const Database = struct {
         }
     }
 
-    /// Remove one row's entry from a single index; see `insertIndexEntry`. It is no error if the
-    /// row has none, or if the entry of its value belongs to another row: in a file of v1.0.x,
-    /// UPDATE may have given two rows the same value in a unique column.
+    /// Remove the entry of a row from an index. It is no error if the row has none.
     fn deleteIndexEntry(
         self: *Database,
         idx: catalog_mod.IndexInfo,
         vals: []const Value,
         row_key: []const u8,
     ) !void {
-        if (idx.column_index >= vals.len) return;
-
-        // See insertIndexEntry: native GIN only applies to 8-byte rowid keys.
-        if (idx.gin_opclass != .none and row_key.len == 8) {
-            if (vals[idx.column_index] == .null_value) return;
-            return self.deleteGinEntry(idx, vals[idx.column_index], row_key[0..8]);
+        const value = vals[idx.column_index];
+        if (!idx.hasRowEntries()) {
+            if (value == .null_value) return;
+            return self.deleteGinEntry(idx, value, row_key[0..8]);
         }
-
-        const idx_key = try valueToIndexKey(self.allocator, vals[idx.column_index]);
-        defer self.allocator.free(idx_key);
-
-        if (idx.composite_key) {
-            const btree_key =
-                try executor_mod.buildCompositeIndexKey(self.allocator, idx_key, row_key);
-            defer self.allocator.free(btree_key);
-
-            var idx_tree = BTree.init(self.pool, idx.root_page_id);
-            idx_tree.delete(btree_key) catch |err| {
-                if (err != error.KeyNotFound) return err;
-            };
-            return;
-        }
-
-        const owner = try self.findIndexedRow(idx, idx_key) orelse return;
-        defer self.allocator.free(owner);
-        if (!std.mem.eql(u8, owner, row_key)) return;
-
-        if (idx.index_type == .hash) {
-            var idx_hash = HashIndex.init(self.pool, idx.root_page_id);
-            return idx_hash.delete(idx_key);
-        }
-        var idx_tree = BTree.init(self.pool, idx.root_page_id);
-        return idx_tree.delete(idx_key);
+        const key = try table_index.keyOf(self.allocator, self.pool, &.{value});
+        defer self.allocator.free(key);
+        try table_index.delete(self.allocator, self.pool, idx.root_page_id, key, row_key);
     }
 
     /// Remove a row from a native GIN index (`gin_opclass` is not `.none`).
@@ -6269,6 +6050,9 @@ pub const Database = struct {
     ) !void {
         for (table_info.indexes) |idx| {
             if (try self.indexEntryStays(idx, update)) continue;
+            if (try self.hasValue(table_info, idx, update.new_values)) {
+                return error.UniqueConstraintViolation;
+            }
             try self.insertIndexEntry(
                 table_info,
                 idx,
@@ -6309,9 +6093,7 @@ pub const Database = struct {
     /// Whether an update leaves a row's entry in an index as it is.
     fn indexEntryStays(self: *Database, idx: catalog_mod.IndexInfo, update: RowUpdate) !bool {
         // The entry contains the tuple header, which every update changes.
-        if (idx.covering_storage) return false;
-        if (idx.column_index >= update.old_values.len) return false;
-        if (idx.column_index >= update.new_values.len) return false;
+        if (idx.isCovering()) return false;
 
         const old_value = update.old_values[idx.column_index];
         const old_bytes = try executor_mod.serializeValueBytes(self.allocator, old_value);
@@ -7229,7 +7011,7 @@ pub const Database = struct {
         const names = try arena.allocator().alloc([]const u8, altered.columns.len);
         for (names, altered.columns) |*name, column| name.* = column.name;
         const indexes = try arena.allocator().dupe(catalog_mod.IndexInfo, altered.indexes);
-        for (indexes) |*index| index.* = try self.emptyIndex(&altered, index.*);
+        for (indexes) |*index| index.* = try self.emptyIndex(index.*);
 
         var table_rewrite: TableRewrite = .{
             .db = self,
@@ -8784,23 +8566,23 @@ pub const Database = struct {
             resolveGinOpClass(table_info.columns[column_index].column_type)
         else
             .none;
+        // It lists what is in the values, and does not know the values themselves.
+        if (stmt.unique and gin_opclass != .none) return EngineError.ExecutionError;
 
         const index: catalog_mod.IndexInfo = .{
             .index_name = stmt.name,
             .column_name = column_name,
             .column_index = @intCast(column_index),
-            .root_page_id = try self.createIndexRootPage(index_type, gin_opclass),
+            .root_page_id = try self.createIndexRootPage(gin_opclass),
             .included_columns = stmt.included_columns,
             .index_type = index_type,
             .is_unique = stmt.unique,
             .state = .valid,
             .gin_opclass = gin_opclass,
-            .covering_storage = stmt.included_columns.len > 0 and index_type == .btree,
-            .composite_key = index_type == .btree and !stmt.unique,
         };
         // The table gets the index only once the entries of all rows are in it. Until then,
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
-        try self.fillIndex(&table_info, index);
+        try self.fillIndex(&table_info, index, .refuse_duplicates);
         try self.addIndexToTable(&table_info, index);
 
         return .{ .message = message };
@@ -8917,59 +8699,52 @@ pub const Database = struct {
         if (first_error) |err| return err;
     }
 
-    /// Rebuild a single index from scratch.
-    ///
-    /// The new index is built beside the old one, and the catalog switches to it only once
-    /// it is complete. If the rebuild fails, the old index stays in use unchanged. Outside a
-    /// transaction, each index is committed by itself, so that it stays when the next one fails.
+    /// Rebuild a single index from scratch. Outside a transaction, each index is committed by
+    /// itself, so that it stays when the next one fails.
     fn rebuildIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
-        old_index: catalog_mod.IndexInfo,
+        index: catalog_mod.IndexInfo,
     ) EngineError!void {
         const failure_count = self.pool.failure_count;
         errdefer if (self.current_txn == null and self.wal != null) self.discardChanges();
-        const new_index = try self.emptyIndex(table_info, old_index);
-        try self.fillIndex(table_info, new_index);
-        try self.storeRebuiltIndex(table_info.name, new_index);
+        try self.replaceIndex(table_info, index, .refuse_duplicates);
         if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
         if (self.current_txn == null) try self.commitWal();
     }
 
-    /// An index like `index` without any entries, in the format of today.
-    fn emptyIndex(
+    /// The new index is built beside the old one, and the catalog switches to it only once it is
+    /// complete. If that fails, the old index stays in use unchanged.
+    fn replaceIndex(
         self: *Database,
-        table: *const catalog_mod.TableInfo,
-        index: catalog_mod.IndexInfo,
-    ) EngineError!catalog_mod.IndexInfo {
+        table_info: *const catalog_mod.TableInfo,
+        old_index: catalog_mod.IndexInfo,
+        duplicates: Duplicates,
+    ) EngineError!void {
+        const new_index = try self.emptyIndex(old_index);
+        try self.fillIndex(table_info, new_index, duplicates);
+        try self.storeRebuiltIndex(table_info.name, new_index);
+    }
+
+    /// What to do with rows that have the same value in a unique index. v1.0.x let some in: it
+    /// took 1.5 and 1.50 for different values, and its UPDATE did not look at all.
+    const Duplicates = enum { refuse_duplicates, keep_duplicates };
+
+    /// An index like `index` without any entries.
+    fn emptyIndex(self: *Database, index: catalog_mod.IndexInfo) EngineError!catalog_mod.IndexInfo {
         var empty = index;
-        if (index.index_type == .btree) {
-            // As CREATE INDEX does. An index of v1.0.x has one row per value, unique or not, and
-            // the names of included columns without their values.
-            empty.composite_key = !isUniqueIndex(table, index);
-            empty.covering_storage = index.included_columns.len > 0;
-        }
-        empty.root_page_id = try self.createIndexRootPage(index.index_type, index.gin_opclass);
+        empty.root_page_id = try self.createIndexRootPage(index.gin_opclass);
         empty.state = .valid;
         return empty;
     }
 
     /// Allocate a root page for an index and initialize it as an empty index.
-    fn createIndexRootPage(
-        self: *Database,
-        index_type: catalog_mod.IndexType,
-        gin_opclass: catalog_mod.GinOpClass,
-    ) EngineError!u32 {
-        const root_id = switch (index_type) {
-            .hash => HashIndex.create(self.pool),
-            // B+Tree page: also the format of GiST and of GIN without a native opclass.
-            .btree, .gist => BTree.create(self.pool),
-            .gin => if (gin_opclass == .none)
-                BTree.create(self.pool)
-            else
-                gin_index_mod.GIN.create(self.pool),
-        };
-        return root_id catch return EngineError.StorageError;
+    fn createIndexRootPage(self: *Database, gin_opclass: catalog_mod.GinOpClass) EngineError!u32 {
+        const root_page_id = if (gin_opclass == .none)
+            BTree.create(self.pool)
+        else
+            gin_index_mod.GIN.create(self.pool);
+        return root_page_id catch return EngineError.StorageError;
     }
 
     /// Add an entry for every row of the table to `index`.
@@ -8980,7 +8755,9 @@ pub const Database = struct {
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         index: catalog_mod.IndexInfo,
+        duplicates: Duplicates,
     ) EngineError!void {
+        var duplicate_count: usize = 0;
         var tree = BTree.init(self.pool, table_info.data_root_page_id);
         var cursor = Cursor.init(self.allocator, &tree);
         defer cursor.deinit();
@@ -9001,23 +8778,27 @@ pub const Database = struct {
                 if (vacuum_mod.isDeadTuple(self.io, row.header, self.tm, vacuum_horizon)) continue;
             }
 
+            const has_value = self.hasValue(table_info, index, row.values) catch |err|
+                return rowWriteError(err);
+            if (has_value) switch (duplicates) {
+                .refuse_duplicates => return EngineError.UniqueConstraintViolation,
+                .keep_duplicates => duplicate_count += 1,
+            };
             self.insertIndexEntry(
                 table_info,
                 index,
                 row.values,
                 entry.key,
                 row.header,
-            ) catch |err| return switch (err) {
-                error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
-                // Indexes that keep one row per value, like the one of a PRIMARY KEY.
-                error.DuplicateKey => EngineError.UniqueConstraintViolation,
-                error.OutOfMemory => EngineError.OutOfMemory,
-                else => EngineError.StorageError,
-            };
+            ) catch |err| return rowWriteError(err);
+        }
+        if (duplicate_count > 0) {
+            log.warn("table {s}: {d} rows have the same value in the unique column {s} as " ++
+                "another row", .{ table_info.name, duplicate_count, index.column_name });
         }
     }
 
-    /// Store the root page, state and format of a rebuilt index in the catalog.
+    /// Store the root page and the state of a rebuilt index in the catalog.
     ///
     /// The index is looked up by column, because a table has at most one index per column.
     /// Its name does not identify it: the indexes behind PRIMARY KEY and UNIQUE have none.
@@ -9036,8 +8817,6 @@ pub const Database = struct {
             if (idx.column_index == rebuilt.column_index) {
                 idx.root_page_id = rebuilt.root_page_id;
                 idx.state = rebuilt.state;
-                idx.composite_key = rebuilt.composite_key;
-                idx.covering_storage = rebuilt.covering_storage;
                 break;
             }
         } else return EngineError.IndexNotFound;
@@ -11736,21 +11515,6 @@ test "extractEqualityPredicate: returns null for qualified column" {
     const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
     const result = extractEqualityPredicate(&expr);
     try testing.expect(result == null);
-}
-
-test "valueToIndexKey: integer ordering" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    // Verify that encoding preserves lexicographic order for integers
-    const k1 = try valueToIndexKey(testing.allocator, .{ .integer = -10 });
-    defer testing.allocator.free(k1);
-    const k2 = try valueToIndexKey(testing.allocator, .{ .integer = 0 });
-    defer testing.allocator.free(k2);
-    const k3 = try valueToIndexKey(testing.allocator, .{ .integer = 10 });
-    defer testing.allocator.free(k3);
-
-    try testing.expect(std.mem.order(u8, k1, k2) == .lt);
-    try testing.expect(std.mem.order(u8, k2, k3) == .lt);
-    try testing.expect(std.mem.order(u8, k1, k3) == .lt);
 }
 
 test "catalog index serialization roundtrip" {
@@ -29965,8 +29729,7 @@ const ReindexFixture = struct {
         }
     }
 
-    /// Create `items` with one index of every storage format: B+Tree with bare keys
-    /// (PRIMARY KEY, UNIQUE), with composite keys and INCLUDE columns, hash, GiST and GIN.
+    /// Create `items` with an index of every kind.
     fn createItems(self: *ReindexFixture) !void {
         try self.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, email TEXT UNIQUE, " ++
             "team TEXT, code TEXT, score INTEGER, tags INTEGER[])");
@@ -29984,8 +29747,7 @@ const ReindexFixture = struct {
 
         const row_count = try self.countEntries(table_info.data_root_page_id);
         for (table_info.indexes) |idx| {
-            const is_tree = idx.index_type != .hash and idx.gin_opclass == .none;
-            if (is_tree) {
+            if (idx.hasRowEntries()) {
                 try testing.expectEqual(row_count, try self.countEntries(idx.root_page_id));
             }
 
@@ -30048,41 +29810,28 @@ const ReindexFixture = struct {
             return error.TestIndexEntryMissing;
         }
 
-        const idx_key = try valueToIndexKey(testing.allocator, value);
-        defer testing.allocator.free(idx_key);
-
-        var entry: ?[]u8 = null;
-        if (idx.index_type == .hash) {
-            var hash = HashIndex.init(self.db.pool, idx.root_page_id);
-            entry = try hash.get(testing.allocator, idx_key);
-        } else {
-            var tree = BTree.init(self.db.pool, idx.root_page_id);
-            if (idx.composite_key) {
-                const key =
-                    try executor_mod.buildCompositeIndexKey(testing.allocator, idx_key, row_key);
-                defer testing.allocator.free(key);
-                entry = try tree.get(testing.allocator, key);
-            } else {
-                entry = try tree.get(testing.allocator, idx_key);
-            }
-        }
-        const found = entry orelse return error.TestIndexEntryMissing;
-        defer testing.allocator.free(found);
-
-        if (!idx.covering_storage) return testing.expectEqualSlices(u8, row_key, found);
-
-        const decoded = try index_entry_mod.decodeIndexEntry(testing.allocator, found);
+        const key = try table_index.keyOf(testing.allocator, self.db.pool, &.{value});
+        defer testing.allocator.free(key);
+        const rows_max = std.math.maxInt(usize);
+        const rows = try table_index.findRows(
+            testing.allocator,
+            self.db.pool,
+            idx.root_page_id,
+            key,
+            rows_max,
+        );
         defer {
-            testing.allocator.free(decoded.row_key);
-            for (decoded.values) |v| v.free(testing.allocator);
-            testing.allocator.free(decoded.values);
+            for (rows) |row| testing.allocator.free(row);
+            testing.allocator.free(rows);
         }
-        try testing.expectEqualSlices(u8, row_key, decoded.row_key);
-        try testing.expectEqual(idx.included_columns.len, decoded.values.len);
+        for (rows) |row| {
+            if (std.mem.eql(u8, row, row_key)) return;
+        }
+        return error.TestIndexEntryMissing;
     }
 };
 
-test "REINDEX TABLE keeps every row in every index format" {
+test "REINDEX TABLE keeps every row in every kind of index" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var fixture: ReindexFixture = undefined;
     try fixture.init(.{});
@@ -30254,46 +30003,6 @@ test "REINDEX covers rows of an open transaction" {
     // The rolled back row takes its entries out of the rebuilt indexes.
     try testing.expectEqual(1, try fixture.expectIndexesMatchTable("users"));
     try fixture.exec("INSERT INTO users VALUES (2, 'b@x')");
-}
-
-test "REINDEX brings an index of v1.0.x to the format of today" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-
-    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, team TEXT, nick TEXT)");
-    try fixture.exec("CREATE INDEX idx_team ON users (team) INCLUDE (nick)");
-    try fixture.exec("INSERT INTO users VALUES (1, 'a', 'ann'), (2, 'a', 'bob'), (3, 'b', 'cho')");
-    {
-        var table_info = try fixture.db.catalog.getTable("users");
-        defer table_info.deinit(testing.allocator);
-        var old = table_info.findIndex("team").?;
-        try testing.expect(old.composite_key and old.covering_storage);
-        old.composite_key = false;
-        old.covering_storage = false;
-        old.root_page_id = try fixture.db.createIndexRootPage(.btree, .none);
-        try fixture.db.storeRebuiltIndex("users", old);
-        try testing.expectEqualDeep(old, blk: {
-            var stored = try fixture.db.catalog.getTable("users");
-            defer stored.deinit(testing.allocator);
-            var index = stored.findIndex("team").?;
-            // The texts end with `stored`.
-            index.index_name = old.index_name;
-            index.column_name = old.column_name;
-            index.included_columns = old.included_columns;
-            break :blk index;
-        });
-    }
-
-    try fixture.exec("REINDEX TABLE users");
-    try testing.expectEqual(3, try fixture.expectIndexesMatchTable("users"));
-    var table_info = try fixture.db.catalog.getTable("users");
-    defer table_info.deinit(testing.allocator);
-    const index = table_info.findIndex("team").?;
-    try testing.expect(index.composite_key and index.covering_storage);
-    // The index of the PRIMARY KEY still has one row per value.
-    try testing.expect(!table_info.findIndex("id").?.composite_key);
 }
 
 test "REINDEX reports duplicates and keeps the old unique index" {
@@ -46462,382 +46171,6 @@ test "extractGinPredicate: returns null when column is on the right" {
     try testing.expect(result == null);
 }
 
-// Fetch the raw B+Tree leaf value for `idx_key` regardless of whether the index
-// stores plain keys or composite (idx_key ++ row_key) keys — composite_key defaults
-// to true for every non-unique .btree index (see phase 0d of #128), so a direct
-// `idx_tree.get(idx_key)` no longer finds the entry once an index is non-unique.
-// Caller owns the returned slice.
-fn fetchIndexRawValueForTest(
-    allocator: Allocator,
-    idx_tree: *BTree,
-    idx_key: []const u8,
-    composite_key: bool,
-) !?[]u8 {
-    if (!composite_key) {
-        return idx_tree.get(allocator, idx_key);
-    }
-    const prefix = try executor_mod.compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    var cursor = btree_mod.Cursor.init(allocator, idx_tree);
-    defer cursor.deinit();
-    try cursor.seek(prefix);
-
-    if (try cursor.next()) |entry| {
-        defer allocator.free(entry.key);
-        if (entry.key.len >= prefix.len and std.mem.eql(u8, entry.key[0..prefix.len], prefix)) {
-            return entry.value;
-        }
-        allocator.free(entry.value);
-    }
-    return null;
-}
-
-// Step 3/7: DML Wiring Tests — covering index entry encoding (TDD Red phase)
-// These tests verify that insertIndexEntries correctly threads the header parameter
-// and encodes covering index entries when idx.covering_storage == true.
-// They will fail because insertIndexEntries is not yet modified.
-
-test "step 3: btree index with covering_storage=true writes covering entry, not plain row_key" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_covering_1.db", .{dir_path});
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table and a real INCLUDE-column btree index (allocates + initializes a
-    // real B+Tree root page via the normal CREATE INDEX path). Step 4 (CREATE INDEX
-    // setting covering_storage=true automatically) is now implemented, so
-    // covering_storage is automatically true in the catalog here for any INCLUDE index.
-    // We still build a local copy below for mechanical convenience (matching existing
-    // step-3 test pattern), but covering_storage is already set correctly by real SQL.
-    var r1 = try db.execSQL("CREATE TABLE t1 (id INTEGER, name TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_id ON t1 (id) INCLUDE (name);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("t1");
-    defer table_info.deinit(allocator);
-    const orig_idx = table_info.findIndex("id") orelse return error.MissingIndex;
-    // step 4 now implemented — automatically set for INCLUDE indexes
-    try testing.expect(orig_idx.covering_storage);
-
-    // Build a local index list with covering_storage forced true for "id", leaving
-    // everything else (including the real, already-initialized root_page_id) intact.
-    var indexes_copy = try allocator.alloc(catalog_mod.IndexInfo, table_info.indexes.len);
-    defer allocator.free(indexes_copy);
-    for (table_info.indexes, 0..) |idx, i| {
-        indexes_copy[i] = idx;
-        if (std.mem.eql(u8, idx.column_name, "id")) indexes_copy[i].covering_storage = true;
-    }
-    var covering_table_info = table_info;
-    covering_table_info.indexes = indexes_copy;
-    const idx_info = covering_table_info.findIndex("id") orelse return error.MissingIndex;
-    try testing.expect(idx_info.covering_storage);
-
-    // Call insertIndexEntries directly with a manually-constructed row and header —
-    // bypassing SQL INSERT so this test exercises insertIndexEntries in isolation.
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 1, .big);
-    const vals = [_]Value{ .{ .integer = 42 }, .{ .text = "Alice" } };
-    const header = TupleHeader.forInsert(7, 3);
-
-    try db.insertIndexEntries(&covering_table_info, &vals, &row_key_buf, header);
-
-    // Fetch the raw index entry directly from the index's own B+Tree.
-    const idx_key = try valueToIndexKey(allocator, Value{ .integer = 42 });
-    defer allocator.free(idx_key);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    const raw_value = try fetchIndexRawValueForTest(
-        allocator,
-        &idx_tree,
-        idx_key,
-        idx_info.composite_key,
-    );
-    defer if (raw_value) |v| allocator.free(v);
-
-    try testing.expect(raw_value != null);
-    // Covering entry must be larger than a bare 8-byte row_key.
-    try testing.expect(raw_value.?.len > 8);
-
-    const decoded = try index_entry_mod.decodeIndexEntry(allocator, raw_value.?);
-    defer {
-        allocator.free(decoded.row_key);
-        for (decoded.values) |v| v.free(allocator);
-        allocator.free(decoded.values);
-    }
-
-    try testing.expectEqualSlices(u8, &row_key_buf, decoded.row_key);
-
-    // Verify MVCC header round-trips exactly as passed in.
-    try testing.expectEqual(@as(u32, 7), decoded.header.xmin);
-    try testing.expectEqual(@as(u16, 3), decoded.header.cid);
-    try testing.expectEqual(@as(u32, mvcc_mod.INVALID_XID), decoded.header.xmax);
-
-    // INCLUDE (name) -> exactly one included value, matching the row's "name".
-    try testing.expectEqual(@as(usize, 1), decoded.values.len);
-    try testing.expectEqualStrings("Alice", decoded.values[0].text);
-}
-
-test "step 3: btree index with covering_storage=false writes plain row_key (backward compat)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_noncovering_1.db", .{dir_path});
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table and secondary index
-    var r1 = try db.execSQL("CREATE TABLE t2 (id INTEGER, name TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_id ON t2 (id);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("t2");
-    defer table_info.deinit(allocator);
-    const idx_info = table_info.findIndex("id") orelse return;
-
-    // Verify covering_storage is false
-    try testing.expect(!idx_info.covering_storage);
-
-    // Insert a row
-    var r3 = try db.execSQL("INSERT INTO t2 (id, name) VALUES (99, 'Bob');");
-    defer r3.close(allocator);
-
-    // Fetch the raw index entry
-    const idx_key = try valueToIndexKey(allocator, Value{ .integer = 99 });
-    defer allocator.free(idx_key);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    const raw_value = try fetchIndexRawValueForTest(
-        allocator,
-        &idx_tree,
-        idx_key,
-        idx_info.composite_key,
-    );
-    defer if (raw_value) |v| allocator.free(v);
-
-    try testing.expect(raw_value != null);
-
-    // For non-covering index, must be exactly 8 bytes (plain row_key)
-    // This behavior must NOT change when step 3 is implemented
-    try testing.expectEqual(@as(usize, 8), raw_value.?.len);
-
-    // Should NOT be decodable as covering entry
-    const decode_result = index_entry_mod.decodeIndexEntry(allocator, raw_value.?);
-    try testing.expectError(error.InvalidIndexEntry, decode_result);
-}
-
-test "step 3: hash index ignores covering_storage flag (no-op for non-btree)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_hash_1.db", .{dir_path});
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table and hash index
-    var r1 = try db.execSQL("CREATE TABLE t3 (id INTEGER, name TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_id ON t3 (id) USING HASH;");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("t3");
-    defer table_info.deinit(allocator);
-    const idx_info = table_info.findIndex("id") orelse return;
-
-    // Verify index type is hash
-    try testing.expectEqual(catalog_mod.IndexType.hash, idx_info.index_type);
-
-    // Insert a row
-    var r3 = try db.execSQL("INSERT INTO t3 (id, name) VALUES (777, 'Charlie');");
-    defer r3.close(allocator);
-
-    // Fetch the raw index entry
-    const idx_key = try valueToIndexKey(allocator, Value{ .integer = 777 });
-    defer allocator.free(idx_key);
-
-    var hash_idx = HashIndex.init(db.pool, idx_info.root_page_id);
-    const raw_value = try hash_idx.get(allocator, idx_key);
-    defer if (raw_value) |v| allocator.free(v);
-
-    try testing.expect(raw_value != null);
-
-    // Hash index ALWAYS stores plain row_key, regardless of covering_storage
-    // (covering_storage only applies to .btree per architect specification)
-    try testing.expectEqual(@as(usize, 8), raw_value.?.len);
-
-    // Should NOT be decodable as covering entry
-    const decode_result = index_entry_mod.decodeIndexEntry(allocator, raw_value.?);
-    try testing.expectError(error.InvalidIndexEntry, decode_result);
-}
-
-// Step 4/7: CREATE INDEX Handler Tests — setting covering_storage via INCLUDE clause (TDD Red
-// phase)
-// These tests verify that when CREATE INDEX ... INCLUDE is used, the catalog stores
-// covering_storage=true for B+Tree indexes, and subsequent DML operations write real
-// covering entries (not just plain row_keys). This integrates step 4 (catalog) with
-// the step 3 (DML wiring) already tested above.
-
-test "step 4: CREATE INDEX INCLUDE sets covering_storage and writes covering entries" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step4_covering_create.db", .{dir_path});
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with multiple columns
-    var r1 = try db.execSQL(
-        "CREATE TABLE employees (id INTEGER PRIMARY KEY, name TEXT, salary INTEGER);",
-    );
-    defer r1.close(allocator);
-
-    // Create a B+Tree index with INCLUDE clause
-    // Step 4 should set covering_storage=true automatically here
-    var r2 = try db.execSQL("CREATE INDEX idx_emp_name ON employees (name) INCLUDE (salary);");
-    defer r2.close(allocator);
-
-    // Insert a row through SQL (uses insertIndexEntries with header threaded from step 3)
-    var r3 = try db.execSQL("INSERT INTO employees (id, name, salary) VALUES (1, 'Alice', 75000);");
-    defer r3.close(allocator);
-
-    // Verify the index has covering_storage=true in the catalog
-    var table_info = try db.catalog.getTable("employees");
-    defer table_info.deinit(allocator);
-    const idx_info = table_info.findIndex("name") orelse return error.IndexNotFound;
-
-    // THIS ASSERTION WILL FAIL until step 4 is implemented
-    try testing.expect(idx_info.covering_storage);
-
-    // Verify the index actually writes covering entries (> 8 bytes)
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "Alice" });
-    defer allocator.free(idx_key);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    const raw_value = try fetchIndexRawValueForTest(
-        allocator,
-        &idx_tree,
-        idx_key,
-        idx_info.composite_key,
-    );
-    defer if (raw_value) |v| allocator.free(v);
-
-    try testing.expect(raw_value != null);
-    // Covering entry must be larger than 8-byte plain row_key
-    try testing.expect(raw_value.?.len > 8);
-
-    // Verify the covering entry can be decoded and contains the included salary value
-    const decoded = try index_entry_mod.decodeIndexEntry(allocator, raw_value.?);
-    defer {
-        allocator.free(decoded.row_key);
-        for (decoded.values) |v| v.free(allocator);
-        allocator.free(decoded.values);
-    }
-
-    // Should have exactly one included value (salary)
-    try testing.expectEqual(@as(usize, 1), decoded.values.len);
-    try testing.expectEqual(@as(i64, 75000), decoded.values[0].integer);
-
-    // Verify MVCC header is present (non-zero xmin)
-    try testing.expect(decoded.header.xmin != mvcc_mod.INVALID_XID);
-    try testing.expect(decoded.header.xmax == mvcc_mod.INVALID_XID);
-}
-
-test "step 4: CREATE INDEX without INCLUDE keeps covering_storage=false (backward compat)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step4_noncovering_create.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table
-    var r1 = try db.execSQL(
-        "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price INTEGER);",
-    );
-    defer r1.close(allocator);
-
-    // Create a B+Tree index WITHOUT INCLUDE clause
-    // Step 4 should keep covering_storage=false (default)
-    var r2 = try db.execSQL("CREATE INDEX idx_prod_name ON products (name);");
-    defer r2.close(allocator);
-
-    // Verify the index has covering_storage=false in the catalog
-    var table_info = try db.catalog.getTable("products");
-    defer table_info.deinit(allocator);
-    const idx_info = table_info.findIndex("name") orelse return error.IndexNotFound;
-
-    // THIS ASSERTION SHOULD PASS even before step 4 is fully implemented
-    // (because step 4's condition ci.included_columns.len > 0 is false here)
-    try testing.expect(!idx_info.covering_storage);
-
-    // Insert a row and verify it writes plain row_key (8 bytes), not covering entry
-    var r3 = try db.execSQL("INSERT INTO products (id, name, price) VALUES (1, 'Widget', 9999);");
-    defer r3.close(allocator);
-
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "Widget" });
-    defer allocator.free(idx_key);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    const raw_value = try fetchIndexRawValueForTest(
-        allocator,
-        &idx_tree,
-        idx_key,
-        idx_info.composite_key,
-    );
-    defer if (raw_value) |v| allocator.free(v);
-
-    try testing.expect(raw_value != null);
-    // Non-covering index must store exactly 8 bytes (plain row_key)
-    try testing.expectEqual(@as(usize, 8), raw_value.?.len);
-
-    // Should NOT be decodable as covering entry
-    const decode_result = index_entry_mod.decodeIndexEntry(allocator, raw_value.?);
-    try testing.expectError(error.InvalidIndexEntry, decode_result);
-}
-
 // Step 6/7: Index-Only Scan Cutover Tests — optimizer selects index-only scan when possible (TDD
 // Red phase)
 // These tests verify that when a covering index exists and all required columns are covered,
@@ -46845,8 +46178,7 @@ test "step 4: CREATE INDEX without INCLUDE keeps covering_storage=false (backwar
 // This is end-to-end: verifying both the plan EXPLAIN output AND the SELECT result correctness.
 //
 // Since both index-only scan and heap scan produce identical results, we use EXPLAIN to
-// distinguish between them. Tests 1-2 should FAIL until optimizer.zig's optimizeScan checks
-// idx_info.covering_storage and sets plan.scan.index_only=true.
+// distinguish between them.
 
 test "step 6: Full scan with covering index uses Index Only Scan path" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
@@ -46886,8 +46218,6 @@ test "step 6: Full scan with covering index uses Index Only Scan path" {
     defer r4.close(allocator);
 
     // Verify plan uses Index Only Scan for SELECT of covered columns
-    // STEP 6 MUST implement: optimizer.zig's optimizeScan should check covering_storage and set
-    // index_only=true
     var explain_result = try db.execSQL("EXPLAIN SELECT name, email FROM users ORDER BY name");
     defer explain_result.close(allocator);
 
@@ -46973,8 +46303,6 @@ test "step 6: WHERE equality on indexed column uses Index Only Scan path" {
     defer r4.close(allocator);
 
     // Verify plan uses Index Only Scan for SELECT of covered columns with WHERE equality
-    // STEP 6 MUST implement: engine.zig's tryBuildIndexScan should check covering_storage and build
-    // IndexScanOp.covering
     var explain_result = try db.execSQL(
         "EXPLAIN SELECT user_id, total, status FROM orders WHERE user_id = 101",
     );
@@ -47170,7 +46498,7 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     );
     defer r1.close(allocator);
 
-    // Create index WITHOUT INCLUDE clause (non-covering, covering_storage=false)
+    // Create index WITHOUT INCLUDE clause (non-covering)
     var r2 = try db.execSQL("CREATE INDEX idx_customers_email ON customers (email);");
     defer r2.close(allocator);
 
@@ -47182,7 +46510,7 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     defer r3.close(allocator);
 
     // Even though we SELECT email only, since the index is non-covering (no INCLUDE clause),
-    // it should NOT be marked as Index Only Scan (covering_storage=false)
+    // it should NOT be marked as Index Only Scan (non-covering)
     var explain_result = try db.execSQL(
         "EXPLAIN SELECT email FROM customers WHERE email = 'user1@example.com'",
     );
@@ -47206,631 +46534,6 @@ test "step 6: Non-covering index regression test (must not use Index Only Scan)"
     }
 
     try testing.expectEqual(@as(usize, 1), row_count);
-}
-
-// ── Phase 0b: Composite-Key Non-Unique Index Tests ──────────────
-// Tests for buildCompositeIndexKey, compositeIndexKeyPrefix, and
-// collectRowKeysForEquality helpers plus integration into insertIndexEntries/deleteIndexEntries.
-// These tests verify that non-unique secondary indexes with composite_key=true can store
-// multiple rows with the same indexed-column value by appending the row_key as a tiebreaker.
-
-test "phase 0b: buildCompositeIndexKey encodes as 4-byte BE length + idx_key + row_key" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    const idx_key = "apple";
-    const row_key = [_]u8{ 0x00, 0x00, 0x00, 0x01 }; // 8-byte row ID as example
-
-    const composite = try executor_mod.buildCompositeIndexKey(allocator, idx_key, &row_key);
-    defer allocator.free(composite);
-
-    // Expected: 4-byte BE length of idx_key (5) + "apple" + row_key bytes
-    try testing.expectEqual(@as(usize, 4 + 5 + 4), composite.len);
-
-    // Verify first 4 bytes encode length of idx_key (5) as big-endian
-    const len_bytes = composite[0..4];
-    const decoded_len = std.mem.readInt(u32, len_bytes, .big);
-    try testing.expectEqual(@as(u32, 5), decoded_len);
-
-    // Verify idx_key bytes
-    try testing.expectEqualSlices(u8, idx_key, composite[4..9]);
-
-    // Verify row_key bytes at the end
-    try testing.expectEqualSlices(u8, &row_key, composite[9..13]);
-}
-
-test "phase 0b: compositeIndexKeyPrefix encodes as 4-byte BE length + idx_key (no row_key)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    const idx_key = "banana";
-
-    const prefix = try executor_mod.compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    // Expected: 4-byte BE length of idx_key (6) + "banana"
-    try testing.expectEqual(@as(usize, 4 + 6), prefix.len);
-
-    // Verify first 4 bytes encode length (6) as big-endian
-    const len_bytes = prefix[0..4];
-    const decoded_len = std.mem.readInt(u32, len_bytes, .big);
-    try testing.expectEqual(@as(u32, 6), decoded_len);
-
-    // Verify idx_key bytes
-    try testing.expectEqualSlices(u8, idx_key, prefix[4..10]);
-}
-
-test "phase 0b: buildCompositeIndexKey starts with compositeIndexKeyPrefix" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    const idx_key = "cherry";
-    const row_key = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF };
-
-    const composite = try executor_mod.buildCompositeIndexKey(allocator, idx_key, &row_key);
-    defer allocator.free(composite);
-
-    const prefix = try executor_mod.compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    // composite.key must start with exactly prefix bytes
-    try testing.expect(composite.len >= prefix.len);
-    try testing.expectEqualSlices(u8, prefix, composite[0..prefix.len]);
-}
-
-test "phase 0b: composite keys with variable-length TEXT avoid byte-collisions" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    // Test case: "ab" + row_key1 would collide with "a" + row_key2 if using
-    // bare concatenation (if row_key2 starts with 'b').
-    const idx_key_1 = "ab";
-    const idx_key_2 = "a";
-
-    // Create row keys that would collide with bare concatenation:
-    // "ab" + [0x62, ...] collides with "a" + [0x62, ...] if we just concatenate
-    const row_key_1 = [_]u8{ 0x00, 0x00, 0x00, 0x01 };
-    const row_key_2 = [_]u8{ 0x62, 0x00, 0x00, 0x02 }; // 0x62 = 'b', mimics "ab" prefix
-
-    const composite_1 = try executor_mod.buildCompositeIndexKey(allocator, idx_key_1, &row_key_1);
-    defer allocator.free(composite_1);
-
-    const composite_2 = try executor_mod.buildCompositeIndexKey(allocator, idx_key_2, &row_key_2);
-    defer allocator.free(composite_2);
-
-    // With length-prefix encoding, these must differ (no collision)
-    // Even if the bytes happened to be the same length, the prefixes differ:
-    // composite_1: [0x00,0x00,0x00,0x02, 'a','b', row_key_1]
-    // composite_2: [0x00,0x00,0x00,0x01, 'a', row_key_2]
-    // These are structurally distinct, and row_key_2 starts with 0x62 ('b'),
-    // but the length-prefix makes them unambiguous.
-
-    // Simplest check: the composite keys must not be byte-identical
-    try testing.expect(!std.mem.eql(u8, composite_1, composite_2));
-}
-
-test "phase 0b: insertIndexEntries with composite_key=true allows duplicate indexed values" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0b_composite_insert_dup.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with a non-unique secondary index
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER, category TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_category ON items (category);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    // Find the index and manually set composite_key=true (simulating phase 0a groundwork)
-    var indexes_copy = try allocator.alloc(catalog_mod.IndexInfo, table_info.indexes.len);
-    defer allocator.free(indexes_copy);
-    for (table_info.indexes, 0..) |idx, i| {
-        indexes_copy[i] = idx;
-        if (std.mem.eql(u8, idx.column_name, "category")) {
-            indexes_copy[i].composite_key = true;
-        }
-    }
-    var composite_table_info = table_info;
-    composite_table_info.indexes = indexes_copy;
-
-    // Insert first row with category="fruit"
-    var row_key_1_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_1_buf, 1, .big);
-    const vals_1 = [_]Value{ .{ .integer = 1 }, .{ .text = "fruit" } };
-    const header_1 = TupleHeader.forInsert(10, 0);
-
-    try db.insertIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf, header_1);
-
-    // Insert second row with SAME category="fruit" (duplicate indexed value)
-    // With composite_key=true, this should NOT fail
-    var row_key_2_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_2_buf, 2, .big);
-    const vals_2 = [_]Value{ .{ .integer = 2 }, .{ .text = "fruit" } };
-    const header_2 = TupleHeader.forInsert(11, 0);
-
-    try db.insertIndexEntries(&composite_table_info, &vals_2, &row_key_2_buf, header_2);
-    // If we reach here without error, the second insert succeeded (good!)
-
-    // Verify both entries exist in the index by checking the B+Tree directly
-    const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;
-    try testing.expect(idx_info.composite_key);
-
-    // Use compositeIndexKeyPrefix to search for all entries with "fruit"
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "fruit" });
-    defer allocator.free(idx_key);
-
-    const prefix = try executor_mod.compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    var cursor = btree_mod.Cursor.init(allocator, &idx_tree);
-    defer cursor.deinit();
-    try cursor.seek(prefix);
-
-    var found_count: usize = 0;
-    while (try cursor.next()) |entry| {
-        defer allocator.free(entry.key);
-        defer allocator.free(entry.value);
-
-        // Verify entry key starts with the prefix
-        try testing.expect(std.mem.startsWith(u8, entry.key, prefix));
-        found_count += 1;
-    }
-
-    // We should find exactly 2 entries (one for each row with "fruit")
-    try testing.expectEqual(@as(usize, 2), found_count);
-}
-
-test "phase 0b: deleteIndexEntries with composite_key=true removes only the specific row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0b_composite_delete_one.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with non-unique index
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER, category TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_category ON items (category);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    // Set composite_key=true
-    var indexes_copy = try allocator.alloc(catalog_mod.IndexInfo, table_info.indexes.len);
-    defer allocator.free(indexes_copy);
-    for (table_info.indexes, 0..) |idx, i| {
-        indexes_copy[i] = idx;
-        if (std.mem.eql(u8, idx.column_name, "category")) {
-            indexes_copy[i].composite_key = true;
-        }
-    }
-    var composite_table_info = table_info;
-    composite_table_info.indexes = indexes_copy;
-
-    // Insert two rows with same category
-    var row_key_1_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_1_buf, 100, .big);
-    const vals_1 = [_]Value{ .{ .integer = 1 }, .{ .text = "fruit" } };
-    const header_1 = TupleHeader.forInsert(10, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf, header_1);
-
-    var row_key_2_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_2_buf, 200, .big);
-    const vals_2 = [_]Value{ .{ .integer = 2 }, .{ .text = "fruit" } };
-    const header_2 = TupleHeader.forInsert(11, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_2, &row_key_2_buf, header_2);
-
-    // Delete the first row by calling deleteIndexEntries with its row_key and values
-    try db.deleteIndexEntries(&composite_table_info, &vals_1, &row_key_1_buf);
-
-    // Verify exactly one entry remains for "fruit"
-    const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "fruit" });
-    defer allocator.free(idx_key);
-
-    const prefix = try executor_mod.compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    var idx_tree = BTree.init(db.pool, idx_info.root_page_id);
-    var cursor = btree_mod.Cursor.init(allocator, &idx_tree);
-    defer cursor.deinit();
-    try cursor.seek(prefix);
-
-    var found_count: usize = 0;
-    while (try cursor.next()) |entry| {
-        defer allocator.free(entry.key);
-        defer allocator.free(entry.value);
-        try testing.expect(std.mem.startsWith(u8, entry.key, prefix));
-        found_count += 1;
-    }
-
-    // After deleting one of two identical entries, exactly one should remain
-    try testing.expectEqual(@as(usize, 1), found_count);
-}
-
-test "phase 0b: collectRowKeysForEquality returns all row_keys for a given idx_key" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0b_collect_rowkeys.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with non-unique index
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER, category TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_category ON items (category);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    // Set composite_key=true
-    var indexes_copy = try allocator.alloc(catalog_mod.IndexInfo, table_info.indexes.len);
-    defer allocator.free(indexes_copy);
-    for (table_info.indexes, 0..) |idx, i| {
-        indexes_copy[i] = idx;
-        if (std.mem.eql(u8, idx.column_name, "category")) {
-            indexes_copy[i].composite_key = true;
-        }
-    }
-    var composite_table_info = table_info;
-    composite_table_info.indexes = indexes_copy;
-
-    // Insert 3 rows with category="fruit"
-    var row_key_buf_1: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf_1, 1, .big);
-    const vals_1 = [_]Value{ .{ .integer = 1 }, .{ .text = "fruit" } };
-    const header_1 = TupleHeader.forInsert(10, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_1, &row_key_buf_1, header_1);
-
-    var row_key_buf_2: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf_2, 2, .big);
-    const vals_2 = [_]Value{ .{ .integer = 2 }, .{ .text = "fruit" } };
-    const header_2 = TupleHeader.forInsert(11, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_2, &row_key_buf_2, header_2);
-
-    var row_key_buf_3: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf_3, 3, .big);
-    const vals_3 = [_]Value{ .{ .integer = 3 }, .{ .text = "fruit" } };
-    const header_3 = TupleHeader.forInsert(12, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_3, &row_key_buf_3, header_3);
-
-    // Insert 1 row with category="vegetable" (different value)
-    var row_key_buf_4: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf_4, 4, .big);
-    const vals_4 = [_]Value{ .{ .integer = 4 }, .{ .text = "vegetable" } };
-    const header_4 = TupleHeader.forInsert(13, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals_4, &row_key_buf_4, header_4);
-
-    // Now call collectRowKeysForEquality for category="fruit"
-    const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "fruit" });
-    defer allocator.free(idx_key);
-
-    const row_keys = try executor_mod.collectRowKeysForEquality(
-        allocator,
-        db.pool,
-        idx_info.root_page_id,
-        idx_key,
-    );
-    defer {
-        for (row_keys) |rk| allocator.free(rk);
-        allocator.free(row_keys);
-    }
-
-    // Should return exactly 3 row_keys (the vegetable row should not be included)
-    try testing.expectEqual(@as(usize, 3), row_keys.len);
-
-    // Verify the row_keys match our expected values (order may vary)
-    var found_count_1 = false;
-    var found_count_2 = false;
-    var found_count_3 = false;
-
-    for (row_keys) |rk| {
-        if (std.mem.eql(u8, rk, &row_key_buf_1)) found_count_1 = true;
-        if (std.mem.eql(u8, rk, &row_key_buf_2)) found_count_2 = true;
-        if (std.mem.eql(u8, rk, &row_key_buf_3)) found_count_3 = true;
-    }
-
-    try testing.expect(found_count_1);
-    try testing.expect(found_count_2);
-    try testing.expect(found_count_3);
-}
-
-test "phase 0b: collectRowKeysForEquality returns empty slice when no matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_phase0b_collect_empty.db", .{dir_path});
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with non-unique index
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER, category TEXT);");
-    defer r1.close(allocator);
-    var r2 = try db.execSQL("CREATE INDEX idx_category ON items (category);");
-    defer r2.close(allocator);
-
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    // Set composite_key=true
-    var indexes_copy = try allocator.alloc(catalog_mod.IndexInfo, table_info.indexes.len);
-    defer allocator.free(indexes_copy);
-    for (table_info.indexes, 0..) |idx, i| {
-        indexes_copy[i] = idx;
-        if (std.mem.eql(u8, idx.column_name, "category")) {
-            indexes_copy[i].composite_key = true;
-        }
-    }
-    var composite_table_info = table_info;
-    composite_table_info.indexes = indexes_copy;
-
-    // Insert one row with category="fruit"
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 1, .big);
-    const vals = [_]Value{ .{ .integer = 1 }, .{ .text = "fruit" } };
-    const header = TupleHeader.forInsert(10, 0);
-    try db.insertIndexEntries(&composite_table_info, &vals, &row_key_buf, header);
-
-    // Call collectRowKeysForEquality for category="vegetable" (which doesn't exist)
-    const idx_info = composite_table_info.findIndex("category") orelse return error.MissingIndex;
-    const idx_key = try valueToIndexKey(allocator, Value{ .text = "vegetable" });
-    defer allocator.free(idx_key);
-
-    const row_keys = try executor_mod.collectRowKeysForEquality(
-        allocator,
-        db.pool,
-        idx_info.root_page_id,
-        idx_key,
-    );
-    defer allocator.free(row_keys);
-
-    // Should return empty slice (not an error)
-    try testing.expectEqual(@as(usize, 0), row_keys.len);
-}
-
-test "phase 0b: composite_key=false (legacy) rejects duplicate values for unique indexes" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0b_composite_legacy_unique.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with a UNIQUE secondary index (old behavior, composite_key=false by default)
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER, email TEXT UNIQUE);");
-    defer r1.close(allocator);
-
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    const idx_info = table_info.findIndex("email") orelse return error.MissingIndex;
-    try testing.expect(!idx_info.composite_key); // Verify it's the legacy default (false)
-    try testing.expect(idx_info.is_unique); // Verify it's marked unique
-
-    // Insert first row with email="alice@example.com"
-    var row_key_1_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_1_buf, 1, .big);
-    const vals_1 = [_]Value{ .{ .integer = 1 }, .{ .text = "alice@example.com" } };
-    const header_1 = TupleHeader.forInsert(10, 0);
-
-    try db.insertIndexEntries(&table_info, &vals_1, &row_key_1_buf, header_1);
-
-    // Try to insert second row with SAME email (duplicate)
-    // This should fail (UniqueConstraintViolation) since composite_key=false and is_unique=true
-    var row_key_2_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_2_buf, 2, .big);
-    const vals_2 = [_]Value{ .{ .integer = 2 }, .{ .text = "alice@example.com" } };
-    const header_2 = TupleHeader.forInsert(11, 0);
-
-    const result = db.insertIndexEntries(&table_info, &vals_2, &row_key_2_buf, header_2);
-
-    // Should return UniqueConstraintViolation error
-    try testing.expectError(error.UniqueConstraintViolation, result);
-}
-
-// ── Phase 0d: CREATE INDEX sets composite_key flag for non-unique B+Tree indexes ──
-// Tests verifying that the CREATE INDEX handler properly sets composite_key=true
-// for non-unique B+Tree indexes, enabling duplicate-value support at index creation time.
-
-test "phase 0d: CREATE INDEX on non-unique column sets composite_key=true" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0d_create_idx_composite_flag.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT)");
-    defer r1.close(allocator);
-
-    // Create non-unique B+Tree index on tag column
-    var r2 = try db.execSQL("CREATE INDEX idx_tag ON items (tag)");
-    defer r2.close(allocator);
-
-    // Verify index exists and has composite_key=true
-    var table_info = try db.catalog.getTable("items");
-    defer table_info.deinit(allocator);
-
-    const idx = table_info.findIndex("tag") orelse return error.MissingIndex;
-
-    // EXPECTED FAILURE: composite_key should be true but is false (not yet implemented in CREATE
-    // INDEX handler)
-    try testing.expect(idx.composite_key == true);
-}
-
-test "phase 0d: CREATE UNIQUE INDEX keeps composite_key=false" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0d_create_unique_idx_no_composite.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table
-    var r1 = try db.execSQL("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)");
-    defer r1.close(allocator);
-
-    // Create unique index on email column
-    var r2 = try db.execSQL("CREATE UNIQUE INDEX idx_email ON users (email)");
-    defer r2.close(allocator);
-
-    // Verify index exists and has composite_key=false (unique indexes don't need it)
-    var table_info = try db.catalog.getTable("users");
-    defer table_info.deinit(allocator);
-
-    const idx = table_info.findIndex("email") orelse return error.MissingIndex;
-
-    // EXPECTED PASS: unique indexes should NOT have composite_key=true
-    try testing.expect(!idx.composite_key);
-}
-
-test "phase 0d: end-to-end INSERT with duplicate indexed value on non-unique index" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_phase0d_insert_dup_indexed_value.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create table with id as primary key and tag as a regular column
-    var r1 = try db.execSQL("CREATE TABLE items (id INTEGER PRIMARY KEY, tag TEXT)");
-    defer r1.close(allocator);
-
-    // Create non-unique index on tag column (should set composite_key=true after fix)
-    var r2 = try db.execSQL("CREATE INDEX idx_tag ON items (tag)");
-    defer r2.close(allocator);
-
-    // Insert first row with tag='apple'
-    var r3 = try db.execSQL("INSERT INTO items (id, tag) VALUES (1, 'apple')");
-    defer r3.close(allocator);
-
-    // EXPECTED FAILURE: second insert with same tag value fails today with DuplicateKey
-    // because CREATE INDEX doesn't set composite_key=true yet
-    var r4 = try db.execSQL("INSERT INTO items (id, tag) VALUES (2, 'apple')");
-    defer r4.close(allocator);
-
-    // Verify both rows exist by querying via the index
-    var r5 = try db.execSQL("SELECT id, tag FROM items WHERE tag = 'apple' ORDER BY id");
-    defer r5.close(allocator);
-
-    var row_count: usize = 0;
-    var first_id: i64 = undefined;
-    var second_id: i64 = undefined;
-
-    if (r5.rows) |*rows| {
-        while (try rows.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-
-            if (row_count == 0) {
-                first_id = row.getColumn("id").?.integer;
-            } else if (row_count == 1) {
-                second_id = row.getColumn("id").?.integer;
-            }
-            row_count += 1;
-        }
-    }
-
-    // Both inserts should have succeeded, SELECT should return both rows
-    try testing.expectEqual(@as(usize, 2), row_count);
-    try testing.expectEqual(@as(i64, 1), first_id);
-    try testing.expectEqual(@as(i64, 2), second_id);
 }
 
 // ── Phase 5: Bitmap Index Scan — Planner/Optimizer Wiring ──
@@ -48872,64 +47575,6 @@ test "MATCH_RECOGNIZE MEASURES SEMANTICS: no keyword defaults to RUNNING (grows 
     try testing.expectEqual(@as(i64, 95), default_last_values.items[4]);
 }
 
-test "valueToIndexKey: signed 64-bit keys sort bytewise and match flip encoding" {
-    const a = try valueToIndexKey(testing.allocator, .{ .integer = -3 });
-    defer testing.allocator.free(a);
-    const b = try valueToIndexKey(testing.allocator, .{ .integer = 0 });
-    defer testing.allocator.free(b);
-    const c = try valueToIndexKey(testing.allocator, .{ .integer = 7 });
-    defer testing.allocator.free(c);
-    try testing.expectEqualSlices(u8, &.{ 0x80, 0, 0, 0, 0, 0, 0, 0 }, b);
-    try testing.expect(std.mem.order(u8, a, b) == .lt);
-    try testing.expect(std.mem.order(u8, b, c) == .lt);
-    const same = try valueToIndexKey(testing.allocator, .{ .integer = 7 });
-    defer testing.allocator.free(same);
-    try testing.expectEqualSlices(u8, c, same);
-}
-
-test "valueToIndexKey: interval and numeric layouts" {
-    const iv = try valueToIndexKey(testing.allocator, .{ .interval = .{
-        .months = 1,
-        .days = -1,
-        .micros = 0,
-    } });
-    defer testing.allocator.free(iv);
-    try testing.expectEqual(@as(usize, 16), iv.len);
-    try testing.expectEqualSlices(u8, &.{ 0x80, 0, 0, 1 }, iv[0..4]);
-    try testing.expectEqualSlices(u8, &.{ 0x7f, 0xff, 0xff, 0xff }, iv[4..8]);
-    try testing.expectEqualSlices(u8, &.{ 0x80, 0, 0, 0, 0, 0, 0, 0 }, iv[8..16]);
-
-    const num = try valueToIndexKey(testing.allocator, .{ .numeric = .{ .value = 5, .scale = 2 } });
-    defer testing.allocator.free(num);
-    try testing.expectEqual(@as(usize, 17), num.len);
-    try testing.expectEqual(@as(u8, 2), num[0]);
-    try testing.expectEqual(@as(u8, 0x80), num[1]);
-    try testing.expectEqual(@as(u8, 5), num[16]);
-}
-
-test "valueToIndexKey: array encodes count then length-prefixed elements, leak-free on OOM" {
-    const elems = [_]Value{ .{ .integer = 1 }, .{ .boolean = true } };
-    const key = try valueToIndexKey(testing.allocator, .{ .array = &elems });
-    defer testing.allocator.free(key);
-    try testing.expectEqual(@as(usize, 4 + (4 + 8) + (4 + 1)), key.len);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 2 }, key[0..4]);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 8 }, key[4..8]);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 1 }, key[16..20]);
-    try testing.expectEqual(@as(u8, 1), key[20]);
-
-    for (0..12) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(
-            testing.allocator,
-            .{ .fail_index = fail_index },
-        );
-        if (valueToIndexKey(failing.allocator(), .{ .array = &elems })) |k| {
-            failing.allocator().free(k);
-        } else |err| switch (err) {
-            error.OutOfMemory => {},
-        }
-    }
-}
-
 /// Store a row as v1.0.x did, with values of any type.
 fn insertUntyped(db: *Database, table_name: []const u8, values: []const Value) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -48961,6 +47606,58 @@ fn expectRows(db: *Database, expected: []const []const u8, sql: []const u8) !voi
         try testing.expectEqualStrings(text, actual);
     }
     try testing.expectEqual(null, try result.rows.?.next());
+}
+
+/// Make a file look like one of v1.0.x: a lookup finds none of the entries in its indexes.
+fn forgetIndexes(db: *Database, table_name: []const u8) !void {
+    const table = try db.catalog.getTable(table_name);
+    defer table.deinit(testing.allocator);
+    for (table.indexes) |index| {
+        try db.storeRebuiltIndex(table_name, try db.emptyIndex(index));
+    }
+    db.pager.format_version = 1;
+    try db.pager.setNextXid(db.pager.next_xid);
+    try db.commitWal();
+}
+
+test "the indexes of an old file are rebuilt when it is opened" {
+    for ([_]bool{ false, true }) |wal_mode| {
+        var fixture: ReindexFixture = undefined;
+        try fixture.init(.{ .wal_mode = wal_mode });
+        defer fixture.deinit();
+        const db = &fixture.db;
+        for ([_][]const u8{
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n NUMERIC UNIQUE, s TEXT, tags INTEGER[])",
+            "CREATE INDEX t_s ON t (s) INCLUDE (n)",
+            "CREATE INDEX t_tags ON t USING GIN (tags)",
+            "INSERT INTO t VALUES (1, 1.5, 'a', ARRAY[1,2]), (2, 2, 'b', ARRAY[2])",
+        }) |sql| try fixture.exec(sql);
+        try forgetIndexes(db, "t");
+        try expectRows(db, &.{}, "SELECT id FROM t WHERE id = 1");
+        // v1.0.x took 1.5 and 1.50 for two values.
+        try fixture.exec("INSERT INTO t VALUES (3, 1.50, 'a', ARRAY[3])");
+        try forgetIndexes(db, "t");
+
+        for (0..2) |_| {
+            try fixture.reopen();
+            try testing.expectEqual(page_mod.FORMAT_VERSION, db.pager.format_version);
+            try testing.expectEqual(3, try fixture.expectIndexesMatchTable("t"));
+            try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE id = 1");
+            try expectRows(db, &.{ "1", "3" }, "SELECT id FROM t WHERE n = 1.5 ORDER BY id");
+            try expectRows(db, &.{ "a", "a", "b" }, "SELECT s FROM t ORDER BY s");
+            try expectRows(db, &.{ "1", "2" }, "SELECT id FROM t WHERE tags @> ARRAY[2] " ++
+                "ORDER BY id");
+        }
+
+        // There cannot be a third one, and the two are not forgotten.
+        const insert = "INSERT INTO t VALUES (4, 1.500, 'c', NULL)";
+        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(insert));
+        const reindex = "REINDEX TABLE t";
+        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(reindex));
+        try fixture.exec("DELETE FROM t WHERE id = 3");
+        try fixture.exec(reindex);
+        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE n = 1.5");
+    }
 }
 
 test "the values of an old file get the types of their columns" {

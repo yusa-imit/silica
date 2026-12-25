@@ -440,11 +440,6 @@ _ = try db.exec("CREATE UNIQUE INDEX idx_users_username ON users(username)", .{}
 _ = try db.exec("CREATE INDEX idx_posts_user_status ON posts(user_id, status)", .{});
 ```
 
-**Hash index (exact match only):**
-```zig
-_ = try db.exec("CREATE INDEX idx_sessions_token USING HASH ON sessions(token)", .{});
-```
-
 **Concurrent index creation (no table locks):**
 ```zig
 _ = try db.exec("CREATE INDEX CONCURRENTLY idx_large_table ON large_table(column)", .{});

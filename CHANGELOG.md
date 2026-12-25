@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WHERE a = 'it''s'` no longer finds it. For each TEXT column that can hold such text, run once:
   `UPDATE t SET a = replace(a, '''''', '''') WHERE a LIKE '%''''%'`. Text that a program bound as a
   parameter was stored right, so leave those columns out.
+- **A file of v1.0.x gets new indexes when it is opened for the first time.** That takes as long as
+  `REINDEX DATABASE` does. After that, v1.0.x does not open the file any more (`UnsupportedVersion`),
+  so keep a copy if you may want to go back. If the file already has two rows with the same value in
+  a unique column, both stay, and a warning says so. `REINDEX` fails as long as there are such rows.
+- `USING HASH` and `USING GIST` make the same kind of index as `BTREE`.
 - Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
 - **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
   wherever there is a buffer pool. `BTree.create`, `HashIndex.create` and `GIN.create` make a new
@@ -194,6 +199,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Values that are equal are one value everywhere.** 1.5 and 1.50, '1 day' and '24:00:00', and 0 and
+  -0 were equal in `=`, and two values for everything that looks for their bytes:
+  - a UNIQUE or PRIMARY KEY column let both in,
+  - `WHERE v = 1.5` and a join missed the rows with 1.50 if the column had an index, or was an
+    INTERVAL,
+  - `DISTINCT`, `UNION`, `INTERSECT` and `EXCEPT` took them for different ones, and also 1 and 1.0.
+- **An index with INCLUDE gives the values of the table.** A query that needed only its columns got
+  the bytes of the index for the first one, which is right only for a text: a number was 8 unreadable
+  characters, and NULL was an empty text.
+- An index `USING HASH`, `USING GIST` or `USING GIN` refused a second row with the same value.
+- A condition on two indexed columns gave NULL, and not the DEFAULT, for a column that was added to
+  the table later. A condition on such a column missed the rows.
+- A text of more than 2000 bytes can be in an indexed column.
 - **Patterns select the rows that they mean.** Rows that a SELECT, UPDATE or DELETE took by such a
   condition were wrong, too many or too few:
   - `SIMILAR TO 'cat|dog'` found `catalog` and `hotdog`. The whole text has to fit now.
