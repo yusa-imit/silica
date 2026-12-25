@@ -1,0 +1,333 @@
+//! The functions for regular expressions, as PostgreSQL has them. All places are counted in
+//! characters, from 1.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Characters = @import("characters.zig").Characters;
+const function_mod = @import("function.zig");
+const Argument = function_mod.Argument;
+const Entry = function_mod.Entry;
+const Error = function_mod.Error;
+const Function = function_mod.Function;
+const Match = regex.Match;
+const regex = @import("../util/regex.zig");
+const Regex = regex.Regex;
+const Value = @import("executor.zig").Value;
+
+/// A longer text is an error, as in PostgreSQL.
+const bytes_max = 1 << 30;
+
+pub const functions = [_]Entry{
+    .{ "regexp_count", optional(&.{ .text, .text, .integer, .text }, 2, countMatches) },
+    .{ "regexp_instr", optional(
+        &.{ .text, .text, .integer, .integer, .integer, .text, .integer },
+        2,
+        placeOf,
+    ) },
+    .{ "regexp_like", optional(&.{ .text, .text, .text }, 2, isMatch) },
+    .{ "regexp_match", optional(&.{ .text, .text, .text }, 2, firstMatch) },
+    // The fourth one is the options or the place at which the search begins.
+    .{ "regexp_replace", optional(&.{ .text, .text, .text, .any, .integer, .text }, 3, replace) },
+    .{ "regexp_substr", optional(
+        &.{ .text, .text, .integer, .integer, .text, .integer },
+        2,
+        textOf,
+    ) },
+};
+
+fn optional(
+    comptime arguments: []const Argument,
+    comptime required: usize,
+    comptime call: fn (Allocator, []const Value) Error!Value,
+) Function {
+    return .{ .arguments = arguments, .required = required, .call = call };
+}
+
+/// The options of a call. Unlike the ones of an expression, they have `g` for all matches.
+const Flags = struct {
+    options: regex.Options = .{},
+    is_global: bool = false,
+
+    fn parse(text: []const u8) Error!Flags {
+        var flags: Flags = .{};
+        for (text) |letter| switch (letter) {
+            'g' => flags.is_global = true,
+            else => flags.options.set(letter) catch |err| switch (err) {
+                error.InvalidPattern => return error.InvalidArgument,
+                else => return err,
+            },
+        };
+        return flags;
+    }
+
+    /// For a function that finds one match, or always all.
+    fn parseWithoutGlobal(text: []const u8) Error!Flags {
+        const flags: Flags = try .parse(text);
+        return if (flags.is_global) error.InvalidArgument else flags;
+    }
+};
+
+/// The matches of an expression in a text, one after the other.
+const Matches = struct {
+    characters: Characters,
+    expression: *const Regex,
+    searcher: regex.Searcher,
+    /// Where the next search begins.
+    from: usize,
+
+    fn init(
+        arena: Allocator,
+        text: []const u8,
+        pattern: []const u8,
+        options: regex.Options,
+        start: i64,
+        groups: Regex.Groups,
+    ) Error!Matches {
+        if (start < 1) return error.InvalidArgument;
+        const pattern_codes = (try Characters.init(arena, pattern)).codes;
+        const expression = try arena.create(Regex);
+        expression.* = try .compile(arena, pattern_codes, options, groups);
+        const characters: Characters = try .init(arena, text);
+        return .{
+            .characters = characters,
+            .expression = expression,
+            .searcher = try expression.searcher(arena, characters.codes),
+            .from = std.math.cast(usize, start - 1) orelse std.math.maxInt(usize),
+        };
+    }
+
+    fn next(self: *Matches) Error!?Match {
+        const match = try self.searcher.find(self.from) orelse return null;
+        // The same empty match would be found again and again.
+        self.from = match.end + @intFromBool(match.start == match.end);
+        return match;
+    }
+
+    /// The match with this number, from 1.
+    fn at(self: *Matches, number: i64) Error!?Match {
+        if (number < 1) return error.InvalidArgument;
+        for (1..@intCast(number)) |_| _ = try self.next() orelse return null;
+        return self.next();
+    }
+
+    fn groupsOf(self: *Matches, arena: Allocator, match: Match) Error![]const ?Match {
+        const groups = try arena.alloc(?Match, self.expression.groups_count);
+        try self.searcher.divide(match, groups);
+        return groups;
+    }
+
+    fn textOf(self: *const Matches, match: Match) []const u8 {
+        return self.characters.slice(match.start, match.end);
+    }
+};
+
+fn integerAt(arguments: []const Value, index: usize, default: i64) i64 {
+    return if (index < arguments.len) arguments[index].integer else default;
+}
+
+fn textAt(arguments: []const Value, index: usize) []const u8 {
+    return if (index < arguments.len) arguments[index].text else "";
+}
+
+fn isMatch(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    var matches: Matches = try .init(
+        arena.allocator(),
+        arguments[0].text,
+        arguments[1].text,
+        flags.options,
+        1,
+        .not_needed,
+    );
+    return .{ .boolean = try matches.searcher.isMatch() };
+}
+
+fn countMatches(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 3));
+    var matches: Matches = try .init(
+        arena.allocator(),
+        arguments[0].text,
+        arguments[1].text,
+        flags.options,
+        integerAt(arguments, 2, 1),
+        .not_needed,
+    );
+    var count: i64 = 0;
+    while (try matches.next() != null) count += 1;
+    return .{ .integer = count };
+}
+
+/// The texts of the groups in the first match, or the match itself if there are no groups.
+fn firstMatch(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .needed);
+    const match = try matches.next() orelse return .null_value;
+    const groups = try matches.groupsOf(arena, match);
+    const parts = if (groups.len > 0) groups else &[_]?Match{match};
+    const values = try gpa.alloc(Value, parts.len);
+    var count: usize = 0;
+    errdefer {
+        for (values[0..count]) |value| value.free(gpa);
+        gpa.free(values);
+    }
+    for (parts, values) |maybe_part, *value| {
+        value.* = if (maybe_part) |part|
+            .{ .text = try gpa.dupe(u8, matches.textOf(part)) }
+        else
+            .null_value;
+        count += 1;
+    }
+    return .{ .array = values };
+}
+
+/// The match with a number, or what one of its groups matched. Null if there is none.
+fn find(
+    arena: Allocator,
+    matches: *Matches,
+    number: i64,
+    group: i64,
+) Error!?Match {
+    if (group < 0) return error.InvalidArgument;
+    const match = try matches.at(number) orelse return null;
+    // An expression without groups is its own first group.
+    if (group == 0 or (group == 1 and matches.expression.groups_count == 0)) return match;
+    if (group > matches.expression.groups_count) return null;
+    return (try matches.groupsOf(arena, match))[@intCast(group - 1)];
+}
+
+/// Where the match begins, or 0 if there is none.
+fn placeOf(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const is_end = switch (integerAt(arguments, 4, 0)) {
+        0 => false,
+        1 => true,
+        else => return error.InvalidArgument,
+    };
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 5));
+    const start = integerAt(arguments, 2, 1);
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, start, .needed);
+    const number = integerAt(arguments, 3, 1);
+    const match = try find(arena, &matches, number, integerAt(arguments, 6, 0)) orelse
+        return .{ .integer = 0 };
+    // The end is the place behind the last character.
+    return .{ .integer = @intCast(1 + if (is_end) match.end else match.start) };
+}
+
+fn textOf(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 4));
+    const start = integerAt(arguments, 2, 1);
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, start, .needed);
+    const number = integerAt(arguments, 3, 1);
+    const match = try find(arena, &matches, number, integerAt(arguments, 5, 0)) orelse
+        return .null_value;
+    return .{ .text = try gpa.dupe(u8, matches.textOf(match)) };
+}
+
+/// `regexp_replace(text, pattern, new, options)` or `(text, pattern, new, start, number, options)`.
+/// The number 0 is for all matches.
+fn replace(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var flags: Flags = .{};
+    var start: i64 = 1;
+    if (arguments.len == 4 and arguments[3] == .text) {
+        flags = try .parse(arguments[3].text);
+    } else if (arguments.len >= 4) {
+        if (arguments[3] != .integer) return error.TypeError;
+        start = arguments[3].integer;
+        flags = try .parse(textAt(arguments, 5));
+    }
+    const number = integerAt(arguments, 4, if (flags.is_global) 0 else 1);
+    if (number < 0) return error.InvalidArgument;
+    const new: Replacement = try .parse(arena, arguments[2].text);
+    const groups: Regex.Groups = if (new.has_groups) .needed else .not_needed;
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, start, groups);
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var copied_to: usize = 0;
+    var count: i64 = 0;
+    while (try matches.next()) |match| {
+        count += 1;
+        if (number > 0 and count < number) continue;
+        try result.appendSlice(gpa, matches.characters.slice(copied_to, match.start));
+        try new.appendTo(gpa, &result, arena, &matches, match);
+        if (result.items.len > bytes_max) return error.ValueOutOfRange;
+        copied_to = match.end;
+        if (number > 0) break;
+    }
+    const end = matches.characters.codes.len;
+    try result.appendSlice(gpa, matches.characters.slice(copied_to, end));
+    return .{ .text = try result.toOwnedSlice(gpa) };
+}
+
+/// The new text for a match: `\1` is what the first group matched, `\&` the whole match.
+const Replacement = struct {
+    parts: []const Part,
+    has_groups: bool,
+
+    const Part = union(enum) { text: []const u8, group: usize, match };
+
+    fn parse(arena: Allocator, text: []const u8) Allocator.Error!Replacement {
+        var parts: std.ArrayList(Part) = .empty;
+        var has_groups = false;
+        var start: usize = 0;
+        var at: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, text, at, '\\')) |escape_at| {
+            at = escape_at + 1;
+            if (at == text.len) break;
+            const part: Part = switch (text[at]) {
+                '1'...'9' => |digit| .{ .group = digit - '1' },
+                '&' => .match,
+                '\\' => .{ .text = "\\" },
+                else => continue, // The backslash means itself.
+            };
+            has_groups = has_groups or part == .group;
+            try parts.append(arena, .{ .text = text[start..escape_at] });
+            try parts.append(arena, part);
+            at += 1;
+            start = at;
+        }
+        try parts.append(arena, .{ .text = text[start..] });
+        return .{ .parts = parts.items, .has_groups = has_groups };
+    }
+
+    fn appendTo(
+        self: Replacement,
+        gpa: Allocator,
+        result: *std.ArrayList(u8),
+        arena: Allocator,
+        matches: *Matches,
+        match: Match,
+    ) Error!void {
+        const groups = if (self.has_groups) try matches.groupsOf(arena, match) else &.{};
+        for (self.parts) |part| {
+            const matched: ?Match = switch (part) {
+                .text => |text| {
+                    try result.appendSlice(gpa, text);
+                    continue;
+                },
+                .match => match,
+                .group => |index| if (index < groups.len) groups[index] else null,
+            };
+            if (matched) |found| try result.appendSlice(gpa, matches.textOf(found));
+        }
+    }
+};

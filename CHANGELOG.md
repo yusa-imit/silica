@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`length` counts characters** and not bytes, as in PostgreSQL: `length('가나다')` is 3 and was 9.
   `CHECK (length(name) <= 20)` lets longer names in now. `octet_length` counts bytes.
 - `decode` gives a BLOB, and `encode` takes one. Both were a text.
+- In a regular expression, `.` and `[^a]` match a newline, as in PostgreSQL. The flag `n` brings the old
+  behaviour back. The flag `s` is the default now.
+- `LIKE`, `ILIKE` and `SIMILAR TO` with a value that is no text are an error. They were false.
 - The JSON modes of the shell print a NUMERIC as a number. It was a string.
 - **Commits survive a crash by default.** `OpenOptions.wal_mode` is `true` now, in the library, the
   shell and the server. Before, a commit was only in memory until the database was closed, and a
@@ -191,6 +194,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Patterns select the rows that they mean.** Rows that a SELECT, UPDATE or DELETE took by such a
+  condition were wrong, too many or too few:
+  - `SIMILAR TO 'cat|dog'` found `catalog` and `hotdog`. The whole text has to fit now.
+  - `_` in `LIKE` was one byte: `name LIKE '__'` did not find `가나`.
+  - The backslash in `LIKE` was a character like others: `LIKE '10\%'` found `10\5` and not `10%`.
+- **Regular expressions have the syntax and the rules of PostgreSQL.** The old engine:
+  - read bytes, so that `.` and `[가-힣]` matched a third of a character,
+  - took `^` for nothing in all branches but the first: `regexp_like('ab', 'c|^b')` was true,
+  - took the first branch that matched, and not the longest match: `a|ab` found `a` in `ab`,
+  - read `\b`, `\y`, `\m` and all else that it did not know as letters,
+  - took NULL, 0 or no match for an expression that is not valid. That is an error now,
+  - put the `\1` in the new text of `regexp_replace` into the result as it stands,
+  - ended the process for an expression with more than 31 groups.
 - **Comparisons of arrays are true or false.** For arrays of different lengths, or with a NULL inside,
   they were NULL: `WHERE tags <> ARRAY['a']` left out the rows with two tags, and `tags = ARRAY[...]`
   did not find an array with a NULL. Statements that select, change or delete rows by such a

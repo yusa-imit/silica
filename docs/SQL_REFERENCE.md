@@ -810,11 +810,14 @@ of one line go from left to right.
 | `NOT IN (values)` | Value not in list |
 | `IS NULL` | Is NULL |
 | `IS NOT NULL` | Is not NULL |
-| `LIKE pattern` | Pattern match (% = any, _ = single char) |
-| `NOT LIKE pattern` | Pattern not match |
-| `ILIKE pattern` | Case-insensitive LIKE |
-| `~` | Regex match |
-| `~*` | Case-insensitive regex |
+| `LIKE pattern` | The whole text fits: `%` is any text, `_` is one character |
+| `ILIKE pattern` | The same, and A is equal to a |
+| `SIMILAR TO pattern` | The same with `\|`, `*`, `+`, `?`, `{2,3}`, `(...)` and `[a-z]` |
+| `~ pattern`, `~* pattern` | A part of the text matches a regular expression, with any case for `~*` |
+| `NOT LIKE`, `NOT SIMILAR TO`, `!~`, `!~*` | The opposite |
+
+A backslash takes the meaning from the character behind it: `LIKE '10\%'` finds `10%` only. Patterns
+are for texts. `id LIKE '1%'` with an INTEGER is an error; use `CAST(id AS TEXT)`.
 
 ### Logical Operators
 
@@ -934,8 +937,33 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
 | `encode(blob, format)` | As `hex`, `base64` or `escape` | `encode(x'01ff', 'hex')` → '01ff' |
 | `decode(str, format)` | A BLOB from such a text | `decode('01ff', 'hex')` → x'01ff' |
-| `regexp_match(str, pattern)` | Regex match (first) | `regexp_match('hello123', '[0-9]+')` → '123' |
-| `regexp_replace(str, pat, repl)` | Regex replace | `regexp_replace('hello', 'l+', 'r')` → 'hero' |
+
+### Regular Expressions
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `regexp_like(str, pattern [, flags])` | Whether a part matches | `regexp_like('Hello', '^h', 'i')` → true |
+| `regexp_match(str, pattern [, flags])` | What the groups of the first match have, or the match | `regexp_match('a=1', '(\w)=(\d)')` → {a,1} |
+| `regexp_replace(str, pattern, new [, flags])` | New text for the first match, or for all with `g` | `regexp_replace('hello', 'l', 'L', 'g')` → 'heLLo' |
+| `regexp_replace(str, pattern, new, start [, n [, flags]])` | New text for match `n`, or for all if it is 0 | `regexp_replace('aaa', 'a', 'b', 1, 2)` → 'aba' |
+| `regexp_count(str, pattern [, start [, flags]])` | How many matches there are | `regexp_count('banana', 'an')` → 2 |
+| `regexp_substr(str, pattern [, start [, n [, flags [, group]]]])` | Match `n`, or what a group of it has | `regexp_substr('a1b2', '\d', 1, 2)` → '2' |
+| `regexp_instr(str, pattern [, start [, n [, end [, flags [, group]]]]])` | Where match `n` begins, or the place behind it if `end` is 1 | `regexp_instr('a1b2', '\d')` → 2 |
+
+Expressions have the syntax and the rules of PostgreSQL's advanced regular expressions:
+
+- `.` `[a-z]` `[^a-z]` `[[:alpha:]]` `\d` `\s` `\w` `\D` `\S` `\W`, `*` `+` `?` `{2}` `{2,}` `{2,3}`, the same with a
+  `?` behind them for the shortest match, `a|b`, `(...)`, `(?:...)`, `^` `$` `\A` `\Z`, `\m` `\M` `\y` for the
+  start, the end and both edges of a word, and `(?=...)` `(?!...)` `(?<=...)` `(?<!...)`.
+- Of the matches that begin first, the longest one counts, also for `a|ab`. If the first quantifier is
+  like `*?`, the shortest one counts.
+- The flags are `i` for any case, `n` for lines (`.` stops at a newline, `^` and `$` match at each
+  line), `x` for blanks and comments in the expression, and `q` for a text without special
+  characters. `(?i)` at the start does the same.
+- In a new text, `\1` is what the first group matched and `\&` the whole match.
+- An expression that is not valid is an error. So is `\1` in an expression, which is not supported.
+  A search always takes a time in proportion to the length of the text.
+- Only the letters A to Z have another case, as in `upper` and `lower`.
 
 ### Math Functions
 

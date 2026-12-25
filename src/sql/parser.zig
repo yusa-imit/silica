@@ -3719,6 +3719,10 @@ pub const Parser = struct {
                 left = try self.parseSimilarToExpr(left, false);
                 continue;
             }
+            if (isRegexOperator(self.peek().type)) {
+                left = try self.parseRegexExpr(left);
+                continue;
+            }
 
             const op = self.currentBinaryOp() orelse break;
             _ = self.advance();
@@ -4530,6 +4534,32 @@ pub const Parser = struct {
         } }) catch return error.OutOfMemory;
     }
 
+    fn isRegexOperator(token: TokenType) bool {
+        return switch (token) {
+            .bitwise_not, .regex_match_any_case, .regex_no_match, .regex_no_match_any_case => true,
+            else => false,
+        };
+    }
+
+    /// `a ~* b` is `regexp_like(a, b, 'i')`, and `!~` is the opposite of `~`.
+    fn parseRegexExpr(self: *Parser, text: *const ast.Expr) Error!*const ast.Expr {
+        const operator = self.advance().type;
+        const pattern = try self.parseExpr(precedence.other + 1);
+        const flags = try self.arena.create(ast.Expr, .{ .string_literal = "i" });
+        const is_any_case = operator == .regex_match_any_case or
+            operator == .regex_no_match_any_case;
+        const arguments = [_]*const ast.Expr{ text, pattern, flags };
+        const call = try self.arena.create(ast.Expr, .{ .function_call = .{
+            .name = "regexp_like",
+            .args = try self.arena.dupeSlice(
+                *const ast.Expr,
+                arguments[0..if (is_any_case) 3 else 2],
+            ),
+        } });
+        if (operator == .bitwise_not or operator == .regex_match_any_case) return call;
+        return self.arena.create(ast.Expr, .{ .unary_op = .{ .op = .not, .operand = call } });
+    }
+
     // ── Operator precedence ──────────────────────
 
     /// Which of two operators takes the operand between them: the one with the higher number. The
@@ -4571,6 +4601,11 @@ pub const Parser = struct {
             .kw_similar,
             => precedence.membership,
             .concat, .bitwise_and, .bitwise_or, .left_shift, .right_shift => precedence.other,
+            .bitwise_not,
+            .regex_match_any_case,
+            .regex_no_match,
+            .regex_no_match_any_case,
+            => precedence.other,
             // NOTE: .json_key_exists (?) is now used as bind parameter, not binary op
             .json_extract, .json_extract_text => precedence.other,
             .json_contains, .json_contained_by => precedence.other,

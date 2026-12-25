@@ -78,6 +78,7 @@ pub const policy_test = @import("sql/policy_test.zig");
 pub const subquery_test = @import("sql/subquery_test.zig");
 pub const trigger_test = @import("sql/trigger_test.zig");
 pub const array_function_test = @import("sql/array_function_test.zig");
+pub const pattern_test = @import("sql/pattern_test.zig");
 pub const text_function_test = @import("sql/text_function_test.zig");
 pub const time_function_test = @import("sql/time_function_test.zig");
 pub const typing_test = @import("sql/typing_test.zig");

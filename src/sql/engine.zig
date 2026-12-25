@@ -636,6 +636,10 @@ pub const EngineError = error{
     DivisionByZero,
     /// A function has no value for its argument, such as the logarithm of 0.
     InvalidArgument,
+    /// A pattern of LIKE or a regular expression that is not one.
+    InvalidPattern,
+    /// A regular expression that has something that is not supported, or is too large.
+    UnsupportedPattern,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
 };
@@ -649,6 +653,8 @@ fn evalError(err: executor_mod.EvalError) EngineError {
         error.TypeError => EngineError.TypeMismatch,
         error.DivisionByZero => EngineError.DivisionByZero,
         error.InvalidArgument => EngineError.InvalidArgument,
+        error.InvalidPattern => EngineError.InvalidPattern,
+        error.UnsupportedPattern => EngineError.UnsupportedPattern,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
         else => EngineError.ExecutionError,

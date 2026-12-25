@@ -59,7 +59,10 @@ pub const TokenType = enum {
     concat, // ||
     bitwise_and,
     bitwise_or,
-    bitwise_not, // ~
+    bitwise_not, // ~, also between two texts
+    regex_match_any_case, // ~*
+    regex_no_match, // !~
+    regex_no_match_any_case, // !~*
     left_shift, // <<
     right_shift, // >>
     json_extract, // ->
@@ -470,7 +473,13 @@ pub const Tokenizer = struct {
             '*' => return self.singleChar(.star),
             '/' => return self.singleChar(.slash),
             '%' => return self.singleChar(.percent),
-            '~' => return self.singleChar(.bitwise_not),
+            '~' => {
+                if (std.mem.startsWith(u8, self.source[start..], "~*")) {
+                    self.pos += 2;
+                    return .{ .type = .regex_match_any_case, .start = start, .len = 2 };
+                }
+                return self.singleChar(.bitwise_not);
+            },
             '&' => return self.singleChar(.bitwise_and),
             '=' => {
                 self.pos += 1;
@@ -485,6 +494,14 @@ pub const Tokenizer = struct {
                 if (self.pos < self.source.len and self.source[self.pos] == '=') {
                     self.pos += 1;
                     return .{ .type = .not_equals, .start = start, .len = 2 };
+                }
+                if (std.mem.startsWith(u8, self.source[start..], "!~*")) {
+                    self.pos += 2;
+                    return .{ .type = .regex_no_match_any_case, .start = start, .len = 3 };
+                }
+                if (std.mem.startsWith(u8, self.source[start..], "!~")) {
+                    self.pos += 1;
+                    return .{ .type = .regex_no_match, .start = start, .len = 2 };
                 }
                 return .{ .type = .invalid, .start = start, .len = 1 };
             },
