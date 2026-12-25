@@ -175,6 +175,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the WAL like all other pages.
 - **Tables disappeared** when their definitions no longer fitted into one page (about 85
   small tables). They come back when a file from v1.0.x is opened.
+- **Tables of v1.0.x with more than one index could not be read**, for example one with a PRIMARY KEY
+  and an index from CREATE INDEX. The rows were in the file, and queries failed. This was only on
+  `main`, in no release.
+- An index of v1.0.x that is not unique has one row per value, so lookups miss the others. REINDEX
+  kept that format; it now makes an index like CREATE INDEX does.
 - **Hash and GIN indexes were empty after a reopen.** `REINDEX DATABASE` fills those of a file from
   v1.0.x again.
 - **A table larger than the page cache (8 MB by default) could not be read**: queries on all of its

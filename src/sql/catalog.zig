@@ -426,6 +426,64 @@ pub fn serializeTableFull(
     return buf;
 }
 
+/// What an index record ends with. Each version of the format has added something to its end, and
+/// the record does not say which one wrote it. v1.0.x ends with the included columns.
+const IndexFormat = enum(u8) {
+    root_page,
+    index_type,
+    state,
+    included_columns,
+    gin_opclass,
+    covering_storage,
+    composite_key,
+
+    fn has(self: IndexFormat, part: IndexFormat) bool {
+        return @backingInt(self) >= @backingInt(part);
+    }
+
+    /// Find the format in which `count` records fill `data` exactly.
+    fn detect(data: []const u8, count: usize) !IndexFormat {
+        var formats = std.mem.reverseIterator(std.enums.values(IndexFormat));
+        while (formats.next()) |format| {
+            var reader: std.Io.Reader = .fixed(data);
+            for (0..count) |_| {
+                format.skipRecord(&reader) catch break;
+            } else if (reader.end == data.len) return format;
+        }
+        return error.InvalidSchemaData;
+    }
+
+    fn skipRecord(self: IndexFormat, reader: *std.Io.Reader) !void {
+        try skipText(reader); // index_name
+        try skipText(reader); // column_name
+        _ = try reader.takeArray(2 + 4); // column_index, root_page_id
+        if (self.has(.index_type)) {
+            if (try reader.takeByte() > 1) return error.InvalidSchemaData; // is_unique
+            try skipEnum(IndexType, reader);
+        }
+        if (self.has(.state)) try skipEnum(IndexState, reader);
+        if (self.has(.included_columns)) {
+            const included_count = try reader.takeInt(u16, .little);
+            for (0..included_count) |_| try skipText(reader);
+        }
+        if (self.has(.gin_opclass)) try skipEnum(GinOpClass, reader);
+        if (self.has(.covering_storage)) {
+            if (try reader.takeByte() > 1) return error.InvalidSchemaData;
+        }
+        if (self.has(.composite_key)) {
+            if (try reader.takeByte() > 1) return error.InvalidSchemaData;
+        }
+    }
+
+    fn skipText(reader: *std.Io.Reader) !void {
+        _ = try reader.take(try reader.takeInt(u16, .little));
+    }
+
+    fn skipEnum(comptime Enum: type, reader: *std.Io.Reader) !void {
+        _ = std.enums.fromInt(Enum, try reader.takeByte()) orelse return error.InvalidSchemaData;
+    }
+};
+
 /// Deserialize a table definition from bytes stored in B+Tree.
 pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8) !TableInfo {
     if (data.len < 6) return error.InvalidSchemaData; // 4 (page_id) + 2 (col_count)
@@ -527,6 +585,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
         pos += 2;
 
         if (idx_count > 0) {
+            const format = try IndexFormat.detect(data[pos..], idx_count);
             const idx_list = try allocator.alloc(IndexInfo, idx_count);
             var idxs_initialized: usize = 0;
             errdefer {
@@ -556,8 +615,7 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
                 idx.root_page_id = std.mem.readInt(u32, data[pos..][0..4], .little);
                 pos += 4;
 
-                // is_unique and index_type (optional — backward compatible)
-                if (pos + 2 <= data.len) {
+                if (format.has(.index_type)) {
                     idx.is_unique = data[pos] != 0;
                     pos += 1;
                     idx.index_type = @fromBackingInt(@intCast(data[pos]));
@@ -567,16 +625,15 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
                     idx.index_type = .btree;
                 }
 
-                // state: building, valid, or invalid (optional — backward compatible)
-                if (pos + 1 <= data.len) {
+                // state: building, valid, or invalid
+                if (format.has(.state)) {
                     idx.state = @fromBackingInt(@intCast(data[pos]));
                     pos += 1;
                 } else {
                     idx.state = .valid; // Backward compatibility: old DBs assume valid
                 }
 
-                // Included columns (optional — backward compatible)
-                if (pos + 2 <= data.len) {
+                if (format.has(.included_columns)) {
                     const included_count = std.mem.readInt(u16, data[pos..][0..2], .little);
                     pos += 2;
 
@@ -606,24 +663,21 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
                     idx.included_columns = &.{};
                 }
 
-                // gin_opclass (optional — backward compatible, defaults to .none)
-                if (pos + 1 <= data.len) {
+                if (format.has(.gin_opclass)) {
                     idx.gin_opclass = @fromBackingInt(@intCast(data[pos]));
                     pos += 1;
                 } else {
                     idx.gin_opclass = .none; // Backward compat: old DBs have no native GIN
                 }
 
-                // covering_storage (optional — backward compatible, defaults to false)
-                if (pos + 1 <= data.len) {
+                if (format.has(.covering_storage)) {
                     idx.covering_storage = data[pos] != 0;
                     pos += 1;
                 } else {
                     idx.covering_storage = false; // Backward compat: row_key-only leaves
                 }
 
-                // composite_key (optional — backward compatible, defaults to false)
-                if (pos + 1 <= data.len) {
+                if (format.has(.composite_key)) {
                     idx.composite_key = data[pos] != 0;
                     pos += 1;
                 } else {
@@ -8596,6 +8650,46 @@ test "serialize and deserialize IndexInfo with gin_opclass array_ops" {
     try std.testing.expectEqual(false, idx.is_unique);
     try std.testing.expectEqual(IndexState.valid, idx.state);
     try std.testing.expectEqual(GinOpClass.array_ops, idx.gin_opclass);
+}
+
+test "backward compatibility: every index of a table in the format of v1.0.x" {
+    const allocator = std.testing.allocator;
+    const columns = [_]ColumnInfo{
+        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "v", .column_type = .text, .flags = .{} },
+    };
+    const indexes = [_]IndexInfo{
+        .{ .column_name = "id", .column_index = 0, .root_page_id = 3 },
+        .{
+            .column_name = "v",
+            .column_index = 1,
+            .root_page_id = 4,
+            .index_name = "by_v",
+            .is_unique = true,
+            .included_columns = &.{"id"},
+        },
+        .{ .column_name = "v", .column_index = 1, .root_page_id = 5, .index_type = .hash },
+    };
+    // Each record of today has three bytes more at its end.
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(allocator);
+    const without_indexes = try serializeTableFull(allocator, &columns, &.{}, &.{}, 2);
+    defer allocator.free(without_indexes);
+    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 2]);
+    try data.appendSlice(allocator, &.{ indexes.len, 0 });
+    for (indexes) |index| {
+        const table = try serializeTableFull(allocator, &columns, &.{}, &.{index}, 2);
+        defer allocator.free(table);
+        try data.appendSlice(allocator, table[without_indexes.len .. table.len - 3]);
+    }
+
+    const table = try deserializeTable(allocator, "t", data.items);
+    defer table.deinit(allocator);
+    try std.testing.expectEqual(2, table.data_root_page_id);
+    try std.testing.expectEqual(indexes.len, table.indexes.len);
+    for (indexes, table.indexes) |expected, index| {
+        try std.testing.expectEqualDeep(expected, index);
+    }
 }
 
 test "backward compatibility: deserialize old format without gin_opclass defaults to none" {

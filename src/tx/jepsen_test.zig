@@ -984,11 +984,11 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
 
             try beginTx(&db, self.isolation);
 
-            // Signal writer that we've captured our snapshot
-            self.reader_started.store(true, .release);
-
-            // First read
-            self.value1.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
+            // First read. The writer starts after it, or this would see the row at random.
+            {
+                defer self.reader_started.store(true, .release);
+                self.value1.* = try execSqlGetInt(&db, "SELECT value FROM data WHERE id = 1");
+            }
 
             // Wait 100ms for writer to commit (increased for reliability)
             try std.testing.io.sleep(.fromNanoseconds(100_000_000), .awake);
@@ -1010,7 +1010,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
             var db = try Database.open(std.testing.io, self.allocator, self.db_path, .{});
             defer db.close();
 
-            // Wait for reader to begin transaction and capture snapshot
+            // Wait for the first read
             while (!self.reader_started.load(.acquire)) {
                 try std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake); // 1ms poll interval
             }

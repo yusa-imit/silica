@@ -11474,6 +11474,12 @@ pub const Database = struct {
         old_index: catalog_mod.IndexInfo,
     ) EngineError!void {
         var new_index = old_index;
+        if (old_index.index_type == .btree) {
+            // As CREATE INDEX does. An index of v1.0.x has one row per value, unique or not, and
+            // the names of included columns without their values.
+            new_index.composite_key = !isUniqueIndex(table_info, old_index);
+            new_index.covering_storage = old_index.included_columns.len > 0;
+        }
         new_index.root_page_id = try self.createIndexRootPage(
             old_index.index_type,
             old_index.gin_opclass,
@@ -11546,7 +11552,7 @@ pub const Database = struct {
         }
     }
 
-    /// Store the root page and state of a rebuilt index in the catalog.
+    /// Store the root page, state and format of a rebuilt index in the catalog.
     ///
     /// The index is looked up by column, because a table has at most one index per column.
     /// Its name does not identify it: the indexes behind PRIMARY KEY and UNIQUE have none.
@@ -11565,6 +11571,8 @@ pub const Database = struct {
             if (idx.column_index == rebuilt.column_index) {
                 idx.root_page_id = rebuilt.root_page_id;
                 idx.state = rebuilt.state;
+                idx.composite_key = rebuilt.composite_key;
+                idx.covering_storage = rebuilt.covering_storage;
                 break;
             }
         } else return EngineError.IndexNotFound;
@@ -32842,6 +32850,46 @@ test "REINDEX covers rows of an open transaction" {
     // The rolled back row takes its entries out of the rebuilt indexes.
     try testing.expectEqual(1, try fixture.expectIndexesMatchTable("users"));
     try fixture.exec("INSERT INTO users VALUES (2, 'b@x')");
+}
+
+test "REINDEX brings an index of v1.0.x to the format of today" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+
+    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, team TEXT, nick TEXT)");
+    try fixture.exec("CREATE INDEX idx_team ON users (team) INCLUDE (nick)");
+    try fixture.exec("INSERT INTO users VALUES (1, 'a', 'ann'), (2, 'a', 'bob'), (3, 'b', 'cho')");
+    {
+        var table_info = try fixture.db.catalog.getTable("users");
+        defer table_info.deinit(testing.allocator);
+        var old = table_info.findIndex("team").?;
+        try testing.expect(old.composite_key and old.covering_storage);
+        old.composite_key = false;
+        old.covering_storage = false;
+        old.root_page_id = try fixture.db.createIndexRootPage(.btree, .none);
+        try fixture.db.storeRebuiltIndex("users", old);
+        try testing.expectEqualDeep(old, blk: {
+            var stored = try fixture.db.catalog.getTable("users");
+            defer stored.deinit(testing.allocator);
+            var index = stored.findIndex("team").?;
+            // The texts end with `stored`.
+            index.index_name = old.index_name;
+            index.column_name = old.column_name;
+            index.included_columns = old.included_columns;
+            break :blk index;
+        });
+    }
+
+    try fixture.exec("REINDEX TABLE users");
+    try testing.expectEqual(3, try fixture.expectIndexesMatchTable("users"));
+    var table_info = try fixture.db.catalog.getTable("users");
+    defer table_info.deinit(testing.allocator);
+    const index = table_info.findIndex("team").?;
+    try testing.expect(index.composite_key and index.covering_storage);
+    // The index of the PRIMARY KEY still has one row per value.
+    try testing.expect(!table_info.findIndex("id").?.composite_key);
 }
 
 test "REINDEX reports duplicates and keeps the old unique index" {
