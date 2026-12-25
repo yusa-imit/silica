@@ -181,6 +181,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **LIKE and NOT took a part of the condition beside them.** `name LIKE 'a%' AND x = 1` looked for the
+  pattern `'a%' AND x = 1` and found nothing. `NOT x IS NULL` was `(NOT x) IS NULL`, so
+  `DELETE ... WHERE NOT x IS NULL` deleted the wrong rows. This is in all versions up to 1.0.1. The
+  operators bind as in PostgreSQL now. Also: `||`, `&`, `|`, `<<`, `>>` and the JSON operators bind
+  less tight than `+`, and `IS DISTINCT FROM` leaves AND and OR alone.
 - **MERGE goes the way of INSERT, UPDATE and DELETE.** It had a way of its own, which left much out:
   - It took deleted rows for partners, and rows of transactions that were not committed.
   - It wrote rows that NOT NULL, CHECK, a generated column or a policy forbids, and gave columns no

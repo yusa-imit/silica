@@ -768,6 +768,24 @@ INSERT INTO users (username) VALUES ('alice');  -- id=1
 
 ## Operators
 
+### Precedence
+
+From the operators that bind the tightest to those that bind the least, as in PostgreSQL. Operators
+of one line go from left to right.
+
+| Operators |
+|-----------|
+| `-` and `+` in front of a value |
+| `*` `/` `%` |
+| `+` `-` |
+| all others, such as `\|\|` `&` `<<` `->` and `~` |
+| `BETWEEN` `IN` `LIKE` `ILIKE` `SIMILAR TO` |
+| `=` `<>` `<` `>` `<=` `>=` |
+| `IS NULL` `IS DISTINCT FROM` `IS JSON` |
+| `NOT` |
+| `AND` |
+| `OR` |
+
 ### Comparison Operators
 
 | Operator | Description |
