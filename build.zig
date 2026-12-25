@@ -123,15 +123,42 @@ pub fn build(b: *std.Build) void {
     });
     const run_server_tests = b.addRunArtifact(server_tests);
 
+    // What a database contains after a reopen, with every session in a process of its own.
+    const session_exe = b.addExecutable(.{
+        .name = "silica-test-session",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/reopen/session.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "silica", .module = mod }},
+        }),
+    });
+    const reopen_options = b.addOptions();
+    reopen_options.addOptionPath("session_exe", session_exe.getEmittedBin());
+    const reopen_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/reopen/reopen_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "options", .module = reopen_options.createModule() }},
+        }),
+        .filters = test_filters,
+    });
+    const run_reopen_tests = b.addRunArtifact(reopen_tests);
+
     // Tidy is a hard dependency of `zig build test`: every class, including
     // line length, ratchets against `tidy_baseline.txt`, which may only shrink.
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
+    test_step.dependOn(&run_reopen_tests.step);
     test_step.dependOn(&run_tidy.step);
 
     const server_test_step = b.step("test-server", "Run the server query tests only");
     server_test_step.dependOn(&run_server_tests.step);
+
+    const reopen_test_step = b.step("test-reopen", "Run the tests of reopened databases only");
+    reopen_test_step.dependOn(&run_reopen_tests.step);
 
     // Add lib-only test step for debugging
     const lib_test_step = b.step("test-lib", "Run library tests only");

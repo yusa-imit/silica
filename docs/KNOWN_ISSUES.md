@@ -2,9 +2,17 @@
 
 ## Current Known Issues
 
-**Status**: ✅ No critical known issues as of v1.0.1
+Lost data in v1.0.x, fixed after v1.0.1 and not released yet:
 
-All major bugs have been resolved. The following issues were previously documented and have been fixed:
+### DELETE and UPDATE do nothing after a reopen
+
+**Affects**: v1.0.0, v1.0.1
+
+A process does not see the rows that an earlier process wrote, except in a SELECT outside a
+transaction. DELETE and UPDATE report success and change nothing.
+
+Files of v1.0.x open as before. Rows that a DELETE left behind are still there, and DELETE works on
+them now. An UPDATE that did nothing has to be run again.
 
 ---
 

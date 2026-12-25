@@ -350,6 +350,22 @@ pub const TransactionManager = struct {
         self.ssi_tracker.deinit();
     }
 
+    /// Never assign an XID below `xid`, because a row in the database file may have it.
+    pub fn skipXidsBelow(self: *TransactionManager, io: Io, xid: u32) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        self.next_xid = @max(self.next_xid, xid);
+        self.updateOldestActive();
+    }
+
+    /// The XID that the next transaction gets. No row can have it or a higher one.
+    pub fn getNextXid(self: *TransactionManager, io: Io) u32 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.next_xid;
+    }
+
     /// Begin a new transaction. Returns the assigned XID.
     pub fn begin(self: *TransactionManager, io: Io, isolation: IsolationLevel) !u32 {
         self.mutex.lockUncancelable(io);
@@ -1230,6 +1246,25 @@ test "TransactionManager — begin and commit" {
     try tm.abort(std.testing.io, xid2);
     try std.testing.expectEqual(TransactionState.aborted, tm.getState(std.testing.io, xid2).?);
     try std.testing.expect(tm.isAborted(std.testing.io, xid2));
+}
+
+test "TransactionManager — goes on after the transaction IDs of a file" {
+    const io = std.testing.io;
+    var tm = TransactionManager.init(std.testing.allocator);
+    defer tm.deinit();
+
+    tm.skipXidsBelow(io, 1000);
+    const xid = try tm.begin(io, .repeatable_read);
+    try std.testing.expectEqual(1000, xid);
+
+    // A row of an earlier process is visible.
+    const snapshot = try tm.getSnapshot(io, xid);
+    const header = TupleHeader.forInsert(999, 0);
+    try std.testing.expect(isTupleVisibleWithTm(io, header, snapshot, xid, 0, &tm));
+
+    // It never goes back.
+    tm.skipXidsBelow(io, 500);
+    try std.testing.expectEqual(1001, tm.getNextXid(io));
 }
 
 test "TransactionManager — snapshot for READ COMMITTED" {

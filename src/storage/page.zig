@@ -13,6 +13,7 @@ const std = @import("std");
 const Io = std.Io;
 const checksum = @import("../util/checksum.zig");
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
+const assert = std.debug.assert;
 
 // ── Constants ──────────────────────────
 
@@ -101,6 +102,9 @@ pub const DatabaseHeader = struct {
     schema_version: u32 = 0,
     wal_mode: u8 = 0,
     reserved: [31]u8 = @splat(0),
+    /// No row in the file has this transaction ID or a higher one.
+    /// 0 = unknown: v1.0.x and older write zeros here.
+    next_xid: u32 = 0,
 
     pub fn serialize(self: DatabaseHeader, buf: []u8) void {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);
@@ -112,8 +116,9 @@ pub const DatabaseHeader = struct {
         std.mem.writeInt(u32, buf[20..24], self.schema_version, .little);
         buf[24] = self.wal_mode;
         @memcpy(buf[25..56], &self.reserved);
-        // Bytes 56-63 reserved for future use, zero-filled
-        @memset(buf[56..64], 0);
+        std.mem.writeInt(u32, buf[56..60], self.next_xid, .little);
+        // Bytes 60-63 reserved for future use, zero-filled
+        @memset(buf[60..64], 0);
     }
 
     pub fn deserialize(buf: []const u8) !DatabaseHeader {
@@ -136,6 +141,7 @@ pub const DatabaseHeader = struct {
             .schema_version = std.mem.readInt(u32, buf[20..24], .little),
             .wal_mode = buf[24],
             .reserved = reserved,
+            .next_xid = std.mem.readInt(u32, buf[56..60], .little),
         };
     }
 };
@@ -156,6 +162,8 @@ pub const Pager = struct {
     page_count: u32,
     freelist_head: u32,
     schema_version: u32,
+    /// See `DatabaseHeader.next_xid`.
+    next_xid: u32 = 0,
     allocator: std.mem.Allocator,
 
     pub const InitOptions = struct {
@@ -219,6 +227,7 @@ pub const Pager = struct {
             .page_count = db_header.page_count,
             .freelist_head = db_header.freelist_head,
             .schema_version = db_header.schema_version,
+            .next_xid = db_header.next_xid,
             .allocator = allocator,
         };
     }
@@ -416,6 +425,15 @@ pub const Pager = struct {
         try self.writeHeaderPage();
     }
 
+    /// Store in the file that all transaction IDs below `next_xid` may be in use.
+    pub fn setNextXid(self: *Pager, next_xid: u32) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        assert(next_xid > 0);
+        self.next_xid = next_xid;
+        try self.updateHeaderPage();
+    }
+
     /// Synchronize the pager's backing store to disk (no-op for memory backing).
     pub fn sync(self: *Pager) !void {
         const guard: Uncancelable = .begin(self.io);
@@ -446,6 +464,7 @@ pub const Pager = struct {
             .page_count = self.page_count,
             .freelist_head = self.freelist_head,
             .schema_version = self.schema_version,
+            .next_xid = self.next_xid,
         };
         db_header.serialize(buf[0..DB_HEADER_SIZE]);
 
@@ -520,6 +539,7 @@ test "DatabaseHeader serialize/deserialize roundtrip" {
         .freelist_head = 5,
         .schema_version = 3,
         .wal_mode = 1,
+        .next_xid = 1025,
     };
     var buf: [DB_HEADER_SIZE]u8 = undefined;
     header.serialize(&buf);
@@ -530,6 +550,7 @@ test "DatabaseHeader serialize/deserialize roundtrip" {
     try std.testing.expectEqual(header.freelist_head, restored.freelist_head);
     try std.testing.expectEqual(header.schema_version, restored.schema_version);
     try std.testing.expectEqual(header.wal_mode, restored.wal_mode);
+    try std.testing.expectEqual(header.next_xid, restored.next_xid);
 }
 
 test "DatabaseHeader rejects invalid magic" {
