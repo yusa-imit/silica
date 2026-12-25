@@ -181,6 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **SET with an unknown name does not end the process.** `SET datestyle TO 'ISO'`, which psycopg2 sends
+  when it connects, freed memory twice. In server mode this cut off all clients. It is an error now.
 - **Triggers read the row that changes, and an error in one is an error.** `NEW.x` and `OLD.x` in the
   body of a trigger were never replaced, so an audit trigger failed each time and nobody was told: the
   statement had success, and the log stayed empty. If you count on a trigger, look whether its rows are

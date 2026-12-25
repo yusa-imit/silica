@@ -2426,11 +2426,6 @@ pub const Database = struct {
         arena: *AstArena,
         ctas: *const ast_mod.CreateTableStmt,
     ) EngineError!QueryResult {
-        defer {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-
         const select_stmt = ctas.as_select orelse return EngineError.ExecutionError;
 
         // Check if table already exists
@@ -8089,12 +8084,10 @@ pub const Database = struct {
         _ = self.schema_arena.reset(.retain_capacity);
         self.setStatementContext();
 
-        // Parse first to determine statement type
-        var arena: ?*AstArena = self.allocator.create(
-            AstArena,
-        ) catch return EngineError.OutOfMemory;
-        arena.?.* = AstArena.init(self.allocator);
-        errdefer if (arena) |a| {
+        // Whoever takes the arena sets this to null. Nobody else frees it.
+        var arena: ?*AstArena = try self.allocator.create(AstArena);
+        arena.?.* = .init(self.allocator);
+        defer if (arena) |a| {
             a.deinit();
             self.allocator.destroy(a);
         };
@@ -8121,9 +8114,6 @@ pub const Database = struct {
             .create_table => |ct| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
@@ -8132,9 +8122,7 @@ pub const Database = struct {
 
                 // Handle CREATE TABLE AS SELECT
                 if (ct.as_select != null) {
-                    const result = self.executeCTAS(arena.?, &ct) catch |err| {
-                        // executeCTAS already freed the arena; prevent errdefer double-free
-                        arena = null;
+                    return self.executeCTAS(arena.?, &ct) catch |err| {
                         return switch (err) {
                             EngineError.TableAlreadyExists => EngineError.TableAlreadyExists,
                             EngineError.OutOfMemory => EngineError.OutOfMemory,
@@ -8142,8 +8130,6 @@ pub const Database = struct {
                             else => EngineError.ExecutionError,
                         };
                     };
-                    arena = null; // executeCTAS already freed the arena
-                    return result;
                 }
 
                 for (ct.columns) |*column| _ = try self.checkedDefault(arena.?, column);
@@ -8154,16 +8140,11 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
@@ -8179,15 +8160,10 @@ pub const Database = struct {
                 };
                 // Remove table from auto-vacuum tracking
                 self.auto_vacuum.removeTable(dt.name);
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null;
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
@@ -8201,30 +8177,15 @@ pub const Database = struct {
                 };
                 try self.finishWrite(statement);
 
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "TRUNCATE" };
             },
             .vacuum => |v| {
-                const result = self.executeVacuum(v.table_name);
-                if (result) |_| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                } else |_| {}
-                return result;
+                return self.executeVacuum(v.table_name);
             },
             .analyze => |a| {
-                const result = self.executeAnalyze(a.table_name);
-                if (result) |_| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                } else |_| {}
-                return result;
+                return self.executeAnalyze(a.table_name);
             },
             .transaction => |txn| {
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
-                arena = null; // Prevent errdefer from double-freeing
                 switch (txn) {
                     .begin => |begin_stmt| {
                         const isolation: mvcc_mod.IsolationLevel =
@@ -8323,8 +8284,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE VIEW" };
             },
             .drop_view => |dv| {
@@ -8335,8 +8294,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP VIEW" };
             },
             .create_type => |ct| {
@@ -8348,8 +8305,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE TYPE" };
             },
             .drop_type => |dt| {
@@ -8360,8 +8315,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP TYPE" };
             },
             .create_domain => |cd| {
@@ -8376,8 +8329,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE DOMAIN" };
             },
             .drop_domain => |dd| {
@@ -8388,8 +8339,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {
@@ -8410,8 +8359,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE FUNCTION" };
             },
             .drop_function => |df| {
@@ -8424,8 +8371,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP FUNCTION" };
             },
             .create_trigger => |ct| {
@@ -8441,8 +8386,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE TRIGGER" };
             },
             .drop_trigger => |dt| {
@@ -8453,8 +8396,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP TRIGGER" };
             },
             .alter_trigger => |at| {
@@ -8465,8 +8406,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "ALTER TRIGGER" };
             },
             .create_role => |cr| {
@@ -8477,8 +8416,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE ROLE" };
             },
             .drop_role => |dr| {
@@ -8489,8 +8426,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP ROLE" };
             },
             .alter_role => |ar| {
@@ -8501,8 +8436,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "ALTER ROLE" };
             },
             .grant => |g| {
@@ -8512,8 +8445,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "GRANT" };
             },
             .revoke => |r| {
@@ -8523,8 +8454,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "REVOKE" };
             },
             .grant_role => |g| {
@@ -8536,8 +8465,6 @@ pub const Database = struct {
                         };
                     };
                 }
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "GRANT" };
             },
             .revoke_role => |r| {
@@ -8549,8 +8476,6 @@ pub const Database = struct {
                         };
                     };
                 }
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "REVOKE" };
             },
             .create_policy => |cp| {
@@ -8564,8 +8489,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "CREATE POLICY" };
             },
             .drop_policy => |dp| {
@@ -8576,8 +8499,6 @@ pub const Database = struct {
                         else => EngineError.StorageError,
                     };
                 };
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table_rls => |rls| {
@@ -8587,16 +8508,11 @@ pub const Database = struct {
                 } else {
                     try self.catalog.disableRLS(rls.table_name);
                 }
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "ALTER TABLE" };
             },
             .alter_table => |at| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
@@ -8604,22 +8520,14 @@ pub const Database = struct {
                 };
 
                 try self.executeAlterTable(arena.?, &at);
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "ALTER TABLE" };
             },
             .create_index => |ci| {
-                const result = try self.executeCreateIndex(&ci);
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
-                return result;
+                return self.executeCreateIndex(&ci);
             },
             .drop_index => |di| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
@@ -8639,8 +8547,6 @@ pub const Database = struct {
 
                 cursor.seekFirst() catch {
                     if (di.if_exists) {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
                         return .{ .message = "DROP INDEX" };
                     }
                     return EngineError.StorageError;
@@ -8682,8 +8588,6 @@ pub const Database = struct {
                 if (found_table == null) {
                     if (owned_table_name) |otn| self.allocator.free(otn);
                     if (di.if_exists) {
-                        arena.?.deinit();
-                        self.allocator.destroy(arena.?);
                         return .{ .message = "DROP INDEX" };
                     }
                     return EngineError.TableNotFound;
@@ -8745,40 +8649,25 @@ pub const Database = struct {
                     return EngineError.StorageError;
                 };
 
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 return .{ .message = "DROP INDEX" };
             },
             .reindex => |r| {
                 // Check if write operations are allowed (standby mode check)
                 self.standby_coordinator.checkWriteAllowed() catch |err| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    arena = null; // Prevent errdefer from double-freeing
                     return switch (err) {
                         error.WriteOperationNotAllowed => EngineError.TransactionError,
                         else => EngineError.ExecutionError,
                     };
                 };
 
-                const result = self.executeReindex(r);
-                if (result) |_| {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                } else |_| {}
-                return result;
+                return self.executeReindex(r);
             },
             .set => |s| {
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 var set_op = SetOp.init(s.parameter, s.value, &self.config);
                 while (set_op.next() catch return EngineError.ExecutionError) |_| {}
                 return .{ .message = "SET" };
             },
             .show => |s| {
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
-
                 // Materialize all rows from ShowOp
                 var show_op = ShowOp.init(self.allocator, s.parameter, &self.config);
                 defer show_op.close();
@@ -8841,8 +8730,6 @@ pub const Database = struct {
                 };
             },
             .reset => |r| {
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
                 var reset_op = ResetOp.init(r.parameter, &self.config);
                 while (reset_op.next() catch return EngineError.ExecutionError) |_| {}
                 return .{ .message = "RESET" };
@@ -8893,6 +8780,7 @@ pub const Database = struct {
                         ) catch return EngineError.ExecutionError;
                         const plan_str = plan_text.toOwnedSlice() catch
                             return EngineError.OutOfMemory;
+                        defer arena = null;
                         return .{ .message = plan_str, ._arena = arena };
                     };
 
@@ -8944,22 +8832,17 @@ pub const Database = struct {
                 const plan_str = plan_text.toOwnedSlice() catch
                     return EngineError.OutOfMemory;
 
-                // Keep arena alive - will be freed in QueryResult.close()
+                defer arena = null;
                 return .{ .message = plan_str, ._arena = arena };
             },
             .copy => |c| {
-                const result = try self.executeCopy(&c, infra_alloc.allocator());
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
-                arena = null; // prevent errdefer from double-freeing
-                return result;
+                return self.executeCopy(&c, infra_alloc.allocator());
             },
             else => {},
         }
 
         const plan = try self.planOf(arena.?, stmt);
 
-        // Transfer arena ownership to executePlan — prevent errdefer double-free
         const owned_arena = arena.?;
         arena = null;
         return self.executePlan(owned_arena, plan);

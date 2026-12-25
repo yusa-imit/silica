@@ -2156,3 +2156,51 @@ test "MERGE keeps to the policies of the table" {
     try session.run(merge ++ "WHEN MATCHED THEN DELETE");
     try session.expect("SELECT * FROM t", "1|10");
 }
+
+test "a statement that fails leaves the database usable" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE VIEW v AS SELECT id FROM t",
+        "INSERT INTO t VALUES (1)",
+    });
+    defer session.deinit();
+    // Some of these freed their memory twice, which ended the process.
+    for ([_][]const u8{
+        "SET nothing = 1",
+        "SET datestyle TO 'ISO'",
+        "SHOW nothing",
+        "RESET nothing",
+        "BEGIN; BEGIN",
+        "ROLLBACK TO SAVEPOINT nothing",
+        "RELEASE SAVEPOINT nothing",
+        "CREATE TABLE t (id INTEGER)",
+        "CREATE TABLE t AS SELECT 1",
+        "CREATE TABLE c AS SELECT nothing FROM t",
+        "DROP TABLE nothing",
+        "TRUNCATE nothing",
+        "ALTER TABLE nothing ADD COLUMN x INTEGER",
+        "ALTER TABLE nothing ENABLE ROW LEVEL SECURITY",
+        "CREATE VIEW v AS SELECT 1",
+        "DROP VIEW nothing",
+        "CREATE INDEX i ON nothing (id)",
+        "DROP INDEX nothing",
+        "REINDEX TABLE nothing",
+        "VACUUM nothing",
+        "ANALYZE nothing",
+        "DROP TYPE nothing",
+        "DROP DOMAIN nothing",
+        "DROP FUNCTION nothing",
+        "DROP TRIGGER nothing ON t",
+        "ALTER TRIGGER nothing DISABLE",
+        "DROP ROLE nothing",
+        "ALTER ROLE nothing LOGIN",
+        "DROP POLICY nothing ON t",
+        "COPY nothing FROM 'nothing.csv'",
+        "EXPLAIN SELECT * FROM nothing",
+        "EXPLAIN ANALYZE SELECT 1 / 0",
+        "SELECT * FROM nothing",
+    }) |sql| {
+        session.run(sql) catch {};
+        try session.expect("SELECT * FROM t", "1");
+    }
+}
