@@ -181,6 +181,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **INSERT put values into the wrong columns.** `INSERT INTO t (b, a) VALUES (1, 2)` stored the values
+  in the order of the table instead of the order of the names, without an error, if no column of the
+  table was a PRIMARY KEY, NOT NULL, SERIAL, a DEFAULT or generated. A view on top of a table had the
+  same problem. Rows that are swapped already cannot be told from others: check the tables of that
+  kind that were filled with a column list in another order than CREATE TABLE.
+- A column that INSERT or UPDATE names twice is an error, as is a value for a generated column in an
+  INSERT without column names. The last one won, or the value was dropped.
+- A generated column that reads a SERIAL column was NULL.
 - A file could not be opened when the process that made it was killed after the first write.
 - A transaction with more than 65,535 statements, those of triggers included, did not see its own
   rows from there on: a trigger that counts missed rows. The limit is 16,777,215 now, and the

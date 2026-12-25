@@ -119,3 +119,86 @@ test "a quote in an expression that the catalog keeps" {
     try session.expect("SELECT d FROM t WHERE id = 2", "won't");
     try session.expect("SELECT id, b FROM v", "1|v's");
 }
+
+test "INSERT puts each value into the column that it names" {
+    var session = try Session.init(&.{
+        "CREATE TABLE users (name TEXT, email TEXT, age INTEGER)",
+        "INSERT INTO users (email, name) VALUES ('kim@x.y', 'kim')",
+        "INSERT INTO users (age) VALUES (3)",
+        "INSERT INTO users (AGE, Email) VALUES (4, 'a'), (5, 'b')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT name, email, age FROM users",
+        "kim|kim@x.y|NULL;NULL|NULL|3;NULL|a|4;NULL|b|5",
+    );
+    try session.expect(
+        "INSERT INTO users (email, name) VALUES ('r', 's') RETURNING *",
+        "s|r|NULL",
+    );
+    for ([_][]const u8{
+        "INSERT INTO users (email, email) VALUES ('x', 'y')",
+        "INSERT INTO users (email, EMAIL) VALUES ('x', 'y')",
+        "INSERT INTO users (email, name) VALUES ('x')",
+        "INSERT INTO users (email) VALUES ('x', 'y')",
+        "INSERT INTO users (email, name) VALUES ('p', 'q'), ('r')",
+        "INSERT INTO users VALUES ('x', 'y', 1), ('z')",
+        "UPDATE users SET age = 1, age = 2",
+    }) |sql| try session.expectError(error.AnalysisError, sql);
+    try session.expect("SELECT count(*) FROM users", "5");
+}
+
+test "an index and a conflict see the columns that INSERT names" {
+    var session = try Session.init(&.{
+        "CREATE TABLE u (a INTEGER, b TEXT UNIQUE)",
+        "INSERT INTO u (b, a) VALUES ('x', 1), ('y', 5)",
+        "INSERT INTO u (b, a) VALUES ('x', 2) ON CONFLICT (b) DO UPDATE SET a = excluded.a",
+        "INSERT INTO u (b, a) VALUES ('y', 6) ON CONFLICT DO NOTHING",
+        "CREATE TABLE i (a INTEGER, b INTEGER, c INTEGER)",
+        "CREATE INDEX i_b ON i (b)",
+        "INSERT INTO i (c, b, a) VALUES (3, 2, 1), (30, 20, 10)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT a, b FROM u ORDER BY b", "2|x;5|y");
+    try session.expect("SELECT a, b, c FROM i WHERE b = 20", "10|20|30");
+}
+
+test "INSERT fills in the columns that it leaves out" {
+    var session = try Session.init(&.{
+        "CREATE TABLE s (id SERIAL, n TEXT, tens INTEGER GENERATED ALWAYS AS (id * 10) STORED)",
+        "INSERT INTO s (n) VALUES ('a')",
+        "INSERT INTO s (n, id) VALUES ('b', 7)",
+        "INSERT INTO s (n) VALUES ('c')",
+    });
+    defer session.deinit();
+    // PostgreSQL gives 2 to the last row. Silica counts on from the number that was given.
+    try session.expect("SELECT id, n, tens FROM s ORDER BY id", "1|a|10;7|b|70;8|c|80");
+    for ([_][]const u8{
+        "INSERT INTO s (tens, n) VALUES (1, 'x')",
+        "INSERT INTO s VALUES (9, 'x', 1)",
+    }) |sql| try session.expectError(error.GeneratedColumnViolation, sql);
+}
+
+test "INSERT into a view goes to the columns that the view shows" {
+    var session = try Session.init(&.{
+        "CREATE TABLE users (name TEXT, email TEXT, age INTEGER)",
+        "CREATE VIEW turned AS SELECT email, name FROM users",
+        "INSERT INTO turned VALUES ('e1', 'n1')",
+        "INSERT INTO turned (name, email) VALUES ('n2', 'e2')",
+        "CREATE VIEW aliased AS SELECT email AS e, (name) AS n FROM users",
+        "INSERT INTO aliased (n, e) VALUES ('n3', 'e3')",
+        "CREATE VIEW renamed (e, a) AS SELECT email, age FROM users",
+        "INSERT INTO renamed (a, e) VALUES (4, 'e4')",
+        "CREATE VIEW computed AS SELECT name, age + 1 AS older FROM users",
+        "INSERT INTO computed (name) VALUES ('n5')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT name, email, age FROM users",
+        "n1|e1|NULL;n2|e2|NULL;n3|e3|NULL;NULL|e4|4;n5|NULL|NULL",
+    );
+    try session.expectError(
+        error.ViewNotUpdatable,
+        "INSERT INTO computed (older, name) VALUES (1, 'x')",
+    );
+}

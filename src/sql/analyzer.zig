@@ -29,6 +29,7 @@ pub const ErrorKind = enum {
     column_not_found,
     ambiguous_column,
     duplicate_alias,
+    duplicate_column,
     type_mismatch,
     too_many_values,
     too_few_values,
@@ -629,7 +630,11 @@ pub const Analyzer = struct {
 
         // Validate column names if specified
         if (stmt.columns) |cols| {
-            for (cols) |col_name| {
+            for (cols, 0..) |col_name, i| {
+                for (cols[0..i]) |name_before| {
+                    if (!std.ascii.eqlIgnoreCase(name_before, col_name)) continue;
+                    self.addError(.duplicate_column, "column '{s}' named twice", .{col_name});
+                }
                 var found = false;
                 for (table_info.columns) |tc| {
                     if (std.ascii.eqlIgnoreCase(tc.name, col_name)) {
@@ -695,7 +700,15 @@ pub const Analyzer = struct {
 
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
-        for (stmt.assignments) |assignment| {
+        for (stmt.assignments, 0..) |assignment, i| {
+            for (stmt.assignments[0..i]) |before| {
+                if (!std.ascii.eqlIgnoreCase(before.column, assignment.column)) continue;
+                self.addError(
+                    .duplicate_column,
+                    "column '{s}' assigned twice",
+                    .{assignment.column},
+                );
+            }
             var found = false;
             for (table_info.columns) |col| {
                 if (std.ascii.eqlIgnoreCase(col.name, assignment.column)) {
