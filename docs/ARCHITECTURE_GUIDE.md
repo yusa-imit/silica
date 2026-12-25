@@ -101,6 +101,7 @@ Silica uses a **single-file database format** with the following structure:
 │  │ Page Count: N (8 bytes)                               │  │
 │  │ Freelist Head: 0 (8 bytes)                            │  │
 │  │ Schema B+Tree Root: 1 (8 bytes)                       │  │
+│  │ Next Transaction ID: N (4 bytes, 0 = unknown)         │  │
 │  │ Reserved: (padding to 4096 bytes)                     │  │
 │  └───────────────────────────────────────────────────────┘  │
 ├─────────────────────────────────────────────────────────────┤

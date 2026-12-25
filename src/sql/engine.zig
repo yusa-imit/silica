@@ -121,6 +121,9 @@ const evalExpr = executor_mod.evalExpr;
 /// Global registry mapping database file paths to shared TransactionManager instances.
 /// This ensures multiple Database connections to the same file share a single TM,
 /// which is required for proper MVCC isolation across connections.
+///
+/// A TM lives as long as a connection uses it. The next one goes on with the transaction IDs
+/// from the file (`DatabaseHeader.next_xid`), in this process or in another one.
 const SharedTmRegistry = struct {
     mutex: Io.Mutex = .init,
     map: std.StringHashMapUnmanaged(SharedTmEntry) = .empty,
@@ -172,18 +175,22 @@ const SharedTmRegistry = struct {
         }
     }
 
-    fn release(self: *SharedTmRegistry, io: Io, path: []const u8) void {
+    /// End the use of a TM. The last connection gets the XID that the next transaction would have
+    /// got, to store it in the file.
+    fn release(self: *SharedTmRegistry, io: Io, path: []const u8) ?u32 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const entry = self.map.getPtr(path) orelse return;
+        const entry = self.map.getPtr(path) orelse return null;
         entry.refcount -= 1;
-        // IMPORTANT: Do NOT destroy TM when refcount==0
-        // The TM must persist across connection open/close cycles to maintain
-        // transaction ID monotonicity. If we destroy it here, a new connection
-        // would create a fresh TM starting at xid=1, breaking MVCC visibility
-        // for rows written by previous connections (xid reuse).
-        // TMs are only cleaned up at process exit (deinit) or explicit cleanup.
+        if (entry.refcount > 0) return null;
+
+        const removed = self.map.fetchRemove(path).?;
+        self.gpa.free(removed.key);
+        const next_xid = removed.value.tm.getNextXid(io);
+        removed.value.tm.deinit();
+        self.gpa.destroy(removed.value.tm);
+        return next_xid;
     }
 };
 
@@ -296,6 +303,55 @@ fn resolveViewPlanColumns(
 /// Delegates to mvcc_mod.isVersionedRow for consistent detection.
 fn isVersionedRowData(data: []const u8) bool {
     return mvcc_mod.isVersionedRow(data);
+}
+
+/// Find a transaction ID above all that the rows of the file have, for a file whose header does
+/// not tell (`DatabaseHeader.next_xid`): v1.0.x and older did not store it.
+///
+/// Reads every row, but only once per file: closing the database stores the result.
+fn findNextXid(catalog: *Catalog) u32 {
+    // Rows of a damaged table can be out of reach. Every process of v1.0.x began at
+    // `FIRST_NORMAL_XID`, so no real file comes near this.
+    const above_unknown = 1 << 31;
+
+    const allocator = catalog.allocator;
+    const tables = catalog.listTables(allocator) catch return above_unknown;
+    defer {
+        for (tables) |name| allocator.free(name);
+        allocator.free(tables);
+    }
+
+    var highest_xid: u32 = mvcc_mod.BOOTSTRAP_XID;
+    for (tables) |name| {
+        const table_xid = findHighestXid(catalog, name) catch return above_unknown;
+        highest_xid = @max(highest_xid, table_xid);
+    }
+    return highest_xid +| 1;
+}
+
+/// The highest transaction ID in the rows of a table, or 0 if there is none.
+fn findHighestXid(catalog: *Catalog, table_name: []const u8) !u32 {
+    const allocator = catalog.allocator;
+    const table_info = try catalog.getTable(table_name);
+    defer table_info.deinit(allocator);
+
+    var tree = BTree.init(catalog.pool, table_info.data_root_page_id);
+    var cursor = Cursor.init(allocator, &tree);
+    defer cursor.deinit();
+    try cursor.seekFirst();
+
+    var highest_xid: u32 = mvcc_mod.INVALID_XID;
+    while (try cursor.next()) |entry| {
+        defer {
+            allocator.free(entry.key);
+            allocator.free(entry.value);
+        }
+        if (!isVersionedRowData(entry.value)) continue;
+
+        const header = TupleHeader.deserialize(entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
+        highest_xid = @max(highest_xid, header.xmin, header.xmax);
+    }
+    return highest_xid;
 }
 
 // ── Index Key Encoding ───────────────────────
@@ -1284,10 +1340,9 @@ pub const Database = struct {
         defer guard.end();
         // Initialize shared TM registry if not already done.
         // IMPORTANT: Use page_allocator for the registry instead of the passed-in allocator
-        // to avoid conflicts with per-test testing.allocators. The registry persists
-        // across multiple Database.open/close cycles (required for MVCC transaction ID
-        // monotonicity), but testing.allocator expects all allocations to be freed
-        // when a test ends. Using page_allocator avoids this mismatch.
+        // to avoid conflicts with per-test testing.allocators. The map of the registry persists
+        // across multiple Database.open/close cycles, but testing.allocator expects all
+        // allocations to be freed when a test ends. Using page_allocator avoids this mismatch.
         registry_mutex.lockUncancelable(io);
         if (!registry_initialized) {
             global_tm_registry = SharedTmRegistry.init(std.heap.page_allocator);
@@ -1322,7 +1377,8 @@ pub const Database = struct {
 
         // Acquire shared TM for this database file path
         const tm = try global_tm_registry.acquire(io, path);
-        errdefer global_tm_registry.release(io, path);
+        errdefer _ = global_tm_registry.release(io, path);
+        tm.skipXidsBelow(io, if (pager.next_xid > 0) pager.next_xid else findNextXid(&cat));
 
         // Own a copy of the path for later release
         const path_copy = try allocator.dupe(u8, path);
@@ -1424,10 +1480,11 @@ pub const Database = struct {
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.fsm.deinit();
-        // Release shared TM (decrements refcount, frees path if last connection)
-        global_tm_registry.release(self.io, self.db_path);
-        // Note: db_path is freed by registry when refcount reaches 0
-        // For connections with refcount > 0, the registry still owns the path
+        // Release shared TM. The last connection gives back the reserved XIDs that no transaction
+        // got (see `reserveXid`).
+        if (global_tm_registry.release(self.io, self.db_path)) |next_xid| {
+            if (next_xid != self.pager.next_xid) self.pager.setNextXid(next_xid) catch {};
+        }
         self.allocator.free(self.db_path);
         self.config.deinit();
         self.schema_arena.deinit();
@@ -2173,6 +2230,10 @@ pub const Database = struct {
         if (self.current_txn != null) return EngineError.TransactionError;
 
         const xid = self.tm.begin(self.io, isolation) catch return EngineError.TransactionError;
+        self.reserveXid(xid) catch {
+            self.tm.abort(self.io, xid) catch {};
+            return EngineError.StorageError;
+        };
         self.current_txn = .{
             .xid = xid,
             .isolation = isolation,
@@ -2185,6 +2246,20 @@ pub const Database = struct {
                 return EngineError.TransactionError;
             self.current_txn.?.snapshot = snap;
         }
+    }
+
+    /// Make sure that no later user of the file assigns `xid` again: to them, a row with a higher
+    /// ID than their own belongs to a transaction that has not happened yet.
+    ///
+    /// XIDs are reserved in blocks, so that only a few transactions write the header. After a
+    /// crash the rest of the block stays unused.
+    fn reserveXid(self: *Database, xid: u32) !void {
+        const block_size = 1024;
+        if (xid < self.pager.next_xid) return;
+
+        try self.pager.setNextXid(@min(xid +| block_size, mvcc_mod.MAX_XID + 1));
+        // The WAL makes a commit durable, but it does not contain the header page.
+        if (self.wal != null) try self.pager.sync();
     }
 
     /// Commit the current transaction.

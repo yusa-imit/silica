@@ -154,6 +154,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **DELETE and UPDATE did nothing after a reopen**: a new process began again with the first
+  transaction ID and did not see the rows of earlier processes. DELETE and UPDATE reported success
+  and changed nothing, and `BEGIN; SELECT` found no rows. The file now stores the next transaction
+  ID. The first open of a file from v1.0.x reads all rows once to find it. A file takes about 4.29
+  billion transactions that write; there is no wraparound.
+- `ANALYZE`, `REINDEX DATABASE` and `VACUUM` without a table name crashed when the database had
+  a view, a function, a DEFAULT, a CHECK or another object that is not a table (part of #195).
 - **REINDEX emptied the index** (#193): `REINDEX TABLE` and `REINDEX DATABASE` skipped every row
   written by a transaction, so UNIQUE was no longer enforced and lookups by the index missed rows.
   The indexes behind PRIMARY KEY and UNIQUE of one table also ended up on the same page.

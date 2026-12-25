@@ -1335,6 +1335,20 @@ pub const Catalog = struct {
         return false;
     }
 
+    /// Whether a catalog key is the name of a table. All other objects have a prefix, and what is
+    /// stored for them cannot be read as a table.
+    fn isTableKey(key: []const u8) bool {
+        const object_prefixes = [_][]const u8{
+            VIEW_KEY_PREFIX, STATS_KEY_PREFIX, "generated:",  "default:", "check:",
+            "seq:",          "type:",          "domain:",     "func:",    "trig:",
+            "policy:",       "rls_enabled:",   "rolemember:", "role:",    "perm:",
+        };
+        for (object_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, key, prefix)) return false;
+        }
+        return true;
+    }
+
     /// List all table names. Caller must free each name and the returned slice.
     pub fn listTables(self: *Catalog, allocator: Allocator) ![][]const u8 {
         var cursor = Cursor.init(allocator, &self.tree);
@@ -1352,12 +1366,7 @@ pub const Catalog = struct {
             defer allocator.free(entry.value);
             defer allocator.free(entry.key);
 
-            // Skip view entries (they have the VIEW_KEY_PREFIX)
-            if (entry.key.len > VIEW_KEY_PREFIX.len and
-                std.mem.eql(u8, entry.key[0..VIEW_KEY_PREFIX.len], VIEW_KEY_PREFIX))
-            {
-                continue;
-            }
+            if (!isTableKey(entry.key)) continue;
 
             const name_copy = try allocator.dupe(u8, entry.key);
             errdefer allocator.free(name_copy);
@@ -4594,6 +4603,27 @@ test "Catalog drop nonexistent table" {
 
     // With IF EXISTS — should succeed silently
     try tc.catalog.dropTable("ghost", true);
+}
+
+test "Catalog listTables returns nothing but tables" {
+    const allocator = std.testing.allocator;
+    var tc = try TestCatalog.setup(allocator, "test_catalog_list_only_tables.db");
+    defer tc.teardown(allocator);
+
+    try tc.catalog.createTable("t", &.{
+        .{ .name = "id", .column_type = .integer, .flags = .{} },
+    }, &.{}, 0);
+    try tc.catalog.createView("v", "SELECT id FROM t", false, false, &.{}, 0);
+    try tc.catalog.storeDefaultExpr("t", "id", "1");
+    try tc.catalog.storeCheckExpr("t", "id", "id > 0");
+
+    const names = try tc.catalog.listTables(allocator);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings("t", names[0]);
 }
 
 test "Catalog listTables" {
