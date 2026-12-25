@@ -486,7 +486,7 @@ fn execAndDisplay(
     if (log_file) |f| logQuery(io, f, sql);
 
     var result = db.exec(sql_to_execute) catch |err| {
-        printError(stderr, execErrorMessage(err));
+        printError(stderr, silica.failure.describe(err).message);
         return false;
     };
     defer result.close(allocator);
@@ -502,8 +502,10 @@ fn execAndDisplay(
         csv_separator,
         null_display,
         stdout,
-        stderr,
-    );
+    ) catch |err| {
+        printError(stderr, silica.failure.describe(err).message);
+        return false;
+    };
 
     if (show_timer or show_stats) {
         const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
@@ -543,10 +545,9 @@ fn displayResult(
     csv_separator: []const u8,
     null_display: []const u8,
     stdout: anytype,
-    stderr: anytype,
-) void {
+) !void {
     if (result.rows != null) {
-        displayRows(
+        try displayRows(
             allocator,
             result,
             mode,
@@ -554,7 +555,6 @@ fn displayResult(
             csv_separator,
             null_display,
             stdout,
-            stderr,
         );
     } else if (result.message.len > 0) {
         stdout.writeAll(result.message) catch {};
@@ -582,20 +582,8 @@ fn logQuery(io: Io, f: Io.File, sql: []const u8) void {
     log_writer.interface.flush() catch {};
 }
 
-fn execErrorMessage(err: anyerror) []const u8 {
-    return switch (err) {
-        error.ParseError => "SQL parse error.",
-        error.AnalysisError => "Semantic analysis error.",
-        error.PlanError => "Query planning error.",
-        error.ExecutionError => "Execution error.",
-        error.TableNotFound => "Table not found.",
-        error.TableAlreadyExists => "Table already exists.",
-        error.InvalidData => "Invalid data.",
-        else => "Database error.",
-    };
-}
-
-/// Drain all rows from a QueryResult and display them in the given output mode.
+/// Read all rows, then display them in the given output mode. A statement that fails at a later
+/// row displays none of them: a part of an answer looks like a whole one.
 fn displayRows(
     allocator: std.mem.Allocator,
     result: *QueryResult,
@@ -604,51 +592,24 @@ fn displayRows(
     csv_separator: []const u8,
     null_display: []const u8,
     stdout: anytype,
-    stderr: anytype,
-) void {
-    _ = stderr;
-
-    // Collect all rows (we need them all for table mode column widths)
-    var all_rows = std.ArrayListUnmanaged(Row).empty;
+) !void {
+    var rows: std.ArrayList(Row) = .empty;
     defer {
-        for (all_rows.items) |*row| row.deinit();
-        all_rows.deinit(allocator);
+        for (rows.items) |*row| row.deinit();
+        rows.deinit(allocator);
     }
-
-    var col_names: ?[]const []const u8 = null;
-    var row_count: usize = 0;
-
-    while (true) {
-        const maybe_row = result.rows.?.next() catch break;
-        if (maybe_row) |row| {
-            if (col_names == null and row.columns.len > 0) {
-                // Copy column names from first row
-                const names = allocator.alloc([]const u8, row.columns.len) catch break;
-                for (row.columns, 0..) |col, i| {
-                    names[i] = allocator.dupe(u8, col) catch break;
-                }
-                col_names = names;
-            }
-            all_rows.append(allocator, row) catch break;
-            row_count += 1;
-        } else break;
+    while (try result.rows.?.next()) |next_row| {
+        var row = next_row;
+        errdefer row.deinit();
+        try rows.append(allocator, row);
     }
-
-    defer {
-        if (col_names) |names| {
-            for (names) |n| allocator.free(n);
-            allocator.free(names);
-        }
-    }
-
-    if (col_names == null) return;
-    const headers = col_names.?;
+    if (rows.items.len == 0 or rows.items[0].columns.len == 0) return;
 
     formatRows(
         allocator,
         mode,
-        headers,
-        all_rows.items,
+        rows.items[0].columns,
+        rows.items,
         show_headers,
         csv_separator,
         null_display,
@@ -1933,32 +1894,20 @@ fn dumpTable(
     };
     defer result.close(allocator);
 
-    // Generate INSERT statements
-    if (result.rows) |*rows| {
-        while (true) {
-            const maybe_row = rows.next() catch break;
-            if (maybe_row) |row| {
-                defer {
-                    // Free row resources
-                    for (row.values) |v| v.free(allocator);
-                    allocator.free(row.values);
-                    allocator.free(row.columns);
-                }
-
-                // Build INSERT statement
-                stdout.print("INSERT INTO {s} VALUES (", .{table_name}) catch {};
-
-                for (row.values, 0..) |value, i| {
-                    printInsertValue(stdout, value);
-
-                    if (i < row.values.len - 1) {
-                        stdout.writeAll(", ") catch {};
-                    }
-                }
-
-                stdout.writeAll(");\n") catch {};
-            } else break;
+    const rows = if (result.rows) |*rows| rows else return;
+    while (rows.next() catch |err| {
+        printError(stderr, silica.failure.describe(err).message);
+        stderr.print("The dump of table {s} is not complete.\n", .{table_name}) catch {};
+        return;
+    }) |next_row| {
+        var row = next_row;
+        defer row.deinit();
+        stdout.print("INSERT INTO {s} VALUES (", .{table_name}) catch {};
+        for (row.values, 0..) |value, i| {
+            if (i > 0) stdout.writeAll(", ") catch {};
+            printInsertValue(stdout, value);
         }
+        stdout.writeAll(");\n") catch {};
     }
 }
 
@@ -6336,6 +6285,52 @@ test "handleDotCommand .separator pipe then query with CSV output" {
     // Verify output uses pipe separator
     try std.testing.expect(std.mem.find(u8, output, "id|name") != null);
     try std.testing.expect(std.mem.find(u8, output, "1|Alice") != null);
+}
+
+/// Execute one statement in CSV mode. The output is in `stdout`, the errors are in `stderr`.
+fn execForTest(db: *Database, sql: []const u8, stdout: *Io.Writer, stderr: *Io.Writer) bool {
+    var rows_affected: u64 = 0;
+    stdout.end = 0;
+    stderr.end = 0;
+    return execAndDisplay(
+        std.testing.io,
+        std.testing.allocator,
+        db,
+        sql,
+        .csv,
+        false,
+        false,
+        true,
+        ",",
+        "",
+        &rows_affected,
+        null,
+        false,
+        stdout,
+        stderr,
+    );
+}
+
+test "a statement that fails at a later row displays the error and no rows" {
+    var db = try Database.open(std.testing.io, std.testing.allocator, ":memory:", .{});
+    defer db.close();
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+
+    try std.testing.expect(execForTest(&db, "CREATE TABLE t (a INTEGER)", &out, &err));
+    try std.testing.expect(execForTest(&db, "INSERT INTO t VALUES (1), (0), (2)", &out, &err));
+    try std.testing.expect(!execForTest(&db, "SELECT 10 / a FROM t", &out, &err));
+    try std.testing.expectEqualStrings("", out.buffered());
+    try std.testing.expect(std.mem.find(u8, err.buffered(), "division by zero") != null);
+
+    try std.testing.expect(!execForTest(&db, "SELECT * FROM missing", &out, &err));
+    try std.testing.expect(std.mem.find(u8, err.buffered(), "does not exist") != null);
+
+    try std.testing.expect(execForTest(&db, "SELECT a FROM t WHERE a > 0", &out, &err));
+    try std.testing.expectEqualStrings("a\n1\n2\n", out.buffered());
+    try std.testing.expectEqualStrings("", err.buffered());
 }
 
 test "handleDotCommand .help includes .separator" {

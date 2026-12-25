@@ -1,0 +1,143 @@
+//! What a failed statement tells its user: a SQLSTATE of PostgreSQL and a sentence.
+//! The shell, the TUI and the server say the same.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+pub const Failure = struct {
+    /// The code that drivers and applications look at, as in PostgreSQL.
+    sqlstate: *const [5:0]u8,
+    message: []const u8,
+};
+
+pub fn describe(err: anyerror) Failure {
+    const failure = describeStatement(err) orelse describeTransaction(err) orelse
+        describeClient(err) orelse
+        Failure{ .sqlstate = "XX000", .message = "internal error" };
+    assert(failure.message.len > 0);
+    return failure;
+}
+
+/// The errors in a statement and in the values that it works with.
+fn describeStatement(err: anyerror) ?Failure {
+    return switch (err) {
+        error.ParseError => .{ .sqlstate = "42601", .message = "syntax error" },
+        error.AnalysisError => .{
+            .sqlstate = "42000",
+            .message = "the statement has a name that does not exist or types that do not fit",
+        },
+        error.PlanError => .{ .sqlstate = "0A000", .message = "the statement is not supported" },
+        error.ExecutionError => .{ .sqlstate = "XX000", .message = "the statement failed" },
+        error.UnsupportedExpression => .{
+            .sqlstate = "0A000",
+            .message = "the expression is not supported here",
+        },
+        error.TableNotFound => .{ .sqlstate = "42P01", .message = "table does not exist" },
+        error.TableAlreadyExists => .{ .sqlstate = "42P07", .message = "table already exists" },
+        error.ColumnNotFound => .{ .sqlstate = "42703", .message = "column does not exist" },
+        error.IndexNotFound => .{ .sqlstate = "42704", .message = "index does not exist" },
+        error.ViewNotUpdatable => .{ .sqlstate = "55000", .message = "the view cannot be changed" },
+        error.UnboundParameter => .{ .sqlstate = "42P02", .message = "a parameter has no value" },
+        error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
+        error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
+        error.InvalidPattern => .{ .sqlstate = "2201B", .message = "invalid regular expression" },
+        error.ValueOutOfRange => .{
+            .sqlstate = "22003",
+            .message = "the value is too big or too long for the type",
+        },
+        error.TypeMismatch, error.TypeError => .{
+            .sqlstate = "42804",
+            .message = "the value has the wrong type",
+        },
+        else => null,
+    };
+}
+
+/// The errors of constraints, transactions and storage.
+fn describeTransaction(err: anyerror) ?Failure {
+    return switch (err) {
+        error.ConstraintViolation => .{
+            .sqlstate = "23502",
+            .message = "NULL in a column that is NOT NULL",
+        },
+        error.UniqueConstraintViolation, error.DuplicateKey => .{
+            .sqlstate = "23505",
+            .message = "the key exists already in a column that is UNIQUE",
+        },
+        error.CheckConstraintViolation => .{
+            .sqlstate = "23514",
+            .message = "the row violates a CHECK constraint",
+        },
+        error.CheckOptionViolation => .{
+            .sqlstate = "44000",
+            .message = "the row violates the CHECK OPTION of the view",
+        },
+        error.GeneratedColumnViolation => .{
+            .sqlstate = "428C9",
+            .message = "a generated column takes no value",
+        },
+        error.RlsPolicyViolation => .{
+            .sqlstate = "42501",
+            .message = "the row violates a row security policy",
+        },
+        error.NoActiveTransaction => .{ .sqlstate = "25P01", .message = "no transaction is open" },
+        error.SavepointNotFound => .{ .sqlstate = "3B001", .message = "savepoint does not exist" },
+        error.SerializationFailure => .{
+            .sqlstate = "40001",
+            .message = "another transaction changed the same data, run this one again",
+        },
+        error.DeadlockDetected => .{ .sqlstate = "40P01", .message = "deadlock detected" },
+        error.LockConflict => .{
+            .sqlstate = "55P03",
+            .message = "another transaction holds the lock",
+        },
+        error.TransactionInProgress => .{
+            .sqlstate = "55P03",
+            .message = "another connection is in a transaction",
+        },
+        error.TransactionError => .{ .sqlstate = "25000", .message = "the transaction failed" },
+        error.StorageError => .{
+            .sqlstate = "58030",
+            .message = "reading or writing the database file failed",
+        },
+        error.OutOfMemory => .{ .sqlstate = "53200", .message = "out of memory" },
+        else => null,
+    };
+}
+
+/// The errors that only a client of the server can see.
+fn describeClient(err: anyerror) ?Failure {
+    return switch (err) {
+        error.StatementNotFound => .{
+            .sqlstate = "26000",
+            .message = "prepared statement does not exist",
+        },
+        error.PortalNotFound => .{ .sqlstate = "34000", .message = "portal does not exist" },
+        error.ParameterCountMismatch => .{
+            .sqlstate = "07001",
+            .message = "wrong number of parameters",
+        },
+        else => null,
+    };
+}
+
+test "an error has the code of PostgreSQL" {
+    const expected = [_]struct { anyerror, []const u8 }{
+        .{ error.ParseError, "42601" },
+        .{ error.TableNotFound, "42P01" },
+        .{ error.TableAlreadyExists, "42P07" },
+        .{ error.ColumnNotFound, "42703" },
+        .{ error.DivisionByZero, "22012" },
+        .{ error.InvalidValue, "22P02" },
+        .{ error.UniqueConstraintViolation, "23505" },
+        .{ error.DuplicateKey, "23505" },
+        .{ error.SerializationFailure, "40001" },
+        .{ error.DeadlockDetected, "40P01" },
+        .{ error.OutOfMemory, "53200" },
+        .{ error.StatementNotFound, "26000" },
+        .{ error.PortalNotFound, "34000" },
+        .{ error.ParameterCountMismatch, "07001" },
+        .{ error.Unexpected, "XX000" },
+    };
+    for (expected) |pair| try std.testing.expectEqualStrings(pair[1], describe(pair[0]).sqlstate);
+}
