@@ -21,8 +21,11 @@ pub const Characters = struct {
         while (at < text.len) : (count += 1) {
             offsets[count] = at;
             const length = lengthAt(text, at);
-            codes[count] = std.unicode.utf8Decode(text[at..][0..length]) catch
-                @as(u21, code_not_utf8) + text[at];
+            codes[count] = if (length == 1 and text[at] > 0x7f)
+                @as(u21, code_not_utf8) + text[at]
+            else
+                std.unicode.utf8Decode(text[at..][0..length]) catch
+                    unreachable; // SAFETY: `lengthAt` has checked the bytes.
             at += length;
         }
         offsets[count] = text.len;
