@@ -16,6 +16,7 @@ const Value = executor.Value;
 const Row = executor.Row;
 const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
+const StatementIterator = silica.tokenizer.StatementIterator;
 
 // ── Output Mode ──────────────────────────
 
@@ -205,6 +206,8 @@ pub fn main(init: std.process.Init) !void {
     var stdin_buf: [8192]u8 = undefined;
     var reader = stdin.reader(io, &stdin_buf);
 
+    var line_buf: Io.Writer.Allocating = .init(allocator);
+    defer line_buf.deinit();
     var input_buf = std.ArrayListUnmanaged(u8).empty;
     defer input_buf.deinit(allocator);
 
@@ -239,23 +242,21 @@ pub fn main(init: std.process.Init) !void {
         stdout.writeAll(prompt) catch {};
         stdout.flush() catch {};
 
-        const line = reader.interface.takeDelimiter('\n') catch {
+        const has_line = readLine(&reader.interface, &line_buf) catch {
             printError(stderr, "Failed to read input.");
             stderr.flush() catch {};
-            continue;
+            break;
         };
-
-        if (line == null) {
+        if (!has_line) {
             stdout.writeAll("\nBye!\n") catch {};
             stdout.flush() catch {};
             break;
         }
-
-        const trimmed = std.mem.trim(u8, line.?, " \t\r\n");
-        if (trimmed.len == 0) continue;
+        const line = line_buf.written();
 
         // Handle dot-commands (only on first line, not continuation)
-        if (!is_continuation and trimmed[0] == '.') {
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        if (!is_continuation and trimmed.len > 0 and trimmed[0] == '.') {
             const result = handleDotCommand(
                 io,
                 allocator,
@@ -292,20 +293,13 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        // Accumulate multi-line input
-        if (input_buf.items.len > 0) {
-            input_buf.append(allocator, '\n') catch continue;
-        }
-        input_buf.appendSlice(allocator, trimmed) catch continue;
+        // Keep the line as it is: a literal can go over several lines, with blanks in it.
+        input_buf.appendSlice(allocator, line) catch continue;
+        input_buf.append(allocator, '\n') catch continue;
 
-        // Check if statement is complete (ends with ';')
-        const accumulated = std.mem.trimEnd(u8, input_buf.items, " \t\r\n");
-        if (accumulated.len == 0) continue;
-
-        if (accumulated[accumulated.len - 1] != ';') {
-            is_continuation = true;
-            continue;
-        }
+        // Only a line with a semicolon can end a statement.
+        if (is_continuation and std.mem.findScalar(u8, line, ';') == null) continue;
+        var statements = StatementIterator.init(input_buf.items);
 
         // Execute SQL via engine
         // Priority: once_file > output_file > stdout
@@ -315,11 +309,11 @@ pub fn main(init: std.process.Init) !void {
             .output_file = output_file,
             .output_buf = &output_file_buf,
         };
-        execRouted(
+        while (statements.next()) |statement| execRouted(
             io,
             allocator,
             &db,
-            input_buf.items,
+            statement,
             mode,
             show_timer,
             show_stats,
@@ -334,10 +328,25 @@ pub fn main(init: std.process.Init) !void {
             stderr,
         );
         stderr.flush() catch {};
-        input_buf.clearRetainingCapacity();
-        is_continuation = false;
+        const rest = statements.rest();
+        input_buf.replaceRangeAssumeCapacity(0, input_buf.items.len - rest.len, "");
+        is_continuation = input_buf.items.len > 0;
     }
+    if (is_continuation) printError(stderr, unterminated_statement);
+    stderr.flush() catch {};
 }
+
+/// Read the next line, of any length, without its '\n'. False at the end of the input.
+fn readLine(reader: *Io.Reader, line: *Io.Writer.Allocating) !bool {
+    line.clearRetainingCapacity();
+    const length = try reader.streamDelimiterEnding(&line.writer, '\n');
+    const has_end = reader.bufferedLen() > 0;
+    if (has_end) reader.toss(1);
+    return has_end or length > 0;
+}
+
+const unterminated_statement =
+    "The last statement was not executed: it has no ';' at its end.";
 
 /// Determine the initial output mode from --mode / --csv / --json flags.
 fn initialMode(arg_parser: anytype, stderr: anytype) OutputMode {
@@ -1796,54 +1805,38 @@ fn readAndExecuteFile(
     const content = readScriptFile(io, allocator, filename, stderr) orelse return;
     defer allocator.free(content);
 
-    // Split content into statements by lines first to handle comments
-    var statement_buf = std.ArrayListUnmanaged(u8).empty;
-    defer statement_buf.deinit(allocator);
+    var statements = StatementIterator.init(content);
     var statement_count: usize = 0;
-    var line_iter = std.mem.splitScalar(u8, content, '\n');
-    while (line_iter.next()) |line| {
-        // Skip empty and comment-only lines
-        const trimmed_line = scriptLine(line) orelse continue;
+    while (statements.next()) |statement| {
+        statement_count += 1;
+        const success = execAndDisplay(
+            io,
+            allocator,
+            db,
+            statement,
+            mode,
+            show_timer,
+            show_stats,
+            show_headers,
+            csv_separator,
+            null_display,
+            last_rows_affected,
+            log_file,
+            show_eqp,
+            stdout,
+            stderr,
+        );
 
-        // Append line to statement buffer
-        appendScriptLine(allocator, &statement_buf, trimmed_line) catch continue;
-
-        // Check if statement is complete (ends with semicolon)
-        if (std.mem.endsWith(u8, trimmed_line, ";")) {
-            const statement = statement_buf.items;
-            if (statement.len > 0) {
-                statement_count += 1;
-                const success = execAndDisplay(
-                    io,
-                    allocator,
-                    db,
-                    statement,
-                    mode,
-                    show_timer,
-                    show_stats,
-                    show_headers,
-                    csv_separator,
-                    null_display,
-                    last_rows_affected,
-                    log_file,
-                    show_eqp,
-                    stdout,
-                    stderr,
-                );
-
-                // If bail_on_error is enabled and execution failed, stop reading the file
-                if (bail_on_error and !success) {
-                    stderr.writeAll(
-                        "Error: Script execution stopped due to bail on error setting\n",
-                    ) catch {};
-                    return;
-                }
-            }
-            statement_buf.clearRetainingCapacity();
+        // If bail_on_error is enabled and execution failed, stop reading the file
+        if (bail_on_error and !success) {
+            stderr.writeAll(
+                "Error: Script execution stopped due to bail on error setting\n",
+            ) catch {};
+            return;
         }
     }
 
-    reportScriptEnd(stdout, stderr, statement_buf.items, statement_count, filename);
+    reportScriptEnd(stdout, stderr, statements.rest(), statement_count, filename);
 }
 
 /// Warn about a trailing unterminated statement, then print the executed count.
@@ -1855,30 +1848,9 @@ fn reportScriptEnd(
     filename: []const u8,
 ) void {
     std.debug.assert(filename.len > 0);
-    if (std.mem.trim(u8, pending, " \t\r\n").len > 0) {
-        printError(stderr, "Warning: Unterminated statement at end of file (missing ';')");
-    }
+    if (pending.len > 0) printError(stderr, unterminated_statement);
 
     stdout.print("Executed {} statement(s) from {s}\n", .{ statement_count, filename }) catch {};
-}
-
-/// Append a line to the statement buffer, newline-separated from earlier lines.
-fn appendScriptLine(
-    allocator: std.mem.Allocator,
-    statement_buf: *std.ArrayListUnmanaged(u8),
-    line: []const u8,
-) std.mem.Allocator.Error!void {
-    std.debug.assert(line.len > 0);
-    if (statement_buf.items.len > 0) try statement_buf.append(allocator, '\n');
-    try statement_buf.appendSlice(allocator, line);
-}
-
-/// Trim a script line; null when it is empty or a `--` comment.
-fn scriptLine(line: []const u8) ?[]const u8 {
-    const trimmed_line = std.mem.trim(u8, line, " \t\r");
-    if (trimmed_line.len == 0) return null;
-    if (std.mem.startsWith(u8, trimmed_line, "--")) return null;
-    return trimmed_line;
 }
 
 /// Open and read a script file; prints an error and returns null on failure.
@@ -11864,7 +11836,7 @@ test "reportScriptEnd - complete script prints count only" {
     var ebuf: [128]u8 = undefined;
     var ew: std.Io.Writer = .fixed(&ebuf);
 
-    reportScriptEnd(&w, &ew, " \t\r\n", 2, "a.sql");
+    reportScriptEnd(&w, &ew, "", 2, "a.sql");
 
     try std.testing.expectEqualStrings("Executed 2 statement(s) from a.sql\n", w.buffered());
     try std.testing.expectEqual(@as(usize, 0), ew.buffered().len);
@@ -11934,7 +11906,21 @@ test "reportScriptEnd - unterminated statement warns" {
 
     try std.testing.expectEqualStrings("Executed 0 statement(s) from b.sql\n", w.buffered());
     const warning = ew.buffered();
-    try std.testing.expect(std.mem.find(u8, warning, "Unterminated statement") != null);
+    try std.testing.expect(std.mem.find(u8, warning, "it has no ';'") != null);
+}
+
+test "readLine - a line that is longer than the buffer of the reader" {
+    const gpa = std.testing.allocator;
+    var line: Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    var reader: Io.Reader = .fixed("a b \n\nlast");
+    try std.testing.expect(try readLine(&reader, &line));
+    try std.testing.expectEqualStrings("a b ", line.written());
+    try std.testing.expect(try readLine(&reader, &line));
+    try std.testing.expectEqualStrings("", line.written());
+    try std.testing.expect(try readLine(&reader, &line));
+    try std.testing.expectEqualStrings("last", line.written());
+    try std.testing.expect(!try readLine(&reader, &line));
 }
 
 // Import wire_fuzz tests

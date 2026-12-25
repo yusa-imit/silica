@@ -209,6 +209,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Subqueries that use a column of the query around them in the SELECT list.
 - A join of a NUMERIC column with an INTEGER or REAL column found no rows.
 - `NATURAL JOIN`, and a JOIN without `ON`, gave every pair of rows. They are syntax errors now.
+- **Text after a statement is an error.** The parser left it out, so `DELETE FROM t WEHRE id = 1`
+  deleted every row and `UPDATE t SET a = 0 WHERE id = 1 ADN b = 2` changed too many. `JOIN ... USING`
+  and other SQL that silica does not know was left out in the same way. Also an error: a block
+  comment without its `*/`.
+- **Every statement of a line runs.** Of `INSERT ...; INSERT ...;` on one line, the shell ran the
+  first and left out the other without a word. So did `.read`, the server and `Database.exec`. The
+  shell, `.read` and the server run all of them now. In the server they are one transaction, as in
+  PostgreSQL. `Database.exec` and `prepare` take one statement and give an error for more;
+  `tokenizer.StatementIterator` cuts a text into statements.
+- The shell and `.read` keep the text of a literal that goes over several lines. They took off the
+  blanks around each line, and left out empty lines and lines that begin with `--`. A line that ends
+  in `;` inside of a literal no longer ends the statement.
+- The shell reads lines of any length. A line of more than 8 KB made it print "Failed to read input."
+  forever. It says so when the last statement has no `;` and was not executed.
+- `LIMIT` after `FOR UPDATE` works, as in `... FOR UPDATE SKIP LOCKED LIMIT 1`. It was left out, and
+  every row was locked. So does `OFFSET` before `LIMIT`.
 - **NULL in a condition counted as false or as a value.** `NOT`, `BETWEEN`, `IN`, `LIKE`, `ANY`,
   `ALL` and `CASE x WHEN` answer NULL now where the SQL standard does. `DELETE FROM t WHERE NOT (k =
   1)` deleted the rows whose `k` is NULL, and `k NOT IN (2, NULL)` took rows that it must not.
