@@ -49,6 +49,8 @@ const executor_mod = @import("executor.zig");
 const index_entry_mod = @import("index_entry.zig");
 const merge_mod = @import("merge.zig");
 const policy_mod = @import("policy.zig");
+const series_mod = @import("series.zig");
+const SeriesOp = series_mod.SeriesOp;
 const btree_mod = @import("../storage/btree.zig");
 const hash_index_mod = @import("../storage/hash_index.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
@@ -632,6 +634,8 @@ pub const EngineError = error{
     /// A value of one type stands where another type is needed, and nothing converts it.
     TypeMismatch,
     DivisionByZero,
+    /// A function has no value for its argument, such as the logarithm of 0.
+    InvalidArgument,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
 };
@@ -644,6 +648,7 @@ fn evalError(err: executor_mod.EvalError) EngineError {
         error.ValueOutOfRange => EngineError.ValueOutOfRange,
         error.TypeError => EngineError.TypeMismatch,
         error.DivisionByZero => EngineError.DivisionByZero,
+        error.InvalidArgument => EngineError.InvalidArgument,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
         else => EngineError.ExecutionError,
@@ -896,6 +901,7 @@ const OperatorChain = struct {
     values: ?*ValuesOp = null,
     empty: ?*EmptyOp = null,
     materialized: ?*MaterializedOp = null,
+    series: ?*SeriesOp = null,
     distinct: ?*DistinctOp = null,
     set_op: ?*SetOpOp = null,
     window: ?*WindowOp = null,
@@ -1034,6 +1040,7 @@ const OperatorChain = struct {
         if (self.values) |v| allocator.destroy(v);
         if (self.empty) |e| allocator.destroy(e);
         if (self.materialized) |m| allocator.destroy(m);
+        if (self.series) |op| allocator.destroy(op);
         if (self.distinct) |d| allocator.destroy(d);
         if (self.set_op) |s| allocator.destroy(s);
         if (self.window) |w| allocator.destroy(w);
@@ -1182,6 +1189,7 @@ const LateralJoinOp = struct {
         if (self.right_iter) |right| right.close();
         self.right_iter = null;
         if (self.right_ops.materialized) |op| self.allocator.destroy(op);
+        if (self.right_ops.series) |op| self.allocator.destroy(op);
         self.right_ops = .{};
     }
 
@@ -2888,6 +2896,34 @@ pub const Database = struct {
         return op.iterator();
     }
 
+    /// generate_series(start, stop [, step]) with the values of a row for its arguments.
+    fn buildSeries(
+        self: *Database,
+        tfs: PlanNode.TableFunctionScan,
+        row: *const Row,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        if (tfs.args.len < 2 or tfs.args.len > 3) return EngineError.TypeMismatch;
+        var values = [_]Value{ .null_value, .null_value, .{ .integer = 1 } };
+        defer for (values) |value| value.free(self.allocator);
+        for (tfs.args, 0..) |arg, i| {
+            values[i] = executor_mod.evalExpr(self.io, self.allocator, arg, row, null) catch |err|
+                return evalError(err);
+        }
+        const step = if (tfs.args.len > 2) values[2] else null;
+        const op = try self.allocator.create(SeriesOp);
+        errdefer self.allocator.destroy(op);
+        op.* = .{
+            .gpa = self.allocator,
+            .series = series_mod.Series.init(self.allocator, values[0], values[1], step) catch |err|
+                return evalError(err),
+            .names = try tfsColumns(self.allocator, tfs),
+        };
+        assert(op.names.len == @as(usize, if (tfs.with_ordinality) 2 else 1));
+        ops.series = op;
+        return op.iterator();
+    }
+
     fn buildScan(
         self: *Database,
         scan: PlanNode.Scan,
@@ -2974,149 +3010,8 @@ pub const Database = struct {
             return mat_op.iterator();
         }
 
-        // Handle generate_series() function with context
         if (std.mem.eql(u8, tfs.function_name, "generate_series")) {
-            if (tfs.args.len < 2 or tfs.args.len > 3) {
-                return EngineError.ExecutionError;
-            }
-
-            // Evaluate the arguments using the context row
-            const start_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &context_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer start_val.free(self.allocator);
-
-            const stop_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[1],
-                &context_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer stop_val.free(self.allocator);
-
-            const step_val = if (tfs.args.len > 2)
-                executor_mod.evalExpr(
-                    self.io,
-                    self.allocator,
-                    tfs.args[2],
-                    &context_row,
-                    null,
-                ) catch return EngineError.ExecutionError
-            else
-                null;
-            defer if (step_val) |sv| sv.free(self.allocator);
-
-            const gs_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == gs_ctx_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
-
-            const is_float =
-                start_val == .real or stop_val == .real or
-                (step_val != null and step_val.? == .real);
-
-            if (is_float) {
-                const start = switch (start_val) {
-                    .integer => |i| @as(f64, @floatFromInt(i)),
-                    .real => |r| r,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const stop = switch (stop_val) {
-                    .integer => |i| @as(f64, @floatFromInt(i)),
-                    .real => |r| r,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const step = if (step_val) |sv|
-                    switch (sv) {
-                        .integer => |i| @as(f64, @floatFromInt(i)),
-                        .real => |r| r,
-                        else => return EngineError.ExecutionError,
-                    }
-                else
-                    @as(f64, 1.0);
-
-                if (step == 0.0 or (step > 0 and start > stop) or (step < 0 and start < stop)) {
-                    // Empty result
-                } else {
-                    var v = start;
-                    var ord: i64 = 1;
-                    const max_rows = 10_000_000;
-                    var count: usize = 0;
-                    while ((step > 0 and v <= stop) or (step < 0 and v >= stop)) : (count += 1) {
-                        if (count >= max_rows) break;
-                        const vals = try self.allocator.alloc(executor_mod.Value, gs_ctx_n_cols);
-                        vals[0] = .{ .real = v };
-                        if (tfs.with_ordinality) {
-                            vals[1] = .{ .integer = ord };
-                            ord += 1;
-                        }
-                        try rows.append(self.allocator, vals);
-                        v += step;
-                    }
-                }
-            } else {
-                const start = switch (start_val) {
-                    .integer => |i| i,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const stop = switch (stop_val) {
-                    .integer => |i| i,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const step = if (step_val) |sv|
-                    switch (sv) {
-                        .integer => |i| i,
-                        else => return EngineError.ExecutionError,
-                    }
-                else
-                    1;
-
-                if (step == 0 or (step > 0 and start > stop) or (step < 0 and start < stop)) {
-                    // Empty result
-                } else {
-                    var v = start;
-                    var ord: i64 = 1;
-                    const max_rows = 10_000_000;
-                    var count: usize = 0;
-                    while ((step > 0 and v <= stop) or (step < 0 and v >= stop)) : (count += 1) {
-                        if (count >= max_rows) break;
-                        const vals = try self.allocator.alloc(executor_mod.Value, gs_ctx_n_cols);
-                        vals[0] = .{ .integer = v };
-                        if (tfs.with_ordinality) {
-                            vals[1] = .{ .integer = ord };
-                            ord += 1;
-                        }
-                        try rows.append(self.allocator, vals);
-                        if (step > 0) {
-                            v +|= @as(i64, @intCast(step));
-                        } else {
-                            v -|= @as(i64, @intCast(-step));
-                        }
-                    }
-                }
-            }
-
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-
-            ops.materialized = mat_op;
-            return mat_op.iterator();
+            return self.buildSeries(tfs, &context_row, ops);
         }
 
         // For other functions (json_each, json_array_elements, etc.), handle with context row
@@ -3460,158 +3355,9 @@ pub const Database = struct {
             return mat_op.iterator();
         }
 
-        // Handle generate_series() function
         if (std.mem.eql(u8, tfs.function_name, "generate_series")) {
-            // generate_series requires 2 or 3 arguments (start, stop, [step])
-            if (tfs.args.len < 2 or tfs.args.len > 3) {
-                return EngineError.ExecutionError;
-            }
-
-            // Create an empty row context for evaluating arguments
-            var empty_row = Row{
-                .columns = &.{},
-                .values = &.{},
-                .allocator = self.allocator,
-            };
-
-            // Evaluate the arguments
-            const start_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &empty_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer start_val.free(self.allocator);
-
-            const stop_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[1],
-                &empty_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer stop_val.free(self.allocator);
-
-            const step_val = if (tfs.args.len > 2)
-                executor_mod.evalExpr(
-                    self.io,
-                    self.allocator,
-                    tfs.args[2],
-                    &empty_row,
-                    null,
-                ) catch return EngineError.ExecutionError
-            else
-                null;
-            defer if (step_val) |sv| sv.free(self.allocator);
-
-            // Build column names (1 or 2 if WITH ORDINALITY)
-            const gs_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == gs_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]Value).empty;
-
-            // Check if we're dealing with floats or integers
-            const is_float =
-                start_val == .real or stop_val == .real or
-                (step_val != null and step_val.? == .real);
-
-            if (is_float) {
-                // Float path
-                const start = switch (start_val) {
-                    .integer => |i| @as(f64, @floatFromInt(i)),
-                    .real => |r| r,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const stop = switch (stop_val) {
-                    .integer => |i| @as(f64, @floatFromInt(i)),
-                    .real => |r| r,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const step = if (step_val) |sv|
-                    switch (sv) {
-                        .integer => |i| @as(f64, @floatFromInt(i)),
-                        .real => |r| r,
-                        else => return EngineError.ExecutionError,
-                    }
-                else
-                    @as(f64, 1.0); // Default step is always 1
-
-                if (step == 0.0 or (step > 0 and start > stop) or (step < 0 and start < stop)) {
-                    // Empty result
-                } else {
-                    var v = start;
-                    var ord: i64 = 1;
-                    const max_rows = 10_000_000;
-                    var count: usize = 0;
-                    while ((step > 0 and v <= stop) or (step < 0 and v >= stop)) : (count += 1) {
-                        if (count >= max_rows) break;
-                        const vals = try self.allocator.alloc(Value, gs_n_cols);
-                        vals[0] = .{ .real = v };
-                        if (tfs.with_ordinality) {
-                            vals[1] = .{ .integer = ord };
-                            ord += 1;
-                        }
-                        try rows.append(self.allocator, vals);
-                        v += step;
-                    }
-                }
-            } else {
-                // Integer path
-                const start = switch (start_val) {
-                    .integer => |i| i,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const stop = switch (stop_val) {
-                    .integer => |i| i,
-                    else => return EngineError.ExecutionError,
-                };
-
-                const step = if (step_val) |sv|
-                    switch (sv) {
-                        .integer => |i| i,
-                        else => return EngineError.ExecutionError,
-                    }
-                else
-                    @as(i64, 1); // Default step is always 1
-
-                if (step == 0 or (step > 0 and start > stop) or (step < 0 and start < stop)) {
-                    // Empty result
-                } else {
-                    var v = start;
-                    var ord: i64 = 1;
-                    const max_rows = 10_000_000;
-                    var count: usize = 0;
-                    while ((step > 0 and v <= stop) or (step < 0 and v >= stop)) : (count += 1) {
-                        if (count >= max_rows) break;
-                        const vals = try self.allocator.alloc(Value, gs_n_cols);
-                        vals[0] = .{ .integer = v };
-                        if (tfs.with_ordinality) {
-                            vals[1] = .{ .integer = ord };
-                            ord += 1;
-                        }
-                        try rows.append(self.allocator, vals);
-                        v += step;
-                    }
-                }
-            }
-
-            // Create MaterializedOp to hold the rows
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-
-            ops.materialized = mat_op;
-            return mat_op.iterator();
+            const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
+            return self.buildSeries(tfs, &no_row, ops);
         }
 
         // Handle json_each() and jsonb_each() — expand JSON object into (key, value) rows
@@ -4431,11 +4177,11 @@ pub const Database = struct {
                     return EngineError.OutOfMemory,
                 .text => |t| buf.appendSlice(alloc, t) catch return EngineError.OutOfMemory,
                 .blob => |b| buf.appendSlice(alloc, b) catch return EngineError.OutOfMemory,
-                .boolean => |b| buf.append(
-                    alloc,
-                    if (b) 1 else 0,
-                ) catch return EngineError.OutOfMemory,
-                else => buf.appendSlice(alloc, "?") catch return EngineError.OutOfMemory,
+                else => |value| {
+                    const text = try cast.format(alloc, value);
+                    defer alloc.free(text);
+                    try buf.appendSlice(alloc, text);
+                },
             }
         }
         return buf.toOwnedSlice(alloc) catch return EngineError.OutOfMemory;
@@ -23735,14 +23481,14 @@ test "INTERVAL type: arithmetic with dates" {
     var db = try createTestDb(testing.allocator, path);
     defer cleanupTestDb(&db, path);
 
-    // date + interval → date (cast to text for comparison)
+    // date + interval → timestamp (cast to text for comparison)
     var r1 = try db.execSQL(
         "SELECT CAST(CAST('2024-01-15' AS DATE) + CAST('10 days' AS INTERVAL) AS TEXT)",
     );
     defer r1.close(testing.allocator);
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("2024-01-25", row1.values[0].text);
+    try testing.expectEqualStrings("2024-01-25 00:00:00", row1.values[0].text);
 
     // date + interval with months (day clamping for leap year)
     var r2 = try db.execSQL(
@@ -23751,16 +23497,16 @@ test "INTERVAL type: arithmetic with dates" {
     defer r2.close(testing.allocator);
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("2024-02-29", row2.values[0].text);
+    try testing.expectEqualStrings("2024-02-29 00:00:00", row2.values[0].text);
 
-    // date - interval → date
+    // date - interval → timestamp
     var r3 = try db.execSQL(
         "SELECT CAST(CAST('2024-03-15' AS DATE) - CAST('1 month 5 days' AS INTERVAL) AS TEXT)",
     );
     defer r3.close(testing.allocator);
     var row3 = (try r3.rows.?.next()).?;
     defer row3.deinit();
-    try testing.expectEqualStrings("2024-02-10", row3.values[0].text);
+    try testing.expectEqualStrings("2024-02-10 00:00:00", row3.values[0].text);
 }
 
 test "INTERVAL type: arithmetic between intervals" {
@@ -24144,8 +23890,8 @@ test "NUMERIC type: arithmetic in SELECT" {
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
     try testing.expect(row2.values[0] == .numeric);
-    try testing.expectEqual(@as(i128, 1000), row2.values[0].numeric.value); // 10.00
-    try testing.expectEqual(@as(u8, 2), row2.values[0].numeric.scale);
+    try testing.expectEqual(@as(i128, 100000), row2.values[0].numeric.value); // 10.0000
+    try testing.expectEqual(@as(u8, 4), row2.values[0].numeric.scale);
 
     // NUMERIC - NUMERIC
     var r3 = try db.execSQL("SELECT CAST('100.00' AS NUMERIC) - CAST('33.33' AS NUMERIC)");
@@ -25041,7 +24787,7 @@ test "INTERVAL type: date plus interval in table" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("2024-01-31", row1.values[0].text);
+    try testing.expectEqualStrings("2024-01-31 00:00:00", row1.values[0].text);
 }
 
 // ── ENUM Type Tests ────────────────────────
@@ -32395,57 +32141,6 @@ test "generate_series with alias" {
     var row3 = (try r.rows.?.next()).?;
     defer row3.deinit();
     try testing.expectEqual(@as(i64, 3), row3.values[0].integer);
-
-    try testing.expect((try r.rows.?.next()) == null);
-}
-
-test "generate_series float step" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var db = try Database.open(std.testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-
-    var r = try db.exec("SELECT * FROM generate_series(1.0, 2.0, 0.5)");
-    defer r.close(testing.allocator);
-
-    // Should have 3 rows: 1.0, 1.5, 2.0
-    var row1 = (try r.rows.?.next()).?;
-    defer row1.deinit();
-    const val1 = row1.values[0];
-    switch (val1) {
-        .real => |f| try testing.expectApproxEqAbs(@as(f64, 1.0), f, 0.001),
-        .integer => |i| try testing.expectApproxEqAbs(
-            @as(f64, 1.0),
-            @as(f64, @floatFromInt(i)),
-            0.001,
-        ),
-        else => return error.TestUnexpectedResult,
-    }
-
-    var row2 = (try r.rows.?.next()).?;
-    defer row2.deinit();
-    const val2 = row2.values[0];
-    switch (val2) {
-        .real => |f| try testing.expectApproxEqAbs(@as(f64, 1.5), f, 0.001),
-        .integer => |i| try testing.expectApproxEqAbs(
-            @as(f64, 1.5),
-            @as(f64, @floatFromInt(i)),
-            0.001,
-        ),
-        else => return error.TestUnexpectedResult,
-    }
-
-    var row3 = (try r.rows.?.next()).?;
-    defer row3.deinit();
-    const val3 = row3.values[0];
-    switch (val3) {
-        .real => |f| try testing.expectApproxEqAbs(@as(f64, 2.0), f, 0.001),
-        .integer => |i| try testing.expectApproxEqAbs(
-            @as(f64, 2.0),
-            @as(f64, @floatFromInt(i)),
-            0.001,
-        ),
-        else => return error.TestUnexpectedResult,
-    }
 
     try testing.expect((try r.rows.?.next()) == null);
 }

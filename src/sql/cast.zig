@@ -207,19 +207,11 @@ fn toInteger(value: Value, context: Context) Error!i64 {
     }
 }
 
-fn toReal(value: Value) Error!f64 {
+pub fn toReal(value: Value) Error!f64 {
     switch (value) {
         .integer => |v| return @floatFromInt(v),
         .real => |v| return v,
-        .numeric => |v| {
-            // By way of the text, so that the result is the nearest number to the decimal.
-            var buffer: [80]u8 = undefined;
-            // SAFETY: an i128 has at most 40 characters and the scale 3.
-            const text = std.fmt.bufPrint(&buffer, "{d}e-{d}", .{ v.value, v.scale }) catch
-                unreachable;
-            // SAFETY: digits, "e-" and digits are the text of a number.
-            return std.fmt.parseFloat(f64, text) catch unreachable;
-        },
+        .numeric => |v| return realOfNumeric(v),
         .text => |text| {
             const number = trimmed(text);
             if (std.mem.findScalar(u8, number, '_') != null) return Error.InvalidValue;
@@ -230,6 +222,21 @@ fn toReal(value: Value) Error!f64 {
         },
         else => return Error.TypeError,
     }
+}
+
+/// The nearest number to the decimal.
+pub fn realOfNumeric(numeric: Value.Numeric) f64 {
+    if (@abs(numeric.value) <= 1 << 53 and numeric.scale <= 22) {
+        // Both numbers are exact, so only the division rounds.
+        const divisor: f64 = @floatFromInt(powerOfTen(numeric.scale));
+        return @as(f64, @floatFromInt(numeric.value)) / divisor;
+    }
+    var buffer: [80]u8 = undefined;
+    // SAFETY: an i128 has at most 40 characters and the scale 3.
+    const text = std.fmt.bufPrint(&buffer, "{d}e-{d}", .{ numeric.value, numeric.scale }) catch
+        unreachable;
+    // SAFETY: digits, "e-" and digits are the text of a number.
+    return std.fmt.parseFloat(f64, text) catch unreachable;
 }
 
 fn toBoolean(value: Value, context: Context) Error!bool {
@@ -288,6 +295,11 @@ fn decimalOfReal(real: f64) Error!Decimal {
     // SAFETY: the shortest text of an f64 has at most 24 characters.
     const text = std.fmt.bufPrint(&buffer, "{e}", .{real}) catch unreachable;
     return parseDecimal(text) catch return Error.ValueOutOfRange; // inf and nan.
+}
+
+/// The decimal that a real is shown as.
+pub fn numericOfReal(real: f64) Error!Value.Numeric {
+    return numericOf(try decimalOfReal(real), .{});
 }
 
 fn toNumeric(value: Value, modifier: TypeModifier) Error!Value.Numeric {
@@ -525,25 +537,16 @@ fn parseTime(text: []const u8) Error!i64 {
     return micros;
 }
 
-/// Numbers with units, such as `1 day 2 hours`, and `hours:minutes:seconds`, in any order.
+/// Numbers with units, such as `1 day 2 hours`, and `hours:minutes:seconds`, in any order. A number
+/// can stand without a unit in three places: `5 04:05` has days, `1-2` years and months, and the
+/// last number is seconds. As in PostgreSQL, each unit can come only once.
 fn parseInterval(text: []const u8) Error!Value.Interval {
     var scanner: Scanner = .{ .text = trimmed(text) };
     if (scanner.isAtEnd()) return Error.InvalidValue;
     var sum: IntervalSum = .{};
     while (!scanner.isAtEnd()) {
-        const is_negative = scanner.takeSign();
-        const number = scanner.digits(1, 9) orelse return Error.InvalidValue;
-        if (scanner.peek() == ':') {
-            const micros = number * micros_per_hour + try scanner.minutesAndSeconds();
-            sum.micros += if (is_negative) -micros else micros;
-        } else {
-            const millionths = scanner.fraction() orelse return Error.InvalidValue;
-            _ = scanner.skipBlanks();
-            const unit = scanner.word();
-            const sign: i64 = if (is_negative) -1 else 1;
-            if (!sum.add(unit, sign * number, sign * millionths)) return Error.InvalidValue;
-        }
-        _ = scanner.skipBlanks();
+        try sum.takePart(&scanner);
+        if (!scanner.skipBlanks() and !scanner.isAtEnd()) return Error.InvalidValue;
         if (std.ascii.eqlIgnoreCase(scanner.text[scanner.at..], "ago")) {
             sum = .{ .months = -sum.months, .days = -sum.days, .micros = -sum.micros };
             break;
@@ -560,6 +563,8 @@ const IntervalSum = struct {
     months: i128 = 0,
     days: i128 = 0,
     micros: i128 = 0,
+    /// The units there have been, by their index in `units`.
+    used: std.StaticBitSet(units.len) = .empty,
 
     const Unit = struct {
         names: []const []const u8,
@@ -569,10 +574,7 @@ const IntervalSum = struct {
     };
 
     const units = [_]Unit{
-        .{
-            .names = &.{ "", "s", "sec", "secs", "second", "seconds" },
-            .micros = micros_per_second,
-        },
+        .{ .names = &.{ "s", "sec", "secs", "second", "seconds" }, .micros = micros_per_second },
         .{ .names = &.{ "m", "min", "mins", "minute", "minutes" }, .micros = micros_per_minute },
         .{ .names = &.{ "h", "hr", "hrs", "hour", "hours" }, .micros = micros_per_hour },
         .{ .names = &.{ "ms", "msec", "msecs", "millisecond", "milliseconds" }, .micros = 1000 },
@@ -583,16 +585,54 @@ const IntervalSum = struct {
         .{ .names = &.{ "y", "yr", "yrs", "year", "years" }, .months = 12 },
         .{ .names = &.{ "decade", "decades" }, .months = 120 },
         .{ .names = &.{ "century", "centuries" }, .months = 1200 },
+        .{ .names = &.{ "millennium", "millennia" }, .months = 12_000 },
     };
 
-    /// Add `number + millionths / 1_000_000` units. False if there is no such unit.
-    fn add(sum: *IntervalSum, name: []const u8, number: i64, millionths: i64) bool {
-        const unit = for (units) |unit| {
-            const is_found = for (unit.names) |unit_name| {
-                if (std.ascii.eqlIgnoreCase(unit_name, name)) break true;
-            } else false;
-            if (is_found) break unit;
-        } else return false;
+    /// Read one number with its unit and add it.
+    fn takePart(sum: *IntervalSum, scanner: *Scanner) Error!void {
+        const is_negative = scanner.takeSign();
+        const sign: i64 = if (is_negative) -1 else 1;
+        const number = scanner.digits(1, 9) orelse return Error.InvalidValue;
+        if (scanner.peek() == ':') {
+            for ([_][]const u8{ "hour", "minute", "second" }) |name| _ = try sum.use(name);
+            const micros = number * micros_per_hour + try scanner.minutesAndSeconds();
+            sum.micros += sign * micros;
+            return;
+        }
+        if (scanner.take('-')) {
+            const months = scanner.digits(1, 2) orelse return Error.InvalidValue;
+            if (months > 11) return Error.ValueOutOfRange;
+            for ([_][]const u8{ "year", "month" }) |name| _ = try sum.use(name);
+            sum.months += sign * (number * 12 + months);
+            return;
+        }
+        const millionths = scanner.fraction() orelse return Error.InvalidValue;
+        const has_blank = scanner.skipBlanks();
+        const unit = if (scanner.isAtEnd())
+            try sum.use("second")
+        else if (has_blank and scanner.isBeforeTime())
+            try sum.use("day")
+        else
+            try sum.use(scanner.word());
+        sum.add(unit, sign * number, sign * millionths);
+        // The rest looks for the blank after a number without a unit.
+        if (scanner.text[scanner.at - 1] == ' ') scanner.at -= 1;
+    }
+
+    fn use(sum: *IntervalSum, name: []const u8) Error!Unit {
+        for (units, 0..) |unit, i| {
+            for (unit.names) |unit_name| {
+                if (!std.ascii.eqlIgnoreCase(unit_name, name)) continue;
+                if (sum.used.isSet(i)) return Error.InvalidValue;
+                sum.used.set(i);
+                return unit;
+            }
+        }
+        return Error.InvalidValue;
+    }
+
+    /// Add `number + millionths / 1_000_000` units.
+    fn add(sum: *IntervalSum, unit: Unit, number: i64, millionths: i64) void {
         sum.months += number * unit.months;
         sum.days += number * unit.days;
         sum.micros += number * unit.micros + @divTrunc(millionths * unit.micros, 1_000_000);
@@ -605,7 +645,6 @@ const IntervalSum = struct {
             const rest = @rem(days_millionths, 1_000_000);
             sum.micros += @divTrunc(rest * micros_per_day, 1_000_000);
         }
-        return true;
     }
 };
 
@@ -680,6 +719,13 @@ const Scanner = struct {
         const start = scanner.at;
         while (scanner.take(' ')) {}
         return scanner.at > start;
+    }
+
+    /// Whether `hours:minutes` is next.
+    fn isBeforeTime(scanner: Scanner) bool {
+        var ahead = scanner;
+        _ = ahead.takeSign();
+        return ahead.digits(1, 9) != null and ahead.peek() == ':';
     }
 
     fn word(scanner: *Scanner) []const u8 {

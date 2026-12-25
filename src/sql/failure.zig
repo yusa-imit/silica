@@ -38,6 +38,10 @@ fn describeStatement(err: anyerror) ?Failure {
         error.IndexNotFound => .{ .sqlstate = "42704", .message = "index does not exist" },
         error.ViewNotUpdatable => .{ .sqlstate = "55000", .message = "the view cannot be changed" },
         error.UnboundParameter => .{ .sqlstate = "42P02", .message = "a parameter has no value" },
+        error.InvalidArgument => .{
+            .sqlstate = "22023",
+            .message = "the function has no value for this argument",
+        },
         error.DivisionByZero => .{ .sqlstate = "22012", .message = "division by zero" },
         error.InvalidValue => .{ .sqlstate = "22P02", .message = "invalid text for the type" },
         error.InvalidCsv => .{

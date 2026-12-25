@@ -608,6 +608,10 @@ CREATE TABLE products (
 );
 ```
 
+A number with a point or an exponent, such as `1.50` or `1e3`, is a NUMERIC with all of its digits:
+`0.1 + 0.2` is `0.3`. A NUMERIC has 38 digits at most. A number that is too large or too small for
+that, such as `1e300`, is a REAL.
+
 ### String Types
 
 | Type | Description |
@@ -828,8 +832,26 @@ of one line go from left to right.
 | `-` | Subtraction |
 | `*` | Multiplication |
 | `/` | Division |
-| `%` | Modulo |
-| `^` | Exponentiation |
+| `%` | Remainder, with the sign of the left side |
+
+They take the types that they take in PostgreSQL. Two types without an operator, a result that its
+type cannot hold and a division by zero are errors.
+
+| Operands | Result |
+|----------|--------|
+| INTEGER, INTEGER | INTEGER: `7 / 2` is 3 |
+| INTEGER or NUMERIC, NUMERIC | NUMERIC: `7 / 2.0` is 3.5000000000000000 |
+| REAL and a number | REAL, no `%` |
+| DATE − DATE | INTEGER, the days |
+| DATE ± INTEGER | DATE |
+| DATE or TIMESTAMP ± INTERVAL or TIME | TIMESTAMP |
+| TIMESTAMP − TIMESTAMP or DATE | INTERVAL |
+| TIME ± INTERVAL | TIME |
+| TIME − TIME, INTERVAL ± INTERVAL | INTERVAL |
+| INTERVAL or TIME `*` or `/` a number | INTERVAL |
+
+A text in the statement takes the type that fits: `ts + '1 day'` adds an interval, and `'5' + 1` is 6.
+A TEXT column does not: `CAST(name AS INTEGER) + 1`.
 
 ### String Operators
 
@@ -837,9 +859,12 @@ of one line go from left to right.
 |----------|-------------|
 | `||` | Concatenation |
 
+One side has to be a text. The other can have any type but an array. Two BLOBs give a BLOB.
+
 **Example:**
 ```sql
 SELECT 'Hello' || ' ' || 'World';  -- 'Hello World'
+SELECT 'day ' || 5;                -- 'day 5'
 ```
 
 ### JSON Operators
@@ -865,7 +890,7 @@ SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
 
 | Operator | Description |
 |----------|-------------|
-| `||` | Array concatenation |
+| `||` | Concatenation of two arrays, or of an array and an element |
 | `@>` | Contains array |
 | `<@` | Contained by array |
 | `&&` | Overlaps |
@@ -896,14 +921,17 @@ SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
 
 ### Math Functions
 
+`abs`, `ceil`, `floor`, `mod`, `round`, `sign` and `trunc` are exact for a NUMERIC. The other
+functions give a REAL. An argument without a result, such as in `ln(0)` or `sqrt(-1)`, is an error.
+
 | Function | Description | Example |
 |----------|-------------|---------|
 | `abs(x)` | Absolute value | `abs(-5)` → 5 |
 | `ceil(x)` | Ceiling | `ceil(4.2)` → 5 |
 | `floor(x)` | Floor | `floor(4.8)` → 4 |
-| `round(x, digits)` | Round | `round(3.14159, 2)` → 3.14 |
+| `round(x, digits)` | Round | `round(3.14159, 2)` → 3.14, `round(2.5)` → 3 |
 | `trunc(x)` | Truncate | `trunc(4.8)` → 4 |
-| `mod(x, y)` | Modulo | `mod(10, 3)` → 1 |
+| `mod(x, y)` | Remainder, as `%` | `mod(10, 3)` → 1 |
 | `power(x, y)` | Exponentiation | `power(2, 3)` → 8 |
 | `sqrt(x)` | Square root | `sqrt(16)` → 4 |
 | `log(x)` | Base-10 logarithm | `log(100)` → 2 |

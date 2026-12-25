@@ -5,6 +5,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate.zig");
+const arithmetic = @import("arithmetic.zig");
 const Accumulator = aggregate.Accumulator;
 const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -466,7 +467,6 @@ const Partition = struct {
             .integer, .real, .numeric, .date, .time, .timestamp, .interval => {},
             else => return error.TypeError,
         }
-        const moved = executor.evalArithmetic(key, offset, if (is_down) .sub else .add);
-        return if (moved == .null_value) error.TypeError else moved;
+        return arithmetic.apply(if (is_down) .subtract else .add, key, offset);
     }
 };

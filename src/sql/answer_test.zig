@@ -2307,6 +2307,97 @@ test "CREATE TABLE AS reads the rows of its transaction and changes with it" {
     try session.expect("SELECT count(*) FROM gone", "0");
 }
 
+test "sums and averages are exact, and too large ones are errors" {
+    var session = try Session.init(&.{
+        "CREATE TABLE m (g INTEGER, n NUMERIC(10,2), i INTEGER, v INTERVAL)",
+        "INSERT INTO m VALUES (1, 1.10, 1, '1 day'), (1, 2.20, 2, '2 days'), (2, 3.33, NULL, NULL)",
+        "INSERT INTO m VALUES (1, 0.01, 4, '1 hour')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT g, sum(n), avg(n), sum(v), avg(v) FROM m GROUP BY g ORDER BY g",
+        "1|3.31|1.10333333333333333333|3 days 01:00:00|1 day 00:20:00;" ++
+            "2|3.33|3.3300000000000000|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT n, avg(n) OVER (ORDER BY n) FROM m WHERE g = 1 ORDER BY n",
+        "0.01|0.01000000000000000000;1.10|0.55500000000000000000;2.20|1.10333333333333333333",
+    );
+    try session.expectError(error.ValueOutOfRange, "SELECT sum(i * 9223372036854775807) FROM m");
+    try session.expectError(error.DivisionByZero, "SELECT sum(1 / (i - 1)) FROM m");
+    try session.expectError(error.TypeError, "SELECT sum(1) FROM m HAVING sum(true) > 1");
+
+    // A statement with an error in one row changes none.
+    try session.expectError(error.DivisionByZero, "UPDATE m SET i = 10 / (i - 4)");
+    try session.expect("SELECT sum(i), count(i) FROM m", "7|3");
+}
+
+test "generate_series steps through numbers and times" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1), (3)",
+    });
+    defer session.deinit();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "1, 3", "1;2;3" },
+        .{ "5, 1, -2", "5;3;1" },
+        .{ "3, 1", "" },
+        .{ "1, NULL", "" },
+        .{ "1, 2, 0.5", "1;1.5;2.0" },
+        .{ "1.1, 4, 1.3", "1.1;2.4;3.7" },
+        .{ "2, 1, -0.25", "2;1.75;1.50;1.25;1.00" },
+        .{ "CAST(1 AS REAL), 2, 0.5", "1;1.5;2" },
+        .{ "9223372036854775806, 9223372036854775807", "9223372036854775806;9223372036854775807" },
+        .{
+            "CAST('2024-01-31' AS TIMESTAMP), '2024-04-01', '1 month'",
+            "2024-01-31 00:00:00;2024-02-29 00:00:00;2024-03-29 00:00:00",
+        },
+        .{
+            "CAST('2024-03-01' AS DATE), CAST('2024-02-29' AS DATE), '-12 hours'",
+            "2024-03-01 00:00:00;2024-02-29 12:00:00;2024-02-29 00:00:00",
+        },
+    };
+    var buffer: [256]u8 = undefined;
+    for (cases) |case| {
+        const format = "SELECT * FROM generate_series({s})";
+        try session.expect(try std.fmt.bufPrint(&buffer, format, .{case[0]}), case[1]);
+    }
+    try session.expect("SELECT * FROM generate_series(7, 8) WITH ORDINALITY", "7|1;8|2");
+    try session.expect(
+        "SELECT id, s FROM t, LATERAL generate_series(1, id) AS g(s)",
+        "1|1;3|1;3|2;3|3",
+    );
+    // The rows are made one by one, so that this ends at once.
+    try session.expect("SELECT * FROM generate_series(1, 9000000000000000000) LIMIT 2", "1;2");
+
+    const failures = [_]struct { anyerror, []const u8 }{
+        .{ error.InvalidArgument, "1, 5, 0" },
+        .{ error.InvalidArgument, "CAST(1 AS REAL), CAST('Infinity' AS REAL)" },
+        .{ error.InvalidArgument, "CAST(1e17 AS REAL), CAST(2e17 AS REAL), 1" },
+        .{ error.TypeMismatch, "CAST('2024-03-01' AS DATE), CAST('2024-03-02' AS DATE)" },
+        .{ error.TypeMismatch, "'a', 'b'" },
+        .{ error.DivisionByZero, "1, 1 / 0" },
+    };
+    for (failures) |failure| {
+        const format = "SELECT * FROM generate_series({s})";
+        const sql = try std.fmt.bufPrint(&buffer, format, .{failure[1]});
+        try session.expectError(failure[0], sql);
+    }
+}
+
+test "a cycle of dates is found by the dates" {
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    try session.expect(
+        \\WITH RECURSIVE r(d) AS (
+        \\    SELECT CAST('2024-02-28' AS DATE)
+        \\    UNION ALL
+        \\    SELECT d + 1 FROM r WHERE d < '2024-03-01'
+        \\) CYCLE d SET is_cycle TO true DEFAULT false
+        \\SELECT d, is_cycle FROM r
+    , "2024-02-28|f;2024-02-29|f;2024-03-01|f");
+}
+
 test "LIKE and NOT leave AND and OR to the condition around them" {
     var session = try Session.init(&.{
         "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT, x INTEGER, ok BOOLEAN)",

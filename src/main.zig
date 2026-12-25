@@ -41,6 +41,11 @@ pub const sort_key = @import("sql/sort_key.zig");
 pub const sql_function = @import("sql/sql_function.zig");
 pub const trigger = @import("sql/trigger.zig");
 pub const typing = @import("sql/typing.zig");
+pub const arithmetic = @import("sql/arithmetic.zig");
+pub const joining = @import("sql/joining.zig");
+pub const math_function = @import("sql/math_function.zig");
+pub const numeric = @import("sql/numeric.zig");
+pub const series = @import("sql/series.zig");
 pub const aggregate = @import("sql/aggregate.zig");
 pub const window = @import("sql/window.zig");
 pub const analyzer = @import("sql/analyzer.zig");
@@ -64,6 +69,7 @@ pub const policy_test = @import("sql/policy_test.zig");
 pub const subquery_test = @import("sql/subquery_test.zig");
 pub const trigger_test = @import("sql/trigger_test.zig");
 pub const typing_test = @import("sql/typing_test.zig");
+pub const arithmetic_test = @import("sql/arithmetic_test.zig");
 
 // Transaction modules
 pub const wal = @import("tx/wal.zig");

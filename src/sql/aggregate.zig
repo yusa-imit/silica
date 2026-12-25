@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const arithmetic = @import("arithmetic.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
@@ -14,6 +15,7 @@ const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
+const numeric = @import("numeric.zig");
 const planner = @import("planner.zig");
 const AggFunc = planner.AggFunc;
 const AggregateExpr = planner.PlanNode.AggregateExpr;
@@ -154,7 +156,8 @@ pub const Accumulator = struct {
     }
 };
 
-/// The sum of the values of sum and avg. Integers and decimals are added exactly.
+/// The sum of the values of sum and avg. Integers and decimals are added exactly. The average of
+/// integers is REAL, where PostgreSQL has NUMERIC.
 const Sum = struct {
     has_number: bool = false,
     integers: i128 = 0,
@@ -169,15 +172,15 @@ const Sum = struct {
                 self.interval = value.interval;
                 return;
             };
-            self.interval = try addInterval(sum, value.interval);
+            self.interval = try arithmetic.addIntervals(sum, value.interval);
             return;
         }
         if (self.interval != null) return error.TypeError;
         self.has_number = true;
         switch (value) {
             .integer => |integer| self.integers += integer, // No i64 is large enough to overflow.
-            .numeric => |numeric| {
-                self.decimals = if (self.decimals) |sum| try addNumeric(sum, numeric) else numeric;
+            .numeric => |decimal| {
+                self.decimals = if (self.decimals) |sum| try numeric.add(sum, decimal) else decimal;
             },
             .real => |real| {
                 const before = self.reals orelse {
@@ -197,7 +200,7 @@ const Sum = struct {
         if (self.interval) |interval| return .{ .interval = interval };
         if (self.reals != null) return .{ .real = self.toReal() };
         const whole: Value.Numeric = .{ .value = self.integers, .scale = 0 };
-        if (self.decimals) |decimals| return .{ .numeric = try addNumeric(decimals, whole) };
+        if (self.decimals) |decimals| return .{ .numeric = try numeric.add(decimals, whole) };
         // PostgreSQL gives NUMERIC for a sum of BIGINT, so that no sum is too large.
         const integer = std.math.cast(i64, self.integers) orelse return .{ .numeric = whole };
         return .{ .integer = integer };
@@ -205,41 +208,17 @@ const Sum = struct {
 
     fn average(self: Sum, count: i64) Error!Value {
         assert(count > 0);
-        if (self.interval != null) return error.TypeError;
+        const is_exact = self.interval != null or (self.decimals != null and self.reals == null);
+        if (is_exact) return arithmetic.apply(.divide, try self.total(), .{ .integer = count });
         return .{ .real = self.toReal() / @as(f64, @floatFromInt(count)) };
     }
 
     fn toReal(self: Sum) f64 {
         var sum: f64 = @floatFromInt(self.integers);
-        if (self.decimals) |decimals| sum += executor.numericToReal(decimals);
+        if (self.decimals) |decimals| sum += cast.realOfNumeric(decimals);
         return sum + (self.reals orelse 0);
     }
 };
-
-fn addNumeric(a: Value.Numeric, b: Value.Numeric) Error!Value.Numeric {
-    const scale = @max(a.scale, b.scale);
-    const x = try rescale(a, scale);
-    const y = try rescale(b, scale);
-    const sum = std.math.add(i128, x, y) catch return error.ValueOutOfRange;
-    return .{ .value = sum, .scale = scale };
-}
-
-fn rescale(numeric: Value.Numeric, scale: u8) Error!i128 {
-    assert(scale >= numeric.scale);
-    var value = numeric.value;
-    for (numeric.scale..scale) |_| {
-        value = std.math.mul(i128, value, 10) catch return error.ValueOutOfRange;
-    }
-    return value;
-}
-
-fn addInterval(a: Value.Interval, b: Value.Interval) Error!Value.Interval {
-    return .{
-        .months = std.math.add(i32, a.months, b.months) catch return error.ValueOutOfRange,
-        .days = std.math.add(i32, a.days, b.days) catch return error.ValueOutOfRange,
-        .micros = std.math.add(i64, a.micros, b.micros) catch return error.ValueOutOfRange,
-    };
-}
 
 /// Sums for variance and regression, as PostgreSQL has them (Youngs and Cramer): the squares are
 /// those of the distances from the mean, which stay small.
@@ -316,13 +295,14 @@ fn realOf(value: Value) Error!f64 {
     return switch (value) {
         .integer => |integer| @floatFromInt(integer),
         .real => |real| real,
-        .numeric => |numeric| executor.numericToReal(numeric),
+        .numeric => |decimal| cast.realOfNumeric(decimal),
         else => error.TypeError,
     };
 }
 
 /// Append a value as JSON, as to_json of PostgreSQL writes it.
-fn appendJson(
+/// Append the JSON text of a value. A TEXT is a string there, also if it holds JSON.
+pub fn appendJson(
     gpa: Allocator,
     out: *std.ArrayList(u8),
     value: Value,

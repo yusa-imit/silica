@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **A number with a point or an exponent is a NUMERIC**, as in PostgreSQL. It was a REAL. `0.1 + 0.2`
+  is `0.3`, `1 / 3.0` is `0.33333333333333333333`, and `round(2.5)` is still 3. Programs that read
+  such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
+- `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
+  INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
+- `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
+- The JSON modes of the shell print a NUMERIC as a number. It was a string.
 - **Commits survive a crash by default.** `OpenOptions.wal_mode` is `true` now, in the library, the
   shell and the server. Before, a commit was only in memory until the database was closed, and a
   process that was killed lost it. See "What a Commit Promises" in the README. What changes with it:
@@ -181,6 +188,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Calculations give the answers of PostgreSQL, or an error.** They gave wrong numbers or NULL, and
+  some ended the process. Rows that a statement has computed this way are stored: look at columns that
+  were filled with `*`, `/` or `%` of NUMERIC, or with integers beyond 2^63.
+  - An INTEGER, a NUMERIC, a REAL, a date or an interval that becomes too large is `ValueOutOfRange`.
+    `9223372036854775807 + 1` was `-9223372036854775808`.
+  - A NUMERIC product or quotient has the digits that PostgreSQL gives it. `CAST(1 AS NUMERIC) / 3`
+    was 0. A product of many decimals had wrong digits.
+  - `%` and `mod` have the sign of the left side: `-7 % 3` is -1 and was 2. They take NUMERIC too.
+  - `mod(7, 0)` is a division by zero. `ln(0)`, `sqrt(-1)`, `asin(2)` and the like are
+    `InvalidArgument`. All of them gave NULL or NaN.
+  - `'a' || 1` is `a1`. `||` also joins BLOBs, and arrays with arrays and elements. It gave NULL for
+    everything but two texts.
+  - `1 + true`, `name + 1` with a TEXT column and other pairs without an operator are errors.
+  - DATE ± INTERVAL is a TIMESTAMP, as in PostgreSQL, and was a DATE without the hours. DATE + TIME
+    is a TIMESTAMP and TIMESTAMP − TIMESTAMP an INTERVAL. Both gave some number.
+  - `avg` of NUMERIC is an exact NUMERIC, and `avg` takes INTERVAL.
+  - An interval such as `'5 04:05:06'` has 5 days, and was 5 seconds longer than the time.
+    `'2024-03-01'`, `'1 day 2 days'` and `'5 6'` are errors. They were some other interval.
+  - `concat`, `concat_ws`, `array_to_string` and the JSON functions take values of all types. They
+    left out dates, NUMERIC and BOOLEAN, or gave `null` for them.
+  - `generate_series` takes NUMERIC and TIMESTAMP, and has no limit. It stopped after 10,000,000
+    rows without a word. A step of 0 is an error.
 - **`CREATE TABLE AS` takes the types of its columns from the query.** It took them from the values of
   the first row: a column that began with NULL became TEXT, and its numbers were stored as text. Look
   at the types of tables that were made this way, with `.schema`. Without rows, all columns were TEXT.
