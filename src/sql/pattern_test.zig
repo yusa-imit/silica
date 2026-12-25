@@ -565,3 +565,34 @@ test "SIMILAR TO is for the whole text" {
         .{ "'a(b)' SIMILAR TO 'a\\(b\\)'", "t" },
     });
 }
+
+test "~ and its like bind as the other operators do" {
+    try expectCases(&.{
+        .{ "'abc' ~ 'b'", "t" },
+        .{ "'abc' ~ 'B'", "f" },
+        .{ "'abc' ~* 'B'", "t" },
+        .{ "'abc' !~ 'b'", "f" },
+        .{ "'abc' !~* 'B'", "f" },
+        .{ "'abc' !~* 'x'", "t" },
+        .{ "'abc' ~ 'a' || 'b'", "trueb" },
+        .{ "'a' || 'b' ~ 'ab'", "t" },
+        .{ "NOT 'abc' ~ 'b'", "f" },
+        .{ "'abc' ~ 'b' AND 'abc' ~ 'x'", "f" },
+        .{ "'abc' ~ 'b' OR 'abc' ~ 'x'", "t" },
+        .{ "'abc' ~ 'b' = true", "t" },
+        .{ "'가나' ~ '^..$'", "t" },
+        .{ "NULL ~ 'b'", "NULL" },
+        .{ "'abc' ~ NULL", "NULL" },
+        .{ "'abc' !~ NULL", "NULL" },
+        .{ "'abc' ~ '('", error.InvalidPattern },
+        .{ "'abc' ~* '(?c)B'", "f" },
+        .{ "5 ~ '5'", error.TypeError },
+        .{ "~5", "-6" },
+        .{ "5 - ~5", "11" },
+        .{ "~5 & 7", "2" },
+        .{ "2 * ~5", "-12" },
+        .{ "('abc' ~ 'b') IS NULL", "f" },
+        .{ "'abc'~'b'", "t" },
+        .{ "'5' ~ '^\\d+$' AND CAST('5' AS INTEGER) > 4", "t" },
+    });
+}
