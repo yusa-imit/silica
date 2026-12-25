@@ -148,7 +148,16 @@ pub fn build(b: *std.Build) void {
 
     // Tidy is a hard dependency of `zig build test`: every class, including
     // line length, ratchets against `tidy_baseline.txt`, which may only shrink.
+    const shell_test = b.addRunArtifact(cli_exe);
+    shell_test.setName("shell test");
+    shell_test.addArgs(&.{ ":memory:", "--csv" });
+    shell_test.setStdIn(.{ .lazy_path = b.path("tests/shell/statements.sql") });
+    // four rows, 'one' + 'first;\n  -- not a comment\n\n  last  ' + 'three' + 'four'
+    shell_test.addCheck(.{ .expect_stdout_match = "rows_left,characters\n4,47\n" });
+    shell_test.addCheck(.{ .expect_stderr_match = "it has no ';'" });
+
     const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&shell_test.step);
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
     test_step.dependOn(&run_reopen_tests.step);

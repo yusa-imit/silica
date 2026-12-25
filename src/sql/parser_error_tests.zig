@@ -219,6 +219,20 @@ test "parse HAVING without GROUP BY should succeed" {
     try expectParseSuccess("SELECT col1, count(*) FROM users HAVING count(*) > 1");
 }
 
+// ── Text after the statement ──
+
+test "text after a statement is an error" {
+    try expectParseFail("DELETE FROM users WEHRE id = 1");
+    try expectParseFail("UPDATE users SET age = 1 WEHRE id = 1");
+    try expectParseFail("DELETE FROM users WHERE id = 1 ADN age = 2");
+    try expectParseFail("DELETE FROM users /* WHERE id = 1");
+    try expectParseFail("DROP TABLE users IF EXISTS");
+    try expectParseFail("SELECT * FROM users LIMIT 1 LIMIT 2");
+    try expectParseFail("SELECT * FROM users JOIN orders USING (id)");
+    try expectParseFail("INSERT INTO users VALUES (1) INSERT INTO users VALUES (2)");
+    try expectParseFail("COMMIT now");
+}
+
 // ── LIMIT / OFFSET Error Tests ─────────────────────
 
 test "parse LIMIT with non-integer should fail" {

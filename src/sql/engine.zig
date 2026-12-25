@@ -1745,7 +1745,7 @@ pub const Database = struct {
         };
         defer parser.deinit();
 
-        const maybe_stmt = parser.parseStatement() catch |err| {
+        const maybe_stmt = parser.parseOnlyStatement() catch |err| {
             arena.deinit();
             allocator.destroy(arena);
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
@@ -10387,7 +10387,8 @@ pub const Database = struct {
         return found;
     }
 
-    /// Execute a full SQL statement including DDL. This is the primary entry point.
+    /// Execute one SQL statement, DDL included. This is the primary entry point. A text with more
+    /// than one statement is a `ParseError`; `tokenizer.StatementIterator` cuts it into statements.
     /// Threads that share the database and read rows need `acquire` around the whole of it.
     pub fn execSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
         self.exec_mutex.lockUncancelable(self.io);
@@ -10433,7 +10434,7 @@ pub const Database = struct {
         ) catch return EngineError.ParseError;
         defer p.deinit();
 
-        const maybe_stmt = p.parseStatement() catch return EngineError.ParseError;
+        const maybe_stmt = p.parseOnlyStatement() catch return EngineError.ParseError;
         const stmt = maybe_stmt orelse return EngineError.ParseError;
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
@@ -12529,6 +12530,23 @@ fn createTestDb(allocator: Allocator, path: []const u8) !Database {
 fn cleanupTestDb(db: *Database, path: []const u8) void {
     _ = path;
     db.close();
+}
+
+test "a text with two statements is refused, not cut" {
+    const allocator = std.testing.allocator;
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    var created = try db.exec("CREATE TABLE t (id INTEGER); -- one statement\n;");
+    created.close(allocator);
+
+    const two = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)";
+    try std.testing.expectError(error.ParseError, db.exec(two));
+    try std.testing.expectError(error.InvalidSql, db.prepare(allocator, two));
+    var count = try db.exec("SELECT count(*) FROM t");
+    defer count.close(allocator);
+    var row = (try count.rows.?.next()).?;
+    defer row.deinit();
+    try std.testing.expectEqual(0, row.values[0].integer);
 }
 
 test "Database open and close" {
@@ -40962,7 +40980,7 @@ test "SELECT FOR UPDATE SKIP LOCKED skips pre-locked rows" {
     // Start a real transaction and run SELECT FOR UPDATE SKIP LOCKED
     // Should return only rows 2 and 3, skipping the pre-locked row 0
     try db.beginTransaction(.read_committed);
-    var result = try db.execSQL("SELECT id FROM items FOR UPDATE SKIP LOCKED ORDER BY id");
+    var result = try db.execSQL("SELECT id FROM items ORDER BY id FOR UPDATE SKIP LOCKED");
     defer result.close(allocator);
 
     // Collect returned ids
@@ -41059,7 +41077,7 @@ test "SELECT FOR UPDATE returns rows correctly and acquires locks" {
 
     // Start transaction and run SELECT FOR UPDATE on all rows
     try db.beginTransaction(.read_committed);
-    var result = try db.execSQL("SELECT id, name FROM items FOR UPDATE ORDER BY id");
+    var result = try db.execSQL("SELECT id, name FROM items ORDER BY id FOR UPDATE");
     defer result.close(allocator);
 
     // Collect all returned ids and names

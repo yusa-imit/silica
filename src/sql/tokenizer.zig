@@ -366,6 +366,56 @@ pub const Token = struct {
 };
 
 /// Hand-written SQL tokenizer (lexer)
+/// Cuts a text into its statements, at the semicolons that are not in a literal, in a quoted name
+/// or in a comment.
+///
+/// `while (statements.next() orelse statements.last()) |statement|` gives every statement of a text
+/// that is complete. A reader that gets its text in pieces stops at `rest` and waits for more.
+pub const StatementIterator = struct {
+    tokenizer: Tokenizer,
+    /// Where the text begins that is not in a statement yet.
+    start: u32 = 0,
+
+    pub fn init(text: []const u8) StatementIterator {
+        return .{ .tokenizer = Tokenizer.init(text) };
+    }
+
+    /// The next statement that a semicolon ends, with the semicolon and without the blanks and
+    /// comments before it. Null when there is none left; `rest` has what comes after the last one.
+    pub fn next(self: *StatementIterator) ?[]const u8 {
+        var first: ?u32 = null;
+        while (true) {
+            const token = self.tokenizer.next();
+            switch (token.type) {
+                .eof => return null,
+                .semicolon => {
+                    self.start = self.tokenizer.pos;
+                    const begin = first orelse continue; // An empty statement.
+                    return self.tokenizer.source[begin..self.start];
+                },
+                else => first = first orelse token.start,
+            }
+        }
+    }
+
+    /// The text after the last statement, when `next` has given null. Empty if it holds only blanks
+    /// and comments. Otherwise a statement, a literal or a comment that has no end yet.
+    pub fn rest(self: *const StatementIterator) []const u8 {
+        const text = self.tokenizer.source[self.start..];
+        var tokenizer = Tokenizer.init(text);
+        const token = tokenizer.next();
+        return if (token.type == .eof) "" else text[token.start..];
+    }
+
+    /// The last statement of a complete text, which can come without a semicolon. Null if there is
+    /// none, and from the second call on.
+    pub fn last(self: *StatementIterator) ?[]const u8 {
+        const text = self.rest();
+        self.start = @intCast(self.tokenizer.source.len);
+        return if (text.len == 0) null else text;
+    }
+};
+
 pub const Tokenizer = struct {
     source: []const u8,
     pos: u32,
@@ -378,7 +428,9 @@ pub const Tokenizer = struct {
     }
 
     pub fn next(self: *Tokenizer) Token {
-        self.skipWhitespaceAndComments();
+        if (self.skipWhitespaceAndComments()) |start| {
+            return .{ .type = .invalid, .start = start, .len = @intCast(self.pos - start) };
+        }
 
         if (self.pos >= self.source.len) {
             return .{ .type = .eof, .start = self.pos, .len = 0 };
@@ -618,7 +670,8 @@ pub const Tokenizer = struct {
         return .{ .type = token_type, .start = start, .len = 1 };
     }
 
-    fn skipWhitespaceAndComments(self: *Tokenizer) void {
+    /// Gives the start of a block comment that has no end. All that follows would be left out.
+    fn skipWhitespaceAndComments(self: *Tokenizer) ?u32 {
         while (self.pos < self.source.len) {
             const ch = self.source[self.pos];
             if (ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r') {
@@ -635,6 +688,7 @@ pub const Tokenizer = struct {
             }
             // Block comment: /* ... */
             if (ch == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '*') {
+                const start = self.pos;
                 self.pos += 2;
                 var depth: u32 = 1;
                 while (self.pos + 1 < self.source.len and depth > 0) {
@@ -648,10 +702,15 @@ pub const Tokenizer = struct {
                         self.pos += 1;
                     }
                 }
+                if (depth > 0) {
+                    self.pos = @intCast(self.source.len);
+                    return start;
+                }
                 continue;
             }
             break;
         }
+        return null;
     }
 
     fn scanString(self: *Tokenizer) Token {
@@ -1200,6 +1259,37 @@ test "a string literal and its text" {
         try std.testing.expectEqualStrings(text, try unquoteString(arena.allocator(), literal));
         try std.testing.expectEqualStrings(literal, try quoteString(arena.allocator(), text));
     }
+}
+
+fn expectStatements(text: []const u8, expected: []const []const u8, rest: []const u8) !void {
+    var statements = StatementIterator.init(text);
+    for (expected) |statement| {
+        try std.testing.expectEqualStrings(statement, statements.next() orelse "(none)");
+    }
+    try std.testing.expectEqual(null, statements.next());
+    try std.testing.expectEqualStrings(rest, statements.rest());
+    if (rest.len > 0) try std.testing.expectEqualStrings(rest, statements.last().?);
+    try std.testing.expectEqual(null, statements.last());
+    try std.testing.expectEqual(null, statements.next());
+}
+
+test "StatementIterator" {
+    try expectStatements("", &.{}, "");
+    try expectStatements(" ;; -- a;\n ; /* b; */ ", &.{}, "");
+    try expectStatements("a; b;c", &.{ "a;", "b;" }, "c");
+    try expectStatements("a ';' \";\" x'41;' ; b", &.{"a ';' \";\" x'41;' ;"}, "b");
+    try expectStatements("a 'it'';s';", &.{"a 'it'';s';"}, "");
+    try expectStatements("-- c;\n a -- d;\n ; -- e", &.{"a -- d;\n ;"}, "");
+    // What has no end yet: a reader waits for more text.
+    try expectStatements("a; b ';\n", &.{"a;"}, "b ';\n");
+    try expectStatements("a; /* b; ", &.{"a;"}, "/* b; ");
+}
+
+test "a comment without an end is not left out" {
+    var tokenizer = Tokenizer.init("a /* b");
+    try std.testing.expectEqual(TokenType.identifier, tokenizer.next().type);
+    try std.testing.expectEqual(TokenType.invalid, tokenizer.next().type);
+    try std.testing.expectEqual(TokenType.eof, tokenizer.next().type);
 }
 
 test "unterminated string" {
