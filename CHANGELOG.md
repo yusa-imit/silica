@@ -197,6 +197,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A trigger without FOR EACH is for each statement. It was for each row. Triggers that a database
     already has stay as they are.
   - ALTER TABLE does not rename or drop a column that a trigger or a policy names.
+- **LIKE and NOT took a part of the condition beside them.** `name LIKE 'a%' AND x = 1` looked for the
+  pattern `'a%' AND x = 1` and found nothing. `NOT x IS NULL` was `(NOT x) IS NULL`, so
+  `DELETE ... WHERE NOT x IS NULL` deleted the wrong rows. This is in all versions up to 1.0.1. The
+  operators bind as in PostgreSQL now. Also: `||`, `&`, `|`, `<<`, `>>` and the JSON operators bind
+  less tight than `+`, and `IS DISTINCT FROM` leaves AND and OR alone.
 - **Row level security holds for every query.** The policies of a table counted only in
   `SELECT * FROM t` with nothing but a WHERE. ORDER BY, `count(*)`, JOIN, GROUP BY, LIMIT, a subquery
   and a view showed all rows. If a table has policies that keep rows from somebody, check who could
