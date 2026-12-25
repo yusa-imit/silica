@@ -2767,8 +2767,6 @@ pub const Catalog = struct {
         self: *Catalog,
         allocator: Allocator,
         table_name: []const u8,
-        event: ast.TriggerEvent,
-        timing: ast.TriggerTiming,
     ) ![]TriggerInfo {
         // Get all trigger names
         const names = try self.listTriggers(allocator);
@@ -2794,11 +2792,7 @@ pub const Catalog = struct {
             const info = try self.getTrigger(name);
             errdefer info.deinit();
 
-            // Filter by table_name, event, and timing
-            if (std.mem.eql(u8, info.table_name, table_name) and
-                info.event == event and
-                info.timing == timing)
-            {
+            if (std.mem.eql(u8, info.table_name, table_name)) {
                 try triggers.append(allocator, info);
             } else {
                 info.deinit();
@@ -6261,7 +6255,7 @@ test "Catalog getTrigger — nonexistent trigger" {
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getTrigger("does_not_exist"));
 }
 
-test "Catalog listTriggersForTable — filter by table/event/timing" {
+test "Catalog listTriggersForTable gives the triggers of one table by name" {
     const allocator = std.testing.allocator;
     var tc = try TestCatalog.setup(allocator, "test_catalog_trig_list_for_table.db");
     defer tc.teardown(allocator);
@@ -6301,44 +6295,23 @@ test "Catalog listTriggersForTable — filter by table/event/timing" {
         .or_replace = false,
     };
 
-    try tc.catalog.createTrigger(stmt1);
-    try tc.catalog.createTrigger(stmt2);
     try tc.catalog.createTrigger(stmt3);
+    try tc.catalog.createTrigger(stmt2);
+    try tc.catalog.createTrigger(stmt1);
 
-    // Query for AFTER INSERT on t1 (should return trig_a)
-    const after_insert = try tc.catalog.listTriggersForTable(allocator, "t1", .insert, .after);
-    defer {
-        for (after_insert) |ti| ti.deinit();
-        allocator.free(after_insert);
+    for ([_][]const u8{ "t1", "t2", "t3" }, [_][]const []const u8{
+        &.{ "trig_a", "trig_b" },
+        &.{"trig_c"},
+        &.{},
+    }) |table, names| {
+        const found = try tc.catalog.listTriggersForTable(allocator, table);
+        defer {
+            for (found) |info| info.deinit();
+            allocator.free(found);
+        }
+        try std.testing.expectEqual(names.len, found.len);
+        for (names, found) |name, info| try std.testing.expectEqualStrings(name, info.name);
     }
-    try std.testing.expectEqual(@as(usize, 1), after_insert.len);
-    try std.testing.expectEqualStrings("trig_a", after_insert[0].name);
-
-    // Query for BEFORE INSERT on t1 (should return trig_b)
-    const before_insert = try tc.catalog.listTriggersForTable(allocator, "t1", .insert, .before);
-    defer {
-        for (before_insert) |ti| ti.deinit();
-        allocator.free(before_insert);
-    }
-    try std.testing.expectEqual(@as(usize, 1), before_insert.len);
-    try std.testing.expectEqualStrings("trig_b", before_insert[0].name);
-
-    // Query for AFTER INSERT on t2 (should return trig_c)
-    const t2_after_insert = try tc.catalog.listTriggersForTable(allocator, "t2", .insert, .after);
-    defer {
-        for (t2_after_insert) |ti| ti.deinit();
-        allocator.free(t2_after_insert);
-    }
-    try std.testing.expectEqual(@as(usize, 1), t2_after_insert.len);
-    try std.testing.expectEqualStrings("trig_c", t2_after_insert[0].name);
-
-    // Query for UPDATE on t1 (should return nothing)
-    const t1_update = try tc.catalog.listTriggersForTable(allocator, "t1", .update, .after);
-    defer {
-        for (t1_update) |ti| ti.deinit();
-        allocator.free(t1_update);
-    }
-    try std.testing.expectEqual(@as(usize, 0), t1_update.len);
 }
 
 // ── RLS Policy Catalog Tests ─────────────────────

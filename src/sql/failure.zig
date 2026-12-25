@@ -80,6 +80,10 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "428C9",
             .message = "a generated column takes no value",
         },
+        error.TriggeredDataChange => .{
+            .sqlstate = "27000",
+            .message = "a trigger has changed the row already",
+        },
         error.CardinalityViolation => .{
             .sqlstate = "21000",
             .message = "more than one row where only one can be",

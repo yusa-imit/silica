@@ -38,6 +38,9 @@ const csv = @import("csv.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
+const trigger_mod = @import("trigger.zig");
+const Triggers = trigger_mod.Triggers;
+const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -628,6 +631,8 @@ pub const EngineError = error{
     /// A value of one type stands where another type is needed, and nothing converts it.
     TypeMismatch,
     DivisionByZero,
+    /// A trigger has changed a row that the statement was about to change.
+    TriggeredDataChange,
 };
 
 /// The error of a statement for an error in one of its expressions.
@@ -1234,6 +1239,8 @@ pub const Database = struct {
     subquery_evaluator_vtable: executor_mod.SubqueryEvaluator = undefined,
     /// How many conditions of policies are evaluated inside each other.
     policy_depth: u8 = 0,
+    /// How many triggers are running, each fired by a statement of the one before.
+    trigger_depth: u8 = 0,
     /// Currently active transaction (null = auto-commit mode).
     current_txn: ?TransactionContext = null,
     /// Serializes all SQL execution against this Database instance. Server mode
@@ -1925,34 +1932,11 @@ pub const Database = struct {
             const index = from.bind_parameter;
             if (index >= self.params.len) return error.InvalidParameterIndex;
             const value = self.params[index] orelse return error.UnboundParameter;
-            return self.arena.create(ast_mod.Expr, try self.literalOf(value));
-        }
-
-        fn literalOf(self: *BoundParameters, value: Value) Error!ast_mod.Expr {
-            const target: ast_mod.DataType = switch (value) {
-                .integer => |integer| return .{ .integer_literal = integer },
-                .real => |real| return .{ .float_literal = real },
-                .text, .tsvector, .tsquery => |text| return .{ .string_literal = text },
-                .blob => |bytes| return .{ .blob_literal = bytes },
-                .null_value => return .null_literal,
-                .boolean => |boolean| return .{ .boolean_literal = boolean },
-                .array => |elements| return .{
-                    .string_literal = try executor_mod.formatArray(
-                        self.arena.allocator(),
-                        elements,
-                    ),
-                },
-                .date => .type_date,
-                .time => .type_time,
-                .timestamp => .type_timestamp,
-                .interval => .type_interval,
-                .numeric => .type_numeric,
-                .uuid => .type_uuid,
-            };
-            // CAST('2024-01-01' AS DATE), so that the value keeps its type.
-            const text = try cast.format(self.arena.allocator(), value);
-            const inner = try self.arena.create(ast_mod.Expr, .{ .string_literal = text });
-            return .{ .cast = .{ .expr = inner, .target_type = target } };
+            // The text of a parameter has no type, as one that stands in the statement.
+            if (value == .text) {
+                return self.arena.create(ast_mod.Expr, .{ .string_literal = value.text });
+            }
+            return self.arena.create(ast_mod.Expr, try cast.toExpr(alloc, value));
         }
     };
 
@@ -5513,6 +5497,8 @@ pub const Database = struct {
         table: catalog_mod.TableInfo,
         /// The names of the columns of `table`.
         names: []const []const u8,
+        /// The table or the view that the statement names.
+        named: []const u8,
         /// The view that the statement names, or null if it names the table.
         view: ?UpdatableViewInfo,
         /// What the statement can name: the columns of the view, or those of the table.
@@ -5588,6 +5574,7 @@ pub const Database = struct {
         return .{
             .table = table,
             .names = names,
+            .named = name,
             .view = view,
             .columns = try targetColumns(arena.allocator(), &table, view),
             .conditions = conditions.items,
@@ -6086,58 +6073,76 @@ pub const Database = struct {
         // Register SSI write for SERIALIZABLE transactions
         try self.ssiRegisterWrite(table.data_root_page_id);
 
-        // Fire BEFORE INSERT triggers (STATEMENT fires once, ROW fires per row to be inserted)
-        const rows_count = insert.rows.len;
-        self.fireTriggers(table.name, .insert, .before, rows_count, null, false, null);
+        const triggers: Triggers = try .load(self, arena, &target, .{
+            .insert = true,
+            .update = try updatedOnConflict(arena.allocator(), &target, insert.on_conflict),
+        });
+        try triggers.beforeStatement();
 
         // All rows are evaluated before the first is written: a subquery in them does not see the
         // rows of this statement.
         const targets = try insertTargets(arena.allocator(), &target, insert);
         const gpa = arena.allocator();
-        const rows = try gpa.alloc([]Value, rows_count);
-        for (rows, insert.rows) |*values, exprs| {
-            values.* = try self.evalInsertRow(gpa, &target, targets, exprs, &no_columns);
-            try self.checkNewRow(gpa, &target, values.*);
+        const rows = try gpa.alloc(ChangedRow, insert.rows.len);
+        for (rows, insert.rows) |*row, exprs| {
+            const values = try self.evalInsertRow(gpa, &target, targets, exprs, &no_columns);
+            try self.checkNewRow(gpa, &target, values);
+            row.* = .{ .old = null, .new = values };
         }
+        _ = try triggers.beforeRows(rows);
 
-        const written = try self.insertRows(arena, &target, rows, insert.on_conflict);
+        const changes = try self.insertRows(arena, &target, rows, insert.on_conflict, &triggers);
+        const written = try gpa.alloc([]const Value, changes.len);
+        var inserted_count: u64 = 0;
+        for (written, changes) |*values, change| {
+            values.* = change.new.?;
+            if (change.old == null) inserted_count += 1;
+        }
         const returned = if (insert.returning) |returning|
-            try self.returningRows(arena.allocator(), &target, returning, written.rows)
+            try self.returningRows(arena.allocator(), &target, returning, written)
         else
             null;
         errdefer self.discardReturned(returned);
 
-        if (written.inserted.len > 0) {
-            self.auto_vacuum.recordModification(table.name, written.inserted.len, 0, 0) catch {};
+        if (inserted_count > 0) {
+            self.auto_vacuum.recordModification(table.name, inserted_count, 0, 0) catch {};
         }
-        self.fireAfterTriggers(&target, .insert, written.inserted, null);
-        self.fireAfterTriggers(&target, .update, written.updated, null);
-        return self.writeResult("INSERT", written.rows.len, returned);
+        try triggers.after(changes);
+        return self.writeResult("INSERT", written.len, returned);
     }
 
-    pub const InsertedRows = struct {
-        /// All rows as they are in the table now, in the order of the statement.
-        rows: []const []const Value,
-        inserted: []const ChangedRow,
-        /// The rows that ON CONFLICT DO UPDATE changed.
-        updated: []const ChangedRow,
-    };
+    /// The columns of the table that ON CONFLICT DO UPDATE sets, or null if it updates nothing.
+    fn updatedOnConflict(
+        arena: Allocator,
+        target: *const WriteTarget,
+        on_conflict: ?*const ast_mod.OnConflictClause,
+    ) EngineError!?[]const []const u8 {
+        const clause = on_conflict orelse return null;
+        if (clause.action == .nothing) return null;
+        const names = try arena.alloc([]const u8, clause.assignments.len);
+        for (names, clause.assignments) |*name, assignment| name.* = assignment.column;
+        const columns = try assignedColumns(arena, target, names);
+        for (names, columns) |*name, index| name.* = target.names[index];
+        return names;
+    }
 
+    /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
+    /// CONFLICT DO UPDATE changed.
     pub fn insertRows(
         self: *Database,
         arena: *AstArena,
         target: *const WriteTarget,
-        rows: []const []Value,
+        rows: []const ChangedRow,
         on_conflict: ?*const ast_mod.OnConflictClause,
-    ) EngineError!InsertedRows {
+        triggers: *const Triggers,
+    ) EngineError![]const ChangedRow {
         const gpa = arena.allocator();
         var tree = BTree.init(self.pool, target.table.data_root_page_id);
         var next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
 
-        var written: std.ArrayList([]const Value) = .empty;
-        var inserted: std.ArrayList(ChangedRow) = .empty;
-        var updated: std.ArrayList(ChangedRow) = .empty;
-        for (rows) |values| {
+        var changes: std.ArrayList(ChangedRow) = .empty;
+        for (rows) |row| {
+            const values = row.new.?;
             // 8-byte big-endian, so that the order of the bytes is the order of the numbers.
             var row_key: [8]u8 = undefined;
             std.mem.writeInt(u64, &row_key, next_key, .big);
@@ -6148,8 +6153,7 @@ pub const Database = struct {
             const undo_mark = self.undoMark();
             if (self.insertRow(&target.table, &row_key, row_data, values, header)) |_| {
                 next_key += 1;
-                try written.append(gpa, values);
-                try inserted.append(gpa, .{ .old = null, .new = values });
+                try changes.append(gpa, row);
                 continue;
             } else |err| if (err != error.UniqueConstraintViolation or on_conflict == null) {
                 return rowWriteError(err);
@@ -6164,11 +6168,13 @@ pub const Database = struct {
                 self.allocator.free(found orelse return EngineError.UniqueConstraintViolation);
                 continue;
             }
-            const change = try self.updateConflictingRow(arena, target, on_conflict.?, values);
-            try written.append(gpa, change.new.?);
-            try updated.append(gpa, change);
+            const clause = on_conflict.?;
+            const change = try self.updateConflictingRow(arena, target, clause, values, triggers);
+            try changes.append(gpa, change);
+            // A trigger of the row can have written rows to the table.
+            next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
         }
-        return .{ .rows = written.items, .inserted = inserted.items, .updated = updated.items };
+        return changes.items;
     }
 
     /// Find the next available row key by seeking to the last entry in the B+Tree.
@@ -6537,6 +6543,23 @@ pub const Database = struct {
         try tree.delete(row_key);
     }
 
+    fn truncateTables(
+        self: *Database,
+        arena: *AstArena,
+        names: []const []const u8,
+    ) EngineError!void {
+        const triggers = try arena.allocator().alloc(Triggers, names.len);
+        for (triggers, names) |*of_table, name| {
+            of_table.* = try .loadFor(self, arena, name, &.{}, .{ .truncate = true });
+            try of_table.beforeStatement();
+        }
+        for (names) |name| self.truncateTable(name) catch |err| return switch (err) {
+            error.TableNotFound => EngineError.TableNotFound,
+            else => rowWriteError(err),
+        };
+        for (triggers) |*of_table| try of_table.after(&.{});
+    }
+
     /// Remove all rows of a table.
     fn truncateTable(self: *Database, table_name: []const u8) !void {
         const table_info = try self.catalog.getTable(table_name);
@@ -6653,6 +6676,7 @@ pub const Database = struct {
         target: *const WriteTarget,
         on_conflict: *const ast_mod.OnConflictClause,
         excluded: []const Value,
+        triggers: *const Triggers,
     ) EngineError!ChangedRow {
         const gpa = arena.allocator();
         const table = &target.table;
@@ -6688,9 +6712,11 @@ pub const Database = struct {
             .new_values = new_values,
             .new_header = header,
         };
+        const change: ChangedRow = .{ .old = old_row.values, .new = new_values };
+        if (try triggers.beforeRows(&.{change})) try self.checkUnchanged(table, row_key, old_data);
         self.updateRow(table, update) catch |err| return rowWriteError(err);
         self.indexUpdatedRow(table, update) catch |err| return rowWriteError(err);
-        return .{ .old = old_row.values, .new = new_values };
+        return change;
     }
 
     /// The values of a row after ON CONFLICT DO UPDATE. In the assignments, a column name stands
@@ -6739,356 +6765,6 @@ pub const Database = struct {
         };
     }
 
-    // ── Triggers ────────────────────────
-
-    pub const TriggerRowContext = struct {
-        col_names: []const []const u8,
-        new_values: ?[]const Value = null,
-        old_values: ?[]const Value = null,
-    };
-
-    /// Format a Value as a SQL literal string for substitution into WHEN conditions.
-    fn valueToSqlLiteral(allocator: Allocator, val: Value) ![]u8 {
-        return switch (val) {
-            .null_value => allocator.dupe(u8, "NULL"),
-            .boolean => |b| allocator.dupe(u8, if (b) "TRUE" else "FALSE"),
-            .integer => |n| std.fmt.allocPrint(allocator, "{d}", .{n}),
-            .real => |f| std.fmt.allocPrint(allocator, "{d}", .{f}),
-            .text => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8).empty;
-                errdefer buf.deinit(allocator);
-                try buf.append(allocator, '\'');
-                for (s) |c| {
-                    if (c == '\'') try buf.append(allocator, '\'');
-                    try buf.append(allocator, c);
-                }
-                try buf.append(allocator, '\'');
-                break :blk buf.toOwnedSlice(allocator);
-            },
-            .blob => |b| blk: {
-                var hex = std.ArrayListUnmanaged(u8).empty;
-                errdefer hex.deinit(allocator);
-                try hex.appendSlice(allocator, "X'");
-                for (b) |byte| {
-                    try hex.print(allocator, "{x:0>2}", .{byte});
-                }
-                try hex.append(allocator, '\'');
-                break :blk hex.toOwnedSlice(allocator);
-            },
-            .date => |d| std.fmt.allocPrint(allocator, "DATE '{d}'", .{d}),
-            .time => |t| std.fmt.allocPrint(allocator, "TIME '{d}'", .{t}),
-            .timestamp => |ts| std.fmt.allocPrint(allocator, "TIMESTAMP '{d}'", .{ts}),
-            .interval => |i| std.fmt.allocPrint(
-                allocator,
-                "INTERVAL '{d} {d} {d}'",
-                .{ i.months, i.days, i.micros },
-            ),
-            .numeric => |n| executor_mod.formatNumeric(allocator, n),
-            .uuid => |u| blk: {
-                var buf = std.ArrayListUnmanaged(u8).empty;
-                errdefer buf.deinit(allocator);
-                try buf.appendSlice(allocator, "'");
-                for (0..16) |i| {
-                    if (i == 4 or i == 6 or i == 8 or i == 10) try buf.append(allocator, '-');
-                    try buf.print(allocator, "{x:0>2}", .{u[i]});
-                }
-                try buf.append(allocator, '\'');
-                break :blk buf.toOwnedSlice(allocator);
-            },
-            .array => allocator.dupe(u8, "ARRAY[]"), // Simplified: arrays to empty ARRAY[]
-            .tsvector => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8).empty;
-                errdefer buf.deinit(allocator);
-                try buf.append(allocator, '\'');
-                for (s) |c| {
-                    if (c == '\'') try buf.append(allocator, '\'');
-                    try buf.append(allocator, c);
-                }
-                try buf.append(allocator, '\'');
-                break :blk buf.toOwnedSlice(allocator);
-            },
-            .tsquery => |s| blk: {
-                var buf = std.ArrayListUnmanaged(u8).empty;
-                errdefer buf.deinit(allocator);
-                try buf.append(allocator, '\'');
-                for (s) |c| {
-                    if (c == '\'') try buf.append(allocator, '\'');
-                    try buf.append(allocator, c);
-                }
-                try buf.append(allocator, '\'');
-                break :blk buf.toOwnedSlice(allocator);
-            },
-        };
-    }
-
-    /// Evaluate a WHEN condition for a specific row context (NEW/OLD values).
-    /// Returns true if the condition is satisfied, false otherwise.
-    /// If the condition references NEW/OLD, evaluates against the provided context.
-    /// If the condition doesn't reference NEW/OLD, evaluates as a constant expression.
-    fn evaluateTriggerWhenCondition(
-        self: *Database,
-        cond: []const u8,
-        ctx: TriggerRowContext,
-    ) bool {
-        const has_row_ref = containsIgnoreCaseSubstring(cond, "new.") or
-            containsIgnoreCaseSubstring(cond, "old.");
-
-        if (has_row_ref) {
-            const eval_cond = substituteRowRefs(self.allocator, cond, ctx) catch return false;
-            defer self.allocator.free(eval_cond);
-
-            const when_sql = std.fmt.allocPrint(
-                self.allocator,
-                "SELECT ({s})",
-                .{eval_cond},
-            ) catch return false;
-            defer self.allocator.free(when_sql);
-            var cond_result = self.execSQLUnlocked(when_sql) catch return false;
-            defer cond_result.close(self.allocator);
-            const is_truthy = blk: {
-                if (cond_result.rows == null) break :blk false;
-                const first_row = cond_result.rows.?.next() catch break :blk false;
-                if (first_row == null) break :blk false;
-                var row = first_row.?;
-                defer row.deinit();
-                if (row.values.len == 0) break :blk false;
-                break :blk row.values[0].isTruthy();
-            };
-            return is_truthy;
-        }
-
-        // Evaluate condition as constant (no NEW/OLD references)
-        const when_sql = std.fmt.allocPrint(
-            self.allocator,
-            "SELECT ({s})",
-            .{cond},
-        ) catch return false;
-        defer self.allocator.free(when_sql);
-        var cond_result = self.execSQLUnlocked(when_sql) catch return false;
-        defer cond_result.close(self.allocator);
-        const is_truthy = blk: {
-            if (cond_result.rows == null) break :blk false;
-            const first_row = cond_result.rows.?.next() catch break :blk false;
-            if (first_row == null) break :blk false;
-            var row = first_row.?;
-            defer row.deinit();
-            if (row.values.len == 0) break :blk false;
-            break :blk row.values[0].isTruthy();
-        };
-        return is_truthy;
-    }
-
-    /// Substitute NEW.col and OLD.col references in a WHEN condition string with SQL literal
-    /// values.
-    fn substituteRowRefs(allocator: Allocator, cond: []const u8, ctx: TriggerRowContext) ![]u8 {
-        var result = std.ArrayListUnmanaged(u8).empty;
-        errdefer result.deinit(allocator);
-
-        var i: usize = 0;
-        while (i < cond.len) {
-            // Check for NEW. or OLD. prefix (case-insensitive, need at least 4 chars)
-            const has_new = i + 4 <= cond.len and std.ascii.eqlIgnoreCase(cond[i..][0..4], "new.");
-            const has_old = i + 4 <= cond.len and std.ascii.eqlIgnoreCase(cond[i..][0..4], "old.");
-
-            if (has_new or has_old) {
-                const is_new = has_new;
-                const values = if (is_new) ctx.new_values else ctx.old_values;
-
-                // Find the identifier after NEW. or OLD.
-                const name_start = i + 4;
-                var name_end = name_start;
-                while (name_end < cond.len and
-                    (std.ascii.isAlphanumeric(cond[name_end]) or cond[name_end] == '_'))
-                {
-                    name_end += 1;
-                }
-
-                if (name_end > name_start and values != null) {
-                    const col_name = cond[name_start..name_end];
-                    var col_idx: ?usize = null;
-                    for (ctx.col_names, 0..) |cn, ci| {
-                        if (std.ascii.eqlIgnoreCase(cn, col_name)) {
-                            col_idx = ci;
-                            break;
-                        }
-                    }
-                    if (col_idx) |ci| {
-                        if (ci < values.?.len) {
-                            const lit = try valueToSqlLiteral(allocator, values.?[ci]);
-                            defer allocator.free(lit);
-                            try result.appendSlice(allocator, lit);
-                            i = name_end;
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            try result.append(allocator, cond[i]);
-            i += 1;
-        }
-
-        return result.toOwnedSlice(allocator);
-    }
-
-    /// A row before and after a statement. `old` is null for INSERT, `new` for DELETE.
-    pub const ChangedRow = struct { old: ?[]const Value, new: ?[]const Value };
-
-    /// Fire the AFTER triggers of a statement that changed `rows`: those for each statement once,
-    /// and those for each row once for each row that their WHEN takes.
-    pub fn fireAfterTriggers(
-        self: *Database,
-        target: *const WriteTarget,
-        event: ast_mod.TriggerEvent,
-        rows: []const ChangedRow,
-        /// For UPDATE: the columns in SET. Null means all columns.
-        updated_columns: ?[]const []const u8,
-    ) void {
-        if (rows.len == 0) return;
-        const table_name = target.table.name;
-        const triggers =
-            self.catalog.listTriggersForTable(self.allocator, table_name, event, .after) catch
-                return;
-        defer {
-            for (triggers) |trigger| trigger.deinit();
-            self.allocator.free(triggers);
-        }
-        for (triggers) |trigger| {
-            if (!trigger.enabled) continue;
-            if (event == .update and !isUpdateOf(trigger.update_columns, updated_columns)) continue;
-            const row_count = if (trigger.level == .row) rows.len else 1;
-            for (rows[0..row_count]) |row| {
-                const context: TriggerRowContext = .{
-                    .col_names = target.names,
-                    .new_values = row.new,
-                    .old_values = row.old,
-                };
-                if (trigger.when_condition) |condition| {
-                    if (!self.evaluateTriggerWhenCondition(condition, context)) continue;
-                }
-                var result = self.execSQLUnlocked(trigger.body) catch continue;
-                result.close(self.allocator);
-            }
-        }
-    }
-
-    /// Whether an UPDATE of `updated` fires a trigger that is declared as UPDATE OF `columns`.
-    fn isUpdateOf(columns: []const []const u8, updated: ?[]const []const u8) bool {
-        if (columns.len == 0) return true;
-        for (updated orelse return true) |name| {
-            for (columns) |column| if (std.ascii.eqlIgnoreCase(column, name)) return true;
-        }
-        return false;
-    }
-
-    /// Fire all matching triggers for a table+event+timing combination.
-    /// row_count: how many rows were affected (used for ROW-level vs STATEMENT-level firing).
-    /// For STATEMENT-level triggers, fires exactly once regardless of row_count.
-    /// For ROW-level triggers, fires row_count times (or 0 if row_count is 0).
-    /// ctx: optional row context containing NEW/OLD values for WHEN condition evaluation.
-    /// skip_when_eval: if true, skip WHEN condition evaluation (caller has pre-evaluated it).
-    pub fn fireTriggers(
-        self: *Database,
-        table_name: []const u8,
-        event: ast_mod.TriggerEvent,
-        timing: ast_mod.TriggerTiming,
-        row_count: u64,
-        ctx: ?TriggerRowContext,
-        skip_when_eval: bool,
-        /// For UPDATE events: the columns actually being SET. null = all columns.
-        updated_cols: ?[]const []const u8,
-    ) void {
-        const triggers = self.catalog.listTriggersForTable(
-            self.allocator,
-            table_name,
-            event,
-            timing,
-        ) catch return;
-        defer {
-            for (triggers) |ti| ti.deinit();
-            self.allocator.free(triggers);
-        }
-
-        for (triggers) |trigger| {
-            if (!trigger.enabled) continue;
-
-            // UPDATE OF column_list enforcement: only fire if an updated column matches.
-            if (event == .update and trigger.update_columns.len > 0) {
-                if (updated_cols) |cols| {
-                    var matched = false;
-                    for (trigger.update_columns) |tc| {
-                        for (cols) |uc| {
-                            if (std.ascii.eqlIgnoreCase(tc, uc)) {
-                                matched = true;
-                                break;
-                            }
-                        }
-                        if (matched) break;
-                    }
-                    if (!matched) continue;
-                }
-                // updated_cols == null means "all columns" — fire regardless
-            }
-
-            // Evaluate WHEN condition if present (unless caller pre-evaluated it).
-            if (!skip_when_eval and trigger.when_condition != null) {
-                if (trigger.when_condition) |cond| {
-                    const has_row_ref = containsIgnoreCaseSubstring(cond, "new.") or
-                        containsIgnoreCaseSubstring(cond, "old.");
-
-                    // Build the condition SQL to evaluate — substitute row refs if context
-                    // available
-                    const eval_cond: []const u8 = if (has_row_ref and ctx != null)
-                        substituteRowRefs(self.allocator, cond, ctx.?) catch continue
-                    else if (has_row_ref)
-                        continue // No row context yet (e.g., BEFORE trigger) — always fire
-                    else
-                        self.allocator.dupe(u8, cond) catch continue;
-                    defer self.allocator.free(eval_cond);
-
-                    const when_sql = std.fmt.allocPrint(
-                        self.allocator,
-                        "SELECT ({s})",
-                        .{eval_cond},
-                    ) catch continue;
-                    defer self.allocator.free(when_sql);
-                    var cond_result = self.execSQLUnlocked(when_sql) catch continue;
-                    defer cond_result.close(self.allocator);
-                    const is_truthy = blk: {
-                        if (cond_result.rows == null) break :blk false;
-                        const first_row = cond_result.rows.?.next() catch break :blk false;
-                        if (first_row == null) break :blk false;
-                        var row = first_row.?;
-                        defer row.deinit();
-                        if (row.values.len == 0) break :blk false;
-                        break :blk row.values[0].isTruthy();
-                    };
-                    if (!is_truthy) continue;
-                }
-            }
-
-            const fire_count: u64 = switch (trigger.level) {
-                .statement => 1,
-                .row => if (row_count > 0) row_count else 1,
-            };
-
-            for (0..fire_count) |_| {
-                var result = self.execSQLUnlocked(trigger.body) catch continue;
-                result.close(self.allocator);
-            }
-        }
-    }
-
-    /// Helper function: case-insensitive substring search.
-    fn containsIgnoreCaseSubstring(haystack: []const u8, needle: []const u8) bool {
-        if (needle.len > haystack.len) return false;
-        var i: usize = 0;
-        while (i + needle.len <= haystack.len) : (i += 1) {
-            if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
-        }
-        return false;
-    }
-
     // ── UPDATE execution ───────────────────────
 
     fn executeUpdate(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
@@ -7121,11 +6797,15 @@ pub const Database = struct {
         try self.ssiRegisterRead(table.data_root_page_id);
         try self.ssiRegisterWrite(table.data_root_page_id);
 
-        // Fire BEFORE UPDATE triggers (STATEMENT fires once, ROW fires per row to be updated)
-        self.fireTriggers(table.name, .update, .before, 1, null, false, names);
+        const triggers: Triggers = try .load(self, arena, &target, .{ .update = names });
+        try triggers.beforeStatement();
 
         const updates =
             try self.collectUpdates(arena, &target, source.predicate, assignments, columns);
+        const changes = try updatedRows(arena.allocator(), updates);
+        if (try triggers.beforeRows(changes)) for (updates) |update| {
+            try self.checkUnchanged(table, update.key, update.old_data);
+        };
         const new_rows = try arena.allocator().alloc([]const Value, updates.len);
         for (updates, new_rows) |update, *new_row| new_row.* = update.new_values;
         const returned = if (plan.returning) |returning|
@@ -7140,9 +6820,22 @@ pub const Database = struct {
         if (updates.len > 0) {
             self.auto_vacuum.recordModification(table.name, 0, updates.len, 0) catch {};
         }
-        const changes = try updatedRows(arena.allocator(), updates);
-        self.fireAfterTriggers(&target, .update, changes, names);
+        try triggers.after(changes);
         return self.writeResult("UPDATE", updates.len, returned);
+    }
+
+    /// Refuse to write over what a trigger did to a row before the statement got to it.
+    pub fn checkUnchanged(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        row_key: []const u8,
+        old_data: []const u8,
+    ) EngineError!void {
+        var tree = BTree.init(self.pool, table.data_root_page_id);
+        const found = tree.get(self.allocator, row_key) catch return EngineError.StorageError;
+        const data = found orelse return EngineError.TriggeredDataChange;
+        defer self.allocator.free(data);
+        if (!std.mem.eql(u8, data, old_data)) return EngineError.TriggeredDataChange;
     }
 
     pub fn updateRows(
@@ -7374,10 +7067,14 @@ pub const Database = struct {
         try self.ssiRegisterRead(table.data_root_page_id);
         try self.ssiRegisterWrite(table.data_root_page_id);
 
-        // Fire BEFORE DELETE triggers (STATEMENT fires once, ROW fires per row to be deleted)
-        self.fireTriggers(table.name, .delete, .before, 1, null, false, null);
+        const triggers: Triggers = try .load(self, arena, &target, .{ .delete = true });
+        try triggers.beforeStatement();
 
         const deletes = try self.collectDeletes(arena.allocator(), &target, source.predicate);
+        const changes = try deletedRows(arena.allocator(), deletes);
+        if (try triggers.beforeRows(changes)) for (deletes) |stored| {
+            try self.checkUnchanged(table, stored.key, stored.data);
+        };
         const old_rows = try arena.allocator().alloc([]const Value, deletes.len);
         for (deletes, old_rows) |stored, *old_row| old_row.* = stored.values;
         const returned = if (plan.returning) |returning|
@@ -7392,8 +7089,7 @@ pub const Database = struct {
         if (deletes.len > 0) {
             self.auto_vacuum.recordModification(table.name, 0, 0, deletes.len) catch {};
         }
-        const changes = try deletedRows(arena.allocator(), deletes);
-        self.fireAfterTriggers(&target, .delete, changes, null);
+        try triggers.after(changes);
         return self.writeResult("DELETE", deletes.len, returned);
     }
 
@@ -7653,7 +7349,7 @@ pub const Database = struct {
             .add_column => |*add| self.addColumn(arena, table, &add.col_def, add.if_not_exists),
             .drop_column => |drop| self.dropColumn(arena, table, drop.name, drop.if_exists),
             .rename_column => |names| self.renameColumn(
-                arena.allocator(),
+                arena,
                 table,
                 names.old_name,
                 names.new_name,
@@ -7769,6 +7465,30 @@ pub const Database = struct {
         value.free(gpa);
     }
 
+    /// Triggers and policies keep the names of columns that they were made with. An UPDATE OF for a
+    /// column that has another name now would never fire.
+    fn checkRulesWithout(
+        self: *Database,
+        arena: *AstArena,
+        table_name: []const u8,
+        column: []const u8,
+    ) EngineError!void {
+        const gpa = arena.allocator();
+        if (try trigger_mod.namesColumn(self, arena, table_name, column)) {
+            return EngineError.AnalysisError;
+        }
+        const policies = self.catalog.listPoliciesForTable(gpa, table_name) catch |err|
+            return catalogError(err);
+        for (policies) |name| {
+            const policy = self.catalog.getPolicy(table_name, name) catch |err|
+                return catalogError(err);
+            defer policy.deinit();
+            for ([_]?[]const u8{ policy.using_expr, policy.with_check_expr }) |sql| {
+                if (namesColumn(sql orelse continue, column)) return EngineError.AnalysisError;
+            }
+        }
+    }
+
     fn dropColumn(
         self: *Database,
         arena: *AstArena,
@@ -7779,6 +7499,7 @@ pub const Database = struct {
         const dropped = table.columnIndex(name) orelse
             return if (!if_exists) EngineError.ColumnNotFound;
         if (table.columns.len == 1) return EngineError.AnalysisError;
+        try self.checkRulesWithout(arena, table.name, name);
 
         const gpa = arena.allocator();
         var columns: std.ArrayList(catalog_mod.ColumnInfo) = .empty;
@@ -8073,7 +7794,7 @@ pub const Database = struct {
 
     fn renameColumn(
         self: *Database,
-        gpa: Allocator,
+        arena: *AstArena,
         table: *const catalog_mod.TableInfo,
         old_name: []const u8,
         new_name: []const u8,
@@ -8082,7 +7803,9 @@ pub const Database = struct {
         if (table.columnIndex(new_name)) |other| {
             if (other != renamed) return EngineError.AnalysisError;
         }
+        try self.checkRulesWithout(arena, table.name, old_name);
 
+        const gpa = arena.allocator();
         const columns = try gpa.dupe(catalog_mod.ColumnInfo, table.columns);
         columns[renamed].name = new_name;
         for (columns) |*column| {
@@ -8472,15 +8195,10 @@ pub const Database = struct {
                 };
 
                 const statement = try self.beginWrite();
-                for (tr.names) |table_name| {
-                    self.truncateTable(table_name) catch |err| {
-                        try self.undoWrite(statement, err);
-                        return if (err == error.TableNotFound)
-                            EngineError.TableNotFound
-                        else
-                            rowWriteError(err);
-                    };
-                }
+                self.truncateTables(arena.?, tr.names) catch |err| {
+                    try self.undoWrite(statement, err);
+                    return err;
+                };
                 try self.finishWrite(statement);
 
                 arena.?.deinit();
@@ -8715,6 +8433,7 @@ pub const Database = struct {
                 var mutable_ct = ct;
                 mutable_ct.body =
                     try tokenizer_mod.unquoteString(infra_alloc.allocator(), ct.body);
+                try trigger_mod.check(self, arena.?, &mutable_ct);
                 self.catalog.createTrigger(mutable_ct) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => EngineError.TableAlreadyExists,
@@ -9238,24 +8957,49 @@ pub const Database = struct {
             else => {},
         }
 
-        // DML: analyze → plan → optimize → execute
-        const provider = self.schemaProvider();
-
-        var an = Analyzer.init(self.allocator, provider);
-        defer an.deinit();
-        an.analyze(stmt);
-        if (an.hasErrors()) return EngineError.AnalysisError;
-
-        var plnr = Planner.init(arena.?, provider);
-        const plan = plnr.plan(stmt) catch return EngineError.PlanError;
-
-        var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
-        const optimized = opt.optimize(plan) catch return EngineError.PlanError;
+        const plan = try self.planOf(arena.?, stmt);
 
         // Transfer arena ownership to executePlan — prevent errdefer double-free
         const owned_arena = arena.?;
         arena = null;
-        return self.executePlan(owned_arena, optimized);
+        return self.executePlan(owned_arena, plan);
+    }
+
+    /// The plan of a query, or of a statement that changes rows. `arena` owns it.
+    fn planOf(self: *Database, arena: *AstArena, stmt: ast_mod.Stmt) EngineError!LogicalPlan {
+        try self.checkStatement(stmt);
+        var planner = Planner.init(arena, self.schemaProvider());
+        const plan = planner.plan(stmt) catch return EngineError.PlanError;
+        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
+        return optimizer.optimize(plan) catch EngineError.PlanError;
+    }
+
+    /// Runs a query, or a statement that changes rows, as a part of the statement that is running.
+    /// The rows of a query are read and dropped.
+    pub fn runInside(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
+        assert(self.current_txn != null);
+        // The statement around this one still reads its tables.
+        const outer_schemas = self.schema_arena;
+        self.schema_arena = .init(self.allocator);
+        defer {
+            self.schema_arena.deinit();
+            self.schema_arena = outer_schemas;
+        }
+
+        const arena = try self.allocator.create(AstArena);
+        arena.* = .init(self.allocator);
+        const plan = self.planOf(arena, stmt) catch |err| {
+            arena.deinit();
+            self.allocator.destroy(arena);
+            return err;
+        };
+        var result = try self.executePlan(arena, plan);
+        defer result.close(self.allocator);
+        const rows = result.rows orelse return;
+        while (rows.next() catch |err| return rowError(err)) |next_row| {
+            var row = next_row;
+            row.deinit();
+        }
     }
 
     // ── VACUUM ──────────────────────────
@@ -27052,12 +26796,10 @@ test "CREATE TRIGGER with different timings" {
     defer result2.close(testing.allocator);
     try testing.expectEqualStrings("CREATE TRIGGER", result2.message);
 
-    // INSTEAD OF DELETE (for views)
-    var result3 = try db.exec(
+    // INSTEAD OF DELETE never ran.
+    try testing.expectError(EngineError.AnalysisError, db.exec(
         \\CREATE TRIGGER instead_del INSTEAD OF DELETE ON events FOR EACH ROW AS 'SELECT 1'
-    );
-    defer result3.close(testing.allocator);
-    try testing.expectEqualStrings("CREATE TRIGGER", result3.message);
+    ));
 }
 
 // ── Role Management Tests ──────────────────────

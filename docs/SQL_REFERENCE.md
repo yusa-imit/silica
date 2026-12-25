@@ -1047,25 +1047,38 @@ DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 ### CREATE TRIGGER
 
 ```sql
-CREATE TRIGGER trigger_name
-{BEFORE | AFTER} {INSERT | UPDATE | DELETE}
+CREATE [OR REPLACE] TRIGGER trigger_name
+{BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE}
 ON table_name
-[FOR EACH ROW]
+[FOR EACH {ROW | STATEMENT}]
 [WHEN (condition)]
-BEGIN
-    -- Trigger body (Silica Function Language)
-END;
+AS 'statement; ...';
 ```
 
-**Example:**
+The body has one or more `INSERT`, `UPDATE`, `DELETE`, `MERGE` or `SELECT` statements. Double the
+quotes in it. In a trigger for each row, `NEW.column` and `OLD.column` stand for the values of the row
+after and before the change, in WHEN and in the body. INSERT has no `OLD`, and DELETE has no `NEW`.
+
 ```sql
-CREATE TRIGGER update_timestamp
-BEFORE UPDATE ON posts
+CREATE TRIGGER note_price
+AFTER UPDATE OF price ON products
 FOR EACH ROW
-BEGIN
-    NEW.updated_at = current_timestamp;
-END;
+WHEN (NEW.price <> OLD.price)
+AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD.price, NEW.price)';
 ```
+
+- The body is a part of the statement that fired the trigger. An error in the body or in WHEN is an
+  error of that statement, and nothing of it stays.
+- Triggers for each statement run once, also if no row changes: BEFORE ones first and AFTER ones last.
+  Triggers for each row run row by row. For the same row, they go by name. BEFORE triggers run for all
+  rows before the first row is written.
+- A trigger can fire others and itself, up to 32 deep.
+- A BEFORE trigger that changes the row itself is an error (`TriggeredDataChange`, SQLSTATE 27000), and
+  a trigger cannot give the new row other values.
+- `INSTEAD OF` is not supported. ALTER TABLE does not rename or drop a column that a trigger names.
+- Without FOR EACH, a trigger is for each statement.
+
+`ALTER TRIGGER trigger_name {ENABLE | DISABLE}` turns a trigger on and off.
 
 ### DROP TRIGGER
 

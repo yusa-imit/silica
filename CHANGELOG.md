@@ -181,6 +181,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Triggers read the row that changes, and an error in one is an error.** `NEW.x` and `OLD.x` in the
+  body of a trigger were never replaced, so an audit trigger failed each time and nobody was told: the
+  statement had success, and the log stayed empty. If you count on a trigger, look whether its rows are
+  there. After the update, a trigger that cannot run stops the statement that fires it. `ALTER TRIGGER
+  name DISABLE` lets the statement through. Also new, as in PostgreSQL:
+  - WHEN is checked for each trigger and each row, for BEFORE triggers too.
+  - A body can have more than one statement. The first one ran, and the others were left out.
+  - Triggers for each row go row by row. Triggers for each statement run also if no row changes.
+    TRUNCATE triggers run.
+  - CREATE TRIGGER refuses what cannot run: a table, a column, `NEW` or `OLD` that is not there, and
+    INSTEAD OF, which never ran.
+  - A trigger without FOR EACH is for each statement. It was for each row. Triggers that a database
+    already has stay as they are.
+  - ALTER TABLE does not rename or drop a column that a trigger or a policy names.
 - **Row level security holds for every query.** The policies of a table counted only in
   `SELECT * FROM t` with nothing but a WHERE. ORDER BY, `count(*)`, JOIN, GROUP BY, LIMIT, a subquery
   and a view showed all rows. If a table has policies that keep rows from somebody, check who could

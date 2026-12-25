@@ -3291,8 +3291,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_on);
         const table_name = try self.expectIdentifier();
 
-        // Parse FOR EACH [ROW | STATEMENT] (default ROW)
-        var level: ast.TriggerLevel = .row;
+        // Parse FOR EACH [ROW | STATEMENT]. As in PostgreSQL, STATEMENT is the default.
+        var level: ast.TriggerLevel = .statement;
         if (self.match(.kw_for)) {
             _ = try self.expect(.kw_each);
             if (self.match(.kw_row)) {

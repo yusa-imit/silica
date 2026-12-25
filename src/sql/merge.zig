@@ -13,8 +13,10 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
+const trigger = @import("trigger.zig");
+const Triggers = trigger.Triggers;
 
-const ChangedRow = Database.ChangedRow;
+const ChangedRow = trigger.ChangedRow;
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const RowScan = Database.RowScan;
@@ -69,7 +71,8 @@ pub fn execute(
         .delete_policies = deletes.existing,
     };
     try merge.readClauses();
-    merge.fireBeforeTriggers();
+    merge.triggers = try .load(db, arena, &target, try merge.events());
+    try merge.triggers.beforeStatement();
     try merge.readSource(plan);
     try merge.visitTarget();
     try merge.visitSource();
@@ -116,7 +119,8 @@ const Merge = struct {
     pair: Row = undefined,
     updates: std.ArrayList(RowUpdate) = .empty,
     deletes: std.ArrayList(RowScan.StoredEntry) = .empty,
-    inserts: std.ArrayList([]Value) = .empty,
+    inserts: std.ArrayList(ChangedRow) = .empty,
+    triggers: Triggers = undefined,
 
     /// Finds the columns that the clauses write. This does not need a row, so a wrong name is an
     /// error for empty tables too.
@@ -259,7 +263,7 @@ const Merge = struct {
                     const values =
                         try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, &row);
                     try self.db.checkNewRow(gpa, target, values);
-                    try self.inserts.append(gpa, values);
+                    try self.inserts.append(gpa, .{ .old = null, .new = values });
                 },
                 .update, .delete => unreachable, // The parser refuses them here.
             }
@@ -323,50 +327,44 @@ const Merge = struct {
     fn write(self: *Merge) EngineError!void {
         const db = self.db;
         const gpa = self.arena.allocator();
-        try db.deleteRows(&self.target.table, self.deletes.items);
-        try db.updateRows(&self.target.table, self.updates.items);
-        const written =
-            try db.insertRows(self.arena, self.insert_target, self.inserts.items, null);
-        assert(written.inserted.len == self.inserts.items.len);
+        const table = &self.target.table;
+        const deleted = try Database.deletedRows(gpa, self.deletes.items);
+        const updated = try Database.updatedRows(gpa, self.updates.items);
+        const changes =
+            try std.mem.concat(gpa, ChangedRow, &.{ deleted, updated, self.inserts.items });
+        if (try self.triggers.beforeRows(changes)) {
+            for (self.deletes.items) |row| try db.checkUnchanged(table, row.key, row.data);
+            for (self.updates.items) |row| try db.checkUnchanged(table, row.key, row.old_data);
+        }
+
+        try db.deleteRows(table, self.deletes.items);
+        try db.updateRows(table, self.updates.items);
+        const inserts = self.inserts.items;
+        _ = try db.insertRows(self.arena, self.insert_target, inserts, null, &self.triggers);
         db.auto_vacuum.recordModification(
             self.target.table.name,
             self.inserts.items.len,
             self.updates.items.len,
             self.deletes.items.len,
         ) catch {};
-
-        const deleted = try Database.deletedRows(gpa, self.deletes.items);
-        const updated = try Database.updatedRows(gpa, self.updates.items);
-        db.fireAfterTriggers(self.target, .insert, written.inserted, null);
-        db.fireAfterTriggers(self.target, .update, updated, try self.updatedColumns(gpa));
-        db.fireAfterTriggers(self.target, .delete, deleted, null);
+        try self.triggers.after(changes);
     }
 
-    fn fireBeforeTriggers(self: *Merge) void {
-        const table = self.target.table.name;
-        for ([_]ast.TriggerEvent{ .insert, .update, .delete }) |event| {
-            for (self.clauses) |clause| {
-                const clause_event: ast.TriggerEvent = switch (clause.action) {
-                    .nothing => continue,
-                    .insert => .insert,
-                    .update => .update,
-                    .delete => .delete,
-                };
-                if (clause_event != event) continue;
-                self.db.fireTriggers(table, event, .before, 1, null, false, null);
-                break;
-            }
-        }
-    }
-
-    /// The columns that some clause updates, for the triggers.
-    fn updatedColumns(self: *Merge, gpa: Allocator) Allocator.Error![]const []const u8 {
+    /// What the clauses can do. An UPDATE counts for all columns that one of them sets.
+    fn events(self: *Merge) Allocator.Error!trigger.Events {
+        var result: trigger.Events = .{};
         var names: std.ArrayList([]const u8) = .empty;
-        for (self.clauses) |clause| if (clause.action == .update) {
-            for (clause.action.update.columns) |column| {
-                try names.append(gpa, self.target.names[column]);
-            }
+        for (self.clauses) |clause| switch (clause.action) {
+            .nothing => {},
+            .insert => result.insert = true,
+            .delete => result.delete = true,
+            .update => |update| {
+                for (update.columns) |column| {
+                    try names.append(self.arena.allocator(), self.target.names[column]);
+                }
+                result.update = names.items;
+            },
         };
-        return names.items;
+        return result;
     }
 };
