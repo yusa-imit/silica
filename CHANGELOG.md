@@ -181,6 +181,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **A join read columns of the wrong table.** Rows had column names without the table, and the
+  first column of that name won: `SELECT users.id, posts.id FROM users JOIN posts ON posts.uid =
+  users.id` gave the same id twice, and `WHERE posts.id = 3` compared `users.id`. Only an alias on
+  every table avoided it. Every column has the name of its table or alias now, and a name that no
+  column has is an error. The same fix covers:
+  - `ON` with the right table first, such as `ON p.uid = u.id`, which found no rows.
+  - RIGHT and FULL joins, which lost rows, and outer joins with an empty table.
+  - `SELECT *` and `t.*` beside other columns, and in joins of three tables.
+  - Unknown and ambiguous names in subqueries, in WITH and in queries in FROM. They were not
+    checked, and some answered with another column.
+  - Subqueries that use a column of the query around them in the SELECT list.
+- A join of a NUMERIC column with an INTEGER or REAL column found no rows.
+- `NATURAL JOIN`, and a JOIN without `ON`, gave every pair of rows. They are syntax errors now.
 - **Text after a statement is an error.** The parser left it out, so `DELETE FROM t WEHRE id = 1`
   deleted every row and `UPDATE t SET a = 0 WHERE id = 1 ADN b = 2` changed too many. `JOIN ... USING`
   and other SQL that silica does not know was left out in the same way. Also an error: a block

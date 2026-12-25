@@ -318,3 +318,304 @@ test "DELETE and UPDATE leave rows alone whose condition is unknown" {
     try session.run("DELETE FROM d WHERE k NOT BETWEEN 5 AND 6 AND k IS NULL");
     try session.expect("SELECT k FROM d ORDER BY k", "1;NULL");
 }
+
+test "a join keeps columns of the same name apart" {
+    var session = try Session.init(&.{
+        "CREATE TABLE users (id INTEGER, name TEXT)",
+        "CREATE TABLE posts (id INTEGER, uid INTEGER, title TEXT)",
+        "INSERT INTO users VALUES (1, 'kim'), (2, 'lee'), (3, 'park')",
+        "INSERT INTO posts VALUES (10, 1, 'hi'), (11, 2, 'yo'), (12, 1, 'ok'), (3, 9, 'no')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT users.id, posts.id FROM users JOIN posts ON posts.uid = users.id ORDER " ++
+            "BY posts.id",
+        "1|10;2|11;1|12",
+    );
+    try session.expect(
+        "SELECT posts.id, users.id FROM users JOIN posts ON users.id = posts.uid ORDER " ++
+            "BY posts.id",
+        "10|1;11|2;12|1",
+    );
+    try session.expect(
+        "SELECT u.id, p.id FROM posts p JOIN users u ON p.uid = u.id ORDER BY p.id",
+        "1|10;2|11;1|12",
+    );
+    try session.expect(
+        "SELECT users.id, p.id FROM users JOIN posts p ON p.uid = users.id ORDER BY p.id",
+        "1|10;2|11;1|12",
+    );
+    try session.expect(
+        "SELECT * FROM users JOIN posts ON posts.uid = users.id ORDER BY posts.id",
+        "1|kim|10|1|hi;2|lee|11|2|yo;1|kim|12|1|ok",
+    );
+    try session.expect(
+        "SELECT posts.*, users.id FROM users JOIN posts ON posts.uid = users.id ORDER BY " ++
+            "posts.id",
+        "10|1|hi|1;11|2|yo|2;12|1|ok|1",
+    );
+    try session.expect(
+        "SELECT name, posts.id FROM users JOIN posts ON uid = users.id WHERE users.id = " ++
+            "1 ORDER BY title",
+        "kim|10;kim|12",
+    );
+    try session.expect(
+        "SELECT name, title FROM users JOIN posts ON uid = users.id WHERE posts.id = 11",
+        "lee|yo",
+    );
+    try session.expect(
+        "SELECT name, title FROM users JOIN posts ON uid = users.id WHERE posts.id = 3",
+        "",
+    );
+    try session.expect(
+        "SELECT a.id, b.id FROM users a, users b WHERE a.id < b.id ORDER BY a.id, b.id",
+        "1|2;1|3;2|3",
+    );
+    try session.expect(
+        "SELECT u.id, count(*) FROM users u JOIN posts p ON p.uid = u.id GROUP BY u.id " ++
+            "ORDER BY u.id",
+        "1|2;2|1",
+    );
+    try session.expect(
+        "SELECT p.uid, max(p.id) FROM users u JOIN posts p ON p.uid = u.id GROUP BY " ++
+            "p.uid ORDER BY p.uid",
+        "1|12;2|11",
+    );
+    try session.expect(
+        "SELECT DISTINCT u.id FROM posts p JOIN users u ON p.uid = u.id ORDER BY u.id",
+        "1;2",
+    );
+    try session.expect(
+        "SELECT u.id, p.id FROM users u JOIN posts p ON p.uid = u.id AND p.id > 10 ORDER BY p.id",
+        "2|11;1|12",
+    );
+    try session.expectError(error.AnalysisError, "SELECT id FROM users JOIN posts ON uid " ++
+        "= users.id");
+    try session.expectError(error.AnalysisError, "SELECT name FROM users JOIN posts ON uid = id");
+    try session.expectError(error.AnalysisError, "SELECT users.id FROM users u");
+    try session.expectError(error.AnalysisError, "SELECT posts.id FROM users");
+    try session.expectError(error.AnalysisError, "SELECT users.title FROM users JOIN " ++
+        "posts ON uid = users.id");
+    try session.expectError(error.AnalysisError, "SELECT nope FROM users");
+    try session.expectError(error.AnalysisError, "SELECT users.id FROM users, users");
+}
+
+test "an outer join keeps the rows without a partner" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER, p TEXT)",
+        "CREATE TABLE b (id INTEGER, x INTEGER, q TEXT)",
+        "CREATE TABLE none (id INTEGER)",
+        "INSERT INTO a VALUES (1, 10, 'a1'), (2, 20, 'a2'), (3, 30, 'a3'), (NULL, 40, 'a4')",
+        "INSERT INTO b VALUES (1, 1, 'b1'), (2, 2, 'b2'), (2, 22, 'b3'), (4, 4, 'b4'), " ++
+            "(NULL, 5, 'b5')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT p, q FROM a JOIN b ON a.id = b.id ORDER BY q",
+        "a1|b1;a2|b2;a2|b3",
+    );
+    try session.expect(
+        "SELECT p, q FROM a LEFT JOIN b ON a.id = b.id ORDER BY p, q",
+        "a1|b1;a2|b2;a2|b3;a3|NULL;a4|NULL",
+    );
+    try session.expect(
+        "SELECT p, q FROM a RIGHT JOIN b ON a.id = b.id ORDER BY q",
+        "a1|b1;a2|b2;a2|b3;NULL|b4;NULL|b5",
+    );
+    try session.expect(
+        "SELECT p, q FROM a FULL JOIN b ON a.id = b.id ORDER BY p, q",
+        "a1|b1;a2|b2;a2|b3;a3|NULL;a4|NULL;NULL|b4;NULL|b5",
+    );
+    try session.expect(
+        "SELECT p, q FROM a LEFT JOIN b ON a.id = b.id AND b.x > 2 ORDER BY p",
+        "a1|NULL;a2|b3;a3|NULL;a4|NULL",
+    );
+    try session.expect(
+        "SELECT p, q FROM a LEFT JOIN b ON a.id = b.id AND a.x > 10 ORDER BY p, q",
+        "a1|NULL;a2|b2;a2|b3;a3|NULL;a4|NULL",
+    );
+    try session.expect("SELECT p, q FROM a LEFT JOIN b ON a.id = b.id WHERE b.x > 2", "a2|b3");
+    try session.expect(
+        "SELECT p, q FROM a LEFT JOIN b ON a.id = b.id WHERE b.id IS NULL ORDER BY p",
+        "a3|NULL;a4|NULL",
+    );
+    try session.expect(
+        "SELECT p, q FROM a RIGHT JOIN b ON a.id = b.id WHERE a.x = 20 ORDER BY q",
+        "a2|b2;a2|b3",
+    );
+    try session.expect(
+        "SELECT p, q FROM a FULL JOIN b ON a.id = b.id AND b.x > 20 ORDER BY p, q",
+        "a1|NULL;a2|b3;a3|NULL;a4|NULL;NULL|b1;NULL|b2;NULL|b4;NULL|b5",
+    );
+    try session.expect(
+        "SELECT * FROM a LEFT JOIN none ON a.id = none.id ORDER BY x",
+        "1|10|a1|NULL;2|20|a2|NULL;3|30|a3|NULL;NULL|40|a4|NULL",
+    );
+    try session.expect(
+        "SELECT * FROM none RIGHT JOIN a ON a.id = none.id WHERE x < 20",
+        "NULL|1|10|a1",
+    );
+    try session.expect("SELECT count(*) FROM none FULL JOIN none n ON none.id = n.id", "0");
+}
+
+test "a join of three tables" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER)",
+        "CREATE TABLE b (id INTEGER, x INTEGER)",
+        "CREATE TABLE c (id INTEGER, x INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO b VALUES (1, 1), (2, 2), (2, 22), (4, 4)",
+        "INSERT INTO c VALUES (2, 200), (3, 300), (4, 400)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM a, b, c WHERE a.id = b.id AND b.id = c.id ORDER BY b.x",
+        "2|20|2|2|2|200;2|20|2|22|2|200",
+    );
+    try session.expect(
+        "SELECT * FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id ORDER BY b.x",
+        "2|20|2|2|2|200;2|20|2|22|2|200",
+    );
+    try session.expect(
+        "SELECT c.x, b.x, a.x FROM a JOIN b ON a.id = b.id JOIN c ON a.id = c.id ORDER BY b.x",
+        "200|2|20;200|22|20",
+    );
+    try session.expect(
+        "SELECT * FROM a LEFT JOIN b ON a.id = b.id LEFT JOIN c ON b.id = c.id ORDER BY " ++
+            "a.id, b.x",
+        "1|10|1|1|NULL|NULL;2|20|2|2|2|200;2|20|2|22|2|200;3|30|NULL|NULL|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT * FROM a LEFT JOIN b ON a.id = b.id RIGHT JOIN c ON a.id = c.id ORDER BY " ++
+            "c.id, b.x",
+        "2|20|2|2|2|200;2|20|2|22|2|200;3|30|NULL|NULL|3|300;NULL|NULL|NULL|NULL|4|400",
+    );
+    try session.expect(
+        "SELECT * FROM a FULL JOIN b ON a.id = b.id FULL JOIN c ON a.id = c.id ORDER BY " ++
+            "a.id, b.x, c.x",
+        "" ++
+            "1|10|1|1|NULL|NULL;2|20|2|2|2|200;2|20|2|22|2|200;3|30|NULL|NULL|3|300;" ++
+            "NULL|NULL|4|4|NULL|NULL;NULL|NULL|NULL|NULL|4|400",
+    );
+}
+
+test "a query in FROM has only the columns that it selects" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER)",
+        "CREATE TABLE b (id INTEGER, x INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO b VALUES (1, 1), (2, 2), (2, 22), (4, 4)",
+        "CREATE VIEW v AS SELECT a.id AS aid, b.id AS bid, b.x FROM a JOIN b ON a.id = b.id",
+        "CREATE VIEW w AS WITH q AS (SELECT id FROM a WHERE id > 1) SELECT id FROM q",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT s.id, s.y FROM (SELECT a.id, b.x AS y FROM a JOIN b ON a.id = b.id) s " ++
+            "ORDER BY s.y",
+        "1|1;2|2;2|22",
+    );
+    try session.expect(
+        "SELECT * FROM (SELECT a.id AS aid, b.* FROM a JOIN b ON a.id = b.id) s ORDER BY x",
+        "1|1|1;2|2|2;2|2|22",
+    );
+    try session.expect(
+        "SELECT a.id, s.n FROM a JOIN (SELECT id, count(*) AS n FROM b GROUP BY id) s ON " ++
+            "s.id = a.id ORDER BY a.id",
+        "1|1;2|2",
+    );
+    try session.expect(
+        "SELECT a.id, s.n FROM a LEFT JOIN (SELECT id, count(*) AS n FROM b GROUP BY id) " ++
+            "s ON s.id = a.id ORDER BY a.id",
+        "1|1;2|2;3|NULL",
+    );
+    try session.expect(
+        "WITH q AS (SELECT id, x FROM a) SELECT q.id, b.x FROM q JOIN b ON q.id = b.id " ++
+            "ORDER BY b.x",
+        "1|1;2|2;2|22",
+    );
+    try session.expect(
+        "WITH q (k, y) AS (SELECT id, x FROM a) SELECT k, y, x FROM q JOIN b ON k = b.id " ++
+            "ORDER BY x",
+        "1|10|1;2|20|2;2|20|22",
+    );
+    try session.expect(
+        "WITH q AS (SELECT id FROM a), r AS (SELECT id FROM q WHERE id > 2) SELECT q.id, " ++
+            "r.id FROM q, r ORDER BY q.id",
+        "1|3;2|3;3|3",
+    );
+    try session.expect("SELECT * FROM v ORDER BY x", "1|1|1;2|2|2;2|2|22");
+    try session.expect(
+        "SELECT v.aid, b.x FROM v JOIN b ON b.id = v.bid WHERE v.x = 22 ORDER BY b.x",
+        "2|2;2|22",
+    );
+    try session.expect("SELECT w.id, b.x FROM w JOIN b ON b.id = w.id ORDER BY b.x", "2|2;2|22");
+    try session.expectError(error.AnalysisError, "SELECT s.x FROM (SELECT id FROM a) s");
+    try session.expectError(error.AnalysisError, "SELECT a.id FROM (SELECT id FROM a) s");
+    try session.expectError(error.AnalysisError, "SELECT id FROM v");
+    try session.expectError(error.AnalysisError, "SELECT * FROM (SELECT id FROM a WHERE " ++
+        "id = b.id) s, b");
+    try session.expectError(error.AnalysisError, "WITH q (k, y) AS (SELECT id, x FROM a) " ++
+        "SELECT id FROM q");
+    try session.expectError(error.AnalysisError, "WITH q AS (SELECT nope FROM a) SELECT 1");
+    try session.expectError(error.AnalysisError, "WITH q (k, y, z) AS (SELECT id, x FROM " ++
+        "a) SELECT k FROM q");
+    try session.expectError(error.AnalysisError, "SELECT id, x FROM a UNION SELECT id FROM b");
+}
+
+test "a subquery sees the row of the query around it" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER)",
+        "CREATE TABLE b (id INTEGER, x INTEGER)",
+        "CREATE TABLE c (id INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO b VALUES (1, 1), (2, 2), (2, 22), (4, 4)",
+        "INSERT INTO c VALUES (2), (3)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id) ORDER BY id",
+        "1;2",
+    );
+    try session.expect(
+        "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id)",
+        "3",
+    );
+    try session.expect(
+        "SELECT id, (SELECT count(*) FROM b WHERE b.id = a.id) FROM a ORDER BY id",
+        "1|1;2|2;3|0",
+    );
+    try session.expect(
+        "SELECT id, (SELECT max(b.x) FROM b JOIN c ON b.id = c.id WHERE b.id = a.id) " ++
+            "FROM a ORDER BY id",
+        "1|NULL;2|22;3|NULL",
+    );
+    try session.expect(
+        "SELECT id FROM a WHERE id IN (SELECT id FROM b WHERE x < a.x) ORDER BY id",
+        "1;2",
+    );
+    try session.expect(
+        "SELECT id FROM a WHERE x IN (SELECT a.x FROM b WHERE b.id = a.id) ORDER BY id",
+        "1;2",
+    );
+    try session.expect(
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND EXISTS " ++
+            "(SELECT 1 FROM c WHERE c.id = a.id))",
+        "2",
+    );
+    try session.expect(
+        "SELECT o.id FROM a o WHERE x > (SELECT avg(x) FROM a WHERE id <> o.id) ORDER BY o.id",
+        "3",
+    );
+    try session.expect(
+        "SELECT u.id, (SELECT count(*) FROM a WHERE a.id > u.id) FROM a u ORDER BY u.id",
+        "1|2;2|1;3|0",
+    );
+    try session.expectError(error.AnalysisError, "SELECT id FROM a WHERE id IN (SELECT " ++
+        "nope FROM b)");
+    try session.expectError(error.AnalysisError, "SELECT id FROM a WHERE id IN (SELECT " ++
+        "a.nope FROM b)");
+    try session.expectError(error.AnalysisError, "SELECT id FROM a WHERE EXISTS (SELECT 1 " ++
+        "FROM b JOIN c ON b.id = c.id WHERE id = " ++
+        "2)");
+    try session.expectError(error.AnalysisError, "DELETE FROM a WHERE id IN (SELECT nope FROM b)");
+}

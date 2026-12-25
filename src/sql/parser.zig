@@ -1311,7 +1311,11 @@ pub const Parser = struct {
     fn parseJoin(self: *Parser) Error!ast.JoinClause {
         var join_type: ast.JoinType = .inner;
 
-        if (self.match(.kw_natural)) {}
+        if (self.check(.kw_natural)) {
+            const text = "NATURAL JOIN is not supported, name the columns with ON";
+            try self.addError(self.peek(), text);
+            return error.ParseFailed;
+        }
 
         if (self.match(.kw_inner)) {
             join_type = .inner;
@@ -1334,6 +1338,10 @@ pub const Parser = struct {
         var on_condition: ?*const ast.Expr = null;
         if (self.match(.kw_on)) {
             on_condition = try self.parseExpr(0);
+        } else if (join_type != .cross) {
+            const text = "expected 'ON' and a condition after the table of a JOIN";
+            try self.addError(self.peek(), text);
+            return error.ParseFailed;
         }
 
         return .{
