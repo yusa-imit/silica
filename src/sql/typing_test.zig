@@ -111,7 +111,6 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "sin(1)",
         "sqrt(4)",
         "tan(1)",
-        "to_number('12', '99')",
         "trunc(r)",
         "trunc(3)",
         "ts_rank(to_tsvector('a'), to_tsquery('a'))",
@@ -135,6 +134,8 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "avg(id) OVER (ORDER BY id)",
     } },
     .{ .numeric, .untyped, &.{
+        "to_number('12', '99')",
+        "extract(YEAR FROM ts)",
         "abs(n)",
         "ceil(n)",
         "floor(n)",
@@ -272,6 +273,7 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "last_value(ts) OVER (ORDER BY id)",
     } },
     .{ .interval, .untyped, &.{
+        "date_trunc('hour', iv)",
         "age(ts, ts)",
         "iv + iv",
         "iv - iv",

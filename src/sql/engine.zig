@@ -2027,6 +2027,7 @@ pub const Database = struct {
             .isolation = isolation,
             .allocator = self.allocator,
         };
+        self.setTransactionTime();
 
         // For REPEATABLE READ / SERIALIZABLE, take snapshot at BEGIN time
         if (isolation != .read_committed) {
@@ -7575,6 +7576,10 @@ pub const Database = struct {
         return renamed.items;
     }
 
+    fn setTransactionTime(self: *Database) void {
+        self.catalog.transaction_time = Io.Clock.real.now(self.io).toMicroseconds();
+    }
+
     /// Has to run for each statement: a `Database` can be moved between two of them.
     fn setStatementContext(self: *Database) void {
         self.subquery_evaluator_vtable = .{
@@ -7586,6 +7591,7 @@ pub const Database = struct {
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
         // For txid_current(). A statement outside of an explicit transaction has no xid here.
         self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;
+        if (self.current_txn == null) self.setTransactionTime();
     }
 
     /// A query inside an expression, for one row of the query around it.
