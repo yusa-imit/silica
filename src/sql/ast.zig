@@ -604,6 +604,9 @@ pub const SetOpType = enum {
 pub const SetOperation = struct {
     op: SetOpType,
     right: *const SelectStmt,
+    /// What the values of each column become, if one side has another type than the other. The
+    /// parser does not know the types: `typing.shareTypes` fills them in. Null is as they are.
+    types: []const ?TypeName = &.{},
 };
 
 /// GROUP BY specification supporting ROLLUP, CUBE, and GROUPING SETS.

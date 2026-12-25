@@ -10,7 +10,8 @@ const Expr = ast.Expr;
 ///
 /// `mapper` is a pointer to a type with `Error` and `expr`, which gets the outermost expressions
 /// and calls `children` for those inside them. `enters_queries` tells whether the expressions of
-/// queries inside expressions belong to it.
+/// queries inside expressions belong to it. With `setOperation`, it gets the set operations too,
+/// after the queries inside them.
 pub fn map(
     arena: Allocator,
     mapper: anytype,
@@ -25,6 +26,10 @@ pub fn map(
             if (pointer.size == .one) {
                 const copy = try arena.create(pointer.child);
                 copy.* = try map(arena, mapper, pointer.child, value.*);
+                const is_set = pointer.child == ast.SetOperation;
+                if (is_set and @hasDecl(@TypeOf(mapper.*), "setOperation")) {
+                    try mapper.setOperation(value, copy);
+                }
                 return copy;
             }
             const copy = try arena.alloc(pointer.child, value.len);
@@ -64,10 +69,12 @@ pub fn children(
 }
 
 /// Whether something holds for one of the expressions in `value`. `context.holds` gives null to
-/// be asked about the expressions inside. `enters_queries` is as for `map`.
+/// be asked about the expressions inside. `enters_queries` is as for `map`. With `holdsFor`, the
+/// context is asked about the types of all other nodes too.
 pub fn any(context: anytype, comptime T: type, value: T) bool {
     if (T == *const Expr) return context.holds(value) orelse any(context, Expr, value.*);
     if (T == *const ast.SelectStmt and !@TypeOf(context).enters_queries) return false;
+    if (@hasDecl(@TypeOf(context), "holdsFor") and context.holdsFor(T)) return true;
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             if (T == []const u8) return false;

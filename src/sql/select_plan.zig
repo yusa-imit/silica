@@ -108,8 +108,9 @@ pub fn planQuery(
     }
 
     // INTERSECT comes before the others, which go from left to right.
-    try combineSides(planner, &sides, &operations, true);
-    try combineSides(planner, &sides, &operations, false);
+    const types = stmt.set_operation.?.types;
+    try combineSides(planner, &sides, &operations, types, true);
+    try combineSides(planner, &sides, &operations, types, false);
     assert(sides.items.len == 1);
     return orderSetOperation(planner, stmt, sides.items[0]);
 }
@@ -118,6 +119,7 @@ fn combineSides(
     planner: *Planner,
     sides: *std.ArrayListUnmanaged(*const PlanNode),
     operations: *std.ArrayListUnmanaged(ast.SetOpType),
+    types: []const ?ast.TypeName,
     only_intersect: bool,
 ) PlanError!void {
     assert(sides.items.len == operations.items.len + 1);
@@ -131,6 +133,7 @@ fn combineSides(
             .op = operations.orderedRemove(i),
             .left = sides.items[i],
             .right = sides.orderedRemove(i + 1),
+            .types = types,
         } });
     }
 }

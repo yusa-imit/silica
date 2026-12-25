@@ -41,6 +41,9 @@ fn plain(column_type: ColumnType) Target {
 pub const Error = Allocator.Error || error{
     /// Views read views too deep.
     StatementTooComplex,
+    /// Values that share a place have types that have nothing in common, such as a date and a
+    /// number in one COALESCE.
+    TypesDiffer,
 };
 
 /// `arena` owns the result. `parameters` has the types that the client gives, and gets the ones
@@ -60,6 +63,176 @@ pub fn describe(
     };
     return .{ .columns = try typing.statement(stmt), .parameters = parameters };
 }
+
+/// A statement in which values that share a place have the same type: the results of a CASE, the
+/// arguments of COALESCE, the rows of VALUES, the elements of an array, and both sides of a UNION.
+/// PostgreSQL gives them their type before the statement runs. Without it,
+/// `greatest(d, '2024-1-1')` takes a date or a text, and 1 is an integer beside 2.5.
+///
+/// `outer` has the columns that a query can read beside those of its tables. `arena` owns what is
+/// new.
+pub fn shareTypes(
+    arena: *ast.AstArena,
+    db_catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    stmt: ast.Stmt,
+    outer: []const Column,
+) Error!ast.Stmt {
+    if (!rewrite.any(SharedPlaces{}, ast.Stmt, stmt)) return stmt;
+    var shared: Shared = .{ .arena = arena.allocator() };
+    var typing: Typing = .{
+        .arena = arena,
+        .catalog = db_catalog,
+        .schema = schema,
+        .parameters = &.{},
+        .shared = &shared,
+        .outer = .{ .columns = outer },
+    };
+    _ = try typing.statement(stmt);
+    return rewrite.map(shared.arena, &shared, ast.Stmt, stmt);
+}
+
+/// As `shareTypes`, for an expression that can read `columns`.
+pub fn shareTypesIn(
+    arena: *ast.AstArena,
+    db_catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    expr: *const Expr,
+    columns: []const Column,
+) Error!*const Expr {
+    if (!rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
+    var shared: Shared = .{ .arena = arena.allocator() };
+    var typing: Typing = .{
+        .arena = arena,
+        .catalog = db_catalog,
+        .schema = schema,
+        .parameters = &.{},
+        .shared = &shared,
+    };
+    _ = try typing.typeOf(expr, &.{ .columns = columns });
+    return shared.expr(expr);
+}
+
+/// Finds the places whose values share a type.
+const SharedPlaces = struct {
+    pub const enters_queries = true;
+
+    pub fn holds(_: SharedPlaces, expr: *const Expr) ?bool {
+        switch (expr.*) {
+            .case_expr, .array_constructor => return true,
+            .function_call => |call| if (isShared(call.name)) return true,
+            .window_function => |call| if (takesDefault(call.name)) return true,
+            else => {},
+        }
+        return null;
+    }
+
+    pub fn holdsFor(_: SharedPlaces, comptime T: type) bool {
+        return T == ast.SetOperation or T == @FieldType(ast.TableRef, "values_table");
+    }
+
+    fn isShared(name: []const u8) bool {
+        for ([_][]const u8{ "coalesce", "greatest", "least" }) |shared| {
+            if (std.ascii.eqlIgnoreCase(name, shared)) return true;
+        }
+        return false;
+    }
+
+    /// Whether the third argument is a value for the place of the first one.
+    fn takesDefault(name: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(name, "lag") or std.ascii.eqlIgnoreCase(name, "lead");
+    }
+};
+
+/// The values that get another type because of the place that they share.
+const Shared = struct {
+    arena: Allocator,
+    exprs: std.AutoHashMapUnmanaged(*const Expr, ast.TypeName) = .empty,
+    sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
+
+    pub const Error = Allocator.Error;
+    pub const enters_queries = true;
+
+    /// `own` are the types that `exprs` have, and `target` is the one that they get.
+    fn add(
+        self: *Shared,
+        exprs: []const *const Expr,
+        own: []const Target,
+        target: Target,
+    ) error{ OutOfMemory, TypesDiffer }!void {
+        for (exprs, own) |value, from| {
+            if (!try changes(value, from, target)) continue;
+            const type_name = withoutLimits(target).toAst() orelse continue;
+            try self.exprs.put(self.arena, value, type_name);
+        }
+    }
+
+    fn changes(value: *const Expr, from: Target, target: Target) error{TypesDiffer}!bool {
+        if (isTyped(from)) return differs(from, target);
+        const is_text = ColumnType.isComparableWith(.text, target.column_type);
+        const is_json = target.column_type == .json or target.column_type == .jsonb;
+        if (is_text and !is_json) return false;
+        return switch (rewrite.bare(value).*) {
+            .string_literal => true,
+            // A program can bind 2.5 where the others are integers, and means it.
+            .bind_parameter => !isNumber(target.column_type),
+            else => false,
+        };
+    }
+
+    /// Whether a value of a type has to change to become one of the other.
+    fn differs(from: Target, target: Target) error{TypesDiffer}!bool {
+        if (!isTyped(from) or !isTyped(target)) return false;
+        if (!from.column_type.isComparableWith(target.column_type)) return error.TypesDiffer;
+        if (from.column_type == .array) {
+            const element = from.modifier.element;
+            const is_same = element == target.modifier.element or element == .untyped or
+                target.modifier.element == .untyped;
+            return if (is_same) false else error.TypesDiffer;
+        }
+        // All of these are texts.
+        if (ColumnType.isComparableWith(.text, target.column_type)) return false;
+        return from.column_type != target.column_type;
+    }
+
+    fn addSet(
+        self: *Shared,
+        operation: *const ast.SetOperation,
+        left: []const Column,
+        right: []const Column,
+        both: []const Column,
+    ) error{ OutOfMemory, TypesDiffer }!void {
+        if (left.len != right.len) return; // The analyzer refuses it.
+        const types = try self.arena.alloc(?ast.TypeName, both.len);
+        for (types, left, right, both) |*to, a, b, column| {
+            _ = try differs(a.type, column.type);
+            _ = try differs(b.type, column.type);
+            to.* = withoutLimits(column.type).toAst();
+        }
+        try self.sets.put(self.arena, operation, types);
+    }
+
+    /// Puts a CAST around the values that change.
+    pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
+        const copy = try rewrite.children(self.arena, self, from);
+        const target = self.exprs.get(from) orelse return copy;
+        const conversion = try self.arena.create(Expr);
+        conversion.* = .{ .cast = .{
+            .expr = copy,
+            .target_type = target.data_type,
+            .modifier = target.modifier,
+        } };
+        return conversion;
+    }
+
+    pub fn setOperation(
+        self: *Shared,
+        from: *const ast.SetOperation,
+        copy: *ast.SetOperation,
+    ) Shared.Error!void {
+        copy.types = self.sets.get(from) orelse &.{};
+    }
+};
 
 /// The columns that the expressions of a query can name.
 const Scope = struct {
@@ -87,15 +260,18 @@ const Typing = struct {
     /// The WITH queries that can be read, the inner ones last.
     ctes: std.ArrayList(Cte) = .empty,
     view_depth: u8 = 0,
+    /// Gets the values that need another type. Null if only the types are asked for.
+    shared: ?*Shared = null,
+    /// What the statement can read beside its tables.
+    outer: Scope = .{},
 
     const view_depth_max = 32;
 
     const Cte = struct { name: []const u8, columns: []const Column };
 
     fn statement(self: *Typing, stmt: ast.Stmt) Error!?[]const Column {
-        const no_columns: Scope = .{};
         switch (stmt) {
-            .select => |select| return try self.query(&select, &no_columns),
+            .select => |select| return try self.query(&select, &self.outer),
             .insert => |insert| return self.insertRows(&insert),
             .update => |update| {
                 const scope: Scope = .{ .columns = try self.tableColumns(update.table, null) };
@@ -219,6 +395,7 @@ const Typing = struct {
         for (both, 0..) |*column, i| {
             if (i < right.len) column.type = common(column.type, right[i].type);
         }
+        if (self.shared) |shared| try shared.addSet(operation, columns, right, both);
         return both;
     }
 
@@ -441,7 +618,7 @@ const Typing = struct {
             column.* = .{
                 .table = alias,
                 .name = if (i < names.len) names[i] else default,
-                .type = try self.oneType(cells, scope),
+                .type = try self.sharedType(cells, scope),
             };
         }
         return columns;
@@ -530,6 +707,16 @@ const Typing = struct {
         return target;
     }
 
+    /// As `oneType`, for values that share a place, so that they become values of this type.
+    fn sharedType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
+        const own = try self.typesOf(exprs, scope);
+        var target = untyped;
+        for (own) |each| target = common(target, each);
+        if (self.shared) |shared| try shared.add(exprs, own, target);
+        for (exprs) |expr| self.give(expr, target);
+        return target;
+    }
+
     /// The type of a value. What an operator or a function makes of a NUMERIC(4, 2) or a VARCHAR(4)
     /// does not have to fit into it.
     fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
@@ -598,7 +785,7 @@ const Typing = struct {
                 const is_between = std.ascii.eqlIgnoreCase(call.name, "percentile_cont");
                 return if (is_between) plain(.real) else key;
             },
-            .array_constructor => |elements| return arrayOf(try self.oneType(elements, scope)),
+            .array_constructor => |elements| return arrayOf(try self.sharedType(elements, scope)),
             .array_subscript => |subscript| {
                 const array = try self.typeOf(subscript.array, scope);
                 try self.want(subscript.index, scope, .integer);
@@ -660,7 +847,7 @@ const Typing = struct {
         }
         if (case.else_expr) |result| try results.append(arena, result);
         _ = try self.oneType(conditions.items, scope);
-        return self.oneType(results.items, scope);
+        return self.sharedType(results.items, scope);
     }
 
     fn operatorType(
@@ -741,7 +928,12 @@ const Typing = struct {
             const columns = try self.returnedColumns(name) orelse return untyped;
             return if (columns.len > 0) columns[0].type else untyped;
         };
+        if (SharedPlaces.isShared(name)) return self.sharedType(args, scope);
         if (result == .common) return self.oneType(args, scope);
+        if (args.len == 3 and SharedPlaces.takesDefault(name)) {
+            try self.want(args[1], scope, .integer);
+            return self.sharedType(&.{ args[0], args[2] }, scope);
+        }
         const types = try self.typesOf(args, scope);
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {

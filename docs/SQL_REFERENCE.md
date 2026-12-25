@@ -480,6 +480,11 @@ EXCEPT
 SELECT username FROM banned_users;
 ```
 
+Both sides need as many columns, and a column gets one type from both: an INTEGER beside a NUMERIC
+is a NUMERIC, and a text of the statement beside a DATE is read as a date. Types that have nothing in
+common are an error. The same holds for the results of a CASE, the rows of VALUES, the elements of
+`ARRAY[...]`, and the arguments of COALESCE, GREATEST and LEAST.
+
 Several set operations go from left to right, and INTERSECT comes before the others. ORDER BY and
 LIMIT behind the last query are for the whole result. ORDER BY takes names and numbers of columns
 there, and no expressions.

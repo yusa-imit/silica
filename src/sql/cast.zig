@@ -42,6 +42,26 @@ pub const Target = struct {
         };
     }
 
+    /// Null if there is no type.
+    pub fn toAst(target: Target) ?ast.TypeName {
+        return .{
+            .data_type = dataType(target.column_type) orelse return null,
+            .modifier = .{
+                .element = dataType(target.modifier.element),
+                .length = target.modifier.length,
+                .precision = target.modifier.precision,
+                .scale = target.modifier.scale,
+            },
+        };
+    }
+
+    fn dataType(column_type: ColumnType) ?ast.DataType {
+        return switch (column_type) {
+            .untyped => null,
+            inline else => |tag| @field(ast.DataType, "type_" ++ @tagName(tag)),
+        };
+    }
+
     /// The type of a value, for a text that is compared with it.
     pub fn ofValue(value: Value) Target {
         if (value != .array) return .{ .column_type = typeOf(value) };

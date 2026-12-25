@@ -93,6 +93,8 @@ pub fn condition(
         db.allocator.free(names);
     }
 
+    const info = db.catalog.getTable(table) catch return EngineError.StorageError;
+    defer info.deinit(db.allocator);
     var permissive: ?*const Expr = null;
     var restrictive: ?*const Expr = null;
     for (names) |name| {
@@ -103,7 +105,7 @@ pub fn condition(
         if (policy.command != command and policy.command != .all) continue;
         const with_check = if (subject == .new) policy.with_check_expr else null;
         const sql = with_check orelse policy.using_expr orelse continue;
-        const expr = try Database.parseStoredExpr(arena, sql);
+        const expr = try db.storedExpr(arena, &info, &.{}, sql);
         switch (policy.policy_type) {
             .permissive => permissive = try join(arena, permissive, .@"or", expr),
             .restrictive => restrictive = try join(arena, restrictive, .@"and", expr),
