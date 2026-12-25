@@ -3660,74 +3660,103 @@ pub const Parser = struct {
 
     fn parseCreateCopy(self: *Parser) Error!ast.CopyStmt {
         _ = try self.expect(.kw_copy);
-
-        // Parse source: either (query) or table_name
-        var source: ast.CopySource = undefined;
-        if (self.match(.left_paren)) {
-            // COPY (SELECT ...) TO path
-            const sel = try self.parseSelect();
+        const source: ast.CopySource = if (self.match(.left_paren)) blk: {
+            const start = self.peek().start;
+            const select = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+            const sql = self.sourceSince(start);
             _ = try self.expect(.right_paren);
-            const sel_ptr = try self.arena.create(ast.SelectStmt, sel);
-            source = .{ .query = sel_ptr };
-        } else {
-            const name = try self.expectIdentifier();
-            source = .{ .table = name };
-        }
+            break :blk .{ .query = .{ .select = select, .sql = sql } };
+        } else .{ .table = .{
+            .name = try self.expectIdentifier(),
+            .columns = if (self.check(.left_paren)) try self.parseNameList() else &.{},
+        } };
 
-        // Parse FROM or TO
+        const token = self.peek();
         const direction: ast.CopyDirection = if (self.match(.kw_from))
             .from
         else if (self.match(.kw_to))
             .to
-        else
+        else {
+            try self.addError(token, "expected FROM or TO after what COPY copies");
             return error.ParseFailed;
+        };
+        if (direction == .from and source == .query) {
+            try self.addError(token, "expected TO after a query in COPY");
+            return error.ParseFailed;
+        }
+        const path = try self.stringText(try self.expect(.string_literal));
 
-        // Parse path (string literal)
-        const path_tok = try self.expect(.string_literal);
-        const path = try self.stringText(path_tok);
-
-        // Parse optional WITH (options...)
-        var options = ast.CopyOptions{};
-        if (self.match(.kw_with)) {
+        var options: ast.CopyOptions = .{};
+        const has_with = self.match(.kw_with);
+        if (has_with or self.check(.left_paren)) {
             _ = try self.expect(.left_paren);
-            while (!self.check(.right_paren) and self.peek().type != .eof) {
-                const opt_name_tok = self.peek();
-                const opt_name = self.lexeme(opt_name_tok);
-
-                if (std.ascii.eqlIgnoreCase(opt_name, "header")) {
-                    _ = self.advance();
-                    // HEADER or HEADER TRUE/FALSE
-                    if (self.check(.kw_true)) {
-                        _ = self.advance();
-                        options.header = true;
-                    } else if (self.check(.kw_false)) {
-                        _ = self.advance();
-                        options.header = false;
-                    } else {
-                        options.header = true;
-                    }
-                } else if (std.ascii.eqlIgnoreCase(opt_name, "delimiter")) {
-                    _ = self.advance();
-                    const delim_tok = try self.expect(.string_literal);
-                    const delimiter = try self.stringText(delim_tok);
-                    options.delimiter = if (delimiter.len > 0) delimiter[0] else ',';
-                } else if (std.ascii.eqlIgnoreCase(opt_name, "format")) {
-                    _ = self.advance(); // skip format value (CSV, TEXT, etc.)
-                } else {
-                    _ = self.advance(); // skip unknown option
-                }
-
+            while (true) {
+                try self.parseCopyOption(&options);
                 if (!self.match(.comma)) break;
             }
             _ = try self.expect(.right_paren);
         }
+        const has_delimiter = std.mem.find(u8, options.null_text, options.delimiter) != null;
+        if (has_delimiter or std.mem.findAny(u8, options.null_text, "\"\r\n") != null) {
+            try self.addError(token, "the NULL text of COPY has a delimiter, quote or line break");
+            return error.ParseFailed;
+        }
+        return .{ .source = source, .direction = direction, .path = path, .options = options };
+    }
 
-        return .{
-            .source = source,
-            .direction = direction,
-            .path = path,
-            .options = options,
-        };
+    /// An option that is not known is an error, because without it the file has other values.
+    fn parseCopyOption(self: *Parser, options: *ast.CopyOptions) Error!void {
+        const token = self.advance();
+        const name = self.lexeme(token);
+        if (std.ascii.eqlIgnoreCase(name, "header")) {
+            options.header = try self.parseCopyFlag();
+        } else if (std.ascii.eqlIgnoreCase(name, "delimiter")) {
+            const text_token = try self.expect(.string_literal);
+            options.delimiter = try self.stringText(text_token);
+            const is_valid = options.delimiter.len == 1 and
+                std.mem.findScalar(u8, "\"\r\n", options.delimiter[0]) == null;
+            if (is_valid) return;
+            try self.addError(text_token, "expected a delimiter of one byte for COPY");
+            return error.ParseFailed;
+        } else if (std.ascii.eqlIgnoreCase(name, "null")) {
+            options.null_text = try self.stringText(try self.expect(.string_literal));
+        } else if (std.ascii.eqlIgnoreCase(name, "format")) {
+            const format = self.advance();
+            if (std.ascii.eqlIgnoreCase(self.lexeme(format), "csv")) return;
+            try self.addError(format, "COPY has only the format CSV");
+            return error.ParseFailed;
+        } else {
+            try self.addError(token, "expected HEADER, DELIMITER, NULL or FORMAT in COPY");
+            return error.ParseFailed;
+        }
+    }
+
+    fn parseCopyFlag(self: *Parser) Error!bool {
+        const token = self.peek();
+        if (token.type == .comma or token.type == .right_paren) return true;
+        _ = self.advance();
+        const text = self.lexeme(token);
+        for ([_][]const u8{ "true", "on", "1" }) |yes| {
+            if (std.ascii.eqlIgnoreCase(text, yes)) return true;
+        }
+        for ([_][]const u8{ "false", "off", "0" }) |no| {
+            if (std.ascii.eqlIgnoreCase(text, no)) return false;
+        }
+        try self.addError(token, "expected TRUE or FALSE after HEADER in COPY");
+        return error.ParseFailed;
+    }
+
+    /// Names in parentheses.
+    fn parseNameList(self: *Parser) Error![]const []const u8 {
+        const arena = self.alloc();
+        _ = try self.expect(.left_paren);
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(arena, try self.expectIdentifier());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return names.items;
     }
 
     // ── Expression parser (Pratt / precedence climbing) ──────────

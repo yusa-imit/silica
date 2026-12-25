@@ -34,6 +34,7 @@ const parser_mod = @import("parser.zig");
 const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
 const cast = @import("cast.zig");
+const csv = @import("csv.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -682,7 +683,8 @@ pub const EngineError = error{
     TableAlreadyExists,
     ColumnNotFound,
     IndexNotFound,
-    InvalidData,
+    /// A CSV file has a quote without an end, or a row with too many or too few fields.
+    InvalidCsv,
     TransactionError,
     NoActiveTransaction,
     LockConflict,
@@ -8725,222 +8727,150 @@ pub const Database = struct {
     fn executeCopy(
         self: *Database,
         stmt: *const ast_mod.CopyStmt,
-        alloc: Allocator,
+        arena: Allocator,
     ) EngineError!QueryResult {
-        return switch (stmt.direction) {
-            .from => try self.executeCopyFrom(stmt, alloc),
-            .to => try self.executeCopyTo(stmt),
-        };
-    }
-
-    fn executeCopyFrom(
-        self: *Database,
-        stmt: *const ast_mod.CopyStmt,
-        _: Allocator,
-    ) EngineError!QueryResult {
-        const table_name = switch (stmt.source) {
-            .table => |n| n,
-            .query => return EngineError.ExecutionError, // FROM requires table
-        };
-
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        const file = std.Io.Dir.cwd().openFile(self.io, stmt.path, .{}) catch
-            return EngineError.ExecutionError;
-        defer file.close(self.io);
+        const count = switch (stmt.direction) {
+            .from => try self.copyFrom(arena, stmt),
+            .to => try self.copyTo(arena, stmt),
+        };
+        return .{ .rows_affected = count, .message = "COPY" };
+    }
 
-        // Use a temporary arena for CSV reading
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const arena_alloc = arena.allocator();
-
-        var file_reader = file.reader(self.io, &.{});
-        const content = file_reader.interface.allocRemaining(
-            arena_alloc,
-            .limited(100 * 1024 * 1024),
-        ) catch return EngineError.ExecutionError;
+    fn copyFrom(self: *Database, arena: Allocator, stmt: *const ast_mod.CopyStmt) EngineError!u64 {
+        const limit: std.Io.Limit = .limited(100 * 1024 * 1024);
+        const cwd = std.Io.Dir.cwd();
+        const text = cwd.readFileAlloc(self.io, stmt.path, self.allocator, limit) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else EngineError.ExecutionError;
+        defer self.allocator.free(text);
+        const table = stmt.source.table;
+        const columns = if (table.columns.len > 0)
+            table.columns
+        else
+            try self.copiedColumns(arena, table.name);
 
         // One commit for all rows, instead of one for each.
         const statement = try self.beginWrite();
-        self.copyRows(stmt, table_name, content, arena_alloc) catch |err| {
+        const count = self.copyRecords(stmt, columns, text) catch |err| {
             try self.undoWrite(statement, err);
             return err;
         };
         try self.finishWrite(statement);
-        return .{ .message = "COPY" };
+        return count;
     }
 
-    fn copyRows(
+    fn copyRecords(
         self: *Database,
         stmt: *const ast_mod.CopyStmt,
-        table_name: []const u8,
-        content: []const u8,
-        arena_alloc: Allocator,
-    ) EngineError!void {
-        var lines = std.mem.splitScalar(u8, content, '\n');
-        var first = true;
-
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, "\r");
-            if (trimmed.len == 0) continue;
-            if (first) {
-                first = false;
-                if (stmt.options.header) continue; // skip header
-            }
-
-            // Split line by delimiter
-            var fields = std.ArrayListUnmanaged([]const u8).empty;
-            var iter = std.mem.splitScalar(u8, trimmed, stmt.options.delimiter);
-            while (iter.next()) |field| {
-                try fields.append(arena_alloc, field);
-            }
-
-            // Build INSERT SQL
-            var sql_buf = std.ArrayListUnmanaged(u8).empty;
-            defer sql_buf.deinit(arena_alloc);
-            try sql_buf.appendSlice(arena_alloc, "INSERT INTO ");
-            try sql_buf.appendSlice(arena_alloc, table_name);
-            try sql_buf.appendSlice(arena_alloc, " VALUES (");
-            for (fields.items, 0..) |field, i| {
-                if (i > 0) try sql_buf.append(arena_alloc, ',');
-                // A text becomes a value of the type of the column.
-                try sql_buf.append(arena_alloc, '\'');
-                for (field) |c| {
-                    if (c == '\'') try sql_buf.append(arena_alloc, '\'');
-                    try sql_buf.append(arena_alloc, c);
-                }
-                try sql_buf.append(arena_alloc, '\'');
-            }
-            try sql_buf.appendSlice(arena_alloc, ")");
-
-            _ = try self.execSQLUnlocked(sql_buf.items);
+        columns: []const []const u8,
+        text: []const u8,
+    ) EngineError!u64 {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        var reader: csv.Reader = .init(text, csvFormat(&stmt.options));
+        if (stmt.options.header) _ = try reader.next(gpa);
+        var count: u64 = 0;
+        while (try reader.next(gpa)) |record| : (count += 1) {
+            if (record.len != columns.len) return EngineError.InvalidCsv;
+            const sql = try csv.insertStatement(gpa, stmt.source.table.name, columns, record);
+            var result = try self.execSQLUnlocked(sql);
+            result.close(self.allocator);
+            _ = arena.reset(.retain_capacity);
         }
+        return count;
     }
 
-    fn executeCopyTo(self: *Database, stmt: *const ast_mod.CopyStmt) EngineError!QueryResult {
-        // Get result set to export
-        var result = switch (stmt.source) {
-            .table => |n| blk: {
-                var sql_buf = std.ArrayListUnmanaged(u8).empty;
-                defer sql_buf.deinit(self.allocator);
-                try sql_buf.appendSlice(self.allocator, "SELECT * FROM ");
-                try sql_buf.appendSlice(self.allocator, n);
-                break :blk try self.execSQLUnlocked(sql_buf.items);
-            },
-            .query => |sel| blk: {
-                // Re-execute the select via execSQL with the statement
-                // We'll create a temporary AST and execute it
-                var arena: ?*AstArena = self.allocator.create(
-                    AstArena,
-                ) catch return EngineError.OutOfMemory;
-                arena.?.* = AstArena.init(self.allocator);
+    fn csvFormat(options: *const ast_mod.CopyOptions) csv.Format {
+        assert(options.delimiter.len == 1);
+        return .{ .delimiter = options.delimiter, .null_text = options.null_text };
+    }
 
-                const provider = self.schemaProvider();
-                var an = Analyzer.init(self.allocator, provider);
-                defer an.deinit();
+    /// The columns of a table that COPY reads and writes. Generated columns have no value to read.
+    fn copiedColumns(self: *Database, arena: Allocator, name: []const u8) EngineError![][]const u8 {
+        const table = self.catalog.getTable(name) catch |err| return catalogError(err);
+        defer table.deinit(self.allocator);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (table.columns) |column| {
+            if (column.flags.is_generated) continue;
+            try names.append(arena, try arena.dupe(u8, column.name));
+        }
+        if (names.items.len == 0) return EngineError.AnalysisError;
+        return names.items;
+    }
 
-                const select_stmt = sel.*;
-                an.analyze(.{ .select = select_stmt });
-                if (an.hasErrors()) {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    return EngineError.AnalysisError;
-                }
-
-                var plnr = Planner.init(arena.?, provider);
-                const plan = plnr.plan(.{ .select = select_stmt }) catch {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    return EngineError.PlanError;
-                };
-
-                var opt = Optimizer.init(arena.?);
-                const optimized = opt.optimize(plan) catch {
-                    arena.?.deinit();
-                    self.allocator.destroy(arena.?);
-                    return EngineError.PlanError;
-                };
-
-                const owned_arena = arena.?;
-                arena = null;
-                break :blk try self.executePlan(owned_arena, optimized);
-            },
+    fn copyTo(self: *Database, arena: Allocator, stmt: *const ast_mod.CopyStmt) EngineError!u64 {
+        const sql = switch (stmt.source) {
+            .query => |query| query.sql,
+            .table => |table| try self.copiedTableSql(arena, table.name, table.columns),
         };
+        var result = try self.execSQLUnlocked(sql);
         defer result.close(self.allocator);
+        const rows = &(result.rows orelse return EngineError.ExecutionError);
 
-        // Open/create output file
-        const guard: Uncancelable = .begin(self.io);
-        defer guard.end();
         const file = std.Io.Dir.cwd().createFile(self.io, stmt.path, .{}) catch
             return EngineError.ExecutionError;
         defer file.close(self.io);
+        var buffer: [4096]u8 = undefined;
+        var file_writer = file.writer(self.io, &buffer);
+        const count = try self.writeRecords(&file_writer.interface, &stmt.options, rows);
+        file_writer.interface.flush() catch return EngineError.ExecutionError;
+        return count;
+    }
 
-        // Use ArrayListUnmanaged to collect output
-        var output = std.ArrayListUnmanaged(u8).empty;
-        defer output.deinit(self.allocator);
-
-        // Collect all rows from result
-        var row_count: u64 = 0;
-        if (result.rows != null) {
-            var col_names: ?[][]const u8 = null;
-            var first_row = true;
-
-            while (true) {
-                const maybe_row = result.rows.?.next() catch return EngineError.ExecutionError;
-                const row_ptr = maybe_row orelse break;
-                var row = row_ptr;
-                defer row.deinit();
-
-                // Collect column names from first row
-                if (first_row) {
-                    col_names = self.allocator.alloc([]const u8, row.values.len) catch
-                        return EngineError.OutOfMemory;
-                    for (row.columns, 0..) |col, i| {
-                        col_names.?[i] = col;
-                    }
-
-                    // Write header if requested
-                    if (stmt.options.header) {
-                        for (col_names.?, 0..) |col, i| {
-                            if (i > 0) try output.append(self.allocator, stmt.options.delimiter);
-                            try output.appendSlice(self.allocator, col);
-                        }
-                        try output.append(self.allocator, '\n');
-                    }
-                    first_row = false;
-                }
-
-                // Write data row
-                for (row.values, 0..) |val, i| {
-                    if (i > 0) try output.append(self.allocator, stmt.options.delimiter);
-                    switch (val) {
-                        .integer => |n| {
-                            var buf: [32]u8 = undefined;
-                            const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch "";
-                            try output.appendSlice(self.allocator, str);
-                        },
-                        .real => |r| {
-                            var buf: [32]u8 = undefined;
-                            const str = std.fmt.bufPrint(&buf, "{d}", .{r}) catch "";
-                            try output.appendSlice(self.allocator, str);
-                        },
-                        .text => |t| try output.appendSlice(self.allocator, t),
-                        .null_value => {}, // empty field
-                        else => {},
-                    }
-                }
-                try output.append(self.allocator, '\n');
-                row_count += 1;
-            }
-
-            if (col_names) |cn| self.allocator.free(cn);
+    fn copiedTableSql(
+        self: *Database,
+        arena: Allocator,
+        name: []const u8,
+        listed: []const []const u8,
+    ) EngineError![]const u8 {
+        const is_view = self.catalog.viewExists(name) catch |err| return catalogError(err);
+        if (is_view and listed.len == 0) {
+            return std.fmt.allocPrint(arena, "SELECT * FROM \"{s}\"", .{name});
         }
+        const columns = if (listed.len > 0) listed else try self.copiedColumns(arena, name);
+        const names = try std.mem.join(arena, "\", \"", columns);
+        return std.fmt.allocPrint(arena, "SELECT \"{s}\" FROM \"{s}\"", .{ names, name });
+    }
 
-        // Write output to file
-        file.writeStreamingAll(self.io, output.items) catch
-            return EngineError.ExecutionError;
-
-        return .{ .message = "COPY" };
+    fn writeRecords(
+        self: *Database,
+        out: *std.Io.Writer,
+        options: *const ast_mod.CopyOptions,
+        rows: *executor_mod.RowIterator,
+    ) EngineError!u64 {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const names = try rows.columns(self.allocator);
+        defer self.allocator.free(names);
+        var format = csvFormat(options);
+        format.has_one_column = names.len == 1;
+        if (options.header) {
+            for (names, 0..) |name, i| {
+                if (i > 0) out.writeAll(format.delimiter) catch return EngineError.ExecutionError;
+                csv.writeField(out, format, name) catch return EngineError.ExecutionError;
+            }
+            out.writeByte('\n') catch return EngineError.ExecutionError;
+        }
+        var count: u64 = 0;
+        while (rows.next() catch |err| return rowError(err)) |next_row| : (count += 1) {
+            var row = next_row;
+            defer row.deinit();
+            _ = arena.reset(.retain_capacity);
+            for (row.values, 0..) |value, i| {
+                if (i > 0) out.writeAll(format.delimiter) catch return EngineError.ExecutionError;
+                const text: ?[]const u8 = switch (value) {
+                    .null_value => null,
+                    .boolean => |boolean| if (boolean) "t" else "f",
+                    else => try cast.format(gpa, value),
+                };
+                csv.writeField(out, format, text) catch return EngineError.ExecutionError;
+            }
+            out.writeByte('\n') catch return EngineError.ExecutionError;
+        }
+        return count;
     }
 
     // ── DDL execution ────────────────────────
