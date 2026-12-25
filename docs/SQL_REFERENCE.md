@@ -16,6 +16,8 @@ Complete reference for SQL statements, data types, functions, and operators supp
 - [Indexes](#indexes)
 - [Views](#views)
 - [Triggers](#triggers)
+- [Functions](#functions)
+- [Row Level Security](#row-level-security)
 - [System Catalog](#system-catalog)
 
 ---
@@ -403,6 +405,9 @@ SELECT * FROM users u WHERE NOT EXISTS (SELECT 1 FROM posts WHERE user_id = u.id
 SELECT username, (SELECT COUNT(*) FROM posts WHERE user_id = users.id) AS post_count
 FROM users;
 ```
+
+A subquery that stands for a value has one column and at most one row. More rows are an error
+(`CardinalityViolation`, SQLSTATE 21000), and no row is NULL.
 
 ### Common Table Expressions (CTEs)
 
@@ -1069,6 +1074,66 @@ DROP TRIGGER [IF EXISTS] trigger_name ON table_name;
 ```
 
 ---
+
+## Functions
+
+### CREATE FUNCTION
+
+```sql
+CREATE [OR REPLACE] FUNCTION function_name(parameter type, ...)
+RETURNS type
+LANGUAGE sql
+AS 'SELECT ...';
+```
+
+The body is one query with one column, or an expression alone (`'x + 1'` is `'SELECT x + 1'`). It
+reads the arguments by the name of the parameter (`x`, or `function_name.x`) or by its number (`$1`).
+A column of the query comes before a parameter with the same name. The first row gives the result, and
+no row gives NULL.
+
+```sql
+CREATE FUNCTION open_orders(customer INTEGER) RETURNS INTEGER LANGUAGE sql
+AS 'SELECT count(*) FROM orders WHERE customer_id = customer AND paid IS NULL';
+
+SELECT name, open_orders(id) FROM customers;
+```
+
+A function can call others and itself, up to 64 calls deep. CREATE FUNCTION does not look for the
+tables and columns of the query. A name that is not there is an error of the call.
+
+### DROP FUNCTION
+
+```sql
+DROP FUNCTION [IF EXISTS] function_name;
+```
+
+## Row Level Security
+
+```sql
+ALTER TABLE table_name ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY policy_name ON table_name
+    [AS {PERMISSIVE | RESTRICTIVE}]
+    [FOR {ALL | SELECT | INSERT | UPDATE | DELETE}]
+    [USING (condition)]
+    [WITH CHECK (condition)];
+```
+
+USING says which rows a statement can see, change and delete. WITH CHECK says which rows it can
+write, and is the condition of USING if it is left out. A statement passes over rows that it cannot
+see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
+
+- One of the permissive policies for the command has to hold, and each of the restrictive ones. Without
+  a permissive policy, no row is allowed.
+- UPDATE and DELETE need the SELECT policies too if they read the rows, as with WHERE or RETURNING.
+- The policies count wherever a statement names the table, also in a join, a subquery or a view.
+- A condition can ask other tables. A policy that asks its own table is an error when it is used.
+- The policies hold for everybody, also for whoever made the table.
+
+```sql
+ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
+DROP POLICY [IF EXISTS] policy_name ON table_name;
+```
 
 ## System Catalog
 
