@@ -17,6 +17,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const aggregate = @import("aggregate.zig");
+const arithmetic = @import("arithmetic.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const bitmap_mod = @import("bitmap.zig");
@@ -25,6 +27,9 @@ const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
+const joining = @import("joining.zig");
+const math_function = @import("math_function.zig");
+const numeric_math = @import("numeric.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
@@ -85,73 +90,6 @@ fn parseTimestampString(text: []const u8) ?i64 {
     return cast.toTimestamp(.{ .text = text }) catch null;
 }
 
-/// Add months to a date, clamping day to the last valid day of the resulting month.
-fn addMonthsToDate(date_days: i32, month_delta: i32) i32 {
-    const date = daysToDate(date_days);
-    var new_month = @as(i32, date.month) + month_delta;
-    var new_year = date.year;
-    // Normalize month to 1..12
-    new_year += @divFloor(new_month - 1, 12);
-    new_month = @mod(new_month - 1, 12) + 1;
-    const max_day = daysInMonth(@intCast(new_month), new_year);
-    const new_day = @min(date.day, max_day);
-    return dateToDays(new_year, @intCast(new_month), new_day);
-}
-
-/// Add interval to timestamp: months first (calendar), then days, then microseconds.
-fn addIntervalToTimestamp(ts: i64, iv: Value.Interval) i64 {
-    // Extract date and time parts
-    const day_part = cast.daysOf(ts);
-    const time_part = @mod(ts, MICROS_PER_DAY);
-    // Add months (calendar arithmetic)
-    const after_months = addMonthsToDate(day_part, iv.months);
-    // Add days
-    const after_days = after_months + iv.days;
-    // Reconstruct timestamp with time component
-    return @as(i64, after_days) * MICROS_PER_DAY + time_part + iv.micros;
-}
-
-fn negateInterval(iv: Value.Interval) Value.Interval {
-    return .{ .months = -iv.months, .days = -iv.days, .micros = -iv.micros };
-}
-
-// ── Numeric Helpers ────────────────────────
-
-/// Compute 10^exp as i128.
-fn powI128(base: i128, exp: u8) i128 {
-    var result: i128 = 1;
-    var i: u8 = 0;
-    while (i < exp) : (i += 1) {
-        result *%= base;
-    }
-    return result;
-}
-
-/// Convert integer to Numeric with given scale.
-fn intToNumeric(v: i64, scale: u8) Value.Numeric {
-    return .{ .value = @as(i128, v) *% powI128(10, scale), .scale = scale };
-}
-
-/// Convert Numeric to f64.
-pub fn numericToReal(n: Value.Numeric) f64 {
-    const factor: f64 = @floatFromInt(powI128(10, n.scale));
-    return @as(f64, @floatFromInt(n.value)) / factor;
-}
-
-const AlignedNumerics = struct { av: i128, bv: i128, scale: u8 };
-
-/// Align two numerics to the same scale (the larger one).
-fn alignScale(a: Value.Numeric, b: Value.Numeric) AlignedNumerics {
-    if (a.scale == b.scale) return .{ .av = a.value, .bv = b.value, .scale = a.scale };
-    if (a.scale > b.scale) {
-        const diff = a.scale - b.scale;
-        return .{ .av = a.value, .bv = b.value *% powI128(10, diff), .scale = a.scale };
-    } else {
-        const diff = b.scale - a.scale;
-        return .{ .av = a.value *% powI128(10, diff), .bv = b.value, .scale = b.scale };
-    }
-}
-
 /// The order of two reals. NaN is equal to itself and greater than all others, as in PostgreSQL.
 fn compareReal(a: f64, b: f64) std.math.Order {
     if (std.math.isNan(a) or std.math.isNan(b)) {
@@ -164,12 +102,6 @@ fn compareReal(a: f64, b: f64) std.math.Order {
 pub fn intervalMicros(interval: Value.Interval) i128 {
     const days = @as(i128, interval.months) * 30 + interval.days;
     return days * MICROS_PER_DAY + interval.micros;
-}
-
-/// Compare two Numeric values.
-fn compareNumeric(a: Value.Numeric, b: Value.Numeric) std.math.Order {
-    const aligned = alignScale(a, b);
-    return std.math.order(aligned.av, aligned.bv);
 }
 
 // ── UUID Helpers ─────────────────────────
@@ -712,13 +644,13 @@ pub const Value = union(enum) {
             .integer => |av| switch (b) {
                 .integer => |bv| std.math.order(av, bv),
                 .real => |bv| compareReal(@floatFromInt(av), bv),
-                .numeric => |bv| compareNumeric(intToNumeric(av, 0), bv),
+                .numeric => |bv| numeric_math.compare(numeric_math.ofInteger(av), bv),
                 else => .lt, // integers < text/blob/bool
             },
             .real => |av| switch (b) {
                 .integer => |bv| compareReal(av, @floatFromInt(bv)),
                 .real => |bv| compareReal(av, bv),
-                .numeric => |bv| compareReal(av, numericToReal(bv)),
+                .numeric => |bv| compareReal(av, cast.realOfNumeric(bv)),
                 else => .lt,
             },
             .text => |av| switch (b) {
@@ -764,9 +696,9 @@ pub const Value = union(enum) {
                 else => .lt, // intervals < text/blob/bool
             },
             .numeric => |av| switch (b) {
-                .numeric => |bv| compareNumeric(av, bv),
-                .integer => |bv| compareNumeric(av, intToNumeric(bv, 0)),
-                .real => |bv| compareReal(numericToReal(av), bv), // As in PostgreSQL.
+                .numeric => |bv| numeric_math.compare(av, bv),
+                .integer => |bv| numeric_math.compare(av, numeric_math.ofInteger(bv)),
+                .real => |bv| compareReal(cast.realOfNumeric(av), bv), // As in PostgreSQL.
                 else => .lt,
             },
             .uuid => |av| switch (b) {
@@ -830,7 +762,10 @@ pub const Value = union(enum) {
             .date => |v| @as(i64, v), // days as integer
             .time, .timestamp => |v| v, // microseconds as integer
             .interval => |v| v.micros, // total microseconds component
-            .numeric => |v| @as(i64, @intCast(@divTrunc(v.value, powI128(10, v.scale)))),
+            .numeric => |v| {
+                const whole = numeric_math.rounded(v, 0, .toward_zero) catch return null;
+                return std.math.cast(i64, whole.value);
+            },
             else => null,
         };
     }
@@ -845,7 +780,7 @@ pub const Value = union(enum) {
             .date => |v| @floatFromInt(v),
             .time, .timestamp => |v| @floatFromInt(v),
             .interval => |v| @floatFromInt(v.micros),
-            .numeric => |v| numericToReal(v),
+            .numeric => |v| cast.realOfNumeric(v),
             else => null,
         };
     }
@@ -1341,8 +1276,7 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
 
 // ── Expression Evaluator ───────────────────────
 
-pub const EvalError = cast.Error || error{
-    DivisionByZero,
+pub const EvalError = cast.Error || math_function.Error || error{
     ColumnNotFound,
     UnsupportedExpression,
     InvalidPattern,
@@ -1462,7 +1396,7 @@ pub fn compareTruth(
     return truthOf(result);
 }
 
-/// One side of a comparison.
+/// One side of an operator.
 pub const Operand = struct {
     value: Value,
     /// The expression that gave the value, if it can be a text of the statement.
@@ -1514,6 +1448,78 @@ pub fn compareOperands(
     const right_value = try right.valueBeside(gpa, left_value);
     defer right_value.free(gpa);
     return compareTruth(gpa, op, left_value, right_value);
+}
+
+/// `left op right` for an operator with two operands.
+fn evalOperands(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!Value {
+    if (isComparisonOp(op)) return truthValue(try compareOperands(gpa, op, left, right));
+    if (op == .concat) return joinOperands(gpa, left, right);
+    const operator = arithmeticOperator(op) orelse {
+        return evalBinaryOp(gpa, op, left.value, right.value);
+    };
+    if (left.isUntyped() and right.isUntyped()) return EvalError.TypeError;
+    if (left.isUntyped()) return evalWithText(gpa, operator, left.value, right.value, .left);
+    if (right.isUntyped()) return evalWithText(gpa, operator, right.value, left.value, .right);
+    return evalBinaryOp(gpa, op, left.value, right.value);
+}
+
+/// The text that a client gets for a value. A BOOLEAN is `t` or `f` there, and `true` or `false`
+/// when it is cast to TEXT.
+fn appendShown(gpa: Allocator, out: *std.ArrayList(u8), value: Value) Allocator.Error!void {
+    if (value == .boolean) return out.append(gpa, if (value.boolean) 't' else 'f');
+    const text = try cast.format(gpa, value);
+    defer gpa.free(text);
+    try out.appendSlice(gpa, text);
+}
+
+fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
+    const has_array = left.value == .array or right.value == .array;
+    if (left.value == .null_value or right.value == .null_value) {
+        if (!has_array) return .null_value;
+        // An array and the NULL of a column: is it an element, or an array too? That depends on the
+        // type of the column, which is not known here. An untyped NULL adds nothing.
+        const array = if (left.value == .array) left else right;
+        const other = if (left.value == .array) right else left;
+        const expr = other.expr orelse return EvalError.TypeError;
+        return if (expr.* == .null_literal) array.value.dupe(gpa) else EvalError.TypeError;
+    }
+    // A text of the statement is a list of bytes beside one, and `'{3,4}'` an array beside one.
+    const has_blob = left.value == .blob or right.value == .blob;
+    if (!has_array and !has_blob) return joining.join(gpa, left.value, right.value);
+    const a = try left.valueBeside(gpa, right.value);
+    defer a.free(gpa);
+    const b = try right.valueBeside(gpa, left.value);
+    defer b.free(gpa);
+    return joining.join(gpa, a, b);
+}
+
+fn arithmeticOperator(op: ast.BinaryOp) ?arithmetic.Operator {
+    return switch (op) {
+        .add => .add,
+        .subtract => .subtract,
+        .multiply => .multiply,
+        .divide => .divide,
+        .modulo => .remainder,
+        else => null,
+    };
+}
+
+/// An arithmetic operator with a text of the statement on one side: `ts + '1 day'`.
+fn evalWithText(
+    gpa: Allocator,
+    operator: arithmetic.Operator,
+    text: Value,
+    other: Value,
+    side: enum { left, right },
+) EvalError!Value {
+    if (other == .null_value) return .null_value;
+    const column_type = arithmetic.typeBeside(operator, other) orelse return EvalError.TypeError;
+    const value = try cast.cast(gpa, text, .{ .column_type = column_type }, .assignment);
+    defer value.free(gpa);
+    return switch (side) {
+        .left => arithmetic.apply(operator, value, other),
+        .right => arithmetic.apply(operator, other, value),
+    };
 }
 
 /// `expr IN (list)`. A list with one subquery stands for the rows of the subquery.
@@ -1673,13 +1679,12 @@ pub fn evalExpr(
             defer left.free(allocator);
             const right = try evalExpr(io, allocator, op.right, row, catalog);
             defer right.free(allocator);
-            if (!isComparisonOp(op.op)) return evalBinaryOp(allocator, op.op, left, right);
-            return truthValue(try compareOperands(
+            return evalOperands(
                 allocator,
                 op.op,
                 .{ .value = left, .expr = op.left },
                 .{ .value = right, .expr = op.right },
-            ));
+            );
         },
 
         .is_null => |is| {
@@ -1936,8 +1941,8 @@ fn evalUnaryOp(op: ast.UnaryOp, operand: Value) EvalError!Value {
     return switch (operand) {
         .integer => |v| .{ .integer = std.math.negate(v) catch return EvalError.ValueOutOfRange },
         .real => |v| .{ .real = -v },
-        .numeric => |v| .{ .numeric = .{ .value = -v.value, .scale = v.scale } },
-        .interval => |v| .{ .interval = negateInterval(v) },
+        .numeric => |v| .{ .numeric = try numeric_math.negated(v) },
+        .interval => |v| .{ .interval = try arithmetic.negated(v) },
         else => EvalError.TypeError,
     };
 }
@@ -2523,36 +2528,12 @@ fn evalJsonArrayLength(json_val: Value) EvalError!Value {
     return .null_value;
 }
 
-/// Convert a Value to a JSON string representation
-fn valueToJsonString(allocator: Allocator, v: Value) EvalError![]const u8 {
-    return switch (v) {
-        .integer => |i| std.fmt.allocPrint(
-            allocator,
-            "{d}",
-            .{i},
-        ) catch return EvalError.OutOfMemory,
-        .real => |r| std.fmt.allocPrint(allocator, "{d}", .{r}) catch return EvalError.OutOfMemory,
-        .boolean => |b| if (b) allocator.dupe(u8, "true") else allocator.dupe(
-            u8,
-            "false",
-        ) catch return EvalError.OutOfMemory,
-        .text => |t| blk: {
-            // Escape and quote the string
-            var buf = std.ArrayListUnmanaged(u8).empty;
-            defer buf.deinit(allocator);
-            buf.append(allocator, '"') catch return EvalError.OutOfMemory;
-            for (t) |c| {
-                if (c == '"' or c == '\\') {
-                    buf.append(allocator, '\\') catch return EvalError.OutOfMemory;
-                }
-                buf.append(allocator, c) catch return EvalError.OutOfMemory;
-            }
-            buf.append(allocator, '"') catch return EvalError.OutOfMemory;
-            break :blk allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-        },
-        .null_value => allocator.dupe(u8, "null") catch return EvalError.OutOfMemory,
-        else => allocator.dupe(u8, "null") catch return EvalError.OutOfMemory,
-    };
+/// The JSON text of a value.
+fn valueToJsonString(allocator: Allocator, value: Value) EvalError![]const u8 {
+    var json: std.ArrayList(u8) = .empty;
+    errdefer json.deinit(allocator);
+    try aggregate.appendJson(allocator, &json, value);
+    return json.toOwnedSlice(allocator);
 }
 
 /// Appends a newline followed by `indent` levels of four spaces.
@@ -2706,7 +2687,12 @@ fn sqlValueToJsonValue(arena: Allocator, v: Value) Allocator.Error!std.json.Valu
                 break :blk .{ .string = b };
             }
         },
-        else => .null,
+        else => std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            valueToJsonString(arena, v) catch return error.OutOfMemory,
+            .{},
+        ) catch return error.OutOfMemory, // Nothing else can fail, because the text is JSON.
     };
 }
 
@@ -3077,25 +3063,11 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
     std.debug.assert(right != .null_value);
     if (isComparisonOp(op) and !isComparable(left, right)) return EvalError.TypeError;
     return switch (op) {
-        // Arithmetic
-        .add => evalArithmetic(left, right, .add),
-        .subtract => evalArithmetic(left, right, .sub),
-        .multiply => evalArithmetic(left, right, .mul),
-        .divide => {
-            if (right == .integer and right.integer == 0) return EvalError.DivisionByZero;
-            if (right == .real and right.real == 0.0) return EvalError.DivisionByZero;
-            return evalArithmetic(left, right, .div);
-        },
-        .modulo => {
-            if (right == .integer and right.integer == 0) return EvalError.DivisionByZero;
-            return switch (left) {
-                .integer => |a| switch (right) {
-                    .integer => |b| Value{ .integer = @mod(a, b) },
-                    else => .null_value,
-                },
-                else => .null_value,
-            };
-        },
+        .add => arithmetic.apply(.add, left, right),
+        .subtract => arithmetic.apply(.subtract, left, right),
+        .multiply => arithmetic.apply(.multiply, left, right),
+        .divide => arithmetic.apply(.divide, left, right),
+        .modulo => arithmetic.apply(.remainder, left, right),
 
         // Comparison
         .equal => .{ .boolean = left.eql(right) },
@@ -3107,10 +3079,10 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
 
         .@"and", .@"or" => unreachable, // `evalBinaryOp` answers these.
 
-        .concat => evalConcat(allocator, left, right),
+        .concat => joining.join(allocator, left, right),
 
         .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
-            if (left != .integer or right != .integer) return .null_value;
+            if (left != .integer or right != .integer) return EvalError.TypeError;
             return .{ .integer = evalBitwise(op, left.integer, right.integer) };
         },
 
@@ -3131,12 +3103,6 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
     };
 }
 
-/// `left || right` for two texts, and NULL for anything else.
-fn evalConcat(allocator: Allocator, left: Value, right: Value) EvalError!Value {
-    if (left != .text or right != .text) return .null_value;
-    return .{ .text = try std.mem.concat(allocator, u8, &.{ left.text, right.text }) };
-}
-
 fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
     const is_shift_in_range = right >= 0 and right < 64;
     return switch (op) {
@@ -3146,160 +3112,6 @@ fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
         .right_shift => if (is_shift_in_range) left >> @intCast(right) else 0,
         else => unreachable, // The caller has only these four.
     };
-}
-
-const ArithOp = enum { add, sub, mul, div };
-
-/// interval +/- interval, wrapping per field.
-fn addSubIntervals(a: Value.Interval, b: Value.Interval, op: ArithOp) Value {
-    std.debug.assert(op == .add or op == .sub);
-    const is_add = op == .add;
-    return .{ .interval = .{
-        .months = if (is_add) a.months +% b.months else a.months -% b.months,
-        .days = if (is_add) a.days +% b.days else a.days -% b.days,
-        .micros = if (is_add) a.micros +% b.micros else a.micros -% b.micros,
-    } };
-}
-
-/// Numeric arithmetic on two operands already aligned to a common scale.
-fn numericArith(op: ArithOp, aligned: AlignedNumerics) Value {
-    std.debug.assert(aligned.scale <= 38);
-    return switch (op) {
-        .add => .{ .numeric = .{ .value = aligned.av +% aligned.bv, .scale = aligned.scale } },
-        .sub => .{ .numeric = .{ .value = aligned.av -% aligned.bv, .scale = aligned.scale } },
-        .mul => .{ .numeric = .{
-            .value = @divTrunc(aligned.av *% aligned.bv, powI128(10, aligned.scale)),
-            .scale = aligned.scale,
-        } },
-        .div => .{ .numeric = .{
-            .value = @divTrunc(aligned.av *% powI128(10, aligned.scale), aligned.bv),
-            .scale = aligned.scale,
-        } },
-    };
-}
-
-pub fn evalArithmetic(left: Value, right: Value, op: ArithOp) Value {
-    // Date/timestamp arithmetic with integers
-    if (left == .date and right == .integer) {
-        if (op == .add) return .{ .date = left.date +% @as(i32, @intCast(right.integer)) };
-        if (op == .sub) return .{ .date = left.date -% @as(i32, @intCast(right.integer)) };
-    }
-    if (left == .date and right == .date and op == .sub) {
-        return .{ .integer = @as(i64, left.date) - @as(i64, right.date) };
-    }
-    if (left == .timestamp and right == .timestamp and op == .sub) {
-        return .{ .integer = left.timestamp - right.timestamp };
-    }
-
-    // Interval arithmetic
-    if (left == .interval and right == .interval) {
-        const a = left.interval;
-        const b = right.interval;
-        if (op == .add or op == .sub) return addSubIntervals(a, b, op);
-    }
-
-    // date +/- interval → date (if no time component) or timestamp (if time component)
-    if (left == .date and right == .interval) {
-        const iv = right.interval;
-        if (iv.micros != 0) {
-            // Has time component → upcast to TIMESTAMP
-            const ts = @as(i64, left.date) * MICROS_PER_DAY;
-            if (op == .add) return .{ .timestamp = addIntervalToTimestamp(ts, iv) };
-            if (op == .sub) return .{ .timestamp = addIntervalToTimestamp(ts, negateInterval(iv)) };
-        }
-        const adjusted = addMonthsToDate(left.date, if (op == .sub) -iv.months else iv.months);
-        if (op == .add) return .{ .date = adjusted +% iv.days };
-        if (op == .sub) return .{ .date = adjusted -% iv.days };
-    }
-
-    // timestamp +/- interval → timestamp
-    if (left == .timestamp and right == .interval) {
-        const iv = right.interval;
-        if (op == .add) return .{ .timestamp = addIntervalToTimestamp(left.timestamp, iv) };
-        if (op == .sub) return .{ .timestamp = addIntervalToTimestamp(
-            left.timestamp,
-            negateInterval(iv),
-        ) };
-    }
-
-    // interval + date/timestamp (commutative for add)
-    if (left == .interval and right == .date and op == .add) {
-        const iv = left.interval;
-        if (iv.micros != 0) {
-            // Has time component → upcast to TIMESTAMP
-            const ts = @as(i64, right.date) * MICROS_PER_DAY;
-            return .{ .timestamp = addIntervalToTimestamp(ts, iv) };
-        }
-        return .{ .date = addMonthsToDate(right.date, iv.months) +% iv.days };
-    }
-    if (left == .interval and right == .timestamp and op == .add) {
-        return .{ .timestamp = addIntervalToTimestamp(right.timestamp, left.interval) };
-    }
-
-    // interval * integer / integer * interval
-    if (left == .interval and right == .integer) {
-        const iv = left.interval;
-        const n = @as(i32, @intCast(right.integer));
-        if (op == .mul) return .{ .interval = .{
-            .months = iv.months *% n,
-            .days = iv.days *% n,
-            .micros = iv.micros *% @as(i64, right.integer),
-        } };
-        if (op == .div) return .{ .interval = .{
-            .months = @divTrunc(iv.months, n),
-            .days = @divTrunc(iv.days, n),
-            .micros = @divTrunc(iv.micros, right.integer),
-        } };
-    }
-    if (left == .integer and right == .interval and op == .mul) {
-        const iv = right.interval;
-        const n = @as(i32, @intCast(left.integer));
-        return .{ .interval = .{
-            .months = iv.months *% n,
-            .days = iv.days *% n,
-            .micros = iv.micros *% left.integer,
-        } };
-    }
-
-    // Numeric arithmetic
-    if (left == .numeric and right == .numeric) {
-        const aligned = alignScale(left.numeric, right.numeric);
-        return numericArith(op, aligned);
-    }
-    // numeric op integer → numeric
-    if (left == .numeric and right == .integer) {
-        const bn = intToNumeric(right.integer, left.numeric.scale);
-        const aligned = alignScale(left.numeric, bn);
-        return numericArith(op, aligned);
-    }
-    // integer op numeric → numeric
-    if (left == .integer and right == .numeric) {
-        const an = intToNumeric(left.integer, right.numeric.scale);
-        const aligned = alignScale(an, right.numeric);
-        return numericArith(op, aligned);
-    }
-
-    // Try integer arithmetic
-    if (left == .integer and right == .integer) {
-        const a = left.integer;
-        const b = right.integer;
-        return .{ .integer = switch (op) {
-            .add => a +% b,
-            .sub => a -% b,
-            .mul => a *% b,
-            .div => @divTrunc(a, b),
-        } };
-    }
-
-    // Fall back to float
-    const a = left.toReal() orelse return .null_value;
-    const b = right.toReal() orelse return .null_value;
-    return .{ .real = switch (op) {
-        .add => a + b,
-        .sub => a - b,
-        .mul => a * b,
-        .div => a / b,
-    } };
 }
 
 const month_short_names = [12][]const u8{
@@ -3972,6 +3784,36 @@ fn evalFunctionCall(
 }
 
 /// The value of a built-in function.
+fn evalMath(
+    io: Io,
+    gpa: Allocator,
+    function: math_function.Function,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    if (args.len < function.count_min or args.len > function.count_max) {
+        return EvalError.TypeError;
+    }
+    var buffer: [4]Value = undefined;
+    const values = buffer[0..args.len];
+    var count: usize = 0;
+    defer for (values[0..count]) |value| value.free(gpa);
+    var has_null = false;
+    for (values, args) |*value, arg| {
+        value.* = try evalExpr(io, gpa, arg, row, catalog);
+        count += 1;
+        has_null = has_null or value.* == .null_value;
+        const operand: Operand = .{ .value = value.*, .expr = arg };
+        if (operand.isUntyped()) {
+            const target: cast.Target = .{ .column_type = function.text_type };
+            value.* = try cast.cast(gpa, value.*, target, .assignment);
+            operand.value.free(gpa);
+        }
+    }
+    return if (has_null) .null_value else function.call(values);
+}
+
 fn evalBuiltin(
     io: Io,
     allocator: Allocator,
@@ -3979,15 +3821,8 @@ fn evalBuiltin(
     row: *const Row,
     catalog: ?*Catalog,
 ) (EvalError || error{UnknownFunction})!Value {
-    if (std.ascii.eqlIgnoreCase(fc.name, "abs")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .integer => |v| Value{ .integer = if (v < 0) -v else v },
-            .real => |v| Value{ .real = @abs(v) },
-            else => .null_value,
-        };
+    if (math_function.find(fc.name)) |function| {
+        return evalMath(io, allocator, function, fc.args, row, catalog);
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "length")) {
         if (fc.args.len != 1) return EvalError.TypeError;
@@ -4209,8 +4044,7 @@ fn evalBuiltin(
         const seed_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
         defer seed_val.free(allocator);
         const seed: f64 = switch (seed_val) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
+            .real, .integer, .numeric => try cast.toReal(seed_val),
             .null_value => return Value.null_value,
             else => return EvalError.TypeError,
         };
@@ -5408,21 +5242,7 @@ fn evalBuiltin(
         for (fc.args) |arg_expr| {
             const v = try evalExpr(io, allocator, arg_expr, row, catalog);
             defer v.free(allocator);
-            if (v == .null_value) continue;
-            switch (v) {
-                .text => |t| try buf.appendSlice(allocator, t),
-                .integer => |i| {
-                    var tmp: [32]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "{}", .{i}) catch continue;
-                    try buf.appendSlice(allocator, s);
-                },
-                .real => |r| {
-                    var tmp: [64]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "{d}", .{r}) catch continue;
-                    try buf.appendSlice(allocator, s);
-                },
-                else => {},
-            }
+            if (v != .null_value) try appendShown(allocator, &buf, v);
         }
         return Value{ .text = try buf.toOwnedSlice(allocator) };
     }
@@ -5453,138 +5273,6 @@ fn evalBuiltin(
     }
 
     // ── Math functions ───────────────────────
-
-    // round(num) / round(num, scale)
-    if (std.ascii.eqlIgnoreCase(fc.name, "round")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer num_val.free(allocator);
-        if (num_val == .null_value) return Value.null_value;
-        const f: f64 = switch (num_val) {
-            .real => |v| v,
-            .integer => |v| @floatFromInt(v),
-            else => return Value.null_value,
-        };
-        if (fc.args.len >= 2) {
-            const scale_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer scale_val.free(allocator);
-            const scale: i64 = switch (scale_val) {
-                .integer => |v| v,
-                else => 0,
-            };
-            const factor = std.math.pow(f64, 10.0, @floatFromInt(scale));
-            return Value{ .real = @round(f * factor) / factor };
-        }
-        return Value{ .real = @round(f) };
-    }
-
-    // floor(num)
-    if (std.ascii.eqlIgnoreCase(fc.name, "floor")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer num_val.free(allocator);
-        if (num_val == .null_value) return Value.null_value;
-        return switch (num_val) {
-            .real => |v| Value{ .real = @floor(v) },
-            .integer => |v| Value{ .integer = v },
-            else => Value.null_value,
-        };
-    }
-
-    // ceil(num) / ceiling(num)
-    if (std.ascii.eqlIgnoreCase(fc.name, "ceil") or
-        std.ascii.eqlIgnoreCase(fc.name, "ceiling"))
-    {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer num_val.free(allocator);
-        if (num_val == .null_value) return Value.null_value;
-        return switch (num_val) {
-            .real => |v| Value{ .real = @ceil(v) },
-            .integer => |v| Value{ .integer = v },
-            else => Value.null_value,
-        };
-    }
-
-    // sqrt(num)
-    if (std.ascii.eqlIgnoreCase(fc.name, "sqrt")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer num_val.free(allocator);
-        if (num_val == .null_value) return Value.null_value;
-        const f: f64 = switch (num_val) {
-            .real => |v| v,
-            .integer => |v| @floatFromInt(v),
-            else => return Value.null_value,
-        };
-        return Value{ .real = @sqrt(f) };
-    }
-
-    // pow(base, exp) / power(base, exp)
-    if (std.ascii.eqlIgnoreCase(fc.name, "pow") or
-        std.ascii.eqlIgnoreCase(fc.name, "power"))
-    {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const base_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer base_val.free(allocator);
-        if (base_val == .null_value) return Value.null_value;
-        const exp_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer exp_val.free(allocator);
-        if (exp_val == .null_value) return Value.null_value;
-        const base_f: f64 = switch (base_val) {
-            .real => |v| v,
-            .integer => |v| @floatFromInt(v),
-            else => return Value.null_value,
-        };
-        const exp_f: f64 = switch (exp_val) {
-            .real => |v| v,
-            .integer => |v| @floatFromInt(v),
-            else => return Value.null_value,
-        };
-        return Value{ .real = std.math.pow(f64, base_f, exp_f) };
-    }
-
-    // mod(a, b)
-    if (std.ascii.eqlIgnoreCase(fc.name, "mod")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const a_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer a_val.free(allocator);
-        if (a_val == .null_value) return Value.null_value;
-        const b_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer b_val.free(allocator);
-        if (b_val == .null_value) return Value.null_value;
-        return switch (a_val) {
-            .integer => |a| switch (b_val) {
-                .integer => |b| if (b == 0) Value.null_value else Value{ .integer = @rem(a, b) },
-                .real => |b| Value{ .real = @rem(@as(f64, @floatFromInt(a)), b) },
-                else => Value.null_value,
-            },
-            .real => |a| switch (b_val) {
-                .real => |b| Value{ .real = @rem(a, b) },
-                .integer => |b| Value{ .real = @rem(a, @as(f64, @floatFromInt(b))) },
-                else => Value.null_value,
-            },
-            else => Value.null_value,
-        };
-    }
-
-    // sign(num) — returns -1, 0, or 1
-    if (std.ascii.eqlIgnoreCase(fc.name, "sign")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const num_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer num_val.free(allocator);
-        if (num_val == .null_value) return Value.null_value;
-        return switch (num_val) {
-            .integer => |v| Value{ .integer = if (v < 0) -1 else if (v > 0) 1 else 0 },
-            .real => |v| Value{ .real = if (v < 0.0) -1.0 else if (v > 0.0) 1.0 else 0.0 },
-            else => Value.null_value,
-        };
-    }
-
-    // pi() — π constant
-    if (std.ascii.eqlIgnoreCase(fc.name, "pi")) {
-        return Value{ .real = std.math.pi };
-    }
 
     // date_part(field, source) — extract date/time component
     if (std.ascii.eqlIgnoreCase(fc.name, "date_part")) {
@@ -5805,8 +5493,7 @@ fn evalBuiltin(
             else => return .null_value,
         };
         const days = dateToDays(year, month, day);
-        const formatted = formatDate(allocator, days) catch return .null_value;
-        return .{ .text = formatted };
+        return .{ .date = days };
     }
 
     // make_time(hour, min, sec) → TIME
@@ -5837,18 +5524,16 @@ fn evalBuiltin(
         };
         // sec can be real (fractional seconds)
         const sec_f: f64 = switch (sec_v) {
-            .integer => |v| @floatFromInt(v),
-            .real => |v| v,
+            .integer, .real, .numeric => try cast.toReal(sec_v),
             else => return .null_value,
         };
         if (sec_f < 0 or sec_f >= 60) return .null_value;
         const sec_whole: i64 = @intFromFloat(sec_f);
         const micros_frac: i64 =
-            @intFromFloat((sec_f - @as(f64, @floatFromInt(sec_whole))) * 1_000_000);
+            @intFromFloat(@round((sec_f - @as(f64, @floatFromInt(sec_whole))) * 1_000_000));
         const time_micros = hour * MICROS_PER_HOUR + min * MICROS_PER_MINUTE +
             sec_whole * MICROS_PER_SECOND + micros_frac;
-        const formatted = formatTime(allocator, time_micros) catch return .null_value;
-        return .{ .text = formatted };
+        return .{ .time = time_micros };
     }
 
     // make_timestamp(year, month, day, hour, min, sec) → TIMESTAMP
@@ -5902,20 +5587,17 @@ fn evalBuiltin(
             else => return .null_value,
         };
         const sec_f: f64 = switch (sec_v) {
-            .integer => |v| @floatFromInt(v),
-            .real => |v| v,
+            .integer, .real, .numeric => try cast.toReal(sec_v),
             else => return .null_value,
         };
         if (sec_f < 0 or sec_f >= 60) return .null_value;
         const sec_whole: i64 = @intFromFloat(sec_f);
         const micros_frac: i64 =
-            @intFromFloat((sec_f - @as(f64, @floatFromInt(sec_whole))) * 1_000_000);
+            @intFromFloat(@round((sec_f - @as(f64, @floatFromInt(sec_whole))) * 1_000_000));
         const days = dateToDays(year, month, day);
         const time_micros = hour * MICROS_PER_HOUR + min * MICROS_PER_MINUTE +
             sec_whole * MICROS_PER_SECOND + micros_frac;
-        const ts_micros = @as(i64, days) * MICROS_PER_DAY + time_micros;
-        const formatted = formatTimestamp(allocator, ts_micros) catch return .null_value;
-        return .{ .text = formatted };
+        return .{ .timestamp = @as(i64, days) * MICROS_PER_DAY + time_micros };
     }
 
     // age(timestamp) / age(timestamp1, timestamp2) → interval
@@ -6255,23 +5937,10 @@ fn evalBuiltin(
         for (fc.args[1..]) |arg_expr| {
             const val = try evalExpr(io, allocator, arg_expr, row, catalog);
             defer val.free(allocator);
-            if (val != .null_value) {
-                const text = switch (val) {
-                    .text => |t| t,
-                    .integer => |n| blk: {
-                        var buf: [32]u8 = undefined;
-                        const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch break :blk "";
-                        break :blk try allocator.dupe(u8, s);
-                    },
-                    else => continue,
-                };
-                if (!first) {
-                    try result.appendSlice(allocator, sep);
-                }
-                try result.appendSlice(allocator, text);
-                if (val == .integer) allocator.free(text);
-                first = false;
-            }
+            if (val == .null_value) continue;
+            if (!first) try result.appendSlice(allocator, sep);
+            try appendShown(allocator, &result, val);
+            first = false;
         }
         const text_copy = try allocator.dupe(u8, result.items);
         return .{ .text = text_copy };
@@ -6441,238 +6110,10 @@ fn evalBuiltin(
         return Value{ .text = try buf.toOwnedSlice(allocator) };
     }
 
-    // exp(x) — exponential function (e^x)
-    if (std.ascii.eqlIgnoreCase(fc.name, "exp")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = @exp(x) };
-    }
-
-    // ln(x) — natural logarithm (log_e)
-    if (std.ascii.eqlIgnoreCase(fc.name, "ln")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        if (x <= 0) return .null_value;
-        return .{ .real = @log(x) };
-    }
-
-    // log(x) — base-10 logarithm; log(b, x) — logarithm with arbitrary base
-    if (std.ascii.eqlIgnoreCase(fc.name, "log")) {
-        if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-        if (fc.args.len == 1) {
-            // log(x) — base 10
-            const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-            defer v.free(allocator);
-            const x: f64 = switch (v) {
-                .real => |f| f,
-                .integer => |n| @as(f64, @floatFromInt(n)),
-                else => return EvalError.TypeError,
-            };
-            if (x <= 0) return .null_value;
-            return .{ .real = std.math.log10(x) };
-        } else {
-            // log(b, x) — base b
-            const base_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-            defer base_v.free(allocator);
-            const x_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer x_v.free(allocator);
-            const b: f64 = switch (base_v) {
-                .real => |f| f,
-                .integer => |n| @as(f64, @floatFromInt(n)),
-                else => return EvalError.TypeError,
-            };
-            const x: f64 = switch (x_v) {
-                .real => |f| f,
-                .integer => |n| @as(f64, @floatFromInt(n)),
-                else => return EvalError.TypeError,
-            };
-            if (b <= 0 or b == 1 or x <= 0) return .null_value;
-            return .{ .real = std.math.log(f64, b, x) };
-        }
-    }
-
-    // trunc(x) — truncate toward zero; trunc(x, scale) — truncate to decimal places
-    if (std.ascii.eqlIgnoreCase(fc.name, "trunc")) {
-        if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        if (fc.args.len == 1) {
-            return .{ .real = @trunc(x) };
-        } else {
-            const scale_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer scale_v.free(allocator);
-            const scale: i32 = switch (scale_v) {
-                .integer => |n| @intCast(@min(@as(i64, 38), @max(@as(i64, -38), n))),
-                else => return EvalError.TypeError,
-            };
-            const multiplier = std.math.pow(f64, 10.0, @as(f64, @floatFromInt(scale)));
-            return .{ .real = @trunc(x * multiplier) / multiplier };
-        }
-    }
-
     // random() — random float in [0, 1)
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
         return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };
-    }
-
-    // sin(x) — sine
-    if (std.ascii.eqlIgnoreCase(fc.name, "sin")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = @sin(x) };
-    }
-
-    // cos(x) — cosine
-    if (std.ascii.eqlIgnoreCase(fc.name, "cos")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = @cos(x) };
-    }
-
-    // tan(x) — tangent
-    if (std.ascii.eqlIgnoreCase(fc.name, "tan")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = @tan(x) };
-    }
-
-    // asin(x) — arcsine
-    if (std.ascii.eqlIgnoreCase(fc.name, "asin")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        if (x < -1.0 or x > 1.0) return .null_value;
-        return .{ .real = std.math.asin(x) };
-    }
-
-    // acos(x) — arccosine
-    if (std.ascii.eqlIgnoreCase(fc.name, "acos")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        if (x < -1.0 or x > 1.0) return .null_value;
-        return .{ .real = std.math.acos(x) };
-    }
-
-    // atan(x) — arctangent
-    if (std.ascii.eqlIgnoreCase(fc.name, "atan")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = std.math.atan(x) };
-    }
-
-    // atan2(y, x) — two-argument arctangent
-    if (std.ascii.eqlIgnoreCase(fc.name, "atan2")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const y_v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer y_v.free(allocator);
-        const x_v = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer x_v.free(allocator);
-        if (y_v == .null_value or x_v == .null_value) return Value.null_value;
-        const y: f64 = switch (y_v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        const x: f64 = switch (x_v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = std.math.atan2(y, x) };
-    }
-
-    // degrees(x) — convert radians to degrees
-    if (std.ascii.eqlIgnoreCase(fc.name, "degrees")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = x * (180.0 / std.math.pi) };
-    }
-
-    // radians(x) — convert degrees to radians
-    if (std.ascii.eqlIgnoreCase(fc.name, "radians")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        return .{ .real = x * (std.math.pi / 180.0) };
-    }
-
-    // cot(x) — cotangent (1 / tan(x))
-    if (std.ascii.eqlIgnoreCase(fc.name, "cot")) {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const v = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer v.free(allocator);
-        const x: f64 = switch (v) {
-            .real => |f| f,
-            .integer => |n| @as(f64, @floatFromInt(n)),
-            else => return EvalError.TypeError,
-        };
-        const tan_x = @tan(x);
-        if (tan_x == 0) return .null_value;
-        return .{ .real = 1.0 / tan_x };
     }
 
     // to_char(value, format) — format timestamp/date/number as string
@@ -6697,7 +6138,7 @@ fn evalBuiltin(
                 if (parseDateString(s)) |days| break :blk @as(i64, days) * MICROS_PER_DAY;
                 break :blk null;
             },
-            .integer, .real => null,
+            .integer, .real, .numeric => null,
             else => return Value.null_value,
         };
 
@@ -6706,8 +6147,7 @@ fn evalBuiltin(
             return Value{ .text = s };
         } else {
             const num: f64 = switch (val) {
-                .integer => |n| @as(f64, @floatFromInt(n)),
-                .real => |f| f,
+                .integer, .real, .numeric => try cast.toReal(val),
                 else => return Value.null_value,
             };
             const s = toCharNumber(allocator, num, fmt_str) catch return EvalError.OutOfMemory;
@@ -6923,21 +6363,7 @@ fn evalBuiltin(
             }
             if (!first) try buf.appendSlice(allocator, delim);
             first = false;
-            // Convert element to text
-            switch (elem) {
-                .text => |t| try buf.appendSlice(allocator, t),
-                .integer => |i| {
-                    var tmp: [32]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "{d}", .{i}) catch "";
-                    try buf.appendSlice(allocator, s);
-                },
-                .real => |r| {
-                    var tmp: [64]u8 = undefined;
-                    const s = std.fmt.bufPrint(&tmp, "{d}", .{r}) catch "";
-                    try buf.appendSlice(allocator, s);
-                },
-                else => {},
-            }
+            try appendShown(allocator, &buf, elem);
         }
 
         return Value{ .text = try buf.toOwnedSlice(allocator) };
@@ -7248,53 +6674,6 @@ fn evalBuiltin(
         const u: u64 = @bitCast(n);
         const s = try std.fmt.allocPrint(allocator, "{x}", .{u});
         return Value{ .text = s };
-    }
-
-    // width_bucket(operand, low, high, count) → integer
-    if (std.ascii.eqlIgnoreCase(fc.name, "width_bucket")) {
-        if (fc.args.len != 4) return EvalError.TypeError;
-        const op_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer op_val.free(allocator);
-        if (op_val == .null_value) return Value.null_value;
-
-        const lo_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer lo_val.free(allocator);
-        const hi_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer hi_val.free(allocator);
-        const cnt_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
-        defer cnt_val.free(allocator);
-
-        const op: f64 = switch (op_val) {
-            .real => |r| r,
-            .integer => |i| @floatFromInt(i),
-            else => return Value.null_value,
-        };
-        const lo: f64 = switch (lo_val) {
-            .real => |r| r,
-            .integer => |i| @floatFromInt(i),
-            else => return Value.null_value,
-        };
-        const hi: f64 = switch (hi_val) {
-            .real => |r| r,
-            .integer => |i| @floatFromInt(i),
-            else => return Value.null_value,
-        };
-        const cnt: i64 = switch (cnt_val) {
-            .integer => |i| i,
-            .real => |r| @intFromFloat(r),
-            else => return Value.null_value,
-        };
-
-        if (cnt <= 0) return Value.null_value;
-
-        if (op < lo) return Value{ .integer = 0 };
-        if (op >= hi) return Value{ .integer = cnt + 1 };
-
-        const bucket = @as(
-            i64,
-            @intFromFloat(@floor((op - lo) / (hi - lo) * @as(f64, @floatFromInt(cnt)))),
-        ) + 1;
-        return Value{ .integer = bucket };
     }
 
     // ─ regexp_like ─
@@ -9792,7 +9171,7 @@ pub const SortOp = struct {
 
 // ── Aggregate and Window Operators ───────────────────
 
-pub const AggregateOp = @import("aggregate.zig").AggregateOp;
+pub const AggregateOp = aggregate.AggregateOp;
 pub const WindowOp = @import("window.zig").WindowOp;
 
 // ── MATCH_RECOGNIZE Operator ─────────────────────
@@ -10137,7 +9516,12 @@ pub const MatchRecognizeOp = struct {
                 defer left.free(alloc);
                 const right = try self.evalMatchExpr(alloc, op.right, ctx);
                 defer right.free(alloc);
-                return evalBinaryOp(alloc, op.op, left, right);
+                return evalOperands(
+                    alloc,
+                    op.op,
+                    .{ .value = left, .expr = op.left },
+                    .{ .value = right, .expr = op.right },
+                );
             },
             else => {},
         }
@@ -14064,23 +13448,6 @@ test "Row.get finds a column without a table" {
     try std.testing.expectEqual(@as(i64, 5), val.?.integer);
 }
 
-test "Date arithmetic" {
-    // date + integer
-    const base = Value{ .date = 100 };
-    const add_result = evalArithmetic(base, Value{ .integer = 5 }, .add);
-    try std.testing.expectEqual(Value{ .date = 105 }, add_result);
-
-    // date - integer
-    const sub_result = evalArithmetic(base, Value{ .integer = 10 }, .sub);
-    try std.testing.expectEqual(Value{ .date = 90 }, sub_result);
-
-    // date - date
-    const date1 = Value{ .date = 100 };
-    const date2 = Value{ .date = 95 };
-    const diff = evalArithmetic(date1, date2, .sub);
-    try std.testing.expectEqual(Value{ .integer = 5 }, diff);
-}
-
 test "CAST with temporal types" {
     const allocator = std.testing.allocator;
 
@@ -14194,76 +13561,6 @@ test "Numeric comparison" {
     const e = Value{ .numeric = .{ .value = 150, .scale = 2 } }; // 1.50
     const f = Value{ .integer = 2 };
     try std.testing.expectEqual(std.math.Order.lt, e.compare(f));
-}
-
-test "Numeric arithmetic" {
-    // add
-    const a = Value{ .numeric = .{ .value = 100, .scale = 2 } }; // 1.00
-    const b = Value{ .numeric = .{ .value = 250, .scale = 2 } }; // 2.50
-    const sum = evalArithmetic(a, b, .add);
-    try std.testing.expectEqual(@as(i128, 350), sum.numeric.value);
-    try std.testing.expectEqual(@as(u8, 2), sum.numeric.scale);
-
-    // subtract
-    const diff = evalArithmetic(b, a, .sub);
-    try std.testing.expectEqual(@as(i128, 150), diff.numeric.value);
-
-    // multiply: 1.50 * 2.00 = 3.00
-    const c = Value{ .numeric = .{ .value = 150, .scale = 2 } };
-    const d = Value{ .numeric = .{ .value = 200, .scale = 2 } };
-    const prod = evalArithmetic(c, d, .mul);
-    try std.testing.expectEqual(@as(i128, 300), prod.numeric.value);
-    try std.testing.expectEqual(@as(u8, 2), prod.numeric.scale);
-
-    // divide: 3.00 / 1.50 = 2.00
-    const three = Value{ .numeric = .{ .value = 300, .scale = 2 } };
-    const onePointFive = Value{ .numeric = .{ .value = 150, .scale = 2 } };
-    const quot = evalArithmetic(three, onePointFive, .div);
-    try std.testing.expectEqual(@as(i128, 200), quot.numeric.value);
-    try std.testing.expectEqual(@as(u8, 2), quot.numeric.scale);
-}
-
-test "Numeric + integer arithmetic" {
-    const a = Value{ .numeric = .{ .value = 150, .scale = 2 } }; // 1.50
-    const b = Value{ .integer = 3 };
-
-    // numeric + integer
-    const sum = evalArithmetic(a, b, .add);
-    try std.testing.expectEqual(@as(i128, 450), sum.numeric.value);
-    try std.testing.expectEqual(@as(u8, 2), sum.numeric.scale);
-
-    // integer + numeric
-    const sum2 = evalArithmetic(b, a, .add);
-    try std.testing.expectEqual(@as(i128, 450), sum2.numeric.value);
-
-    // numeric * integer: 1.50 * 3 = 4.50
-    const prod = evalArithmetic(a, b, .mul);
-    try std.testing.expectEqual(@as(i128, 450), prod.numeric.value);
-    try std.testing.expectEqual(@as(u8, 2), prod.numeric.scale);
-}
-
-test "Integer overflow: wrapping behavior" {
-    // Test documents current wrapping behavior for integer arithmetic.
-    // Silica uses wrapping arithmetic (+%, -%, *%) to avoid panics.
-    // PostgreSQL returns an error on overflow — we may change this in the future.
-
-    // Addition overflow: max + 1 wraps to negative
-    const max_val = Value{ .integer = std.math.maxInt(i64) };
-    const one = Value{ .integer = 1 };
-    const overflow_add = evalArithmetic(max_val, one, .add);
-    try std.testing.expectEqual(std.math.minInt(i64), overflow_add.integer);
-
-    // Subtraction overflow: min - 1 wraps to positive
-    const min_val = Value{ .integer = std.math.minInt(i64) };
-    const overflow_sub = evalArithmetic(min_val, one, .sub);
-    try std.testing.expectEqual(std.math.maxInt(i64), overflow_sub.integer);
-
-    // Multiplication overflow
-    const large = Value{ .integer = std.math.maxInt(i64) };
-    const two = Value{ .integer = 2 };
-    const overflow_mul = evalArithmetic(large, two, .mul);
-    // Result wraps: maxInt * 2 = -2 (in two's complement)
-    try std.testing.expectEqual(@as(i64, -2), overflow_mul.integer);
 }
 
 test "Numeric toInteger and toReal" {
@@ -14814,14 +14111,6 @@ test "Numeric CAST to text" {
         );
     defer result.free(allocator);
     try std.testing.expectEqualStrings("123.45", result.text);
-}
-
-test "powI128" {
-    try std.testing.expectEqual(@as(i128, 1), powI128(10, 0));
-    try std.testing.expectEqual(@as(i128, 10), powI128(10, 1));
-    try std.testing.expectEqual(@as(i128, 100), powI128(10, 2));
-    try std.testing.expectEqual(@as(i128, 1000), powI128(10, 3));
-    try std.testing.expectEqual(@as(i128, 1000000), powI128(10, 6));
 }
 
 // ── UUID Unit Tests ────────────────────────
@@ -20874,22 +20163,6 @@ test "round with scale rounds to specified decimal places" {
     try std.testing.expectApproxEqAbs(@as(f64, 3.14), result.real, 1e-9);
 }
 
-test "round with negative scale rounds to nearest power of 10" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // round(3456, -2) → 3500
-    const num_expr = ast.Expr{ .integer_literal = 3456 };
-    const scale_expr = ast.Expr{ .integer_literal = -2 };
-    const args = [_]*const ast.Expr{ &num_expr, &scale_expr };
-    const fc = .{ .name = "round", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .real);
-    try std.testing.expectApproxEqAbs(@as(f64, 3500.0), result.real, 1e-9);
-}
-
 test "floor rounds down to nearest integer" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -21060,51 +20333,6 @@ test "mod with exact division returns zero" {
     try std.testing.expectEqual(@as(i64, 0), result.integer);
 }
 
-test "sign returns -1 for negative numbers" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // sign(-42) → -1
-    const num_expr = ast.Expr{ .integer_literal = -42 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "sign", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, -1), result.integer);
-}
-
-test "sign returns 0 for zero" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // sign(0) → 0
-    const num_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "sign", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 0), result.integer);
-}
-
-test "sign returns 1 for positive numbers" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // sign(42) → 1
-    const num_expr = ast.Expr{ .integer_literal = 42 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "sign", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 1), result.integer);
-}
-
 test "pi returns π constant" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -21121,36 +20349,6 @@ test "pi returns π constant" {
 
 // Edge cases for math functions
 
-test "floor with integer input returns integer unchanged" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // floor(5) → 5
-    const num_expr = ast.Expr{ .integer_literal = 5 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "floor", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 5), result.integer);
-}
-
-test "ceil with integer input returns integer unchanged" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // ceil(7) → 7
-    const num_expr = ast.Expr{ .integer_literal = 7 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "ceil", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 7), result.integer);
-}
-
 test "sign with float input returns float" {
     const allocator = std.testing.allocator;
     const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
@@ -21164,21 +20362,6 @@ test "sign with float input returns float" {
     defer result.free(allocator);
     try std.testing.expect(result == .real);
     try std.testing.expectApproxEqAbs(@as(f64, -1.0), result.real, 1e-9);
-}
-
-test "mod by zero returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // mod(10, 0) → NULL
-    const a_expr = ast.Expr{ .integer_literal = 10 };
-    const b_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{ &a_expr, &b_expr };
-    const fc = .{ .name = "mod", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
 }
 
 test "lpad truncates string longer than target width" {
@@ -22614,139 +21797,6 @@ test "cot(π/4) returns approximately 1" {
 // ────────────────────────────────
 
 // Edge-case tests for math functions and aggregate functions
-
-test "ln(0) returns NULL (domain error)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "ln", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "ln(-5) returns NULL (domain error)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .float_literal = -5.0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "ln", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "log(0) returns NULL (domain error, base-10)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "log", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "log(-1) returns NULL (domain error, base-10)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .float_literal = -1.0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "log", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "log(1, 8) returns NULL (invalid base=1)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const base_expr = ast.Expr{ .integer_literal = 1 };
-    const num_expr = ast.Expr{ .integer_literal = 8 };
-    const args = [_]*const ast.Expr{ &base_expr, &num_expr };
-    const fc = .{ .name = "log", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "log(0, 8) returns NULL (invalid base=0)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const base_expr = ast.Expr{ .integer_literal = 0 };
-    const num_expr = ast.Expr{ .integer_literal = 8 };
-    const args = [_]*const ast.Expr{ &base_expr, &num_expr };
-    const fc = .{ .name = "log", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "log(2, 0) returns NULL (x<=0)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const base_expr = ast.Expr{ .integer_literal = 2 };
-    const num_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{ &base_expr, &num_expr };
-    const fc = .{ .name = "log", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "asin(2.0) returns NULL (out of domain [-1, 1])" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .float_literal = 2.0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "asin", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "acos(-2.0) returns NULL (out of domain [-1, 1])" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .float_literal = -2.0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "acos", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "cot(0) returns NULL (tan(0)=0)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const num_expr = ast.Expr{ .integer_literal = 0 };
-    const args = [_]*const ast.Expr{&num_expr};
-    const fc = .{ .name = "cot", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
 
 test "trunc(1234.567, -2) truncates to hundreds place" {
     const allocator = std.testing.allocator;
@@ -26042,8 +25092,9 @@ test "make_date constructs valid date from year, month, day" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("2023-06-15", result.text);
+    const text = try cast.format(allocator, result);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("2023-06-15", text);
 }
 
 test "make_date with invalid month (>12) returns NULL" {
@@ -26123,8 +25174,9 @@ test "make_time constructs valid time from hour, minute, second" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("14:30:45", result.text);
+    const text = try cast.format(allocator, result);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("14:30:45", text);
 }
 
 test "make_time with fractional seconds" {
@@ -26140,7 +25192,7 @@ test "make_time with fractional seconds" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
+    try std.testing.expectEqual(Value{ .time = 52_245_500_000 }, result);
 }
 
 test "make_time with invalid hour (>23) returns NULL" {
@@ -26192,8 +25244,9 @@ test "make_timestamp constructs valid timestamp" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("2023-06-15 14:30:45", result.text);
+    const text = try cast.format(allocator, result);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("2023-06-15 14:30:45", text);
 }
 
 test "make_timestamp with invalid month returns NULL" {
@@ -26350,8 +25403,11 @@ test "make_date with leap year Feb 29 returns valid date" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("2024-02-29", result.text);
+    const text = try cast.format(allocator, result);
+
+    defer allocator.free(text);
+
+    try std.testing.expectEqualStrings("2024-02-29", text);
 }
 
 test "make_date with non-leap year Feb 29 returns NULL" {
@@ -26385,8 +25441,11 @@ test "make_time with seconds boundary (sec=59) returns valid time" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("00:00:59", result.text);
+    const text = try cast.format(allocator, result);
+
+    defer allocator.free(text);
+
+    try std.testing.expectEqualStrings("00:00:59", text);
 }
 
 test "make_time with seconds >= 60 returns NULL" {

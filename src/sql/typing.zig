@@ -696,8 +696,14 @@ const Typing = struct {
                 return plain(.boolean);
             },
             .concat => {
-                if (a.column_type == .array) return a;
-                if (b.column_type == .array) return b;
+                if (a.column_type == .array or b.column_type == .array) return joinedArray(a, b);
+                const has_blob = a.column_type == .blob or b.column_type == .blob;
+                const is_blob = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
+                if (has_blob and is_blob) {
+                    self.give(left, plain(.blob));
+                    self.give(right, plain(.blob));
+                    return plain(.blob);
+                }
                 self.give(left, plain(.text));
                 self.give(right, plain(.text));
                 return plain(.text);
@@ -741,7 +747,16 @@ const Typing = struct {
         return switch (result) {
             .common => unreachable,
             .first => first,
-            .rounded => if (first.column_type == .integer) plain(.real) else first,
+            .rounded => if (types.len > 1)
+                plain(.numeric)
+            else if (first.column_type == .integer)
+                plain(.real)
+            else
+                first,
+            .average => switch (first.column_type) {
+                .numeric, .interval => withoutLimits(first),
+                else => plain(.real),
+            },
             .second => if (types.len > 1) types[1] else untyped,
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
@@ -779,6 +794,13 @@ fn elementOf(array: Target) Target {
     return if (array.column_type == .array) plain(array.modifier.element) else untyped;
 }
 
+/// The type of `a || b` with an array. An element can be of a wider type of numbers.
+fn joinedArray(a: Target, b: Target) Target {
+    const left = if (a.column_type == .array) elementOf(a) else withoutLimits(a);
+    const right = if (b.column_type == .array) elementOf(b) else withoutLimits(b);
+    return arrayOf(common(left, right));
+}
+
 /// The type of a place where values of both types can be.
 fn common(a: Target, b: Target) Target {
     if (!isTyped(a)) return b;
@@ -799,24 +821,75 @@ fn common(a: Target, b: Target) Target {
 fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
     const left = a.column_type;
     const right = b.column_type;
-    if (isNumber(left) and isNumber(right)) return common(a, b);
-    if (!isTyped(a) and isNumber(right)) return b;
-    if (!isTyped(b) and isNumber(left)) return a;
-    if (left == .interval and right == .interval) return a;
-    if (left == .interval and op == .add) return arithmeticType(op, b, a);
-    if (right == .interval and (left == .date or left == .timestamp)) return plain(.timestamp);
-    if (left == .date and right == .integer) return a;
-    if (left == right and op == .subtract and (left == .date or left == .timestamp)) {
-        return plain(.integer);
-    }
-    return untyped;
+    if (isNumber(left) and isNumber(right)) return withoutLimits(common(a, b));
+    if (!isTyped(a) and isNumber(right)) return withoutLimits(b);
+    if (!isTyped(b) and isNumber(left)) return withoutLimits(a);
+    return switch (op) {
+        .add => sumType(left, right) orelse sumType(right, left) orelse untyped,
+        .subtract => differenceType(left, right),
+        .multiply, .divide => {
+            return if (isDuration(left) or isDuration(right)) plain(.interval) else untyped;
+        },
+        else => untyped,
+    };
+}
+
+/// The type of `left + right` for a date or a time, and null if only `right + left` tells.
+fn sumType(left: ColumnType, right: ColumnType) ?Target {
+    return switch (left) {
+        .date => switch (right) {
+            .integer => plain(.date),
+            .time, .interval => plain(.timestamp),
+            else => null,
+        },
+        .timestamp => plain(.timestamp),
+        // Beside a text of the statement, which is an interval then.
+        .time => if (right == .interval or right == .untyped) plain(.time) else null,
+        .interval => if (right == .interval or right == .untyped) plain(.interval) else null,
+        else => null,
+    };
+}
+
+fn differenceType(left: ColumnType, right: ColumnType) Target {
+    return switch (left) {
+        .date => switch (right) {
+            .date, .untyped => plain(.integer),
+            .integer => plain(.date),
+            .timestamp => plain(.interval),
+            .time, .interval => plain(.timestamp),
+            else => untyped,
+        },
+        .timestamp => switch (right) {
+            .date, .timestamp, .untyped => plain(.interval),
+            .time, .interval => plain(.timestamp),
+            else => untyped,
+        },
+        .time => if (right == .interval) plain(.time) else plain(.interval),
+        .interval => plain(.interval),
+        else => switch (right) {
+            .date => plain(.integer),
+            .timestamp, .time, .interval => plain(.interval),
+            else => untyped,
+        },
+    };
+}
+
+fn isDuration(column_type: ColumnType) bool {
+    return column_type == .time or column_type == .interval;
+}
+
+fn seriesType(arguments: []const Target) Target {
+    var target = untyped;
+    for (arguments) |argument| target = common(target, withoutLimits(argument));
+    const is_time = target.column_type == .date or target.column_type == .timestamp;
+    return if (is_time) plain(.timestamp) else target;
 }
 
 fn rowFunctionType(name: []const u8, column: []const u8, arguments: []const Target) Target {
     const is = std.ascii.eqlIgnoreCase;
     const first = if (arguments.len > 0) arguments[0] else untyped;
     if (is(name, "unnest")) return elementOf(first);
-    if (is(name, "generate_series")) return first;
+    if (is(name, "generate_series")) return seriesType(arguments);
     if (std.ascii.findIgnoreCase(name, "_text") != null or is(column, "key")) return plain(.text);
     if (std.ascii.findIgnoreCase(name, "json") != null) return plain(.json);
     return untyped;
@@ -827,8 +900,10 @@ const Result = union(enum) {
     /// The type of the first argument, or of the second one.
     first,
     second,
-    /// The type of the first argument, but REAL for an INTEGER.
+    /// The type of the first argument, but REAL for an INTEGER. NUMERIC with a number of digits.
     rounded,
+    /// NUMERIC and INTERVAL have an average of their own type. The one of other numbers is REAL.
+    average,
     /// The type that all arguments get.
     common,
     array_of_first,
@@ -844,7 +919,7 @@ fn gives(column_type: ColumnType) Result {
 const function_results = std.StaticStringMap(Result).initComptime(.{
     // Aggregates and window functions
     .{ "array_agg", .array_of_first },
-    .{ "avg", gives(.real) },
+    .{ "avg", .average },
     .{ "bit_and", gives(.integer) },
     .{ "bit_or", gives(.integer) },
     .{ "bool_and", gives(.boolean) },
@@ -907,7 +982,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "floor", .rounded },
     .{ "ln", gives(.real) },
     .{ "log", gives(.real) },
-    .{ "mod", .first },
+    .{ "mod", .common },
     .{ "pi", gives(.real) },
     .{ "pow", gives(.real) },
     .{ "power", gives(.real) },

@@ -936,6 +936,7 @@ pub const Parser = struct {
         const percent: f64 = switch (pct_expr.*) {
             .integer_literal => |n| @as(f64, @floatFromInt(n)),
             .float_literal => |f| f,
+            .numeric_literal => |text| std.fmt.parseFloat(f64, text) catch 0,
             else => {
                 try self.addError(self.peek(), "TABLESAMPLE percentage must be a numeric literal");
                 return error.ParseFailed;
@@ -3759,20 +3760,22 @@ pub const Parser = struct {
         return left;
     }
 
-    /// A number as an i64 or an f64 if that keeps all of its digits.
+    /// A number is an INTEGER or a NUMERIC. One that is too large or too small for these, such as
+    /// `1e300`, is a REAL if that keeps all of its digits.
     fn numberLiteral(text: []const u8) ast.Expr {
         if (std.fmt.parseInt(i64, text, 10)) |integer| {
             return .{ .integer_literal = integer };
         } else |_| {}
+        // If it is no NUMERIC either, the statement fails when it reads the literal.
+        const decimal: ast.Expr = .{ .numeric_literal = text };
+        if (cast.parseNumeric(text)) |_| return decimal else |_| {}
+
         const digits = std.mem.sliceTo(std.mem.sliceTo(text, 'e'), 'E');
         const significant = std.mem.trimStart(u8, digits, "0.");
-        // An f64 keeps every decimal of 15 digits. One of them can be the point.
-        const is_exact = significant.len <= 15;
-        const real = std.fmt.parseFloat(f64, text) catch return .{ .numeric_literal = text };
-        return if (is_exact and std.math.isFinite(real))
-            .{ .float_literal = real }
-        else
-            .{ .numeric_literal = text };
+        // Each f64 has a text of 17 digits. One character can be the point.
+        if (significant.len > 18) return decimal;
+        const real = std.fmt.parseFloat(f64, text) catch return decimal;
+        return if (std.math.isFinite(real)) .{ .float_literal = real } else decimal;
     }
 
     fn parsePrimary(self: *Parser) Error!*const ast.Expr {

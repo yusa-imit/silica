@@ -853,6 +853,19 @@ fn formatJsonl(
     }
 }
 
+/// A number that is written with all of its digits.
+const JsonNumber = struct {
+    text: []const u8,
+
+    pub fn formatNumber(
+        self: JsonNumber,
+        writer: *std.Io.Writer,
+        _: std.fmt.Number,
+    ) std.Io.Writer.Error!void {
+        try writer.writeAll(self.text);
+    }
+};
+
 fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.Allocator) void {
     switch (val) {
         .integer => |v| obj.addNumber(key, v) catch {},
@@ -886,7 +899,7 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
         .numeric => |v| {
             const s = executor.formatNumeric(allocator, v) catch return;
             defer allocator.free(s);
-            obj.addString(key, s) catch {};
+            obj.addNumber(key, @as(JsonNumber, .{ .text = s })) catch {};
         },
         .uuid => |v| {
             const s = executor.formatUuid(allocator, v) catch return;

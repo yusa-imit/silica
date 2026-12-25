@@ -1,0 +1,116 @@
+//! generate_series(): the values from a start to a stop, by a step. The rows are made one by one,
+//! so that a long series takes no memory.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const arithmetic = @import("arithmetic.zig");
+const cast = @import("cast.zig");
+const executor = @import("executor.zig");
+const ExecError = executor.ExecError;
+const Row = executor.Row;
+const RowIterator = executor.RowIterator;
+const Value = executor.Value;
+
+pub const Error = arithmetic.Error || error{InvalidArgument};
+
+pub const Series = struct {
+    stop: Value,
+    step: Value,
+    is_down: bool,
+    /// The value that comes next, if it is not beyond the stop.
+    value: ?Value,
+
+    /// Numbers have the step 1 if none is given. Dates are the start of a day and take intervals. A
+    /// NULL makes an empty series.
+    pub fn init(gpa: Allocator, start: Value, stop: Value, step: ?Value) Error!Series {
+        const by = step orelse Value{ .integer = 1 };
+        if (start == .null_value or stop == .null_value or by == .null_value) {
+            return .{ .stop = .null_value, .step = .null_value, .is_down = false, .value = null };
+        }
+        const is_time = isMoment(start) or isMoment(stop);
+        const type_of_values = if (is_time) .timestamp else try numberType(&.{ start, stop, by });
+        const values: cast.Target = .{ .column_type = type_of_values };
+        const steps: cast.Target = if (is_time) .{ .column_type = .interval } else values;
+        const zero: Value = if (is_time) .{ .text = "0 days" } else .{ .integer = 0 };
+        const first = try cast.cast(gpa, start, values, .assignment);
+        const last = try cast.cast(gpa, stop, values, .assignment);
+        const distance = try cast.cast(gpa, by, steps, .assignment);
+        const order = distance.compare(try cast.cast(gpa, zero, steps, .assignment));
+        if (order == .eq) return error.InvalidArgument;
+        for ([_]Value{ first, last, distance }) |value| {
+            if (value == .real and !std.math.isFinite(value.real)) return error.InvalidArgument;
+        }
+        return .{ .value = first, .stop = last, .step = distance, .is_down = order == .lt };
+    }
+
+    /// None of the values has memory of its own.
+    pub fn next(self: *Series) Error!?Value {
+        const value = self.value orelse return null;
+        const beyond: std.math.Order = if (self.is_down) .lt else .gt;
+        if (value.compare(self.stop) == beyond) {
+            self.value = null;
+            return null;
+        }
+        // The series ends where the type does.
+        self.value = arithmetic.apply(.add, value, self.step) catch |err| switch (err) {
+            error.ValueOutOfRange => null,
+            else => return err,
+        };
+        const has_moved = self.value == null or self.value.?.compare(value) != .eq;
+        if (!has_moved) return error.InvalidArgument; // The step is too small for the digits.
+        return value;
+    }
+};
+
+fn isMoment(value: Value) bool {
+    return value == .date or value == .timestamp;
+}
+
+/// The widest type of the numbers.
+fn numberType(values: []const Value) Error!@FieldType(cast.Target, "column_type") {
+    assert(values.len > 0);
+    var has_numeric = false;
+    var has_real = false;
+    for (values) |value| switch (value) {
+        .integer => {},
+        .numeric => has_numeric = true,
+        .real => has_real = true,
+        else => return error.TypeError,
+    };
+    if (has_real) return .real;
+    return if (has_numeric) .numeric else .integer;
+}
+
+pub const SeriesOp = struct {
+    gpa: Allocator,
+    series: Series,
+    /// One name, or two WITH ORDINALITY. The operator owns them.
+    names: []const []const u8,
+    count: i64 = 0,
+
+    pub fn next(self: *SeriesOp) ExecError!?Row {
+        const value = try self.series.next() orelse return null;
+        self.count += 1;
+        const names = try self.gpa.dupe([]const u8, self.names);
+        errdefer self.gpa.free(names);
+        const values = try self.gpa.alloc(Value, names.len);
+        values[0] = value;
+        if (values.len > 1) values[1] = .{ .integer = self.count };
+        return .{ .columns = names, .values = values, .allocator = self.gpa };
+    }
+
+    pub fn close(self: *SeriesOp) void {
+        for (self.names) |name| self.gpa.free(name);
+        self.gpa.free(self.names);
+    }
+
+    pub fn columns(self: *SeriesOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.names);
+    }
+
+    pub fn iterator(self: *SeriesOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};
