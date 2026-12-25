@@ -206,6 +206,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The shell and `.read` keep the text of a literal that goes over several lines. They took off the
   blanks around each line, and left out empty lines and lines that begin with `--`. A line that ends
   in `;` inside of a literal no longer ends the statement.
+- **The shell shows the error of a SELECT that fails while it reads the rows.** It showed the rows
+  before the error as if they were all: `SELECT 10 / a FROM t` stopped at the first 0, and
+  `SELECT 1 / 0` showed nothing. Now there are no rows and an error, and `.bail on` sees it. The
+  same in the TUI. `.dump` says so when it cannot read a table to its end.
+- The shell, the TUI and the server have the same error messages, and the server has a SQLSTATE for
+  most errors. The shell said "Database error." for a constraint, and the server "internal error".
 - The shell reads lines of any length. A line of more than 8 KB made it print "Failed to read input."
   forever. It says so when the last statement has no `;` and was not executed.
 - `LIMIT` after `FOR UPDATE` works, as in `... FOR UPDATE SKIP LOCKED LIMIT 1`. It was left out, and
