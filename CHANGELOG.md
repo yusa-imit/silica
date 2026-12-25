@@ -181,6 +181,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **`CREATE TABLE AS` takes the types of its columns from the query.** It took them from the values of
+  the first row: a column that began with NULL became TEXT, and its numbers were stored as text. Look
+  at the types of tables that were made this way, with `.schema`. Without rows, all columns were TEXT.
+  - `CREATE TABLE t AS WITH ...` works. It was an error.
+  - In a transaction, the query sees the rows that the transaction has changed.
+  - If the query fails, the statement has the same error, and there is no table. Two columns with one
+    name are an error too.
 - **The server gives and takes values as PostgreSQL does.** Statements ran right, but the values
   changed on their way to and from a client, without an error. If a program has written to a server
   of an older version with parameters, look at the rows: see "The server changes values on the way"

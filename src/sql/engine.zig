@@ -1899,6 +1899,16 @@ pub const Database = struct {
             .select, .insert, .update, .delete, .merge, .explain => try self.checkStatement(stmt),
             else => {},
         }
+        return self.describeStatement(arena, stmt, given);
+    }
+
+    fn describeStatement(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+        given: []const cast.Target,
+    ) EngineError!typing.Description {
+        const gpa = arena.allocator();
         const parameters = try gpa.alloc(cast.Target, @max(countParameters(&stmt), given.len));
         @memset(parameters, .{ .column_type = .untyped });
         @memcpy(parameters[0..given.len], given);
@@ -2471,244 +2481,89 @@ pub const Database = struct {
         return self.execSQLUnlocked(sql);
     }
 
-    /// Execute CREATE TABLE AS SELECT (CTAS)
-    fn executeCTAS(
+    /// Runs CREATE TABLE ... AS. The query has the types of the columns, whichever rows it finds.
+    fn createTableAs(
         self: *Database,
         arena: *AstArena,
-        ctas: *const ast_mod.CreateTableStmt,
+        create: *const ast_mod.CreateTableStmt,
     ) EngineError!QueryResult {
-        const select_stmt = ctas.as_select orelse return EngineError.ExecutionError;
-
-        // Check if table already exists
-        if (!ctas.if_not_exists) {
-            if (self.catalog.getTable(ctas.name)) |table| {
-                table.deinit(self.allocator);
-                return EngineError.TableAlreadyExists;
-            } else |_| {
-                // Expected: table does not exist
-            }
-        } else {
-            if (self.catalog.getTable(ctas.name)) |table| {
-                table.deinit(self.allocator);
-                // Table exists and IF NOT EXISTS was specified, so this is a no-op
-                return .{ .message = "CREATE TABLE" };
-            } else |_| {
-                // Expected: table does not exist
-            }
+        const message = "CREATE TABLE";
+        if (self.catalog.tableExists(create.name) catch return EngineError.StorageError) {
+            return if (create.if_not_exists) .{ .message = message } else error.TableAlreadyExists;
         }
+        const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
+        try self.checkStatement(query);
+        const columns = try self.columnsOfQuery(arena, query);
 
-        // Analyze the SELECT statement
-        const provider = self.schemaProvider();
-        var an = Analyzer.init(self.allocator, provider);
-        defer an.deinit();
-        an.analyze(.{ .select = select_stmt.* });
-        if (an.hasErrors()) return EngineError.AnalysisError;
-
-        // Plan the SELECT query
-        var plnr = Planner.init(arena, provider);
-        const plan = plnr.plan(.{ .select = select_stmt.* }) catch return EngineError.PlanError;
-
-        var opt = Optimizer.init(arena);
-        const optimized = opt.optimize(plan) catch return EngineError.PlanError;
-
-        // Execute the SELECT query to get result rows
-        const ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
-        ops.* = .{};
-        defer ops.deinit(self.allocator);
-
-        const iter = self.buildIterator(
-            optimized.root,
-            ops,
-        ) catch return EngineError.ExecutionError;
-
-        // Collect all rows from the SELECT and capture column names
-        var result_rows = std.ArrayListUnmanaged([]Value).empty;
-        defer {
-            for (result_rows.items) |row_vals| {
-                for (row_vals) |v| v.free(self.allocator);
-                self.allocator.free(row_vals);
-            }
-            result_rows.deinit(self.allocator);
-        }
-
-        var captured_names: ?[][]const u8 = null;
-        defer if (captured_names) |names| {
-            for (names) |n| self.allocator.free(n);
-            self.allocator.free(names);
+        const statement = try self.beginWrite();
+        const count = self.writeNewTable(arena, create.name, columns, query) catch |err| {
+            try self.undoWrite(statement, err);
+            return err;
         };
-
-        while ((iter.next() catch |err| {
-            return rowError(err);
-        })) |row| {
-            var mutable_row = row;
-
-            // Capture column names from the first row (dupe the strings)
-            if (captured_names == null and mutable_row.columns.len > 0) {
-                const names = self.allocator.alloc(
-                    []const u8,
-                    mutable_row.columns.len,
-                ) catch return EngineError.OutOfMemory;
-                var duped: usize = 0;
-                errdefer {
-                    for (names[0..duped]) |n| self.allocator.free(n);
-                    self.allocator.free(names);
-                }
-                for (mutable_row.columns) |cn| {
-                    names[duped] = self.allocator.dupe(u8, cn) catch return EngineError.OutOfMemory;
-                    duped += 1;
-                }
-                captured_names = names;
-            }
-
-            const vals = self.allocator.alloc(
-                Value,
-                mutable_row.values.len,
-            ) catch return EngineError.OutOfMemory;
-            for (mutable_row.values, 0..) |v, i| {
-                vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-            }
-            mutable_row.deinit();
-            result_rows.append(self.allocator, vals) catch return EngineError.OutOfMemory;
-        }
-
-        iter.close();
-
-        // Build column schema for the new table.
-        // Prefer captured_names (from actual execution) for correctness with SELECT *.
-        // Fall back to AST-based names when result was empty (named columns only).
-        var columns = std.ArrayListUnmanaged(ast_mod.ColumnDef).empty;
-        defer {
-            for (columns.items) |col| self.allocator.free(col.name);
-            columns.deinit(self.allocator);
-        }
-
-        if (captured_names) |names| {
-            // Use names from executed result (correct for SELECT *, aliases, etc.)
-            for (names, 0..) |name, col_idx| {
-                var inferred_type = ast_mod.DataType.type_text;
-                if (result_rows.items.len > 0 and col_idx < result_rows.items[0].len) {
-                    inferred_type = switch (result_rows.items[0][col_idx]) {
-                        .null_value => ast_mod.DataType.type_text,
-                        .integer => ast_mod.DataType.type_integer,
-                        .real => ast_mod.DataType.type_real,
-                        .text => ast_mod.DataType.type_text,
-                        .blob => ast_mod.DataType.type_blob,
-                        .boolean => ast_mod.DataType.type_boolean,
-                        .array => ast_mod.DataType.type_array,
-                        .date => ast_mod.DataType.type_date,
-                        .time => ast_mod.DataType.type_time,
-                        .timestamp => ast_mod.DataType.type_timestamp,
-                        .uuid => ast_mod.DataType.type_uuid,
-                        .interval => ast_mod.DataType.type_interval,
-                        .numeric => ast_mod.DataType.type_numeric,
-                        .tsvector => ast_mod.DataType.type_tsvector,
-                        .tsquery => ast_mod.DataType.type_tsquery,
-                    };
-                }
-                columns.append(self.allocator, .{
-                    .name = self.allocator.dupe(u8, name) catch return EngineError.OutOfMemory,
-                    .data_type = inferred_type,
-                    .constraints = &.{},
-                    .generated_expr_sql = null,
-                }) catch return EngineError.OutOfMemory;
-            }
-        } else {
-            // Empty result set: fall back to AST-based column names (named columns only).
-            // SELECT * with empty result is not supported for schema inference.
-            for (select_stmt.columns, 0..) |result_col, col_idx| {
-                const col_name: []const u8 = switch (result_col) {
-                    .expr => |e| if (e.alias) |alias|
-                        self.allocator.dupe(u8, alias) catch return EngineError.OutOfMemory
-                    else switch (e.value.*) {
-                        .column_ref => |cr| self.allocator.dupe(
-                            u8,
-                            cr.name,
-                        ) catch return EngineError.OutOfMemory,
-                        else => self.allocator.dupe(
-                            u8,
-                            "?column?",
-                        ) catch return EngineError.OutOfMemory,
-                    },
-                    .all_columns, .table_all_columns => self.allocator.dupe(
-                        u8,
-                        "?column?",
-                    ) catch return EngineError.OutOfMemory,
-                };
-                errdefer self.allocator.free(col_name);
-                _ = col_idx;
-                columns.append(self.allocator, .{
-                    .name = col_name,
-                    .data_type = ast_mod.DataType.type_text,
-                    .constraints = &.{},
-                    .generated_expr_sql = null,
-                }) catch return EngineError.OutOfMemory;
-            }
-        }
-
-        // Create the table with inferred schema
-        const new_ctas = ast_mod.CreateTableStmt{
-            .if_not_exists = ctas.if_not_exists,
-            .name = ctas.name,
-            .columns = columns.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory,
-            .table_constraints = &.{},
-            .without_rowid = false,
-            .strict = false,
-            .as_select = null,
-        };
-
-        self.catalog.createTableFromAst(&new_ctas) catch |err| {
-            for (new_ctas.columns) |col| {
-                self.allocator.free(col.name);
-            }
-            self.allocator.free(new_ctas.columns);
-            return switch (err) {
-                error.TableAlreadyExists => EngineError.TableAlreadyExists,
-                error.OutOfMemory => EngineError.OutOfMemory,
-                else => EngineError.StorageError,
-            };
-        };
-
-        // Free the inferred columns (catalog made copies)
-        for (new_ctas.columns) |col| {
-            self.allocator.free(col.name);
-        }
-        self.allocator.free(new_ctas.columns);
-
-        // Insert all collected rows into the new table
-        if (result_rows.items.len > 0) {
-            const statement = try self.beginWrite();
-            self.insertNewTableRows(ctas.name, result_rows.items) catch |err| {
-                try self.undoWrite(statement, err);
-                return err;
-            };
-            try self.finishWrite(statement);
-        }
-
-        return .{ .message = "CREATE TABLE" };
+        try self.finishWrite(statement);
+        return .{ .message = message, .rows_affected = count };
     }
 
-    /// Insert the rows of CREATE TABLE AS. Nobody else can see the table yet, so they need no
-    /// MVCC header and no undo log.
-    fn insertNewTableRows(
+    /// The columns of a table that has the rows of `query`.
+    fn columnsOfQuery(
         self: *Database,
-        table_name: []const u8,
-        rows: []const []Value,
-    ) EngineError!void {
-        var table_info = self.catalog.getTable(table_name) catch return EngineError.TableNotFound;
-        defer table_info.deinit(self.allocator);
-        try self.ssiRegisterWrite(table_info.data_root_page_id);
-
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
-        var next_key: u64 = self.findNextRowKey(&tree) catch return EngineError.StorageError;
-        for (rows) |row| {
-            const row_data = try serializeRow(self.allocator, row);
-            defer self.allocator.free(row_data);
-            // Generate key: 8-byte big-endian u64
-            var key: [8]u8 = undefined;
-            std.mem.writeInt(u64, &key, next_key, .big);
-            tree.insert(&key, row_data) catch return EngineError.StorageError;
-            next_key += 1;
+        arena: *AstArena,
+        query: ast_mod.Stmt,
+    ) EngineError![]const ColumnInfo {
+        const description = try self.describeStatement(arena, query, &.{});
+        const own = description.columns.?;
+        const columns = try arena.allocator().alloc(ColumnInfo, own.len);
+        for (columns, own, 0..) |*column, from, i| {
+            for (own[0..i]) |other| {
+                if (std.ascii.eqlIgnoreCase(other.name, from.name)) return error.AnalysisError;
+            }
+            const is_typed = from.type.column_type != .untyped;
+            column.* = .{
+                .name = from.name,
+                .column_type = if (is_typed) from.type.column_type else .text,
+                .flags = .{ .has_modifier = !std.meta.eql(from.type.modifier, .{}) },
+                .modifier = from.type.modifier,
+            };
         }
+        return columns;
+    }
+
+    /// Makes a table with the rows of `query`, and returns how many it has. The table is made after
+    /// the query has run, so a query that fails leaves none.
+    fn writeNewTable(
+        self: *Database,
+        arena: *AstArena,
+        name: []const u8,
+        columns: []const ColumnInfo,
+        query: ast_mod.Stmt,
+    ) EngineError!u64 {
+        // The query sees what the statements before it in the transaction have done.
+        _ = try self.advanceStatementCid();
+        const gpa = arena.allocator();
+        var planner = Planner.init(arena, self.schemaProvider());
+        const plan = planner.plan(query) catch return EngineError.PlanError;
+        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
+        const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
+        const found = try self.readQuery(arena, optimized);
+        const rows = try gpa.alloc(ChangedRow, found.rows.len);
+        for (rows, found.rows) |*row, from| {
+            const values = try gpa.alloc(Value, columns.len);
+            for (values, from, columns) |*value, own, *column| {
+                value.* = cast.cast(gpa, own, .ofColumn(column), .assignment) catch |err|
+                    return evalError(err);
+            }
+            row.* = .{ .old = null, .new = values };
+        }
+
+        const root = BTree.create(self.pool) catch return EngineError.StorageError;
+        self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
+        const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
+        defer target.table.deinit(self.allocator);
+        try self.ssiRegisterWrite(root);
+        const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
+        const written = try self.insertRows(arena, &target, rows, null, &triggers);
+        self.auto_vacuum.recordModification(name, written.len, 0, 0) catch {};
+        return written.len;
     }
 
     fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
@@ -8171,17 +8026,7 @@ pub const Database = struct {
                     };
                 };
 
-                // Handle CREATE TABLE AS SELECT
-                if (ct.as_select != null) {
-                    return self.executeCTAS(arena.?, &ct) catch |err| {
-                        return switch (err) {
-                            EngineError.TableAlreadyExists => EngineError.TableAlreadyExists,
-                            EngineError.OutOfMemory => EngineError.OutOfMemory,
-                            EngineError.TableNotFound => EngineError.TableNotFound,
-                            else => EngineError.ExecutionError,
-                        };
-                    };
-                }
+                if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
                 for (ct.columns) |*column| _ = try self.checkedDefault(arena.?, column);
                 self.catalog.createTableFromAst(&ct) catch |err| {

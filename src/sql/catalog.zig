@@ -970,6 +970,7 @@ pub const Catalog = struct {
                 else => err,
             };
         };
+        for (columns) |*column| try self.storeColumnEntries(name, column);
     }
 
     /// Create a table from an AST CreateTableStmt.
@@ -1086,8 +1087,6 @@ pub const Catalog = struct {
             idx_list.items,
             data_root_id,
         );
-
-        for (columns) |*column| try self.storeColumnEntries(stmt.name, column);
     }
 
     /// Drop a table from the catalog.
