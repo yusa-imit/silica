@@ -735,6 +735,12 @@ pub const EngineError = error{
     ConstraintViolation,
 };
 
+/// Free the values of a row and the slice that holds them.
+fn freeValues(allocator: Allocator, values: []Value) void {
+    for (values) |value| value.free(allocator);
+    allocator.free(values);
+}
+
 /// Record of a change for physical undo (issue #125 fix).
 pub const UndoRecord = struct {
     table_name: []const u8,
@@ -6425,6 +6431,172 @@ pub const Database = struct {
         return empty_op.iterator();
     }
 
+    /// A column that an INSERT can name. `index` is its place in the rows of the table, and null
+    /// for a column of a view that is computed.
+    const InsertColumn = struct { name: []const u8, index: ?u16 };
+
+    /// The columns of the table that the values of each row are for, in the order of the values.
+    fn insertTargets(
+        arena: Allocator,
+        table: *const catalog_mod.TableInfo,
+        view: ?UpdatableViewInfo,
+        insert: PlanNode.Values,
+    ) EngineError![]const u16 {
+        const columns = try insertColumns(arena, table, view);
+        const names = insert.columns orelse {
+            const values_count = if (insert.rows.len > 0) insert.rows[0].len else 0;
+            return insertTargetsByPosition(arena, table, columns, values_count);
+        };
+
+        const targets = try arena.alloc(u16, names.len);
+        for (names, targets, 0..) |name, *target, i| {
+            const column = for (columns) |column| {
+                if (std.ascii.eqlIgnoreCase(column.name, name)) break column;
+            } else return EngineError.ColumnNotFound;
+            target.* = column.index orelse return EngineError.ViewNotUpdatable;
+            if (std.mem.findScalar(u16, targets[0..i], target.*) != null) {
+                return EngineError.AnalysisError;
+            }
+            if (table.columns[target.*].flags.is_generated) {
+                return EngineError.GeneratedColumnViolation;
+            }
+        }
+        return targets;
+    }
+
+    /// Without a column list, the values are for the columns in their order. Rows can leave out
+    /// the columns that fill themselves.
+    fn insertTargetsByPosition(
+        arena: Allocator,
+        table: *const catalog_mod.TableInfo,
+        columns: []const InsertColumn,
+        values_count: usize,
+    ) EngineError![]const u16 {
+        const has_serial_values = values_count >= columns.len;
+        var targets: std.ArrayList(u16) = .empty;
+        for (columns) |column| {
+            const index = column.index orelse return EngineError.ViewNotUpdatable;
+            const flags = table.columns[index].flags;
+            if (flags.is_generated) continue;
+            if (flags.autoincrement and !has_serial_values) continue;
+            try targets.append(arena, index);
+        }
+        if (values_count > targets.items.len) return EngineError.GeneratedColumnViolation;
+        return targets.items;
+    }
+
+    /// The columns that an INSERT into the table, or into `view` on top of it, can name.
+    fn insertColumns(
+        arena: Allocator,
+        table: *const catalog_mod.TableInfo,
+        view: ?UpdatableViewInfo,
+    ) EngineError![]const InsertColumn {
+        var columns: std.ArrayList(InsertColumn) = .empty;
+        const all_columns = [_]ast_mod.ResultColumn{.all_columns};
+        for (if (view) |info| info.view_columns else &all_columns) |result| switch (result) {
+            .all_columns, .table_all_columns => for (table.columns, 0..) |column, i| {
+                try columns.append(arena, .{ .name = column.name, .index = @intCast(i) });
+            },
+            .expr => |expr| {
+                const name = columnRefName(expr.value);
+                const index: ?u16 = for (table.columns, 0..) |column, i| {
+                    if (std.ascii.eqlIgnoreCase(column.name, name orelse break null)) {
+                        break @intCast(i);
+                    }
+                } else null;
+                try columns.append(arena, .{
+                    .name = expr.alias orelse name orelse "",
+                    .index = index,
+                });
+            },
+        };
+        if (view) |info| {
+            const named = @min(info.column_names.len, columns.items.len);
+            for (columns.items[0..named], info.column_names[0..named]) |*column, name| {
+                column.name = name;
+            }
+        }
+        return columns.items;
+    }
+
+    /// The name of the column that an expression reads, or null if it computes something.
+    fn columnRefName(expr: *const ast_mod.Expr) ?[]const u8 {
+        var inner = expr;
+        while (inner.* == .paren) inner = inner.paren;
+        return if (inner.* == .column_ref) inner.column_ref.name else null;
+    }
+
+    /// The whole row that the values of an INSERT make. `targets` says which column of the table
+    /// each value is for. The caller frees the row with `freeValues`.
+    fn evalInsertRow(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        column_names: []const []const u8,
+        targets: []const u16,
+        exprs: []const *const ast_mod.Expr,
+    ) EngineError![]Value {
+        std.debug.assert(column_names.len == table.columns.len);
+        if (exprs.len != targets.len) return EngineError.AnalysisError;
+
+        const values = try self.allocator.alloc(Value, table.columns.len);
+        @memset(values, .null_value);
+        errdefer freeValues(self.allocator, values);
+
+        const no_columns: Row =
+            .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
+        for (exprs, targets) |expr, target| {
+            std.debug.assert(values[target] == .null_value);
+            values[target] = evalExpr(self.io, self.allocator, expr, &no_columns, null) catch
+                return EngineError.ExecutionError;
+        }
+
+        for (table.columns, values) |column, *value| {
+            if (!column.flags.has_default or value.* != .null_value) continue;
+            const default_sql = self.catalog.getDefaultExpr(table.name, column.name) catch null;
+            defer if (default_sql) |sql| self.allocator.free(sql);
+            if (default_sql) |sql| value.* = evalDefaultExprToValue(sql, self.allocator);
+        }
+        for (table.columns, values) |column, *value| {
+            if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
+        }
+
+        const row: Row =
+            .{ .columns = column_names, .values = values, .allocator = self.allocator };
+        for (table.columns, values) |column, *value| {
+            if (!column.flags.is_generated or column.generated_expr.len == 0) continue;
+            const generated = try self.evalGeneratedExpr(column.generated_expr, &row);
+            value.free(self.allocator);
+            value.* = generated;
+        }
+
+        for (table.columns, values) |column, value| {
+            if (!column.flags.not_null) continue;
+            if (value == .null_value) return EngineError.ConstraintViolation;
+        }
+        return values;
+    }
+
+    /// Give a SERIAL column its next number, or count on from the number that it was given.
+    fn fillSerial(
+        self: *Database,
+        table_name: []const u8,
+        column_name: []const u8,
+        value: *Value,
+    ) EngineError!void {
+        switch (value.*) {
+            .null_value => value.* = .{
+                .integer = self.catalog.getSeqNextVal(table_name, column_name) catch
+                    return EngineError.ExecutionError,
+            },
+            .integer => |number| self.catalog.advanceSeqIfGreater(
+                table_name,
+                column_name,
+                number,
+            ) catch return EngineError.ExecutionError,
+            else => {},
+        }
+    }
+
     // ── INSERT execution ───────────────────────
 
     fn executeInsert(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
@@ -6455,6 +6627,7 @@ pub const Database = struct {
         var view_check_where: ?*const ast_mod.Expr = null;
 
         var actual_table: []const u8 = values_node.table;
+        var view: ?UpdatableViewInfo = null;
         if (self.catalog.getTable(values_node.table)) |ti| {
             ti.deinit(self.allocator);
         } else |_| {
@@ -6466,6 +6639,7 @@ pub const Database = struct {
                 &view_infra_storage.?,
                 values_node.table,
             )) |uvi| {
+                view = uvi;
                 actual_table = uvi.base_table;
                 if (uvi.check_option != 0 and uvi.where_clause != null) {
                     view_check_where = uvi.where_clause;
@@ -6483,7 +6657,6 @@ pub const Database = struct {
         try self.ssiRegisterWrite(table_info.data_root_page_id);
 
         var tree = BTree.init(self.pool, table_info.data_root_page_id);
-        const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
 
         // Build column names for check option evaluation
         var check_col_names: ?[]const []const u8 = null;
@@ -6514,6 +6687,8 @@ pub const Database = struct {
             insert_col_names[i] = col.name;
         }
 
+        const targets = try insertTargets(arena.allocator(), &table_info, view, values_node);
+
         // Collect inserted rows if RETURNING clause is present
         var inserted_rows = std.ArrayListUnmanaged([]Value).empty;
         defer {
@@ -6536,201 +6711,8 @@ pub const Database = struct {
         );
 
         for (values_node.rows) |row_exprs| {
-            // Evaluate value expressions
-            const user_vals = self.allocator.alloc(
-                Value,
-                row_exprs.len,
-            ) catch return EngineError.OutOfMemory;
-            var user_inited: usize = 0;
-            defer {
-                for (user_vals[0..user_inited]) |v| v.free(self.allocator);
-                self.allocator.free(user_vals);
-            }
-
-            for (row_exprs, 0..) |expr, i| {
-                user_vals[i] = evalExpr(
-                    self.io,
-                    self.allocator,
-                    expr,
-                    &empty_row,
-                    null,
-                ) catch return EngineError.ExecutionError;
-                user_inited += 1;
-            }
-
-            // Check if any generated columns are specified in INSERT and reject
-            if (values_node.columns) |spec_cols| {
-                for (spec_cols) |sc| {
-                    for (table_info.columns) |tc| {
-                        if (tc.flags.is_generated and std.ascii.eqlIgnoreCase(sc, tc.name)) {
-                            return EngineError.GeneratedColumnViolation;
-                        }
-                    }
-                }
-            }
-
-            // Build full row with generated columns evaluated
-            var vals: []Value = undefined;
-            var full_row_allocated = false;
-            defer {
-                if (full_row_allocated) {
-                    for (vals) |v| v.free(self.allocator);
-                    self.allocator.free(vals);
-                }
-            }
-
-            const has_generated = blk: {
-                for (table_info.columns) |col| {
-                    if (col.flags.is_generated) break :blk true;
-                }
-                break :blk false;
-            };
-
-            const has_autoincrement = blk: {
-                for (table_info.columns) |col| {
-                    if (col.flags.autoincrement) break :blk true;
-                }
-                break :blk false;
-            };
-
-            // Check if we need to fill defaults or validate NOT NULL
-            const has_defaults = blk: {
-                for (table_info.columns) |col| {
-                    if (col.flags.has_default) break :blk true;
-                }
-                break :blk false;
-            };
-
-            const has_not_null = blk: {
-                for (table_info.columns) |col| {
-                    if (col.flags.not_null) break :blk true;
-                }
-                break :blk false;
-            };
-
-            // Check if we need to build a full row (has generated, autoincrement, defaults, or NOT
-            // NULL)
-            const need_full_row =
-                has_generated or has_autoincrement or has_defaults or has_not_null;
-
-            if (need_full_row) {
-                // Build full row for all table columns
-                vals = self.allocator.alloc(
-                    Value,
-                    table_info.columns.len,
-                ) catch return EngineError.OutOfMemory;
-                full_row_allocated = true;
-                for (vals) |*v| v.* = .null_value;
-
-                // Map user-provided values into their positions
-                if (values_node.columns) |spec_cols| {
-                    // Column list specified — map by name
-                    for (spec_cols, 0..) |sc, si| {
-                        if (si >= user_vals.len) break;
-                        for (table_info.columns, 0..) |tc, ti| {
-                            if (std.ascii.eqlIgnoreCase(sc, tc.name)) {
-                                vals[ti].free(self.allocator);
-                                vals[ti] = user_vals[si].dupe(
-                                    self.allocator,
-                                ) catch return EngineError.OutOfMemory;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    // No column list — determine whether user provided values for ALL columns
-                    // (including SERIAL) or only for non-SERIAL columns.
-                    const non_autoinc_cols: usize = blk: {
-                        var n: usize = 0;
-                        for (table_info.columns) |tc| {
-                            if (!tc.flags.is_generated and !tc.flags.autoincrement) n += 1;
-                        }
-                        break :blk n;
-                    };
-                    const all_cols = table_info.columns.len;
-                    // If values count matches total columns, user provides explicit SERIAL values
-                    // too
-                    const skip_autoinc = user_vals.len < all_cols;
-                    _ = non_autoinc_cols;
-                    var vi: usize = 0;
-                    for (table_info.columns, 0..) |tc, ti| {
-                        if (tc.flags.is_generated) continue;
-                        if (skip_autoinc and tc.flags.autoincrement) continue;
-                        if (vi < user_vals.len) {
-                            vals[ti].free(self.allocator);
-                            vals[ti] = user_vals[vi].dupe(
-                                self.allocator,
-                            ) catch return EngineError.OutOfMemory;
-                            vi += 1;
-                        }
-                    }
-                }
-
-                // Fill in default values for columns that weren't provided
-                for (table_info.columns, 0..) |col, ti| {
-                    if (vals[ti] == .null_value and col.flags.has_default) {
-                        if (self.catalog.getDefaultExpr(
-                            actual_table,
-                            col.name,
-                        ) catch null) |expr_sql| {
-                            defer self.allocator.free(expr_sql);
-                            vals[ti] = evalDefaultExprToValue(expr_sql, self.allocator);
-                        }
-                    }
-                }
-
-                // Build column names for row context (needed for generated col evaluation)
-                const col_names = self.allocator.alloc(
-                    []const u8,
-                    table_info.columns.len,
-                ) catch return EngineError.OutOfMemory;
-                defer self.allocator.free(col_names);
-                for (table_info.columns, 0..) |col, ci| col_names[ci] = col.name;
-
-                // Evaluate generated columns
-                const gen_row = Row{
-                    .columns = col_names,
-                    .values = vals,
-                    .allocator = self.allocator,
-                };
-                for (table_info.columns, 0..) |tc, ti| {
-                    if (!tc.flags.is_generated) continue;
-                    if (tc.generated_expr.len == 0) continue;
-                    const gen_val = try self.evalGeneratedExpr(tc.generated_expr, &gen_row);
-                    vals[ti].free(self.allocator);
-                    vals[ti] = gen_val;
-                }
-
-                // Fill autoincrement columns: auto-generate if not provided, advance seq if
-                // provided
-                for (table_info.columns, 0..) |tc, ti| {
-                    if (!tc.flags.autoincrement) continue;
-                    if (vals[ti] == .null_value) {
-                        // Column not provided — auto-generate next value
-                        const next_val = self.catalog.getSeqNextVal(actual_table, tc.name) catch
-                            return EngineError.ExecutionError;
-                        vals[ti] = .{ .integer = next_val };
-                    } else if (vals[ti] == .integer) {
-                        // Explicit value provided — advance sequence if it exceeds current max
-                        self.catalog.advanceSeqIfGreater(
-                            actual_table,
-                            tc.name,
-                            vals[ti].integer,
-                        ) catch
-                            return EngineError.ExecutionError;
-                    }
-                }
-
-                // Validate NOT NULL constraints
-                for (table_info.columns, 0..) |col, ti| {
-                    if (col.flags.not_null and vals[ti] == .null_value) {
-                        return EngineError.ConstraintViolation;
-                    }
-                }
-            } else {
-                // No generated columns or autoincrement — use user values directly
-                vals = user_vals;
-            }
+            const vals = try self.evalInsertRow(&table_info, insert_col_names, targets, row_exprs);
+            defer freeValues(self.allocator, vals);
 
             // Enforce column-level CHECK constraints
             {
@@ -12303,6 +12285,8 @@ pub const Database = struct {
         view_columns: []const ast_mod.ResultColumn,
         /// WITH CHECK OPTION type (0=none, 1=local, 2=cascaded).
         check_option: u8,
+        /// The names that `CREATE VIEW v (a, b)` gives to the columns, or none.
+        column_names: []const []const u8,
     };
 
     /// Check if a view name refers to an updatable view and return info about it.
@@ -12321,12 +12305,16 @@ pub const Database = struct {
     ) ?UpdatableViewInfo {
         const view_info = self.catalog.getView(view_name) catch return null;
         // Dupe SQL into infra_arena so AST string references survive view_info.deinit()
-        const duped_sql = infra_arena.allocator().dupe(u8, view_info.sql) catch {
-            view_info.deinit();
-            return null;
-        };
+        defer view_info.deinit();
+        const duped_sql = infra_arena.allocator().dupe(u8, view_info.sql) catch return null;
+        const column_names = infra_arena.allocator().alloc(
+            []const u8,
+            view_info.column_names.len,
+        ) catch return null;
+        for (column_names, view_info.column_names) |*copy, name| {
+            copy.* = infra_arena.allocator().dupe(u8, name) catch return null;
+        }
         const check_opt = view_info.check_option;
-        view_info.deinit();
 
         var p = Parser.init(infra_arena.allocator(), duped_sql, view_arena) catch return null;
         defer p.deinit();
@@ -12385,6 +12373,7 @@ pub const Database = struct {
             .where_clause = view_select.where,
             .view_columns = view_select.columns,
             .check_option = check_opt,
+            .column_names = column_names,
         };
     }
 
