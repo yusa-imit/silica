@@ -1,0 +1,843 @@
+//! A database as SQL text that makes it again.
+//!
+//! The text is a backup, and the way from one version to another. So nothing is left out without a
+//! word: what the text cannot hold is an error, or a comment in it.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
+const engine = @import("engine.zig");
+const tokenizer = @import("tokenizer.zig");
+const Value = @import("executor.zig").Value;
+
+const Catalog = catalog.Catalog;
+const ColumnInfo = catalog.ColumnInfo;
+const Database = engine.Database;
+const TableInfo = catalog.TableInfo;
+
+pub const Dump = struct {
+    db: *Database,
+    out: *Writer,
+    arena: std.heap.ArenaAllocator,
+    /// What was written last, for the message of an error.
+    object: []const u8 = "",
+    /// The number of roles whose password is not in the text.
+    passwords_left_out: u32 = 0,
+
+    pub fn init(db: *Database, out: *Writer) Dump {
+        return .{ .db = db, .out = out, .arena = .init(db.allocator) };
+    }
+
+    pub fn deinit(self: *Dump) void {
+        self.arena.deinit();
+    }
+
+    /// Write everything. The text ends with COMMIT only if all of it is there.
+    pub fn writeDatabase(self: *Dump) anyerror!void {
+        const exclusive = self.db.acquire();
+        defer exclusive.release();
+        const tables = try self.entries(.table);
+        try self.out.writeAll("-- Silica database dump\n");
+        if (tables.len == 0) try self.out.writeAll("-- No tables found.\n");
+        try self.out.writeAll("BEGIN TRANSACTION;\n");
+        for (std.enums.values(Catalog.EntryKind)) |kind| switch (kind) {
+            .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
+            .domain => for (try self.entries(kind)) |entry| try self.writeDomain(entry.name),
+            .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
+            .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
+            .function => for (try self.entries(kind)) |entry| try self.writeFunction(entry.name),
+            .table => for (tables) |entry| try self.writeTable(entry.name),
+            .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
+            .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
+            // Only after all rows, because they apply to INSERT.
+            .policy => for (tables) |entry| try self.writePolicies(entry.name),
+            .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
+            .trigger => for (try self.entries(kind)) |entry| try self.writeTrigger(entry.name),
+            // The table writes them.
+            .column_default,
+            .column_generated,
+            .column_check,
+            .column_modifier,
+            .column_sequence,
+            => {},
+            // ANALYZE makes them again.
+            .statistics => {},
+        };
+        try self.out.writeAll("\nCOMMIT;\n");
+    }
+
+    /// Write the statements that make a table without its rows.
+    pub fn writeSchema(self: *Dump, name: []const u8) anyerror!void {
+        const exclusive = self.db.acquire();
+        defer exclusive.release();
+        const table = try self.db.catalog.getTable(name);
+        defer table.deinit(self.db.allocator);
+        try self.writeDefinition(&table);
+        try self.writeIndexes(&table);
+    }
+
+    fn entries(self: *Dump, kind: Catalog.EntryKind) ![]const Catalog.Entry {
+        return self.db.catalog.listEntries(self.arena.allocator(), kind);
+    }
+
+    // ── Tables ──
+
+    fn writeTable(self: *Dump, name: []const u8) anyerror!void {
+        self.object = name;
+        const table = try self.db.catalog.getTable(name);
+        defer table.deinit(self.db.allocator);
+        try self.out.writeAll("\n");
+        try self.writeDefinition(&table);
+        try self.writeRows(&table);
+        try self.writeIndexes(&table);
+        try self.writeSequences(&table);
+    }
+
+    fn writeDefinition(self: *Dump, table: *const TableInfo) !void {
+        try self.out.writeAll("CREATE TABLE ");
+        try self.writeName(table.name);
+        try self.out.writeAll(" (\n");
+        const count = table.columns.len + table.table_constraints.len;
+        for (table.columns, 1..) |*column, number| {
+            try self.writeColumn(column);
+            try self.out.writeAll(if (number < count) ",\n" else "\n");
+        }
+        for (table.table_constraints, table.columns.len + 1..) |constraint, number| {
+            const names = switch (constraint) {
+                .primary_key, .unique => |names| names,
+            };
+            try self.out.writeAll(switch (constraint) {
+                .primary_key => "  PRIMARY KEY ",
+                .unique => "  UNIQUE ",
+            });
+            try self.writeNames(names);
+            try self.out.writeAll(if (number < count) ",\n" else "\n");
+        }
+        try self.out.writeAll(");\n");
+        for (table.columns) |*column| {
+            if (isSerial(column) and !column.flags.not_null) {
+                try self.writeAlterColumn(table, column);
+                try self.out.writeAll("DROP NOT NULL;\n");
+            }
+        }
+    }
+
+    fn writeColumn(self: *Dump, column: *const ColumnInfo) !void {
+        const flags = column.flags;
+        const lost = [_]struct { bool, []const u8 }{
+            .{ flags.has_default and column.default_expr.len == 0, "DEFAULT" },
+            .{ flags.has_check and column.check_expr.len == 0, "CHECK" },
+            .{ flags.is_generated and column.generated_expr.len == 0, "GENERATED" },
+        };
+        for (lost) |clause| if (clause[0]) try self.out.print(
+            "  -- An earlier version of Silica lost the {s} of the next column.\n",
+            .{clause[1]},
+        );
+
+        try self.out.writeAll("  ");
+        try self.writeName(column.name);
+        if (isSerial(column)) {
+            try self.out.writeAll(" SERIAL");
+        } else if (column.column_type != .untyped) {
+            try self.out.writeAll(" ");
+            try self.writeType(column.column_type, column.modifier);
+        }
+        if (flags.primary_key) try self.out.writeAll(" PRIMARY KEY");
+        if (flags.primary_key and flags.autoincrement) try self.out.writeAll(" AUTOINCREMENT");
+        const is_implied = flags.primary_key or isSerial(column);
+        if (flags.not_null and !is_implied) try self.out.writeAll(" NOT NULL");
+        if (flags.unique) try self.out.writeAll(" UNIQUE");
+        if (standsAlone(column.default_expr)) {
+            try self.writeExpression(" DEFAULT ", column.default_expr, "");
+        } else {
+            try self.writeExpression(" DEFAULT (", column.default_expr, ")");
+        }
+        try self.writeExpression(" CHECK (", column.check_expr, ")");
+        try self.writeExpression(" GENERATED ALWAYS AS (", column.generated_expr, ") STORED");
+    }
+
+    /// Whether SERIAL stands for the type of a column.
+    fn isSerial(column: *const ColumnInfo) bool {
+        return column.flags.autoincrement and !column.flags.primary_key;
+    }
+
+    fn writeType(
+        self: *Dump,
+        column_type: catalog.ColumnType,
+        modifier: catalog.TypeModifier,
+    ) Writer.Error!void {
+        switch (column_type) {
+            .array => {
+                if (modifier.element == .untyped) return self.out.writeAll("ARRAY");
+                assert(modifier.element != .array);
+                try self.writeType(modifier.element, modifier);
+                try self.out.writeAll("[]");
+            },
+            .text => if (modifier.length > 0) {
+                try self.out.print("VARCHAR({d})", .{modifier.length});
+            } else {
+                try self.out.writeAll("TEXT");
+            },
+            .numeric => {
+                try self.out.writeAll("NUMERIC");
+                if (modifier.precision == 0) return;
+                try self.out.print("({d}, {d})", .{ modifier.precision, modifier.scale });
+            },
+            .untyped => unreachable,
+            else => try self.writeUpper(@tagName(column_type)),
+        }
+    }
+
+    fn writeIndexes(self: *Dump, table: *const TableInfo) !void {
+        for (table.indexes) |index| {
+            // PRIMARY KEY and UNIQUE make theirs.
+            if (index.index_name.len == 0) continue;
+            try self.out.writeAll(if (index.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
+            try self.writeName(index.index_name);
+            try self.out.writeAll(" ON ");
+            try self.writeName(table.name);
+            if (index.index_type != .btree) {
+                try self.out.writeAll(" USING ");
+                try self.writeUpper(@tagName(index.index_type));
+            }
+            try self.out.writeAll(" ");
+            try self.writeNames(&.{index.column_name});
+            if (index.included_columns.len > 0) {
+                try self.out.writeAll(" INCLUDE ");
+                try self.writeNames(index.included_columns);
+            }
+            try self.out.writeAll(";\n");
+        }
+    }
+
+    /// The rows advance the sequences, but not beyond rows that are deleted.
+    fn writeSequences(self: *Dump, table: *const TableInfo) !void {
+        for (table.columns) |*column| {
+            if (!column.flags.autoincrement) continue;
+            const last = try self.db.catalog.sequenceValue(table.name, column.name) orelse continue;
+            // No number is left. The row that has the last one says the same.
+            const next = std.math.add(i64, last, 1) catch continue;
+            try self.writeAlterColumn(table, column);
+            try self.out.print("RESTART WITH {d};\n", .{next});
+        }
+    }
+
+    fn writeAlterColumn(self: *Dump, table: *const TableInfo, column: *const ColumnInfo) !void {
+        try self.out.writeAll("ALTER TABLE ");
+        try self.writeName(table.name);
+        try self.out.writeAll(" ALTER COLUMN ");
+        try self.writeName(column.name);
+        try self.out.writeAll(" ");
+    }
+
+    // ── Rows ──
+
+    fn writeRows(self: *Dump, table: *const TableInfo) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
+        defer arena.deinit();
+        var scan: Database.RowScan = undefined;
+        try scan.init(self.db, table);
+        defer scan.deinit();
+        while (try scan.next()) |row| {
+            _ = arena.reset(.retain_capacity);
+            try self.writeRow(arena.allocator(), table, row.values);
+        }
+    }
+
+    fn writeRow(self: *Dump, gpa: Allocator, table: *const TableInfo, values: []const Value) !void {
+        assert(values.len == table.columns.len);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (table.columns) |*column| {
+            if (!column.flags.is_generated) try names.append(gpa, column.name);
+        }
+        try self.out.writeAll("INSERT INTO ");
+        try self.writeName(table.name);
+        if (names.items.len == 0) return self.out.writeAll(" DEFAULT VALUES;\n");
+        if (names.items.len < values.len) {
+            try self.out.writeAll(" ");
+            try self.writeNames(names.items);
+        }
+        try self.out.writeAll(" VALUES (");
+        var is_first = true;
+        for (table.columns, values) |*column, value| {
+            if (column.flags.is_generated) continue;
+            if (!is_first) try self.out.writeAll(", ");
+            is_first = false;
+            errdefer self.object = std.fmt.allocPrint(
+                self.arena.allocator(),
+                "{s}.{s}",
+                .{ table.name, column.name },
+            ) catch table.name;
+            try self.writeColumnValue(gpa, column, value);
+        }
+        try self.out.writeAll(");\n");
+    }
+
+    /// Write a value that takes its type from the column.
+    fn writeColumnValue(
+        self: *Dump,
+        gpa: Allocator,
+        column: *const ColumnInfo,
+        value: Value,
+    ) !void {
+        const has_type = column.column_type != .untyped and
+            (column.column_type != .array or column.modifier.element != .untyped);
+        if (!has_type) return self.writeValue(gpa, value);
+
+        // A file of an earlier version can hold values that the column does not take.
+        if (!cast.isOfType(value, column.column_type)) return error.TypeMismatch;
+        if (value == .null_value) return self.out.writeAll("NULL");
+        const text = try cast.format(gpa, value);
+        if (column.flags.has_modifier) {
+            const kept = try cast.cast(gpa, value, .ofColumn(column), .assignment);
+            const kept_text = try cast.format(gpa, kept);
+            if (!std.mem.eql(u8, text, kept_text)) return error.ValueOutOfRange;
+        }
+        switch (value) {
+            .integer, .boolean, .blob => try self.writeValue(gpa, value),
+            else => try self.writeText(text),
+        }
+    }
+
+    /// Write a value with its type.
+    fn writeValue(self: *Dump, gpa: Allocator, value: Value) anyerror!void {
+        switch (value) {
+            .null_value => try self.out.writeAll("NULL"),
+            .boolean => |boolean| try self.out.writeAll(if (boolean) "TRUE" else "FALSE"),
+            .text => |text| try self.writeText(text),
+            .blob => |bytes| try self.out.print("X'{X}'", .{bytes}),
+            .integer => |integer| {
+                // Without its sign, the lowest number is too big for an integer.
+                if (integer == std.math.minInt(i64)) return self.writeCast(gpa, value);
+                try self.out.print("{d}", .{integer});
+            },
+            .array => |elements| {
+                if (elements.len == 0) return self.out.writeAll("CAST('{}' AS ARRAY)");
+                try self.out.writeAll("ARRAY[");
+                for (elements, 0..) |element, i| {
+                    if (i > 0) try self.out.writeAll(", ");
+                    try self.writeValue(gpa, element);
+                }
+                try self.out.writeAll("]");
+            },
+            else => try self.writeCast(gpa, value),
+        }
+    }
+
+    fn writeCast(self: *Dump, gpa: Allocator, value: Value) !void {
+        try self.out.writeAll("CAST(");
+        try self.writeText(try cast.format(gpa, value));
+        try self.out.writeAll(" AS ");
+        try self.writeType(cast.typeOf(value), .{});
+        try self.out.writeAll(")");
+    }
+
+    // ── Other objects ──
+
+    fn writeEnumType(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getEnumType(name);
+        defer info.deinit();
+        try self.out.writeAll("\nCREATE TYPE ");
+        try self.writeName(name);
+        try self.out.writeAll(" AS ENUM (");
+        for (info.values, 0..) |value, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            try self.writeStoredLiteral(value);
+        }
+        try self.out.writeAll(");\n");
+    }
+
+    fn writeDomain(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getDomain(name);
+        defer info.deinit();
+        try self.out.writeAll("\nCREATE DOMAIN ");
+        try self.writeName(name);
+        try self.out.writeAll(" AS ");
+        try self.writeDataType(info.base_type);
+        try self.writeExpression(" CHECK (", info.constraint orelse "", ")");
+        try self.out.writeAll(";\n");
+    }
+
+    fn writeRole(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getRole(name);
+        defer info.deinit();
+        try self.out.writeAll("\n");
+        if (info.password != null) {
+            // It stands in the file as it is, and people pass on a dump more easily than the file.
+            self.passwords_left_out += 1;
+            try self.out.writeAll("-- The password of the next role is not in this dump.\n");
+        }
+        try self.out.writeAll("CREATE ROLE ");
+        try self.writeName(name);
+        try self.out.writeAll(" WITH");
+        const options = [_]struct { bool, []const u8 }{
+            .{ info.login, "LOGIN" },
+            .{ info.superuser, "SUPERUSER" },
+            .{ info.createdb, "CREATEDB" },
+            .{ info.createrole, "CREATEROLE" },
+            .{ info.inherit, "INHERIT" },
+        };
+        for (options) |option| {
+            try self.out.writeAll(if (option[0]) " " else " NO");
+            try self.out.writeAll(option[1]);
+        }
+        if (info.valid_until) |until| {
+            try self.out.writeAll(" VALID UNTIL ");
+            try self.writeStoredLiteral(until);
+        }
+        try self.out.writeAll(";\n");
+    }
+
+    fn writeRoleMember(self: *Dump, entry: Catalog.Entry) !void {
+        self.object = entry.name;
+        const role, const member = try splitName(entry.name);
+        if (entry.value.len != 1) return error.InvalidSchemaData;
+        try self.out.writeAll("GRANT ");
+        try self.writeName(role);
+        try self.out.writeAll(" TO ");
+        try self.writeName(member);
+        try self.out.writeAll(if (entry.value[0] != 0) " WITH ADMIN OPTION;\n" else ";\n");
+    }
+
+    fn writeFunction(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getFunction(name);
+        defer info.deinit();
+        try self.out.writeAll("\nCREATE FUNCTION ");
+        try self.writeName(name);
+        try self.out.writeAll("(");
+        for (info.parameters, 0..) |parameter, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            try self.writeName(parameter.name);
+            try self.out.writeAll(" ");
+            try self.writeDataType(parameter.data_type);
+        }
+        try self.out.writeAll(") RETURNS ");
+        switch (info.return_type) {
+            .scalar => |data_type| try self.writeDataType(data_type),
+            .setof => |data_type| {
+                try self.out.writeAll("SETOF ");
+                try self.writeDataType(data_type);
+            },
+            .table => |columns| {
+                try self.out.writeAll("TABLE (");
+                for (columns, 0..) |column, i| {
+                    if (i > 0) try self.out.writeAll(", ");
+                    try self.writeName(column.name);
+                    try self.out.writeAll(" ");
+                    try self.writeDataType(column.data_type);
+                }
+                try self.out.writeAll(")");
+            },
+        }
+        try self.out.writeAll(" LANGUAGE ");
+        try self.writeName(info.language);
+        try self.out.writeAll(switch (info.volatility) {
+            .immutable => " IMMUTABLE",
+            .stable => " STABLE",
+            .vol => " VOLATILE",
+        });
+        try self.out.writeAll(" AS ");
+        try self.writeText(info.body);
+        try self.out.writeAll(";\n");
+    }
+
+    /// The catalog has the statement that made the view.
+    fn writeView(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getView(name);
+        defer info.deinit();
+        const sql = std.mem.trimEnd(u8, info.sql, " \t\r\n;");
+        try self.out.writeAll("\n");
+        try self.out.writeAll(sql);
+        // The statement can end with a comment.
+        try self.out.writeAll(if (std.mem.find(u8, sql, "--") == null) ";\n" else "\n;\n");
+    }
+
+    fn writePermission(self: *Dump, entry: Catalog.Entry) !void {
+        self.object = entry.name;
+        const kind, const names = std.mem.cutScalar(u8, entry.name, ':') orelse
+            return error.InvalidSchemaData;
+        // Of the kinds of objects that the catalog knows, GRANT takes only tables.
+        if (!std.mem.eql(u8, kind, "t")) return error.InvalidSchemaData;
+        if (entry.value.len != 2) return error.InvalidSchemaData;
+        const table, const grantee = try splitName(names);
+        const privileges = [_][]const u8{ "SELECT", "INSERT", "UPDATE", "DELETE", "ALL" };
+        const bits: std.bit_set.IntegerBitSet(8) = .{ .mask = entry.value[0] };
+        try self.out.writeAll("GRANT ");
+        var is_first = true;
+        for (privileges, 0..) |privilege, i| {
+            if (!bits.isSet(i)) continue;
+            if (!is_first) try self.out.writeAll(", ");
+            is_first = false;
+            try self.out.writeAll(privilege);
+        }
+        try self.out.writeAll(" ON TABLE ");
+        try self.writeName(table);
+        try self.out.writeAll(" TO ");
+        try self.writeName(grantee);
+        try self.out.writeAll(if (entry.value[1] != 0) " WITH GRANT OPTION;\n" else ";\n");
+    }
+
+    fn writePolicies(self: *Dump, table: []const u8) !void {
+        self.object = table;
+        const arena = self.arena.allocator();
+        for (try self.db.catalog.listPoliciesForTable(arena, table)) |name| {
+            const info = try self.db.catalog.getPolicy(table, name);
+            defer info.deinit();
+            try self.out.writeAll("\nCREATE POLICY ");
+            try self.writeName(name);
+            try self.out.writeAll(" ON ");
+            try self.writeName(table);
+            try self.out.writeAll(" AS ");
+            try self.writeUpper(@tagName(info.policy_type));
+            try self.out.writeAll(" FOR ");
+            try self.writeUpper(@tagName(info.command));
+            try self.writeExpression(" USING (", info.using_expr orelse "", ")");
+            try self.writeExpression(" WITH CHECK (", info.with_check_expr orelse "", ")");
+            try self.out.writeAll(";\n");
+        }
+    }
+
+    fn writeRowSecurity(self: *Dump, table: []const u8) !void {
+        if (!try self.db.catalog.isRLSEnabled(table)) return;
+        try self.out.writeAll("ALTER TABLE ");
+        try self.writeName(table);
+        try self.out.writeAll(" ENABLE ROW LEVEL SECURITY;\n");
+    }
+
+    /// Triggers come last, so that they do not run for the rows of the dump.
+    fn writeTrigger(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const info = try self.db.catalog.getTrigger(name);
+        defer info.deinit();
+        try self.out.writeAll("\n");
+        const has_target = try self.db.catalog.tableExists(info.table_name) or
+            try self.db.catalog.viewExists(info.table_name);
+        if (!has_target) {
+            // DROP TABLE of an earlier version kept them.
+            return self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
+        }
+        try self.out.writeAll("CREATE TRIGGER ");
+        try self.writeName(name);
+        try self.out.writeAll(switch (info.timing) {
+            .before => " BEFORE ",
+            .after => " AFTER ",
+            .instead_of => " INSTEAD OF ",
+        });
+        try self.writeUpper(@tagName(info.event));
+        for (info.update_columns, 0..) |column, i| {
+            try self.out.writeAll(if (i == 0) " OF " else ", ");
+            try self.writeName(column);
+        }
+        try self.out.writeAll(" ON ");
+        try self.writeName(info.table_name);
+        try self.out.writeAll(" FOR EACH ");
+        try self.writeUpper(@tagName(info.level));
+        try self.writeExpression(" WHEN (", info.when_condition orelse "", ")");
+        try self.out.writeAll(" AS ");
+        try self.writeText(info.body);
+        try self.out.writeAll(";\n");
+        if (info.enabled) return;
+        try self.out.writeAll("ALTER TRIGGER ");
+        try self.writeName(name);
+        try self.out.writeAll(" DISABLE;\n");
+    }
+
+    // ── Parts of statements ──
+
+    /// Write the source of an expression, or nothing if there is none.
+    fn writeExpression(self: *Dump, before: []const u8, sql: []const u8, after: []const u8) !void {
+        if (sql.len == 0) return;
+        try self.out.writeAll(before);
+        try self.out.writeAll(sql);
+        // The source can end with a comment.
+        if (std.mem.findLast(u8, sql, "--")) |comment| {
+            if (std.mem.findScalar(u8, sql[comment..], '\n') == null) try self.out.writeAll("\n");
+        }
+        try self.out.writeAll(after);
+    }
+
+    fn writeNames(self: *Dump, names: []const []const u8) !void {
+        assert(names.len > 0);
+        try self.out.writeAll("(");
+        for (names, 0..) |name, i| {
+            if (i > 0) try self.out.writeAll(", ");
+            try self.writeName(name);
+        }
+        try self.out.writeAll(")");
+    }
+
+    /// The catalog keeps a quote in a name doubled, as the statement had it.
+    fn writeName(self: *Dump, name: []const u8) !void {
+        const quote = if (isPlainName(name)) "" else "\"";
+        try self.out.writeAll(quote);
+        try self.out.writeAll(name);
+        try self.out.writeAll(quote);
+    }
+
+    fn writeText(self: *Dump, text: []const u8) !void {
+        try self.out.writeAll("'");
+        var parts = std.mem.splitScalar(u8, text, '\'');
+        try self.out.writeAll(parts.first());
+        while (parts.next()) |part| {
+            try self.out.writeAll("''");
+            try self.out.writeAll(part);
+        }
+        try self.out.writeAll("'");
+    }
+
+    /// The labels of an enum type and the options of a role are stored with their quotes.
+    fn writeStoredLiteral(self: *Dump, literal: []const u8) !void {
+        const has_quotes = literal.len >= 2 and literal[0] == '\'' and
+            literal[literal.len - 1] == '\'';
+        if (has_quotes) try self.out.writeAll(literal) else try self.writeText(literal);
+    }
+
+    fn writeDataType(self: *Dump, data_type: ast.DataType) !void {
+        const tag = @tagName(data_type);
+        try self.writeUpper(tag["type_".len..]);
+    }
+
+    fn writeUpper(self: *Dump, text: []const u8) !void {
+        for (text) |byte| try self.out.writeByte(std.ascii.toUpper(byte));
+    }
+};
+
+/// The two names of an entry for a pair of objects.
+fn splitName(pair: []const u8) ![2][]const u8 {
+    const first, const second = std.mem.cutScalar(u8, pair, ':') orelse
+        return error.InvalidSchemaData;
+    // One of the names has a colon, and nothing tells which.
+    if (std.mem.findScalar(u8, second, ':') != null) return error.NameNotSupported;
+    return .{ first, second };
+}
+
+/// Whether an expression is one token or stands in parentheses.
+fn standsAlone(sql: []const u8) bool {
+    var tokens: tokenizer.Tokenizer = .init(sql);
+    var depth: u32 = 0;
+    var count: u32 = 0;
+    while (true) : (count += 1) {
+        const token = tokens.next();
+        if (token.type == .eof) return count > 0;
+        if (count > 0 and depth == 0) return false;
+        switch (token.type) {
+            .left_paren => depth += 1,
+            .right_paren => depth -|= 1,
+            else => {},
+        }
+    }
+}
+
+fn isPlainName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+    }
+    return !tokenizer.isKeyword(name);
+}
+
+// ── Tests ──
+
+const testing = std.testing;
+
+fn openTest() !Database {
+    return Database.open(testing.io, testing.allocator, ":memory:", .{});
+}
+
+/// Run a text with many statements.
+fn load(db: *Database, text: []const u8) !void {
+    var tokens: tokenizer.Tokenizer = .init(text);
+    var start: usize = 0;
+    while (true) {
+        const token = tokens.next();
+        if (token.type == .eof) break;
+        if (token.type != .semicolon) continue;
+        // A view keeps its statement as it is, with the blanks around it.
+        var result = try db.exec(std.mem.trim(u8, text[start..token.start], " \n"));
+        result.close(testing.allocator);
+        start = token.start + 1;
+    }
+    try testing.expectEqualStrings("", std.mem.trim(u8, text[start..], " \n"));
+}
+
+fn dumpText(db: *Database) ![]u8 {
+    var text: Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    var dump: Dump = .init(db, &text.writer);
+    defer dump.deinit();
+    try dump.writeDatabase();
+    return text.toOwnedSlice();
+}
+
+/// Both catalogs have the same objects with the same definitions. Only the pages differ.
+fn expectSameCatalog(a: *Database, b: *Database) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (std.enums.values(Catalog.EntryKind)) |kind| {
+        const entries_a = try a.catalog.listEntries(arena, kind);
+        const entries_b = try b.catalog.listEntries(arena, kind);
+        try testing.expectEqual(entries_a.len, entries_b.len);
+        for (entries_a, entries_b) |entry_a, entry_b| {
+            try testing.expectEqualStrings(entry_a.name, entry_b.name);
+            if (kind != .table) {
+                try testing.expectEqualStrings(entry_a.value, entry_b.value);
+                continue;
+            }
+            var table_a = try catalog.deserializeTable(arena, entry_a.name, entry_a.value);
+            var table_b = try catalog.deserializeTable(arena, entry_b.name, entry_b.value);
+            for ([_]*TableInfo{ &table_a, &table_b }) |table| {
+                table.data_root_page_id = 0;
+                const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
+                for (indexes) |*index| index.root_page_id = 0;
+                table.indexes = indexes;
+            }
+            try testing.expectEqualDeep(table_a, table_b);
+        }
+    }
+}
+
+/// Load the dump of a database into an empty one, and compare the two.
+fn expectRoundTrip(statements: []const u8) !void {
+    var original = try openTest();
+    defer original.close();
+    try load(&original, statements);
+    const text = try dumpText(&original);
+    defer testing.allocator.free(text);
+
+    var copy = try openTest();
+    defer copy.close();
+    try load(&copy, text);
+    try expectSameCatalog(&original, &copy);
+    const text_of_copy = try dumpText(&copy);
+    defer testing.allocator.free(text_of_copy);
+    try testing.expectEqualStrings(text, text_of_copy);
+}
+
+test "a dump makes values of all types again" {
+    try expectRoundTrip(
+        \\CREATE TABLE every (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN, d DATE, m TIME,
+        \\  s TIMESTAMP, v INTERVAL, n NUMERIC, u UUID, j JSON, jb JSONB, tv TSVECTOR, tq TSQUERY);
+        \\INSERT INTO every VALUES (-9223372036854775807 - 1, 1e300, 'it''s; -- "not" a comment
+        \\second line', X'00FF27', TRUE, '2024-02-29', '23:59:59.123456', '1999-12-31 23:59:59.5',
+        \\  '1 year 2 months -3 days 04:05:06.7', '-0.00100',
+        \\  'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": [1, "x''y"]}', '{"b":null}',
+        \\  'fat cat''s', 'fat & cat');
+        \\INSERT INTO every (r, n, d) VALUES
+        \\  ('NaN', 12345678901234567890123456789012345678, '0001-01-01'),
+        \\  ('-Infinity', 0.00000000000000000000000000000000000001, '9999-12-31'),
+        \\  (0.1, '1.50', NULL);
+        \\INSERT INTO every (t) VALUES (''), (' '), ('NULL'), ('é 한글');
+        \\CREATE TABLE limits (v VARCHAR(5), n NUMERIC(10, 2), a INTEGER[], b VARCHAR(3)[],
+        \\  c TEXT[], f ARRAY);
+        \\INSERT INTO limits VALUES ('abcde', 12345678.9, '{1,NULL,-3}', '{abc,"a,b"}',
+        \\  '{"NULL",NULL,"","a\"b"}', ARRAY[1, 2]);
+        \\INSERT INTO limits (f) VALUES (ARRAY['1', '2']), ('{}');
+        \\CREATE TABLE anything (x);
+        \\INSERT INTO anything VALUES (1), (1.5), ('1'), (NULL), (X'01'), (FALSE),
+        \\  (ARRAY['a', 'b']), (CAST('2024-01-31' AS DATE)),
+        \\  (CAST('1.50' AS NUMERIC)), (CAST('1 day' AS INTERVAL)),
+        \\  (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)),
+        \\  (CAST(-9223372036854775808 AS INTEGER));
+    );
+}
+
+test "a dump makes the definitions of tables again" {
+    try expectRoundTrip(
+        \\CREATE TABLE rules (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        \\  code TEXT NOT NULL UNIQUE DEFAULT 'none',
+        \\  "Odd name" INTEGER DEFAULT (1 + 2) CHECK ("Odd name" > 0 -- a comment
+        \\  ), "select" TEXT, twice INTEGER GENERATED ALWAYS AS ("Odd name" * 2) STORED,
+        \\  made TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+        \\INSERT INTO rules (code, "select") VALUES ('a', 'x'), ('b', 'y'), ('c', 'z');
+        \\DELETE FROM rules WHERE code = 'c';
+        \\CREATE INDEX rules_select ON rules ("select");
+        \\CREATE TABLE "Two words" (a SERIAL, b INTEGER, c INTEGER, UNIQUE (b, c),
+        \\  PRIMARY KEY (a, b));
+        \\INSERT INTO "Two words" (b, c) VALUES (1, 2), (3, 4);
+        \\CREATE UNIQUE INDEX two_c ON "Two words" (c) INCLUDE (b);
+        \\CREATE INDEX two_b ON "Two words" USING HASH (b);
+        \\CREATE TABLE only_generated (g INTEGER GENERATED ALWAYS AS (1) STORED);
+        \\INSERT INTO only_generated DEFAULT VALUES;
+        \\CREATE TABLE numbers (n SERIAL, last SERIAL);
+        \\ALTER TABLE numbers ALTER COLUMN n DROP NOT NULL;
+        \\INSERT INTO numbers VALUES (7, 9223372036854775807);
+        \\DELETE FROM numbers WHERE n = 7;
+        \\INSERT INTO numbers VALUES (1, 9223372036854775807);
+    );
+}
+
+test "a dump makes everything beside the tables again" {
+    try expectRoundTrip(
+        \\CREATE TYPE mood AS ENUM ('sad', 'it''s ok');
+        \\CREATE DOMAIN whole AS INTEGER;
+        \\CREATE ROLE reader WITH LOGIN VALID UNTIL '2030-01-01';
+        \\CREATE ROLE boss WITH NOLOGIN SUPERUSER CREATEDB;
+        \\GRANT reader TO boss WITH ADMIN OPTION;
+        \\CREATE FUNCTION twice(x INTEGER) RETURNS INTEGER LANGUAGE sql IMMUTABLE AS 'SELECT x * 2';
+        \\CREATE FUNCTION pairs() RETURNS TABLE (a INTEGER, b TEXT) LANGUAGE sql STABLE
+        \\  AS 'SELECT 1, ''one; two''';
+        \\CREATE TABLE seen (what TEXT);
+        \\CREATE TABLE guarded (id INTEGER, owner TEXT);
+        \\INSERT INTO guarded VALUES (1, 'me'), (2, 'you');
+        \\CREATE VIEW a_view AS SELECT * FROM z_view;
+        \\CREATE VIEW z_view (n, m) AS SELECT id, owner FROM guarded WHERE id > 0 -- the end
+        \\;
+        \\CREATE POLICY mine ON guarded FOR SELECT USING (owner = 'me');
+        \\CREATE POLICY no_you ON guarded AS RESTRICTIVE FOR INSERT WITH CHECK (owner <> 'you');
+        \\ALTER TABLE guarded ENABLE ROW LEVEL SECURITY;
+        \\CREATE TRIGGER note AFTER INSERT ON guarded FOR EACH ROW WHEN (NEW.id > 1)
+        \\  AS 'INSERT INTO seen VALUES (''new''); ';
+        \\CREATE TRIGGER off BEFORE UPDATE OF id, owner ON guarded FOR EACH STATEMENT
+        \\  AS 'INSERT INTO seen VALUES (''off'')';
+        \\ALTER TRIGGER off DISABLE;
+        \\GRANT SELECT, INSERT ON TABLE guarded TO reader;
+        \\GRANT ALL ON TABLE seen TO boss WITH GRANT OPTION;
+    );
+}
+
+test "a dump leaves out the password of a role, and says so" {
+    var db = try openTest();
+    defer db.close();
+    try load(&db, "CREATE ROLE reader WITH LOGIN PASSWORD 'secret';");
+    var text: Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    var dump: Dump = .init(&db, &text.writer);
+    defer dump.deinit();
+    try dump.writeDatabase();
+    try testing.expectEqual(1, dump.passwords_left_out);
+    try testing.expect(std.mem.find(u8, text.written(), "secret") == null);
+    try testing.expect(std.mem.find(u8, text.written(), "password of the next role") != null);
+}
+
+test "a dump fails for a value that its column does not take" {
+    var db = try openTest();
+    defer db.close();
+    try load(&db, "CREATE TABLE t (id INTEGER, v); INSERT INTO t VALUES (1, 'abc');");
+    // As a file of v1.0.x can have it.
+    const table = try db.catalog.getTable("t");
+    defer table.deinit(testing.allocator);
+    var columns: [2]ColumnInfo = table.columns[0..2].*;
+    columns[1].column_type = .integer;
+    var altered = table;
+    altered.columns = &columns;
+    try db.catalog.replaceTable(&altered);
+
+    var text: Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    var dump: Dump = .init(&db, &text.writer);
+    defer dump.deinit();
+    try testing.expectError(error.TypeMismatch, dump.writeDatabase());
+    try testing.expectEqualStrings("t.v", dump.object);
+    try testing.expect(std.mem.find(u8, text.written(), "COMMIT") == null);
+}

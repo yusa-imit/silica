@@ -248,6 +248,20 @@ damaged. A program that embeds Silica makes a copy with `Database.backup(path)`,
 `.backup FILENAME`. The server has no command for this yet, and the shell cannot open the file while
 the server has it. Stop the server and use a cold backup.
 
+**SQL dump:**
+
+The shell writes a database as SQL text, which another version of Silica can load:
+
+```bash
+printf '.output backup.sql\n.dump\n' | silica my.db
+silica restored.db < backup.sql
+```
+
+The last line of a complete dump is `COMMIT;`. If the dump stops, the shell shows where. A file of
+an older version can have values of another type than their column, and a dump does not take them:
+`SELECT * FROM t WHERE typeof(a) <> 'integer'` finds them. Set the passwords of roles again after
+loading, because they are not in the dump.
+
 To put a copy back, delete the `-wal` file next to the old database together with the database. After
 a crash it is still there, and Silica would apply it to the copy.
 

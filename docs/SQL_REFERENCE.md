@@ -85,6 +85,9 @@ ALTER TABLE table_name
 
 ALTER TABLE table_name
     ALTER COLUMN column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL };
+
+ALTER TABLE table_name
+    ALTER COLUMN serial_column RESTART [WITH next_number];
 ```
 
 `ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A ROLLBACK does
@@ -884,7 +887,7 @@ CREATE UNIQUE INDEX idx_users_username ON users(username);
 CREATE INDEX idx_posts_user_status ON posts(user_id, status);
 
 -- Hash index
-CREATE INDEX idx_sessions_token USING HASH ON sessions(token);
+CREATE INDEX idx_sessions_token ON sessions USING HASH (token);
 
 -- GIN index (JSON)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);

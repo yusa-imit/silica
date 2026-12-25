@@ -427,7 +427,8 @@ fn execRouted(
     std.debug.assert(route.once_buf.len > 0);
     const target: ?Io.File = route.once_file.* orelse route.output_file;
     const buf = if (route.once_file.* != null) route.once_buf else route.output_buf;
-    var file_writer = if (target) |f| f.writer(io, buf) else undefined;
+    // Streaming, because the file can have the output of a statement before.
+    var file_writer = if (target) |f| f.writerStreaming(io, buf) else undefined;
     const out = if (target != null) &file_writer.interface else stdout;
     _ = execAndDisplay(
         io,
@@ -577,7 +578,7 @@ fn explainPrefixed(buf: *[16384]u8, sql: []const u8, show_eqp: bool) []const u8 
 fn logQuery(io: Io, f: Io.File, sql: []const u8) void {
     const timestamp = Io.Clock.real.now(io).toSeconds();
     var log_buf: [256]u8 = undefined;
-    var log_writer = f.writer(io, &log_buf);
+    var log_writer = f.writerStreaming(io, &log_buf);
     log_writer.interface.print("[{d}] {s}\n", .{ timestamp, sql }) catch {};
     log_writer.interface.flush() catch {};
 }
@@ -1521,7 +1522,7 @@ fn showSchema(
             printError(stderr, "Table name cannot be empty.");
             return;
         }
-        showTableSchema(allocator, catalog, trimmed, stdout, stderr);
+        showTableSchema(db, trimmed, stdout, stderr);
     } else {
         // Show schema for all tables
         const names = catalog.listTables(allocator) catch |err| {
@@ -1551,197 +1552,62 @@ fn showSchema(
 
         for (names, 0..) |name, i| {
             if (i > 0) stdout.writeAll("\n") catch {};
-            showTableSchema(allocator, catalog, name, stdout, stderr);
+            showTableSchema(db, name, stdout, stderr);
         }
     }
 }
 
-/// Helper to show schema for a single table
-fn showTableSchema(
-    allocator: std.mem.Allocator,
-    catalog: *silica.catalog.Catalog,
-    table_name: []const u8,
-    stdout: anytype,
-    stderr: anytype,
-) void {
-    const table = catalog.getTable(table_name) catch |err| {
-        const msg = switch (err) {
-            error.TableNotFound => "Table not found.",
-            error.OutOfMemory => "Out of memory.",
-            else => "Failed to get table schema.",
-        };
-        printError(stderr, msg);
-        return;
-    };
-    defer table.deinit(allocator);
-
-    printCreateTable(stdout, table, table_name);
+/// Show the statements that make a table.
+fn showTableSchema(db: *Database, table_name: []const u8, stdout: anytype, stderr: anytype) void {
+    var dump: silica.dump.Dump = .init(db, stdout);
+    defer dump.deinit();
+    dump.writeSchema(table_name) catch |err| printError(stderr, switch (err) {
+        error.TableNotFound => "Table not found.",
+        else => silica.failure.describe(err).message,
+    });
 }
 
-/// Print CREATE TABLE and CREATE INDEX statements for a table.
-fn printCreateTable(stdout: anytype, table: anytype, table_name: []const u8) void {
-    std.debug.assert(table_name.len > 0);
-    std.debug.assert(table.columns.len <= std.math.maxInt(u32));
-    // Generate CREATE TABLE statement
-    stdout.print("CREATE TABLE {s} (\n", .{table_name}) catch {};
-
-    // Columns
-    for (table.columns, 0..) |col, i| {
-        stdout.writeAll("  ") catch {};
-        stdout.print("{s} ", .{col.name}) catch {};
-
-        // Column type
-        const type_name = columnTypeName(col.column_type);
-        if (type_name.len > 0) {
-            stdout.writeAll(type_name) catch {};
-        }
-
-        // Column constraints
-        if (col.flags.primary_key) {
-            stdout.writeAll(" PRIMARY KEY") catch {};
-        }
-        if (col.flags.not_null) {
-            stdout.writeAll(" NOT NULL") catch {};
-        }
-        if (col.flags.unique) {
-            stdout.writeAll(" UNIQUE") catch {};
-        }
-        if (col.flags.autoincrement) {
-            stdout.writeAll(" AUTOINCREMENT") catch {};
-        }
-
-        // Comma for all but last column (unless there are table constraints)
-        const is_last_column = (i == table.columns.len - 1);
-        const has_table_constraints = table.table_constraints.len > 0;
-        if (!is_last_column or has_table_constraints) {
-            stdout.writeAll(",") catch {};
-        }
-        stdout.writeAll("\n") catch {};
-    }
-
-    printTableConstraints(stdout, table.table_constraints);
-
-    stdout.writeAll(");\n") catch {};
-
-    // Show indexes if any (skip auto-generated indexes with empty names)
-    for (table.indexes) |idx| {
-        // Skip auto-generated indexes (empty name)
-        if (idx.index_name.len == 0) continue;
-
-        const index_type = switch (idx.index_type) {
-            .btree => "BTREE",
-            .hash => "HASH",
-            .gist => "GIST",
-            .gin => "GIN",
-        };
-        const unique_str = if (idx.is_unique) "UNIQUE " else "";
-        stdout.print("CREATE {s}INDEX {s} ON {s} USING {s} ({s});\n", .{
-            unique_str,
-            idx.index_name,
-            table_name,
-            index_type,
-            idx.column_name,
-        }) catch {};
-    }
-}
-
-/// Print table-level PRIMARY KEY / UNIQUE constraints, one per line.
-fn printTableConstraints(stdout: anytype, table_constraints: anytype) void {
-    std.debug.assert(table_constraints.len <= std.math.maxInt(u32));
-    // Table-level constraints
-    for (table_constraints, 0..) |constraint, i| {
-        stdout.writeAll("  ") catch {};
-        switch (constraint) {
-            .primary_key => |cols| printConstraintCols(stdout, "PRIMARY KEY (", cols),
-            .unique => |cols| printConstraintCols(stdout, "UNIQUE (", cols),
-        }
-        if (i < table_constraints.len - 1) {
-            stdout.writeAll(",") catch {};
-        }
-        stdout.writeAll("\n") catch {};
-    }
-}
-
-/// SQL type keyword for a catalog column type (empty for untyped).
-fn columnTypeName(column_type: anytype) []const u8 {
-    return switch (column_type) {
-        .integer => "INTEGER",
-        .real => "REAL",
-        .text => "TEXT",
-        .blob => "BLOB",
-        .boolean => "BOOLEAN",
-        .date => "DATE",
-        .time => "TIME",
-        .timestamp => "TIMESTAMP",
-        .interval => "INTERVAL",
-        .numeric => "NUMERIC",
-        .uuid => "UUID",
-        .array => "ARRAY",
-        .json => "JSON",
-        .jsonb => "JSONB",
-        .tsvector => "TSVECTOR",
-        .tsquery => "TSQUERY",
-        .untyped => "",
-    };
-}
-
-/// Print `<open>col1, col2)` for a table-level constraint column list.
-fn printConstraintCols(stdout: anytype, open: []const u8, cols: []const []const u8) void {
-    std.debug.assert(open.len > 0);
-    std.debug.assert(open[open.len - 1] == '(');
-    stdout.writeAll(open) catch {};
-    for (cols, 0..) |col_name, j| {
-        stdout.writeAll(col_name) catch {};
-        if (j < cols.len - 1) stdout.writeAll(", ") catch {};
-    }
-    stdout.writeAll(")") catch {};
-}
-
-/// Dump entire database as SQL text (CREATE TABLE + INSERT statements)
+/// Write the database as SQL text to the .once file, the .output file, or stdout.
 fn dumpDatabase(
-    allocator: std.mem.Allocator,
+    io: Io,
     db: *Database,
+    output_file: ?Io.File,
+    once_file: *?Io.File,
     stdout: anytype,
     stderr: anytype,
 ) void {
-    var catalog = &db.catalog;
+    const target = once_file.* orelse output_file;
+    var buffer: [4096]u8 = undefined;
+    var file_writer = if (target) |file| file.writerStreaming(io, &buffer) else undefined;
+    const out = if (target != null) &file_writer.interface else stdout;
+    defer if (once_file.*) |file| {
+        file.close(io);
+        once_file.* = null;
+    };
 
-    // Get all table names
-    const names = catalog.listTables(allocator) catch |err| {
-        const msg = switch (err) {
-            error.OutOfMemory => "Out of memory.",
-            else => "Failed to list tables.",
+    var dump: silica.dump.Dump = .init(db, out);
+    defer dump.deinit();
+    writeDump(&dump, out) catch |err| {
+        const message = switch (err) {
+            error.WriteFailed => "the output cannot be written",
+            error.TypeMismatch => "the column has a value of another type, see typeof(column)",
+            error.NameNotSupported => "a grant to a role with a colon in its name",
+            else => silica.failure.describe(err).message,
         };
-        printError(stderr, msg);
+        printError(stderr, "The dump is not complete. It stops here:");
+        stderr.print("  {s}: {s}\n", .{ dump.object, message }) catch {};
         return;
     };
-    defer {
-        for (names) |name| allocator.free(name);
-        allocator.free(names);
-    }
+    if (dump.passwords_left_out == 0) return;
+    stderr.print(
+        "The passwords of {d} roles are not in the dump. Set them again with ALTER ROLE.\n",
+        .{dump.passwords_left_out},
+    ) catch {};
+}
 
-    if (names.len == 0) {
-        stdout.writeAll("-- No tables found.\n") catch {};
-        return;
-    }
-
-    // Sort table names alphabetically
-    std.mem.sort([]const u8, names, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
-
-    stdout.writeAll("-- Silica database dump\n") catch {};
-    stdout.writeAll("BEGIN TRANSACTION;\n\n") catch {};
-
-    // Dump each table
-    for (names) |table_name| {
-        dumpTable(allocator, db, catalog, table_name, stdout, stderr);
-        stdout.writeAll("\n") catch {};
-    }
-
-    stdout.writeAll("COMMIT;\n") catch {};
+fn writeDump(dump: *silica.dump.Dump, out: anytype) !void {
+    try dump.writeDatabase();
+    try out.flush();
 }
 
 /// Read and execute SQL statements from a file
@@ -1852,101 +1718,6 @@ fn readScriptFile(
     };
     std.debug.assert(content.len <= max_size);
     return content;
-}
-
-/// Dump a single table (CREATE TABLE + CREATE INDEX + INSERT statements)
-fn dumpTable(
-    allocator: std.mem.Allocator,
-    db: *Database,
-    catalog: *silica.catalog.Catalog,
-    table_name: []const u8,
-    stdout: anytype,
-    stderr: anytype,
-) void {
-    // Get table schema
-    const table = catalog.getTable(table_name) catch |err| {
-        const msg = switch (err) {
-            error.TableNotFound => "Table not found.",
-            error.OutOfMemory => "Out of memory.",
-            else => "Failed to get table schema.",
-        };
-        printError(stderr, msg);
-        return;
-    };
-    defer table.deinit(allocator);
-
-    printCreateTable(stdout, table, table_name);
-
-    // Dump data as INSERT statements
-    const sql = std.fmt.allocPrint(allocator, "SELECT * FROM {s};", .{table_name}) catch {
-        printError(stderr, "Out of memory.");
-        return;
-    };
-    defer allocator.free(sql);
-
-    var result = db.exec(sql) catch |err| {
-        const msg = switch (err) {
-            error.OutOfMemory => "Out of memory.",
-            else => "Failed to query table data.",
-        };
-        printError(stderr, msg);
-        return;
-    };
-    defer result.close(allocator);
-
-    const rows = if (result.rows) |*rows| rows else return;
-    while (rows.next() catch |err| {
-        printError(stderr, silica.failure.describe(err).message);
-        stderr.print("The dump of table {s} is not complete.\n", .{table_name}) catch {};
-        return;
-    }) |next_row| {
-        var row = next_row;
-        defer row.deinit();
-        stdout.print("INSERT INTO {s} VALUES (", .{table_name}) catch {};
-        for (row.values, 0..) |value, i| {
-            if (i > 0) stdout.writeAll(", ") catch {};
-            printInsertValue(stdout, value);
-        }
-        stdout.writeAll(");\n") catch {};
-    }
-}
-
-/// Print one value as an SQL literal for an INSERT statement.
-fn printInsertValue(stdout: anytype, value: anytype) void {
-    switch (value) {
-        .null_value => stdout.writeAll("NULL") catch {},
-        .integer => |v| stdout.print("{}", .{v}) catch {},
-        .real => |v| stdout.print("{d}", .{v}) catch {},
-        .text => |v| {
-            // Escape single quotes in text
-            stdout.writeAll("'") catch {};
-            for (v) |ch| {
-                if (ch == '\'') {
-                    stdout.writeAll("''") catch {};
-                } else {
-                    stdout.writeByte(ch) catch {};
-                }
-            }
-            stdout.writeAll("'") catch {};
-        },
-        .blob => |v| {
-            // Output as hex string
-            stdout.writeAll("X'") catch {};
-            for (v) |byte| {
-                stdout.print("{X:0>2}", .{byte}) catch {};
-            }
-            stdout.writeAll("'") catch {};
-        },
-        .boolean => |v| {
-            const bool_str = if (v) "TRUE" else "FALSE";
-            stdout.writeAll(bool_str) catch {};
-        },
-        else => {
-            // For other types (date, time, timestamp, numeric, uuid, array, etc.)
-            // Use NULL placeholder for now
-            stdout.writeAll("NULL") catch {};
-        },
-    }
 }
 
 /// Write a copy of the database, which can be in memory, to a new file.
@@ -2359,7 +2130,7 @@ fn handleDotCommand(
         const table_name = if (rest.len > 0) rest else null;
         showSchema(allocator, db, table_name, stdout, stderr);
     } else if (std.mem.eql(u8, cmd, ".dump")) {
-        dumpDatabase(allocator, db, stdout, stderr);
+        dumpDatabase(io, db, output_file.*, once_file, stdout, stderr);
     } else if (std.mem.startsWith(u8, cmd, ".backup")) {
         const rest = std.mem.trimStart(u8, cmd[7..], " \t");
         if (rest.len == 0) {
@@ -2595,7 +2366,7 @@ fn printHelp(stdout: anytype) void {
         \\.tables             List all tables
         \\.indexes [TABLE]    List all indexes or indexes for a specific table
         \\.schema [TABLE]     Show CREATE TABLE statements for all tables or specific table
-        \\.dump               Dump database as SQL text (CREATE TABLE + INSERT statements)
+        \\.dump               Write the database as SQL text, to the .output file if there is one
         \\.backup FILENAME    Create a backup copy of the database file
         \\.save FILENAME      Save database to file (works with :memory: databases)
         \\.import FILE TABLE  Import CSV data from file into table
@@ -4404,14 +4175,12 @@ test "handleDotCommand dump - with indexes" {
 
     // Create table with index
     var result1 = db.exec(
-        "CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT UNIQUE);",
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, sku TEXT);",
     ) catch return error.SkipZigTest;
     defer result1.close(allocator);
-    var result2 = db.exec("CREATE INDEX idx_sku ON products (sku);") catch return error.SkipZigTest;
+    var result2 = try db.exec("CREATE INDEX idx_sku ON products (sku);");
     defer result2.close(allocator);
-    var result3 = db.exec(
-        "INSERT INTO products (id, sku) VALUES (1, 'ABC123');",
-    ) catch return error.SkipZigTest;
+    var result3 = try db.exec("INSERT INTO products (id, sku) VALUES (1, 'ABC123');");
     defer result3.close(allocator);
 
     var buf: [2048]u8 = undefined;
@@ -4467,6 +4236,66 @@ test "handleDotCommand dump - with indexes" {
         output,
         "INSERT INTO products VALUES (1, 'ABC123')",
     ) != null);
+}
+
+test "an output file has the results of all statements and the dump" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db = try Database.open(io, std.testing.allocator, ":memory:", .{});
+    defer db.close();
+
+    var once_file: ?Io.File = null;
+    var file = try tmp.dir.createFile(io, "output.txt", .{});
+    defer file.close(io);
+    var once_buf: [64]u8 = undefined;
+    var output_buf: [64]u8 = undefined;
+    const route: ExecRoute = .{
+        .once_file = &once_file,
+        .once_buf = &once_buf,
+        .output_file = file,
+        .output_buf = &output_buf,
+    };
+    var out_buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var err_buf: [256]u8 = undefined;
+    var err: Io.Writer = .fixed(&err_buf);
+    var rows_affected: u64 = 0;
+    for ([_][]const u8{ "SELECT 11111 AS a", "SELECT 2 AS b", "CREATE TABLE t (x)" }) |sql| {
+        execRouted(
+            io,
+            std.testing.allocator,
+            &db,
+            sql,
+            .csv,
+            false,
+            false,
+            true,
+            ",",
+            "",
+            &rows_affected,
+            null,
+            false,
+            route,
+            &out,
+            &err,
+        );
+    }
+    dumpDatabase(io, &db, file, &once_file, &out, &err);
+    once_file = try tmp.dir.createFile(io, "once.txt", .{});
+    dumpDatabase(io, &db, file, &once_file, &out, &err);
+    try std.testing.expectEqual(null, once_file);
+
+    const dump = "-- Silica database dump\nBEGIN TRANSACTION;\n" ++
+        "\nCREATE TABLE t (\n  x\n);\n\nCOMMIT;\n";
+    var content: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "a\n11111\nb\n2\nCREATE TABLE\n" ++ dump,
+        try tmp.dir.readFile(io, "output.txt", &content),
+    );
+    try std.testing.expectEqualStrings(dump, try tmp.dir.readFile(io, "once.txt", &content));
+    try std.testing.expectEqualStrings("", out.buffered());
+    try std.testing.expectEqualStrings("", err.buffered());
 }
 
 test "processSQL parses valid SQL" {
