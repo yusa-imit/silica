@@ -41,6 +41,7 @@ const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const executor_mod = @import("executor.zig");
 const index_entry_mod = @import("index_entry.zig");
+const merge_mod = @import("merge.zig");
 const btree_mod = @import("../storage/btree.zig");
 const hash_index_mod = @import("../storage/hash_index.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
@@ -614,12 +615,15 @@ pub const EngineError = error{
     CheckConstraintViolation,
     RlsPolicyViolation,
     ConstraintViolation,
+    /// Two rows are there where only one can be: MERGE would change a row twice.
+    CardinalityViolation,
     /// A text does not stand for a value of the type, such as 'abc' for an INTEGER.
     InvalidValue,
     /// A number is too big or a text too long for the type.
     ValueOutOfRange,
     /// A value of one type stands where another type is needed, and nothing converts it.
     TypeMismatch,
+    DivisionByZero,
 };
 
 /// The error of a statement for an error in one of its expressions.
@@ -629,6 +633,7 @@ fn evalError(err: executor_mod.EvalError) EngineError {
         error.InvalidValue => EngineError.InvalidValue,
         error.ValueOutOfRange => EngineError.ValueOutOfRange,
         error.TypeError => EngineError.TypeMismatch,
+        error.DivisionByZero => EngineError.DivisionByZero,
         else => EngineError.ExecutionError,
     };
 }
@@ -783,6 +788,8 @@ pub const PreparedStatement = struct {
     plan: LogicalPlan,
     /// Parameter count (number of ? placeholders).
     param_count: usize,
+    /// The text of a statement that has no plan to execute, such as CREATE VIEW.
+    text: ?[]const u8 = null,
     /// Bound parameter values (indexed by position).
     bound_params: []?Value,
     /// Track which parameters have been bound (for validation).
@@ -814,6 +821,7 @@ pub const PreparedStatement = struct {
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         if (self.db.is_unusable) return error.StorageError;
         if (self.db.isTransactionFailed()) return error.TransactionError;
+        if (self.text) |sql| return self.db.execSQLUnlocked(sql);
         self.db.setStatementContext();
 
         // Validate all parameters are bound
@@ -1799,6 +1807,20 @@ pub const Database = struct {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
         };
 
+        const text: ?[]const u8 = switch (optimized_plan.plan_type) {
+            .select_query, .insert, .update, .delete, .merge => null,
+            else => arena.allocator().dupe(u8, sql) catch |err| {
+                arena.deinit();
+                allocator.destroy(arena);
+                return err;
+            },
+        };
+        if (text != null and param_count > 0) {
+            arena.deinit();
+            allocator.destroy(arena);
+            return error.InvalidSql;
+        }
+
         // Allocate parameter storage
         const bound_params = try allocator.alloc(?Value, param_count);
         errdefer allocator.free(bound_params);
@@ -1814,6 +1836,7 @@ pub const Database = struct {
             .template_arena = arena,
             .plan = optimized_plan,
             .param_count = param_count,
+            .text = text,
             .bound_params = bound_params,
             .bound_flags = bound_flags,
         };
@@ -1823,13 +1846,7 @@ pub const Database = struct {
     fn countParameters(stmt: *const ast_mod.Stmt) usize {
         var count: usize = 0;
         const parameters: Parameters = .{ .count = &count };
-        const is_found = switch (stmt.*) {
-            .select => |s| rewrite.any(parameters, ast_mod.SelectStmt, s),
-            .insert => |s| rewrite.any(parameters, ast_mod.InsertStmt, s),
-            .update => |s| rewrite.any(parameters, ast_mod.UpdateStmt, s),
-            .delete => |s| rewrite.any(parameters, ast_mod.DeleteStmt, s),
-            else => false,
-        };
+        const is_found = rewrite.any(parameters, ast_mod.Stmt, stmt.*);
         assert(!is_found); // `holds` never says so, and all expressions are looked at.
         return count;
     }
@@ -2372,7 +2389,7 @@ pub const Database = struct {
     }
 
     /// Register a table read for SSI tracking (SERIALIZABLE transactions only).
-    fn ssiRegisterRead(self: *Database, table_page_id: u32) EngineError!void {
+    pub fn ssiRegisterRead(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
                 self.tm.registerRead(self.io, txn.xid, table_page_id) catch
@@ -2382,7 +2399,7 @@ pub const Database = struct {
     }
 
     /// Register a table write for SSI tracking (SERIALIZABLE transactions only).
-    fn ssiRegisterWrite(self: *Database, table_page_id: u32) EngineError!void {
+    pub fn ssiRegisterWrite(self: *Database, table_page_id: u32) EngineError!void {
         if (self.current_txn) |txn| {
             if (txn.isolation == .serializable) {
                 self.tm.registerWrite(self.io, txn.xid, table_page_id) catch
@@ -2655,7 +2672,7 @@ pub const Database = struct {
 
     fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
         const statement: ?WriteStatement = switch (plan.plan_type) {
-            .insert, .update, .delete => try self.beginWrite(),
+            .insert, .update, .delete, .merge => try self.beginWrite(),
             else => null,
         };
 
@@ -2675,6 +2692,7 @@ pub const Database = struct {
             .insert => self.executeInsert(arena, plan),
             .update => self.executeUpdate(arena, plan),
             .delete => self.executeDelete(arena, plan),
+            .merge => merge_mod.execute(self, arena, plan),
             .create_table => self.executeCreateTable(arena, plan),
             .drop_table => self.executeDropTable(arena, plan),
             else => {
@@ -2823,10 +2841,22 @@ pub const Database = struct {
         ops.locking_clauses = plan.locking_clauses;
         errdefer ops.deinit(self.allocator);
 
-        // Materialize CTEs before executing main query
-        if (plan.ctes.len > 0) {
-            try self.materializeCtes(plan.ctes, ops);
-        }
+        const iter = try self.openQuery(arena, plan, ops);
+        return .{
+            .rows = iter,
+            ._arena = arena,
+            ._ops = ops,
+        };
+    }
+
+    /// Starts to read the rows of a query. `ops` owns what reads them.
+    fn openQuery(
+        self: *Database,
+        arena: *AstArena,
+        plan: LogicalPlan,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        if (plan.ctes.len > 0) try self.materializeCtes(plan.ctes, ops);
 
         // The rows that the policies of the table let this statement read.
         var root = plan.root;
@@ -2838,12 +2868,43 @@ pub const Database = struct {
             }
         }
 
-        const iter = self.buildIterator(root, ops) catch return EngineError.ExecutionError;
-        return .{
-            .rows = iter,
-            ._arena = arena,
-            ._ops = ops,
-        };
+        return self.buildIterator(root, ops) catch EngineError.ExecutionError;
+    }
+
+    pub const QueryRows = struct {
+        /// Empty if there are no rows.
+        columns: []const []const u8 = &.{},
+        rows: []const []const Value,
+    };
+
+    /// Reads all rows of a query. `arena` owns them.
+    pub fn readQuery(
+        self: *Database,
+        arena: *AstArena,
+        plan: LogicalPlan,
+    ) EngineError!QueryRows {
+        const gpa = arena.allocator();
+        const ops = try self.allocator.create(OperatorChain);
+        ops.* = .{};
+        defer ops.deinit(self.allocator);
+        const iter = try self.openQuery(arena, plan, ops);
+        defer iter.close();
+
+        var columns: []const []const u8 = &.{};
+        var rows: std.ArrayList([]const Value) = .empty;
+        while (iter.next() catch |err| return rowError(err)) |next_row| {
+            var row = next_row;
+            defer row.deinit();
+            if (rows.items.len == 0) {
+                const names = try gpa.alloc([]const u8, row.columns.len);
+                for (names, row.columns) |*name, column| name.* = try gpa.dupe(u8, column);
+                columns = names;
+            }
+            const values = try gpa.alloc(Value, row.values.len);
+            for (values, row.values) |*to, from| to.* = try from.dupe(gpa);
+            try rows.append(gpa, values);
+        }
+        return .{ .columns = columns, .rows = rows.items };
     }
 
     /// Extract the primary table name from a plan node (if it's a simple scan).
@@ -2858,7 +2919,7 @@ pub const Database = struct {
 
     /// The permissive policies of a table for a command. A policy that cannot be read is an
     /// error: without it, the statement would see or write rows that it must not.
-    fn rlsPolicies(
+    pub fn rlsPolicies(
         self: *Database,
         arena: *AstArena,
         table_name: []const u8,
@@ -2889,14 +2950,14 @@ pub const Database = struct {
         return policies.items;
     }
 
-    const RlsPolicy = struct {
+    pub const RlsPolicy = struct {
         using: ?*const ast_mod.Expr,
         with_check: ?*const ast_mod.Expr,
     };
 
     /// The rows that the policies of a table let a command read: those that one USING takes. Null
     /// means all rows.
-    fn buildRlsUsingExpr(
+    pub fn buildRlsUsingExpr(
         self: *Database,
         arena: *AstArena,
         table_name: []const u8,
@@ -5467,7 +5528,7 @@ pub const Database = struct {
     // ── The table that a statement writes to ────────────────
 
     /// The table that an INSERT, an UPDATE or a DELETE writes to.
-    const WriteTarget = struct {
+    pub const WriteTarget = struct {
         table: catalog_mod.TableInfo,
         /// The names of the columns of `table`.
         names: []const []const u8,
@@ -5486,18 +5547,18 @@ pub const Database = struct {
         policies: []const RlsPolicy,
     };
 
-    const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
+    pub const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
 
     /// A column that a statement can name. `index` is its place in the table, or null for a
     /// column of a view that computes something.
-    const TargetColumn = struct {
+    pub const TargetColumn = struct {
         name: []const u8,
         index: ?u16,
         expr: ?*const ast_mod.Expr = null,
     };
 
     /// The caller calls `deinit` on the `table` of the result. `arena` owns the rest.
-    fn writeTarget(
+    pub fn writeTarget(
         self: *Database,
         arena: *AstArena,
         name: []const u8,
@@ -5594,7 +5655,7 @@ pub const Database = struct {
     }
 
     /// The places in the table of columns that a statement gives values to.
-    fn assignedColumns(
+    pub fn assignedColumns(
         arena: Allocator,
         target: *const WriteTarget,
         names: []const []const u8,
@@ -5616,7 +5677,7 @@ pub const Database = struct {
     }
 
     /// The columns of the table that the values of each row are for, in the order of the values.
-    fn insertTargets(
+    pub fn insertTargets(
         arena: Allocator,
         target: *const WriteTarget,
         insert: PlanNode.Values,
@@ -5678,7 +5739,7 @@ pub const Database = struct {
         return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |err| evalError(err);
     }
 
-    fn isTrue(
+    pub fn isTrue(
         self: *Database,
         gpa: Allocator,
         condition: *const ast_mod.Expr,
@@ -5737,12 +5798,14 @@ pub const Database = struct {
 
     /// The whole row that the values of an INSERT make. `targets` says which column of the table
     /// each value is for.
-    fn evalInsertRow(
+    pub fn evalInsertRow(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         targets: []const u16,
         exprs: []const *const ast_mod.Expr,
+        /// What the expressions can read.
+        row: *const Row,
     ) EngineError![]Value {
         const table = &target.table;
         if (exprs.len != targets.len) return EngineError.AnalysisError;
@@ -5754,7 +5817,7 @@ pub const Database = struct {
         }
         for (table.columns, values, sources) |*column, *value, source| {
             value.* = if (source) |expr|
-                try self.columnValueOf(arena, column, expr, &no_columns)
+                try self.columnValueOf(arena, column, expr, row)
             else
                 .null_value;
             if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
@@ -5763,8 +5826,8 @@ pub const Database = struct {
         return values;
     }
 
-    /// The whole row that SET makes of a row. Each expression reads the row as it was before.
-    /// The result shares the values that stay with `old_values`.
+    /// The whole row that SET makes of a row. Each expression reads `row`, which has the values as
+    /// they were before. The result shares the values that stay with `old_values`.
     fn assignValues(
         self: *Database,
         arena: Allocator,
@@ -5772,15 +5835,15 @@ pub const Database = struct {
         assignments: []const PlanNode.ProjectColumn,
         columns: []const u16,
         old_values: []const Value,
+        row: *const Row,
     ) EngineError![]Value {
-        const row = try self.namedRow(arena, target, old_values);
         const values = try arena.dupe(Value, old_values);
         for (assignments, columns) |assignment, index| {
             const column = &target.table.columns[index];
             const is_default = assignment.expr.* == .column_default;
             const expr = if (is_default) target.defaults[index] else assignment.expr;
             values[index] = if (expr) |source|
-                try self.columnValueOf(arena, column, source, &row)
+                try self.columnValueOf(arena, column, source, row)
             else
                 .null_value;
             if (is_default and column.flags.autoincrement) {
@@ -5807,7 +5870,7 @@ pub const Database = struct {
     }
 
     /// Refuse a new row that breaks a rule of the table, or of the view that it goes through.
-    fn checkNewRow(
+    pub fn checkNewRow(
         self: *Database,
         gpa: Allocator,
         target: *const WriteTarget,
@@ -5866,7 +5929,7 @@ pub const Database = struct {
         return result catch EngineError.OutOfMemory;
     }
 
-    fn lockRow(
+    pub fn lockRow(
         self: *Database,
         table: *const catalog_mod.TableInfo,
         row_key: []const u8,
@@ -5881,7 +5944,7 @@ pub const Database = struct {
     }
 
     /// Standby servers do not write.
-    fn checkWriteAllowed(self: *Database) EngineError!void {
+    pub fn checkWriteAllowed(self: *Database) EngineError!void {
         self.standby_coordinator.checkWriteAllowed() catch |err| return switch (err) {
             error.WriteOperationNotAllowed => EngineError.TransactionError,
             else => EngineError.ExecutionError,
@@ -6032,10 +6095,11 @@ pub const Database = struct {
         // All rows are evaluated before the first is written: a subquery in them does not see the
         // rows of this statement.
         const targets = try insertTargets(arena.allocator(), &target, insert);
-        const rows = try arena.allocator().alloc([]Value, rows_count);
+        const gpa = arena.allocator();
+        const rows = try gpa.alloc([]Value, rows_count);
         for (rows, insert.rows) |*values, exprs| {
-            values.* = try self.evalInsertRow(arena.allocator(), &target, targets, exprs);
-            try self.checkNewRow(arena.allocator(), &target, values.*);
+            values.* = try self.evalInsertRow(gpa, &target, targets, exprs, &no_columns);
+            try self.checkNewRow(gpa, &target, values.*);
         }
 
         const written = try self.insertRows(arena, &target, rows, insert.on_conflict);
@@ -6053,7 +6117,7 @@ pub const Database = struct {
         return self.writeResult("INSERT", written.rows.len, returned);
     }
 
-    const InsertedRows = struct {
+    pub const InsertedRows = struct {
         /// All rows as they are in the table now, in the order of the statement.
         rows: []const []const Value,
         inserted: []const ChangedRow,
@@ -6061,7 +6125,7 @@ pub const Database = struct {
         updated: []const ChangedRow,
     };
 
-    fn insertRows(
+    pub fn insertRows(
         self: *Database,
         arena: *AstArena,
         target: *const WriteTarget,
@@ -6434,7 +6498,7 @@ pub const Database = struct {
     // ── Row Writes ────────────────────────
 
     /// One row that UPDATE, ON CONFLICT DO UPDATE or MERGE changes. All fields are borrowed.
-    const RowUpdate = struct {
+    pub const RowUpdate = struct {
         key: []const u8,
         old_data: []const u8,
         old_values: []const Value,
@@ -6671,7 +6735,7 @@ pub const Database = struct {
 
     // ── Triggers ────────────────────────
 
-    const TriggerRowContext = struct {
+    pub const TriggerRowContext = struct {
         col_names: []const []const u8,
         new_values: ?[]const Value = null,
         old_values: ?[]const Value = null,
@@ -6862,11 +6926,11 @@ pub const Database = struct {
     }
 
     /// A row before and after a statement. `old` is null for INSERT, `new` for DELETE.
-    const ChangedRow = struct { old: ?[]const Value, new: ?[]const Value };
+    pub const ChangedRow = struct { old: ?[]const Value, new: ?[]const Value };
 
     /// Fire the AFTER triggers of a statement that changed `rows`: those for each statement once,
     /// and those for each row once for each row that their WHEN takes.
-    fn fireAfterTriggers(
+    pub fn fireAfterTriggers(
         self: *Database,
         target: *const WriteTarget,
         event: ast_mod.TriggerEvent,
@@ -6917,7 +6981,7 @@ pub const Database = struct {
     /// For ROW-level triggers, fires row_count times (or 0 if row_count is 0).
     /// ctx: optional row context containing NEW/OLD values for WHEN condition evaluation.
     /// skip_when_eval: if true, skip WHEN condition evaluation (caller has pre-evaluated it).
-    fn fireTriggers(
+    pub fn fireTriggers(
         self: *Database,
         table_name: []const u8,
         event: ast_mod.TriggerEvent,
@@ -7053,30 +7117,46 @@ pub const Database = struct {
         const updates =
             try self.collectUpdates(arena, &target, source.predicate, assignments, columns);
         const new_rows = try arena.allocator().alloc([]const Value, updates.len);
-        const changes = try arena.allocator().alloc(ChangedRow, updates.len);
-        for (updates, new_rows, changes) |update, *new_row, *change| {
-            new_row.* = update.new_values;
-            change.* = .{ .old = update.old_values, .new = update.new_values };
-        }
+        for (updates, new_rows) |update, *new_row| new_row.* = update.new_values;
         const returned = if (plan.returning) |returning|
             try self.returningRows(arena.allocator(), &target, returning, new_rows)
         else
             null;
         errdefer self.discardReturned(returned);
 
+        try self.updateRows(table, updates);
+
+        // Track updates for auto-vacuum (each update creates a dead tuple)
+        if (updates.len > 0) {
+            self.auto_vacuum.recordModification(table.name, 0, updates.len, 0) catch {};
+        }
+        const changes = try updatedRows(arena.allocator(), updates);
+        self.fireAfterTriggers(&target, .update, changes, names);
+        return self.writeResult("UPDATE", updates.len, returned);
+    }
+
+    pub fn updateRows(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        updates: []const RowUpdate,
+    ) EngineError!void {
         // All rows get their new values before any of them is checked against a unique index.
         inline for (.{ updateRow, indexUpdatedRow }) |step| {
             for (updates) |update| {
                 step(self, table, update) catch |err| return rowWriteError(err);
             }
         }
+    }
 
-        // Track updates for auto-vacuum (each update creates a dead tuple)
-        if (updates.len > 0) {
-            self.auto_vacuum.recordModification(table.name, 0, updates.len, 0) catch {};
+    pub fn updatedRows(
+        gpa: Allocator,
+        updates: []const RowUpdate,
+    ) Allocator.Error![]const ChangedRow {
+        const rows = try gpa.alloc(ChangedRow, updates.len);
+        for (rows, updates) |*row, update| {
+            row.* = .{ .old = update.old_values, .new = update.new_values };
         }
-        self.fireAfterTriggers(&target, .update, changes, names);
-        return self.writeResult("UPDATE", updates.len, returned);
+        return rows;
     }
 
     const WriteSource = struct { table: []const u8, predicate: ?*const ast_mod.Expr };
@@ -7113,22 +7193,36 @@ pub const Database = struct {
             if (!try self.takesRow(scratch, target, predicate, stored.values)) continue;
             try self.lockRow(&target.table, stored.key);
 
-            const old_values = try gpa.alloc(Value, stored.values.len);
-            for (old_values, stored.values) |*to, from| to.* = try from.dupe(gpa);
-            const new_values =
-                try self.assignValues(gpa, target, assignments, columns, old_values);
-            try self.checkNewRow(gpa, target, new_values);
-            const header = try self.newRowHeader();
-            try updates.append(gpa, .{
-                .key = try gpa.dupe(u8, stored.key),
-                .old_data = try gpa.dupe(u8, stored.data),
-                .old_values = old_values,
-                .new_data = try self.encodeRow(gpa, header, new_values),
-                .new_values = new_values,
-                .new_header = header,
-            });
+            const row = try self.namedRow(scratch, target, stored.values);
+            const update = try self.updateOf(gpa, target, stored, assignments, columns, &row);
+            try updates.append(gpa, update);
         }
         return updates.items;
+    }
+
+    /// The change of one row. Each expression of SET reads `row`.
+    pub fn updateOf(
+        self: *Database,
+        gpa: Allocator,
+        target: *const WriteTarget,
+        stored: RowScan.StoredEntry,
+        assignments: []const PlanNode.ProjectColumn,
+        columns: []const u16,
+        row: *const Row,
+    ) EngineError!RowUpdate {
+        const old = try stored.dupe(gpa);
+        const new_values =
+            try self.assignValues(gpa, target, assignments, columns, old.values, row);
+        try self.checkNewRow(gpa, target, new_values);
+        const header = try self.newRowHeader();
+        return .{
+            .key = old.key,
+            .old_data = old.data,
+            .old_values = old.values,
+            .new_data = try self.encodeRow(gpa, header, new_values),
+            .new_values = new_values,
+            .new_header = header,
+        };
     }
 
     /// Reads the rows of a table that an UPDATE or a DELETE can change: all that the statement
@@ -7146,7 +7240,17 @@ pub const Database = struct {
             key: []const u8,
             data: []const u8,
             /// One for each column.
-            values: []Value,
+            values: []const Value,
+
+            pub fn dupe(self: StoredEntry, gpa: Allocator) Allocator.Error!StoredEntry {
+                const values = try gpa.alloc(Value, self.values.len);
+                for (values, self.values) |*to, from| to.* = try from.dupe(gpa);
+                return .{
+                    .key = try gpa.dupe(u8, self.key),
+                    .data = try gpa.dupe(u8, self.data),
+                    .values = values,
+                };
+            }
         };
 
         /// In place, because the cursor points to `tree`.
@@ -7262,28 +7366,42 @@ pub const Database = struct {
 
         const deletes = try self.collectDeletes(arena.allocator(), &target, source.predicate);
         const old_rows = try arena.allocator().alloc([]const Value, deletes.len);
-        const changes = try arena.allocator().alloc(ChangedRow, deletes.len);
-        for (deletes, old_rows, changes) |stored, *old_row, *change| {
-            old_row.* = stored.values;
-            change.* = .{ .old = stored.values, .new = null };
-        }
+        for (deletes, old_rows) |stored, *old_row| old_row.* = stored.values;
         const returned = if (plan.returning) |returning|
             try self.returningRows(arena.allocator(), &target, returning, old_rows)
         else
             null;
         errdefer self.discardReturned(returned);
 
-        for (deletes) |stored| {
-            self.deleteRow(table, stored.key, stored.data, stored.values) catch |err|
-                return rowWriteError(err);
-        }
+        try self.deleteRows(table, deletes);
 
         // Track deletes for auto-vacuum (each delete creates a dead tuple)
         if (deletes.len > 0) {
             self.auto_vacuum.recordModification(table.name, 0, 0, deletes.len) catch {};
         }
+        const changes = try deletedRows(arena.allocator(), deletes);
         self.fireAfterTriggers(&target, .delete, changes, null);
         return self.writeResult("DELETE", deletes.len, returned);
+    }
+
+    pub fn deleteRows(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        deletes: []const RowScan.StoredEntry,
+    ) EngineError!void {
+        for (deletes) |stored| {
+            self.deleteRow(table, stored.key, stored.data, stored.values) catch |err|
+                return rowWriteError(err);
+        }
+    }
+
+    pub fn deletedRows(
+        gpa: Allocator,
+        deletes: []const RowScan.StoredEntry,
+    ) Allocator.Error![]const ChangedRow {
+        const rows = try gpa.alloc(ChangedRow, deletes.len);
+        for (rows, deletes) |*row, stored| row.* = .{ .old = stored.values, .new = null };
+        return rows;
     }
 
     /// The rows that a DELETE removes. Nothing is removed yet, so that every expression reads the
@@ -7302,800 +7420,9 @@ pub const Database = struct {
             const scratch = scan.scratch.allocator();
             if (!try self.takesRow(scratch, target, predicate, stored.values)) continue;
             try self.lockRow(&target.table, stored.key);
-
-            const values = try gpa.alloc(Value, stored.values.len);
-            for (values, stored.values) |*to, from| to.* = try from.dupe(gpa);
-            try deletes.append(gpa, .{
-                .key = try gpa.dupe(u8, stored.key),
-                .data = try gpa.dupe(u8, stored.data),
-                .values = values,
-            });
+            try deletes.append(gpa, try stored.dupe(gpa));
         }
         return deletes.items;
-    }
-
-    // ── MERGE execution ───────────────────────
-
-    /// Execute a MERGE statement.
-    /// MERGE INTO target USING source ON condition
-    ///   WHEN MATCHED THEN UPDATE/DELETE
-    ///   WHEN NOT MATCHED THEN INSERT
-    ///   WHEN NOT MATCHED BY SOURCE THEN UPDATE/DELETE
-    /// NOTE: Ownership of arena is NOT transferred — calling code (execSQL) frees it.
-    fn executeMerge(
-        self: *Database,
-        arena: *AstArena,
-        merge: *const ast_mod.MergeStmt,
-    ) EngineError!QueryResult {
-        _ = arena; // Arena is owned by caller (execSQL)
-
-        self.standby_coordinator.checkWriteAllowed() catch |err| {
-            return switch (err) {
-                error.WriteOperationNotAllowed => EngineError.TransactionError,
-                else => EngineError.ExecutionError,
-            };
-        };
-
-        var target_info = self.catalog.getTable(
-            merge.target,
-        ) catch return EngineError.TableNotFound;
-        defer target_info.deinit(self.allocator);
-
-        const tgt_alias = merge.target_alias orelse merge.target;
-        const tgt_cnt = target_info.columns.len;
-
-        // Build target column names ("tgt_alias.colname")
-        const tgt_col_names = self.allocator.alloc(
-            []const u8,
-            tgt_cnt,
-        ) catch return EngineError.OutOfMemory;
-        defer {
-            for (tgt_col_names) |n| self.allocator.free(n);
-            self.allocator.free(tgt_col_names);
-        }
-        for (target_info.columns, 0..) |col, i| {
-            tgt_col_names[i] = std.fmt.allocPrint(
-                self.allocator,
-                "{s}.{s}",
-                .{ tgt_alias, col.name },
-            ) catch
-                return EngineError.OutOfMemory;
-        }
-
-        // Collect source row values and column names. Each element is an owned []Value slice.
-        var source_row_vals_list = std.ArrayListUnmanaged([]Value).empty;
-        defer {
-            for (source_row_vals_list.items) |vals| {
-                for (vals) |v| v.free(self.allocator);
-                self.allocator.free(vals);
-            }
-            source_row_vals_list.deinit(self.allocator);
-        }
-        var src_col_names: [][]const u8 = &.{};
-        var src_cnt: usize = 0;
-
-        // Two paths: table source vs subquery source
-        switch (merge.source) {
-            .table => |t| {
-                var source_info = self.catalog.getTable(
-                    t.name,
-                ) catch return EngineError.TableNotFound;
-                defer source_info.deinit(self.allocator);
-
-                const src_alias = t.alias orelse t.name;
-                src_cnt = source_info.columns.len;
-
-                // Pre-build qualified column name arrays ("alias.colname")
-                const sc_names = self.allocator.alloc(
-                    []const u8,
-                    src_cnt,
-                ) catch return EngineError.OutOfMemory;
-                for (source_info.columns, 0..) |col, i| {
-                    sc_names[i] = std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}.{s}",
-                        .{ src_alias, col.name },
-                    ) catch {
-                        for (sc_names[0..i]) |n| self.allocator.free(n);
-                        self.allocator.free(sc_names);
-                        return EngineError.OutOfMemory;
-                    };
-                }
-                src_col_names = sc_names;
-
-                // Collect source rows from B+tree
-                var src_tree = BTree.init(self.pool, source_info.data_root_page_id);
-                var src_cursor = btree_mod.Cursor.init(self.allocator, &src_tree);
-                defer src_cursor.deinit();
-                src_cursor.seekFirst() catch return EngineError.StorageError;
-
-                while (src_cursor.next() catch null) |entry| {
-                    defer self.allocator.free(entry.key);
-                    defer self.allocator.free(entry.value);
-
-                    const src_raw_bytes = if (mvcc_mod.isVersionedRow(entry.value))
-                        entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                    else
-                        entry.value;
-                    const raw_vals = deserializeRow(
-                        self.allocator,
-                        src_raw_bytes,
-                    ) catch return EngineError.ExecutionError;
-                    defer {
-                        for (raw_vals) |v| v.free(self.allocator);
-                        self.allocator.free(raw_vals);
-                    }
-
-                    const cloned_vals = self.allocator.alloc(
-                        Value,
-                        src_cnt,
-                    ) catch return EngineError.OutOfMemory;
-                    var cloned_inited: usize = 0;
-                    errdefer {
-                        for (cloned_vals[0..cloned_inited]) |v| v.free(self.allocator);
-                        self.allocator.free(cloned_vals);
-                    }
-                    for (raw_vals, 0..) |v, i| {
-                        cloned_vals[i] = v.dupe(
-                            self.allocator,
-                        ) catch return EngineError.OutOfMemory;
-                        cloned_inited += 1;
-                    }
-                    source_row_vals_list.append(
-                        self.allocator,
-                        cloned_vals,
-                    ) catch return EngineError.OutOfMemory;
-                }
-            },
-            .subquery => |sub| {
-                // Execute the subquery and collect rows
-                const sub_arena = self.allocator.create(
-                    AstArena,
-                ) catch return EngineError.OutOfMemory;
-                sub_arena.* = AstArena.init(self.allocator);
-                defer {
-                    sub_arena.deinit();
-                    self.allocator.destroy(sub_arena);
-                }
-
-                const sub_stmt = ast_mod.Stmt{ .select = sub.select.* };
-                const provider = self.schemaProvider();
-                var sub_plnr = Planner.init(sub_arena, provider);
-                const sub_plan = sub_plnr.plan(sub_stmt) catch return EngineError.PlanError;
-
-                var sub_opt = Optimizer.init(sub_arena);
-                const sub_optimized = sub_opt.optimize(sub_plan) catch return EngineError.PlanError;
-
-                const sub_ops = self.allocator.create(
-                    OperatorChain,
-                ) catch return EngineError.OutOfMemory;
-                sub_ops.* = .{};
-                defer sub_ops.deinit(self.allocator);
-
-                var sub_iter = self.buildIterator(
-                    sub_optimized.root,
-                    sub_ops,
-                ) catch return EngineError.ExecutionError;
-                defer sub_iter.close();
-
-                var first_row = true;
-                var sub_col_names_buf: [][]const u8 = undefined;
-
-                while (sub_iter.next() catch return EngineError.ExecutionError) |row_data| {
-                    var row = row_data;
-                    defer row.deinit();
-
-                    if (first_row) {
-                        // Extract column names from first row and qualify with alias
-                        src_cnt = row.columns.len;
-                        sub_col_names_buf = self.allocator.alloc(
-                            []const u8,
-                            src_cnt,
-                        ) catch return EngineError.OutOfMemory;
-                        for (row.columns, 0..) |col_name, i| {
-                            sub_col_names_buf[i] = std.fmt.allocPrint(
-                                self.allocator,
-                                "{s}.{s}",
-                                .{ sub.alias, col_name },
-                            ) catch {
-                                for (sub_col_names_buf[0..i]) |n| self.allocator.free(n);
-                                self.allocator.free(sub_col_names_buf);
-                                return EngineError.OutOfMemory;
-                            };
-                        }
-                        src_col_names = sub_col_names_buf;
-                        first_row = false;
-                    }
-
-                    // Clone row values
-                    const cloned_vals = self.allocator.alloc(
-                        Value,
-                        row.values.len,
-                    ) catch return EngineError.OutOfMemory;
-                    var cloned_inited: usize = 0;
-                    errdefer {
-                        for (cloned_vals[0..cloned_inited]) |v| v.free(self.allocator);
-                        self.allocator.free(cloned_vals);
-                    }
-                    for (row.values, 0..) |v, i| {
-                        cloned_vals[i] = v.dupe(
-                            self.allocator,
-                        ) catch return EngineError.OutOfMemory;
-                        cloned_inited += 1;
-                    }
-                    source_row_vals_list.append(
-                        self.allocator,
-                        cloned_vals,
-                    ) catch return EngineError.OutOfMemory;
-                }
-            },
-        }
-
-        // Clean up source column names after switch (works for both paths)
-        defer {
-            if (src_col_names.len > 0) {
-                for (src_col_names) |n| self.allocator.free(n);
-                self.allocator.free(src_col_names);
-            }
-        }
-
-        // Combined column names for ON condition evaluation (tgt columns first, then src).
-        // Borrows strings from tgt_col_names and src_col_names — only free the outer slice.
-        const combined_col_names = self.allocator.alloc(
-            []const u8,
-            tgt_cnt + src_cnt,
-        ) catch return EngineError.OutOfMemory;
-        defer self.allocator.free(combined_col_names);
-        for (tgt_col_names, 0..) |n, i| combined_col_names[i] = n;
-        for (src_col_names, 0..) |n, i| combined_col_names[tgt_cnt + i] = n;
-
-        try self.ssiRegisterRead(target_info.data_root_page_id);
-        try self.ssiRegisterWrite(target_info.data_root_page_id);
-
-        // Track matched target row keys for WHEN NOT MATCHED BY SOURCE processing.
-        var target_matched = std.StringHashMapUnmanaged(void).empty;
-        defer {
-            var it = target_matched.keyIterator();
-            while (it.next()) |k| self.allocator.free(k.*);
-            target_matched.deinit(self.allocator);
-        }
-
-        var rows_affected: u64 = 0;
-        var target_tree = BTree.init(self.pool, target_info.data_root_page_id);
-
-        // Process each source row against all target rows.
-        for (source_row_vals_list.items) |src_vals| {
-            const src_row = Row{
-                .columns = src_col_names, // borrowed — do NOT call deinit on src_row
-                .values = src_vals, // borrowed — owned by source_row_vals_list
-                .allocator = self.allocator,
-            };
-
-            var target_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-            defer target_cursor.deinit();
-            target_cursor.seekFirst() catch return EngineError.StorageError;
-
-            var found_match = false;
-            var matched_key: ?[]u8 = null;
-            // Saved target values for the matched row (used in WHEN MATCHED extra_cond).
-            var matched_tgt_vals: ?[]Value = null;
-            defer if (matched_tgt_vals) |mtv| {
-                for (mtv) |v| v.free(self.allocator);
-                self.allocator.free(mtv);
-            };
-
-            // Find matching target row using ON condition.
-            while (target_cursor.next() catch null) |tgt_entry| {
-                defer self.allocator.free(tgt_entry.key);
-                defer self.allocator.free(tgt_entry.value);
-
-                const tgt_raw_bytes = if (mvcc_mod.isVersionedRow(tgt_entry.value))
-                    tgt_entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                else
-                    tgt_entry.value;
-                const tgt_vals = deserializeRow(
-                    self.allocator,
-                    tgt_raw_bytes,
-                ) catch return EngineError.ExecutionError;
-                defer {
-                    for (tgt_vals) |v| v.free(self.allocator);
-                    self.allocator.free(tgt_vals);
-                }
-
-                // Build combined values array for ON evaluation.
-                const combined_vals = self.allocator.alloc(
-                    Value,
-                    tgt_cnt + src_cnt,
-                ) catch return EngineError.OutOfMemory;
-                defer {
-                    for (combined_vals) |v| v.free(self.allocator);
-                    self.allocator.free(combined_vals);
-                }
-                for (tgt_vals, 0..) |v, i| {
-                    combined_vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-                }
-                for (src_vals, 0..) |v, i| {
-                    combined_vals[tgt_cnt + i] = v.dupe(
-                        self.allocator,
-                    ) catch return EngineError.OutOfMemory;
-                }
-
-                const combined_row = Row{
-                    .columns = combined_col_names,
-                    .values = combined_vals,
-                    .allocator = self.allocator,
-                };
-                // Do NOT call combined_row.deinit() — memory managed by defers above.
-
-                const on_result = evalExpr(
-                    self.io,
-                    self.allocator,
-                    merge.on,
-                    &combined_row,
-                    null,
-                ) catch
-                    return EngineError.ExecutionError;
-                defer on_result.free(self.allocator);
-
-                if (on_result.isTruthy()) {
-                    matched_key = self.allocator.dupe(
-                        u8,
-                        tgt_entry.key,
-                    ) catch return EngineError.OutOfMemory;
-                    // Save target values for WHEN MATCHED extra_cond evaluation.
-                    const saved_tgt = self.allocator.alloc(
-                        Value,
-                        tgt_cnt,
-                    ) catch return EngineError.OutOfMemory;
-                    for (tgt_vals, 0..) |v, vi| {
-                        saved_tgt[vi] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-                    }
-                    matched_tgt_vals = saved_tgt;
-                    found_match = true;
-                    break;
-                }
-            }
-
-            if (found_match) {
-                const key = matched_key.?;
-                defer self.allocator.free(key);
-
-                const key_copy = self.allocator.dupe(u8, key) catch return EngineError.OutOfMemory;
-                target_matched.put(self.allocator, key_copy, {}) catch {
-                    self.allocator.free(key_copy);
-                    return EngineError.OutOfMemory;
-                };
-
-                // Apply first matching WHEN MATCHED clause.
-                for (merge.when_clauses) |clause| {
-                    if (clause.condition != .matched) continue;
-
-                    if (clause.extra_cond) |cond| {
-                        // Build combined row for extra_cond (needs both target and source).
-                        const combined_ec_vals = self.allocator.alloc(
-                            Value,
-                            tgt_cnt + src_cnt,
-                        ) catch return EngineError.OutOfMemory;
-                        defer {
-                            for (combined_ec_vals) |v| v.free(self.allocator);
-                            self.allocator.free(combined_ec_vals);
-                        }
-                        const mtv = matched_tgt_vals.?;
-                        for (mtv, 0..) |v, i| {
-                            combined_ec_vals[i] = v.dupe(
-                                self.allocator,
-                            ) catch return EngineError.OutOfMemory;
-                        }
-                        for (src_vals, 0..) |v, i| {
-                            combined_ec_vals[tgt_cnt + i] = v.dupe(
-                                self.allocator,
-                            ) catch return EngineError.OutOfMemory;
-                        }
-                        const combined_ec_row = Row{
-                            .columns = combined_col_names,
-                            .values = combined_ec_vals,
-                            .allocator = self.allocator,
-                        };
-                        const cond_result = evalExpr(
-                            self.io,
-                            self.allocator,
-                            cond,
-                            &combined_ec_row,
-                            null,
-                        ) catch
-                            return EngineError.ExecutionError;
-                        defer cond_result.free(self.allocator);
-                        if (!cond_result.isTruthy()) continue;
-                    }
-
-                    switch (clause.action) {
-                        .delete => {
-                            // Read current row before deleting (for undo log)
-                            var del_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-                            defer del_cursor.deinit();
-                            del_cursor.seek(key) catch return EngineError.StorageError;
-                            const del_entry =
-                                (del_cursor.current() catch return EngineError.StorageError) orelse
-                                return EngineError.ExecutionError;
-                            defer self.allocator.free(del_entry.key);
-                            defer self.allocator.free(del_entry.value);
-
-                            const row = readRow(
-                                self.allocator,
-                                &target_info,
-                                del_entry.value,
-                            ) catch return EngineError.ExecutionError;
-                            defer row.deinit(self.allocator);
-                            self.deleteRow(
-                                &target_info,
-                                key,
-                                del_entry.value,
-                                row.values,
-                            ) catch |err| return rowWriteError(err);
-                            rows_affected += 1;
-                        },
-                        .update => |upd| {
-                            // Read current target row.
-                            var cur_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-                            defer cur_cursor.deinit();
-                            cur_cursor.seek(key) catch return EngineError.StorageError;
-                            const cur_entry =
-                                (cur_cursor.current() catch return EngineError.StorageError) orelse
-                                return EngineError.ExecutionError;
-                            defer self.allocator.free(cur_entry.key);
-                            defer self.allocator.free(cur_entry.value);
-
-                            const tgt_row = readRow(
-                                self.allocator,
-                                &target_info,
-                                cur_entry.value,
-                            ) catch return EngineError.ExecutionError;
-                            defer tgt_row.deinit(self.allocator);
-                            const tgt_vals = tgt_row.values;
-
-                            var updated = self.allocator.alloc(
-                                Value,
-                                tgt_vals.len,
-                            ) catch return EngineError.OutOfMemory;
-                            var updated_inited: usize = 0;
-                            defer {
-                                for (updated[0..updated_inited]) |v| v.free(self.allocator);
-                                self.allocator.free(updated);
-                            }
-                            for (tgt_vals, 0..) |v, vi| {
-                                updated[vi] = v.dupe(
-                                    self.allocator,
-                                ) catch return EngineError.OutOfMemory;
-                                updated_inited += 1;
-                            }
-                            for (upd.assignments) |assign| {
-                                var col_idx: ?usize = null;
-                                for (target_info.columns, 0..) |col, i| {
-                                    if (std.ascii.eqlIgnoreCase(col.name, assign.column)) {
-                                        col_idx = i;
-                                        break;
-                                    }
-                                }
-                                if (col_idx) |ci| {
-                                    const new_val = evalExpr(
-                                        self.io,
-                                        self.allocator,
-                                        assign.value,
-                                        &src_row,
-                                        null,
-                                    ) catch
-                                        return EngineError.ExecutionError;
-                                    updated[ci].free(self.allocator);
-                                    updated[ci] = new_val;
-                                }
-                            }
-
-                            self.rewriteRow(
-                                &target_info,
-                                key,
-                                cur_entry.value,
-                                tgt_vals,
-                                updated,
-                            ) catch |err| return rowWriteError(err);
-                            rows_affected += 1;
-                        },
-                        .insert => {}, // INSERT is not valid for WHEN MATCHED
-                    }
-                    break;
-                }
-            } else {
-                // Apply first matching WHEN NOT MATCHED clause.
-                for (merge.when_clauses) |clause| {
-                    if (clause.condition != .not_matched) continue;
-
-                    if (clause.extra_cond) |cond| {
-                        const cond_result = evalExpr(
-                            self.io,
-                            self.allocator,
-                            cond,
-                            &src_row,
-                            null,
-                        ) catch
-                            return EngineError.ExecutionError;
-                        defer cond_result.free(self.allocator);
-                        if (!cond_result.isTruthy()) continue;
-                    }
-
-                    switch (clause.action) {
-                        .insert => |ins| {
-                            const next_key_num = self.findNextRowKey(
-                                &target_tree,
-                            ) catch return EngineError.StorageError;
-
-                            var row_vals = std.ArrayListUnmanaged(Value).empty;
-                            defer {
-                                for (row_vals.items) |v| v.free(self.allocator);
-                                row_vals.deinit(self.allocator);
-                            }
-
-                            if (ins.columns) |cols| {
-                                // Create full row with NULLs, then fill in specified columns
-                                try row_vals.ensureTotalCapacity(self.allocator, tgt_cnt);
-                                for (0..tgt_cnt) |_| {
-                                    row_vals.appendAssumeCapacity(.null_value);
-                                }
-                                for (cols, 0..) |col_name, i| {
-                                    var col_idx: ?usize = null;
-                                    for (target_info.columns, 0..) |col, j| {
-                                        if (std.ascii.eqlIgnoreCase(col.name, col_name)) {
-                                            col_idx = j;
-                                            break;
-                                        }
-                                    }
-                                    if (col_idx) |ci| {
-                                        const val = evalExpr(
-                                            self.io,
-                                            self.allocator,
-                                            ins.values[i],
-                                            &src_row,
-                                            null,
-                                        ) catch
-                                            return EngineError.ExecutionError;
-                                        row_vals.items[ci].free(self.allocator);
-                                        row_vals.items[ci] = val;
-                                    }
-                                }
-                            } else {
-                                // No columns specified - assume values are in column order
-                                for (ins.values) |expr| {
-                                    const val = evalExpr(
-                                        self.io,
-                                        self.allocator,
-                                        expr,
-                                        &src_row,
-                                        null,
-                                    ) catch
-                                        return EngineError.ExecutionError;
-                                    row_vals.append(
-                                        self.allocator,
-                                        val,
-                                    ) catch return EngineError.OutOfMemory;
-                                }
-                            }
-
-                            const txn = self.current_txn orelse
-                                return EngineError.TransactionError;
-                            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
-                                return EngineError.TransactionError;
-                            const header = TupleHeader.forInsert(txn.xid, cid);
-                            const row_data = mvcc_mod.serializeVersionedRow(
-                                self.allocator,
-                                header,
-                                row_vals.items,
-                            ) catch return EngineError.OutOfMemory;
-                            defer self.allocator.free(row_data);
-
-                            var key_buf: [8]u8 = undefined;
-                            std.mem.writeInt(u64, &key_buf, next_key_num, .big);
-                            self.insertRow(
-                                &target_info,
-                                &key_buf,
-                                row_data,
-                                row_vals.items,
-                                header,
-                            ) catch |err| return rowWriteError(err);
-                            rows_affected += 1;
-                        },
-                        else => {}, // UPDATE/DELETE not valid for WHEN NOT MATCHED
-                    }
-                    break;
-                }
-            }
-        }
-
-        // Process WHEN NOT MATCHED BY SOURCE — target rows not matched by any source row.
-        {
-            var cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-            defer cursor.deinit();
-            cursor.seekFirst() catch return EngineError.StorageError;
-
-            var unmatched_keys = std.ArrayListUnmanaged([]u8).empty;
-            defer {
-                for (unmatched_keys.items) |k| self.allocator.free(k);
-                unmatched_keys.deinit(self.allocator);
-            }
-
-            while (cursor.next() catch null) |entry| {
-                defer self.allocator.free(entry.key);
-                defer self.allocator.free(entry.value);
-                if (!target_matched.contains(entry.key)) {
-                    const k_copy = self.allocator.dupe(
-                        u8,
-                        entry.key,
-                    ) catch return EngineError.OutOfMemory;
-                    unmatched_keys.append(self.allocator, k_copy) catch {
-                        self.allocator.free(k_copy);
-                        return EngineError.OutOfMemory;
-                    };
-                }
-            }
-
-            for (unmatched_keys.items) |key| {
-                for (merge.when_clauses) |clause| {
-                    if (clause.condition != .not_matched_source) continue;
-                    if (clause.extra_cond) |cond| {
-                        // Evaluate AND condition using only the target row — no source row for
-                        // unmatched.
-                        var ec_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-                        defer ec_cursor.deinit();
-                        ec_cursor.seek(key) catch return EngineError.StorageError;
-                        const ec_entry =
-                            (ec_cursor.current() catch return EngineError.StorageError) orelse
-                            return EngineError.ExecutionError;
-                        defer self.allocator.free(ec_entry.key);
-                        defer self.allocator.free(ec_entry.value);
-                        const ec_raw = if (mvcc_mod.isVersionedRow(ec_entry.value))
-                            ec_entry.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-                        else
-                            ec_entry.value;
-                        const ec_tgt_vals = deserializeRow(self.allocator, ec_raw) catch
-                            return EngineError.ExecutionError;
-                        defer {
-                            for (ec_tgt_vals) |v| v.free(self.allocator);
-                            self.allocator.free(ec_tgt_vals);
-                        }
-                        // Names without a table are found with a table and without one.
-                        const ec_col_names = self.allocator.alloc(
-                            []const u8,
-                            tgt_cnt,
-                        ) catch return EngineError.OutOfMemory;
-                        defer self.allocator.free(ec_col_names);
-                        for (target_info.columns, 0..) |col, ci| ec_col_names[ci] = col.name;
-                        const ec_row = Row{
-                            .columns = ec_col_names,
-                            .values = ec_tgt_vals,
-                            .allocator = self.allocator,
-                        };
-                        const cond_result = evalExpr(
-                            self.io,
-                            self.allocator,
-                            cond,
-                            &ec_row,
-                            null,
-                        ) catch
-                            return EngineError.ExecutionError;
-                        defer cond_result.free(self.allocator);
-                        if (!cond_result.isTruthy()) continue;
-                    }
-
-                    switch (clause.action) {
-                        .delete => {
-                            // Read current row before deleting (for undo log)
-                            var del_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-                            defer del_cursor.deinit();
-                            del_cursor.seek(key) catch return EngineError.StorageError;
-                            const del_entry =
-                                (del_cursor.current() catch return EngineError.StorageError) orelse
-                                return EngineError.ExecutionError;
-                            defer self.allocator.free(del_entry.key);
-                            defer self.allocator.free(del_entry.value);
-
-                            const row = readRow(
-                                self.allocator,
-                                &target_info,
-                                del_entry.value,
-                            ) catch return EngineError.ExecutionError;
-                            defer row.deinit(self.allocator);
-                            self.deleteRow(
-                                &target_info,
-                                key,
-                                del_entry.value,
-                                row.values,
-                            ) catch |err| return rowWriteError(err);
-                            rows_affected += 1;
-                        },
-                        .update => |upd| {
-                            // Read current target row for this unmatched key.
-                            var upd_cursor = btree_mod.Cursor.init(self.allocator, &target_tree);
-                            defer upd_cursor.deinit();
-                            upd_cursor.seek(key) catch return EngineError.StorageError;
-                            const upd_entry =
-                                (upd_cursor.current() catch return EngineError.StorageError) orelse
-                                return EngineError.ExecutionError;
-                            defer self.allocator.free(upd_entry.key);
-                            defer self.allocator.free(upd_entry.value);
-
-                            const upd_tgt_row = readRow(
-                                self.allocator,
-                                &target_info,
-                                upd_entry.value,
-                            ) catch return EngineError.ExecutionError;
-                            defer upd_tgt_row.deinit(self.allocator);
-                            const upd_tgt_vals = upd_tgt_row.values;
-
-                            var updated = self.allocator.alloc(
-                                Value,
-                                upd_tgt_vals.len,
-                            ) catch return EngineError.OutOfMemory;
-                            var updated_inited: usize = 0;
-                            defer {
-                                for (updated[0..updated_inited]) |v| v.free(self.allocator);
-                                self.allocator.free(updated);
-                            }
-                            for (upd_tgt_vals, 0..) |v, vi| {
-                                updated[vi] = v.dupe(
-                                    self.allocator,
-                                ) catch return EngineError.OutOfMemory;
-                                updated_inited += 1;
-                            }
-                            // The assignments read the target row. Names without a table are found
-                            // with a table and without one.
-                            const upd_col_names = self.allocator.alloc(
-                                []const u8,
-                                tgt_cnt,
-                            ) catch return EngineError.OutOfMemory;
-                            defer self.allocator.free(upd_col_names);
-                            for (target_info.columns, 0..) |col, ci| upd_col_names[ci] = col.name;
-                            const upd_row_ctx = Row{
-                                .columns = upd_col_names,
-                                .values = updated,
-                                .allocator = self.allocator,
-                            };
-
-                            for (upd.assignments) |assign| {
-                                var col_idx: ?usize = null;
-                                for (target_info.columns, 0..) |col, i| {
-                                    if (std.ascii.eqlIgnoreCase(col.name, assign.column)) {
-                                        col_idx = i;
-                                        break;
-                                    }
-                                }
-                                if (col_idx) |ci| {
-                                    const new_val = evalExpr(
-                                        self.io,
-                                        self.allocator,
-                                        assign.value,
-                                        &upd_row_ctx,
-                                        null,
-                                    ) catch
-                                        return EngineError.ExecutionError;
-                                    updated[ci].free(self.allocator);
-                                    updated[ci] = new_val;
-                                }
-                            }
-
-                            self.rewriteRow(
-                                &target_info,
-                                key,
-                                upd_entry.value,
-                                upd_tgt_vals,
-                                updated,
-                            ) catch |err| return rowWriteError(err);
-                            rows_affected += 1;
-                        },
-                        .insert => {}, // not valid
-                    }
-                    break;
-                }
-            }
-        }
-
-        return .{ .rows_affected = rows_affected, .message = "MERGE" };
     }
 
     // ── COPY statement execution ────────────────────
@@ -9912,19 +9239,6 @@ pub const Database = struct {
                 // Keep arena alive - will be freed in QueryResult.close()
                 return .{ .message = plan_str, ._arena = arena };
             },
-            .merge => |m| {
-                // MERGE is executed directly as a special DML operation
-                const statement = try self.beginWrite();
-                const result = self.executeMerge(arena.?, &m) catch |err| {
-                    try self.undoWrite(statement, err);
-                    return err;
-                };
-                try self.finishWrite(statement);
-                arena.?.deinit();
-                self.allocator.destroy(arena.?);
-                arena = null; // prevent errdefer from double-freeing
-                return result;
-            },
             .copy => |c| {
                 const result = try self.executeCopy(&c, infra_alloc.allocator());
                 arena.?.deinit();
@@ -10920,7 +10234,7 @@ pub const Database = struct {
     // ── Updatable View Support ─────────────────────
 
     /// Info extracted from an updatable view definition.
-    const UpdatableViewInfo = struct {
+    pub const UpdatableViewInfo = struct {
         /// The single base table name.
         base_table: []const u8,
         /// The view's WHERE clause (null if no filter).
@@ -40287,7 +39601,7 @@ test "MERGE: error when target table does not exist" {
         \\USING s ON nonexistent.id = s.id
         \\WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)
     );
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "MERGE: error when source table does not exist" {
@@ -40315,7 +39629,7 @@ test "MERGE: error when source table does not exist" {
         \\USING nonexistent ON t.id = nonexistent.id
         \\WHEN NOT MATCHED THEN INSERT (id, val) VALUES (nonexistent.id, nonexistent.val)
     );
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "MERGE: handles NULL values in match column correctly" {
@@ -40333,7 +39647,7 @@ test "MERGE: handles NULL values in match column correctly" {
 
     // Create target table
     {
-        var r = try db.execSQL("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)");
+        var r = try db.execSQL("CREATE TABLE t (id INTEGER, val TEXT)");
         defer r.close(testing.allocator);
     }
 

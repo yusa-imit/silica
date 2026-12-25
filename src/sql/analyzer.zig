@@ -769,15 +769,28 @@ pub const Analyzer = struct {
 
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
+        self.analyzeNewRows(stmt.table, &table_info, stmt.columns, stmt.values);
+        if (!self.addTableToScope(stmt.table, null)) return;
+        self.analyzeReturning(stmt.returning);
+    }
+
+    /// The rows that INSERT or MERGE adds to a table.
+    fn analyzeNewRows(
+        self: *Analyzer,
+        table_name: []const u8,
+        table: *const TableInfo,
+        columns: ?[]const []const u8,
+        rows: []const []const *const ast.Expr,
+    ) void {
         // Validate column names if specified
-        if (stmt.columns) |cols| {
+        if (columns) |cols| {
             for (cols, 0..) |col_name, i| {
                 for (cols[0..i]) |name_before| {
                     if (!std.ascii.eqlIgnoreCase(name_before, col_name)) continue;
                     self.addError(.duplicate_column, "column '{s}' named twice", .{col_name});
                 }
                 var found = false;
-                for (table_info.columns) |tc| {
+                for (table.columns) |tc| {
                     if (std.ascii.eqlIgnoreCase(tc.name, col_name)) {
                         found = true;
                         break;
@@ -787,13 +800,13 @@ pub const Analyzer = struct {
                     self.addError(
                         .column_not_found,
                         "column '{s}' not found in table '{s}'",
-                        .{ col_name, stmt.table },
+                        .{ col_name, table_name },
                     );
                 }
             }
 
             // Validate value row lengths match column count
-            for (stmt.values) |row| {
+            for (rows) |row| {
                 if (row.len != cols.len) {
                     self.addError(
                         .column_count_mismatch,
@@ -807,30 +820,28 @@ pub const Analyzer = struct {
             // OR the count of non-autoincrement columns (SERIAL values are auto-generated)
             const non_auto_count: usize = blk: {
                 var n: usize = 0;
-                for (table_info.columns) |tc| {
+                for (table.columns) |tc| {
                     if (!tc.flags.autoincrement and !tc.flags.is_generated) n += 1;
                 }
                 break :blk n;
             };
-            for (stmt.values) |row| {
-                if (row.len != table_info.columns.len and row.len != non_auto_count) {
+            for (rows) |row| {
+                if (row.len != table.columns.len and row.len != non_auto_count) {
                     self.addError(
                         .column_count_mismatch,
                         "expected {d} values, got {d}",
-                        .{ table_info.columns.len, row.len },
+                        .{ table.columns.len, row.len },
                     );
                 }
             }
         }
 
         // Analyze value expressions
-        for (stmt.values) |row| {
+        for (rows) |row| {
             for (row) |val| {
                 self.analyzeExpr(val);
             }
         }
-        if (!self.addTableToScope(stmt.table, null)) return;
-        self.analyzeReturning(stmt.returning);
     }
 
     /// The names in RETURNING. The table that changes is in scope.
@@ -856,8 +867,20 @@ pub const Analyzer = struct {
 
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
-        for (stmt.assignments, 0..) |assignment, i| {
-            for (stmt.assignments[0..i]) |before| {
+        self.analyzeAssignments(stmt.table, &table_info, stmt.assignments);
+        if (stmt.where) |w| self.analyzeExpr(w);
+        self.analyzeReturning(stmt.returning);
+    }
+
+    /// SET of an UPDATE or a MERGE.
+    fn analyzeAssignments(
+        self: *Analyzer,
+        table_name: []const u8,
+        table: *const TableInfo,
+        assignments: []const ast.Assignment,
+    ) void {
+        for (assignments, 0..) |assignment, i| {
+            for (assignments[0..i]) |before| {
                 if (!std.ascii.eqlIgnoreCase(before.column, assignment.column)) continue;
                 self.addError(
                     .duplicate_column,
@@ -866,7 +889,7 @@ pub const Analyzer = struct {
                 );
             }
             var found = false;
-            for (table_info.columns) |col| {
+            for (table.columns) |col| {
                 if (std.ascii.eqlIgnoreCase(col.name, assignment.column)) {
                     found = true;
                     break;
@@ -876,14 +899,11 @@ pub const Analyzer = struct {
                 self.addError(
                     .column_not_found,
                     "column '{s}' not found in table '{s}'",
-                    .{ assignment.column, stmt.table },
+                    .{ assignment.column, table_name },
                 );
             }
             self.analyzeExpr(assignment.value);
         }
-
-        if (stmt.where) |w| self.analyzeExpr(w);
-        self.analyzeReturning(stmt.returning);
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
@@ -903,83 +923,32 @@ pub const Analyzer = struct {
             self.addError(.table_not_found, "table not found: '{s}'", .{stmt.target});
             return;
         }
-
-        const target_info = self.schema.getTable(self.allocator, stmt.target) orelse return;
-
+        const target = self.schema.getTable(self.allocator, stmt.target) orelse return;
         if (!self.addTableToScope(stmt.target, stmt.target_alias)) return;
-
-        switch (stmt.source) {
-            .table => |t| {
-                if (!self.addTableToScope(t.name, t.alias)) return;
-            },
-            .subquery => |query| {
-                const columns = self.analyzeFromQuery(query.select, false);
-                if (!self.addToScope(query.alias, query.alias, columns)) return;
-            },
-        }
-
+        self.resolveTableRef(stmt.source);
+        // Without the source, every name of it would be one more error.
+        if (self.currentTables().len != 2) return;
         self.analyzeExpr(stmt.on);
 
-        for (stmt.when_clauses) |wc| {
-            if (wc.extra_cond) |ec| self.analyzeExpr(ec);
-
-            switch (wc.action) {
-                .update => |u| {
-                    for (u.assignments) |assignment| {
-                        var found = false;
-                        for (target_info.columns) |col| {
-                            if (std.ascii.eqlIgnoreCase(col.name, assignment.column)) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
-                            self.addError(
-                                .column_not_found,
-                                "column '{s}' not found in table '{s}'",
-                                .{ assignment.column, stmt.target },
-                            );
-                        }
-                        self.analyzeExpr(assignment.value);
-                    }
+        const tables: [2]ScopeTable = self.currentTables()[0..2].*;
+        for (stmt.when_clauses) |clause| {
+            // A clause for rows without a partner sees one of the tables alone.
+            const visible = switch (clause.condition) {
+                .matched => tables[0..],
+                .not_matched => tables[1..],
+                .not_matched_source => tables[0..1],
+            };
+            self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len - 1].start);
+            self.scope_tables.appendSliceAssumeCapacity(visible);
+            if (clause.extra_cond) |condition| self.analyzeExpr(condition);
+            switch (clause.action) {
+                .nothing, .delete => {},
+                .update => |update| {
+                    self.analyzeAssignments(stmt.target, &target, update.assignments);
                 },
-                .delete => {},
-                .insert => |ins| {
-                    if (ins.columns) |cols| {
-                        for (cols) |col_name| {
-                            var found = false;
-                            for (target_info.columns) |tc| {
-                                if (std.ascii.eqlIgnoreCase(tc.name, col_name)) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                self.addError(
-                                    .column_not_found,
-                                    "column '{s}' not found in table '{s}'",
-                                    .{ col_name, stmt.target },
-                                );
-                            }
-                        }
-                        if (ins.values.len != cols.len) {
-                            self.addError(
-                                .column_count_mismatch,
-                                "expected {d} values, got {d}",
-                                .{ cols.len, ins.values.len },
-                            );
-                        }
-                    } else if (ins.values.len != target_info.columns.len) {
-                        self.addError(
-                            .column_count_mismatch,
-                            "expected {d} values, got {d}",
-                            .{ target_info.columns.len, ins.values.len },
-                        );
-                    }
-
-                    for (ins.values) |val| {
-                        self.analyzeExpr(val);
-                    }
+                .insert => |insert| {
+                    const rows = [_][]const *const ast.Expr{insert.values};
+                    self.analyzeNewRows(stmt.target, &target, insert.columns, &rows);
                 },
             }
         }
@@ -3812,8 +3781,8 @@ test "MERGE with nonexistent target table" {
 
     // Build a simple MERGE statement with nonexistent target
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
     const when_clause = ast.MergeWhenClause{
         .condition = .matched,
@@ -3823,7 +3792,7 @@ test "MERGE with nonexistent target table" {
     const stmt = ast.MergeStmt{
         .target = "nonexistent", // Doesn't exist!
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -3846,8 +3815,8 @@ test "MERGE with nonexistent source table" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "nonexistent", .alias = null }, // Doesn't exist!
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "nonexistent", .alias = null }, // Doesn't exist!
     };
     const when_clause = ast.MergeWhenClause{
         .condition = .matched,
@@ -3857,7 +3826,7 @@ test "MERGE with nonexistent source table" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -3890,8 +3859,8 @@ test "MERGE ON condition with nonexistent column" {
     const on_expr = ast.Expr{
         .column_ref = .{ .name = "nonexistent", .prefix = null },
     };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
     const when_clause = ast.MergeWhenClause{
         .condition = .matched,
@@ -3901,7 +3870,7 @@ test "MERGE ON condition with nonexistent column" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -3940,8 +3909,8 @@ test "MERGE with valid target, source, and ON condition" {
             .right = &ast.Expr{ .column_ref = .{ .name = "id", .prefix = "source" } },
         },
     };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = "source" },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = "source" },
     };
     const when_clause = ast.MergeWhenClause{
         .condition = .matched,
@@ -3951,7 +3920,7 @@ test "MERGE with valid target, source, and ON condition" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = "target",
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -3976,8 +3945,8 @@ test "MERGE WHEN MATCHED THEN UPDATE with nonexistent column" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // UPDATE tries to set nonexistent column
@@ -3994,7 +3963,7 @@ test "MERGE WHEN MATCHED THEN UPDATE with nonexistent column" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4025,8 +3994,8 @@ test "MERGE WHEN MATCHED THEN UPDATE with valid column" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // UPDATE sets valid column
@@ -4043,7 +4012,7 @@ test "MERGE WHEN MATCHED THEN UPDATE with valid column" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4069,8 +4038,8 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with nonexistent column" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // INSERT tries to insert into nonexistent column
@@ -4088,7 +4057,7 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with nonexistent column" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4119,8 +4088,8 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with valid columns and matching value c
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // INSERT with valid columns and matching value count
@@ -4139,7 +4108,7 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with valid columns and matching value c
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4165,8 +4134,8 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with mismatched value count" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // INSERT has 2 columns but only 1 value
@@ -4184,7 +4153,7 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with mismatched value count" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4214,8 +4183,8 @@ test "MERGE WHEN MATCHED THEN DELETE with valid tables" {
     });
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
-        .table = .{ .name = "source", .alias = null },
+    const merge_source = ast.TableRef{
+        .table_name = .{ .name = "source", .alias = null },
     };
 
     // DELETE action (no column validation needed)
@@ -4227,7 +4196,7 @@ test "MERGE WHEN MATCHED THEN DELETE with valid tables" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };
@@ -4270,7 +4239,7 @@ test "MERGE with subquery source does not crash" {
     };
 
     const on_expr = ast.Expr{ .integer_literal = 1 };
-    const merge_source = ast.MergeSource{
+    const merge_source = ast.TableRef{
         .subquery = .{
             .select = &select_stmt,
             .alias = "src",
@@ -4284,7 +4253,7 @@ test "MERGE with subquery source does not crash" {
     const stmt = ast.MergeStmt{
         .target = "target",
         .target_alias = null,
-        .source = merge_source,
+        .source = &merge_source,
         .on = &on_expr,
         .when_clauses = &.{when_clause},
     };

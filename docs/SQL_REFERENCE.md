@@ -207,6 +207,35 @@ DELETE FROM users WHERE id IN (SELECT user_id FROM banned_users);
 DELETE FROM users WHERE id = 1 RETURNING username, email;
 ```
 
+### MERGE
+
+Compares the rows of a table with the rows of a source, and changes, deletes or inserts rows.
+
+```sql
+MERGE INTO target [[AS] alias]
+USING { table | (SELECT ...) | (VALUES ...) } [[AS] alias]
+ON condition
+WHEN MATCHED [AND condition] THEN { UPDATE SET column = value, ... | DELETE | DO NOTHING }
+WHEN NOT MATCHED [BY TARGET] [AND condition]
+    THEN { INSERT [(columns)] VALUES (...) | INSERT DEFAULT VALUES | DO NOTHING }
+WHEN NOT MATCHED BY SOURCE [AND condition]
+    THEN { UPDATE SET column = value, ... | DELETE | DO NOTHING };
+```
+
+- For each row, the first clause counts whose condition is true.
+- All expressions read the tables as they were before the statement.
+- A row of the target that two rows of the source would change is an error.
+- `NOT MATCHED` clauses read the columns of the source, `NOT MATCHED BY SOURCE` clauses those of the
+  target.
+- Every row of the target is compared with every row of the source.
+
+**Example:**
+```sql
+MERGE INTO stock USING delivery ON stock.product = delivery.product
+WHEN MATCHED THEN UPDATE SET pieces = stock.pieces + delivery.pieces
+WHEN NOT MATCHED THEN INSERT VALUES (delivery.product, delivery.pieces);
+```
+
 ---
 
 ### COPY

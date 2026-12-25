@@ -58,14 +58,9 @@ pub const Optimizer = struct {
         // Compute required columns for index-aware scan optimization
         self.required_columns = try self.collectRequiredColumns(self.arena.allocator(), plan.root);
 
-        const optimized = try self.optimizeNode(plan.root);
-        return .{
-            .root = optimized,
-            .plan_type = plan.plan_type,
-            .ctes = plan.ctes,
-            .returning = plan.returning,
-            .locking_clauses = plan.locking_clauses,
-        };
+        var optimized = plan;
+        optimized.root = try self.optimizeNode(plan.root);
+        return optimized;
     }
 
     /// Collect required columns referenced by the plan tree, grouped by scan table/alias.

@@ -80,6 +80,10 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "428C9",
             .message = "a generated column takes no value",
         },
+        error.CardinalityViolation => .{
+            .sqlstate = "21000",
+            .message = "more than one row where only one can be",
+        },
         error.RlsPolicyViolation => .{
             .sqlstate = "42501",
             .message = "the row violates a row security policy",

@@ -33,6 +33,7 @@ pub const parser_fuzz = @import("sql/parser_fuzz.zig");
 pub const catalog = @import("sql/catalog.zig");
 pub const cast = @import("sql/cast.zig");
 pub const csv = @import("sql/csv.zig");
+pub const merge = @import("sql/merge.zig");
 pub const rewrite = @import("sql/rewrite.zig");
 pub const select_plan = @import("sql/select_plan.zig");
 pub const sort_key = @import("sql/sort_key.zig");
