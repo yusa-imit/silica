@@ -973,3 +973,161 @@ test "a comparison without an order is an error" {
     try session.expect("SELECT -CAST('1.5' AS NUMERIC)", "-1.5");
     try session.expectError(error.TypeError, "SELECT -s FROM t");
 }
+
+test "a column without a value gets its DEFAULT" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 3, b TEXT DEFAULT " ++
+            "'x''y', c INTEGER NOT NULL DEFAULT 4, d DATE DEFAULT '2024-01-31', e NUMERIC(5, " ++
+            "2) DEFAULT 1.005, f BOOLEAN DEFAULT TRUE, g INTEGER DEFAULT (1 + 2) * 3, h " ++
+            "INTEGER DEFAULT -5, i TEXT DEFAULT upper('abc') || 'd')",
+        "INSERT INTO t (id) VALUES (1)",
+        "INSERT INTO t (id, a) VALUES (2, NULL)",
+        "INSERT INTO t (id, a, b) VALUES (3, DEFAULT, 'q'), (4, 80, DEFAULT)",
+        "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a = excluded.a + 1",
+        "UPDATE t SET a = DEFAULT, b = DEFAULT, h = 0 WHERE id = 4",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "1|4|x'y|4|2024-01-31|1.01|t|9|-5|ABCd;" ++
+            "2|NULL|x'y|4|2024-01-31|1.01|t|9|-5|ABCd;" ++
+            "3|3|q|4|2024-01-31|1.01|t|9|-5|ABCd;" ++
+            "4|3|x'y|4|2024-01-31|1.01|t|9|0|ABCd",
+    );
+    try session.expectError(error.ConstraintViolation, "INSERT INTO t (id, c) VALUES (5, NULL)");
+}
+
+test "DEFAULT VALUES and expressions that are not constant" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (a TIMESTAMP DEFAULT CURRENT_TIMESTAMP, b DATE DEFAULT " ++
+            "CURRENT_DATE, c UUID DEFAULT gen_random_uuid(), d INTEGER DEFAULT 7 CHECK (d > " ++
+            "1), e INTEGER)",
+        "INSERT INTO t DEFAULT VALUES",
+        "INSERT INTO t DEFAULT VALUES",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT a IS NOT NULL, b = CURRENT_DATE, d, e FROM t",
+        "t|t|7|NULL;t|t|7|NULL",
+    );
+    try session.expect("SELECT count(DISTINCT c) FROM t", "2");
+    try session.expectError(error.InvalidValue, "CREATE TABLE bad (a INTEGER DEFAULT 'abc')");
+    try session.expectError(
+        error.AnalysisError,
+        "CREATE TABLE bad (a INTEGER DEFAULT b, b INTEGER)",
+    );
+    try session.expectError(error.AnalysisError, "CREATE TABLE bad (a INTEGER DEFAULT sum(1))");
+}
+
+test "ALTER COLUMN changes the DEFAULT of new rows alone" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t ADD COLUMN n INTEGER DEFAULT 5",
+        "ALTER TABLE t ADD COLUMN m INTEGER",
+        "ALTER TABLE t ALTER COLUMN n SET DEFAULT 6",
+        "ALTER TABLE t ALTER COLUMN m SET DEFAULT 9",
+        "INSERT INTO t (id) VALUES (3)",
+        "ALTER TABLE t ALTER COLUMN n DROP DEFAULT",
+        "INSERT INTO t (id) VALUES (4)",
+        "ALTER TABLE t ADD COLUMN k INTEGER NOT NULL DEFAULT 7",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY id", "1|5|NULL|7;2|5|NULL|7;3|6|9|7;4|NULL|9|7");
+    try session.expect("SELECT id FROM t WHERE k = 7 AND n = 5 ORDER BY id", "1;2");
+}
+
+test "ADD COLUMN keeps the rules of the column" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1), (2)",
+        "ALTER TABLE t ADD COLUMN y INTEGER CHECK (y > 5) DEFAULT 10",
+        "ALTER TABLE t ADD COLUMN g INTEGER GENERATED ALWAYS AS (id * 2) STORED",
+        "ALTER TABLE t ADD COLUMN u INTEGER UNIQUE",
+        "ALTER TABLE t ADD COLUMN s SERIAL",
+        "INSERT INTO t (id, u) VALUES (3, 1)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10|2|NULL|1;2|10|4|NULL|2;3|10|6|1|3");
+    try session.expectError(
+        error.CheckConstraintViolation,
+        "INSERT INTO t (id, y) VALUES (4, 1)",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "INSERT INTO t (id, u) VALUES (4, 1)",
+    );
+    try session.expectError(
+        error.ConstraintViolation,
+        "ALTER TABLE t ADD COLUMN z INTEGER NOT NULL",
+    );
+    try session.expectError(
+        error.CheckConstraintViolation,
+        "ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 1 CHECK (z > 1)",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 1 UNIQUE",
+    );
+    try session.expectError(
+        error.ConstraintViolation,
+        "ALTER TABLE t ALTER COLUMN u SET NOT NULL",
+    );
+}
+
+test "DROP COLUMN takes the values of the column out of the rows" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT UNIQUE)",
+        "CREATE INDEX t_b ON t (b)",
+        "CREATE INDEX t_a ON t (a)",
+        "INSERT INTO t VALUES (1, 10, 100, 'x'), (2, 20, 200, 'y')",
+        "ALTER TABLE t DROP COLUMN a",
+        "INSERT INTO t VALUES (3, 300, 'z')",
+        "UPDATE t SET b = b + 1 WHERE id = 1",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY id", "1|101|x;2|200|y;3|300|z");
+    try session.expect("SELECT id FROM t WHERE b = 200", "2");
+    try session.expect("SELECT id FROM t WHERE c = 'y'", "2");
+    try session.expect("SELECT b, c FROM t WHERE id = 3", "300|z");
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "INSERT INTO t VALUES (4, 400, 'y')",
+    );
+    try session.run("ALTER TABLE t DROP COLUMN id");
+    try session.run("ALTER TABLE t DROP COLUMN b");
+    try session.expect("SELECT * FROM t ORDER BY c", "x;y;z");
+    try session.expect("SELECT c FROM t WHERE c = 'z'", "z");
+}
+
+test "a column is renamed in all that names it" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (a INTEGER, b INTEGER CHECK (b > 0), g INTEGER GENERATED ALWAYS " ++
+            "AS (b + 1) STORED, s SERIAL)",
+        "CREATE INDEX t_b ON t (b)",
+        "INSERT INTO t (a, b) VALUES (1, 1)",
+        "ALTER TABLE t RENAME COLUMN b TO \"b b\"",
+        "ALTER TABLE t RENAME COLUMN s TO nr",
+        "INSERT INTO t (a, \"b b\") VALUES (2, 2)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t ORDER BY a", "1|1|2|1;2|2|3|2");
+    try session.expect("SELECT a FROM t WHERE \"b b\" = 2", "2");
+    try session.expectError(
+        error.CheckConstraintViolation,
+        "INSERT INTO t (a, \"b b\") VALUES (3, -3)",
+    );
+    try session.expectError(error.AnalysisError, "ALTER TABLE t DROP COLUMN \"b b\"");
+}
+
+test "a new table takes nothing over from a dropped one" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id SERIAL, a INTEGER DEFAULT 1 CHECK (a > 0))",
+        "INSERT INTO t (a) VALUES (1), (2)",
+        "DROP TABLE t",
+        "CREATE TABLE t (id SERIAL, a INTEGER DEFAULT 5 CHECK (a < 9))",
+        "INSERT INTO t (id) VALUES (DEFAULT)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM t", "1|5");
+}

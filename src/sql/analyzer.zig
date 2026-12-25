@@ -1589,6 +1589,7 @@ pub const Analyzer = struct {
             .blob_literal,
             .boolean_literal,
             .null_literal,
+            .column_default,
             => {},
             .column_ref => |name| {
                 var resolved_as_pattern_var = false;

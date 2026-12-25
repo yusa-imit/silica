@@ -1632,6 +1632,7 @@ pub fn evalExpr(
         .blob_literal => |v| return .{ .blob = try allocator.dupe(u8, v) },
         .boolean_literal => |v| return .{ .boolean = v },
         .null_literal => return .null_value,
+        .column_default => return EvalError.UnsupportedExpression, // The engine puts it in.
         .column_ref => |ref| {
             const found = row.get(ref) orelse return EvalError.ColumnNotFound;
             return found.dupe(allocator) catch return EvalError.OutOfMemory;

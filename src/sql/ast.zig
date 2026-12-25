@@ -70,7 +70,10 @@ pub const ColumnConstraint = union(enum) {
     },
     not_null,
     unique,
-    default: *const Expr,
+    default: struct {
+        expr: *const Expr,
+        sql: []const u8,
+    },
     check: struct {
         expr: *const Expr,
         sql: []const u8 = "",
@@ -262,6 +265,8 @@ pub const Expr = union(enum) {
     boolean_literal: bool,
     /// NULL literal
     null_literal,
+    /// DEFAULT in the place of a value for INSERT or UPDATE. The parser allows it nowhere else.
+    column_default,
     /// Column reference (optionally qualified)
     column_ref: Name,
     /// Unary operation: NOT expr, -expr
@@ -1122,8 +1127,8 @@ pub const AlterTableRLSStmt = struct {
 };
 
 /// ALTER COLUMN action variants
-pub const AlterColumnAction = enum {
-    set_default,
+pub const AlterColumnAction = union(enum) {
+    set_default: struct { expr: *const Expr, sql: []const u8 },
     drop_default,
     set_not_null,
     drop_not_null,
@@ -1153,7 +1158,6 @@ pub const AlterTableAction = union(enum) {
     alter_column: struct {
         col_name: []const u8,
         action: AlterColumnAction,
-        default_sql: ?[]const u8 = null,
     },
 };
 

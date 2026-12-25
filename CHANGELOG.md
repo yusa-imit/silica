@@ -181,6 +181,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **A column without a value gets its DEFAULT.** CREATE TABLE kept that there is a DEFAULT, but not
+  which one, and stored NULL. The DEFAULT can be any expression without columns now, such as
+  `CURRENT_TIMESTAMP`, `gen_random_uuid()` or `1 + 2`, and has to fit the type of the column. The
+  same fix covers:
+  - `INSERT INTO t (a) VALUES (NULL)`, which stored the DEFAULT, stores NULL.
+  - `DEFAULT` in the place of a value in INSERT and UPDATE, and `INSERT INTO t DEFAULT VALUES`.
+  - `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` and the like work without `()`.
+  - **Tables that an older version made have lost their DEFAULT.** New rows have NULL there, as
+    before. The log names the columns when the file is opened for the first time. Give them a new
+    one with `ALTER TABLE t ALTER COLUMN a SET DEFAULT ...`.
+- **`ALTER TABLE ... DROP COLUMN` left the values in the rows.** The columns after the dropped one
+  then showed the values of their neighbours, and an UPDATE stored them there. The rows and the
+  indexes are written again now, which takes time in a big table. A column that a CHECK or a
+  generated column needs cannot be dropped, and neither can the last one. A table where an older
+  version dropped a column that was not the last one has wrong values already.
+- **The other forms of ALTER TABLE:**
+  - `ADD COLUMN` writes the DEFAULT into the rows that are there. They took a later `SET DEFAULT`
+    for their own value. It lost CHECK, UNIQUE and GENERATED, and allowed NOT NULL without a value.
+  - `SET NOT NULL` fails if there are rows with NULL.
+  - `RENAME COLUMN` renames the column in the CHECKs, generated columns, indexes and sequences that
+    name it. A name that another column has is an error.
+  - `RENAME TO` keeps the numbers of SERIAL columns. They started at 1 again. A table with triggers
+    or row security cannot be renamed for now: it lost both.
+- **DROP TABLE takes everything of the table with it.** A new table with the same name had the
+  CHECKs, row security policies, triggers and SERIAL numbers of the dropped one, or could not be
+  made.
 - **A value is stored with the type of its column, or the statement fails.** Any value went into
   any column as it was: `'abc'` into INTEGER, `5` into REAL as an integer, `'2024-01-31'` into DATE
   as a text. Later comparisons, sorting and indexes then had wrong answers. The rules are those of

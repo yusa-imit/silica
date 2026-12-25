@@ -37,7 +37,8 @@ CREATE TABLE table_name (
 - `NOT NULL` — Disallow NULL values
 - `UNIQUE` — Unique constraint, creates B+Tree index
 - `CHECK (expression)` — Custom validation
-- `DEFAULT value` — Default value for column
+- `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
+  without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
 - `GENERATED ALWAYS AS (expression) STORED` — Computed column
 - `REFERENCES table(column)` — Foreign key
 
@@ -81,7 +82,13 @@ ALTER TABLE table_name
 
 ALTER TABLE table_name
     RENAME COLUMN old_name TO new_name;
+
+ALTER TABLE table_name
+    ALTER COLUMN column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL };
 ```
+
+`ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A ROLLBACK does
+not take ALTER TABLE back.
 
 **Examples:**
 ```sql
