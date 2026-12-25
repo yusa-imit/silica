@@ -173,7 +173,7 @@ test "transaction IDs go on after a process that was killed" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
 
-    try fixture.session(&.{ "wal", "kill" },
+    try fixture.session(&.{"kill"},
         \\CREATE TABLE t (id INTEGER)
         \\INSERT INTO t VALUES (1), (2), (3)
     ,
@@ -181,7 +181,7 @@ test "transaction IDs go on after a process that was killed" {
         \\ok 3
     );
     for (0..3) |_| {
-        try fixture.session(&.{ "wal", "kill" },
+        try fixture.session(&.{"kill"},
             \\UPDATE t SET id = id + 1
             \\DELETE FROM t WHERE id = 100
         ,
@@ -189,7 +189,7 @@ test "transaction IDs go on after a process that was killed" {
             \\ok 0
         );
     }
-    try fixture.session(&.{"wal"}, "SELECT id FROM t", "rows 4;5;6");
+    try fixture.session(&.{}, "SELECT id FROM t", "rows 4;5;6");
 }
 
 // ── Pages ───────────────────────────────────────
@@ -382,7 +382,7 @@ test "a rejected INSERT leaves no row behind" {
 }
 
 test "a transaction that is open when the database is closed is rolled back" {
-    for ([_][]const []const u8{ &.{}, &.{"wal"}, &.{ "wal", "kill" } }) |options| {
+    for ([_][]const []const u8{ &.{"nowal"}, &.{}, &.{"kill"} }) |options| {
         var fixture = try Fixture.init();
         defer fixture.deinit();
 

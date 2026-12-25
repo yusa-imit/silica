@@ -36,8 +36,12 @@ pub const MAX_XID: u32 = std.math.maxInt(u32) - 1;
 /// Frozen XID — marks a tuple as visible to all transactions (vacuumed).
 pub const FROZEN_XID: u32 = 1;
 
+/// Which statement of its transaction wrote a row. COPY and triggers run one or more for each row.
+pub const CommandId = u24;
+
 /// Size of the MVCC tuple header in bytes.
-/// Layout: [xmin:4][xmax:4][cid:2][flags:1][padding:1] = 12 bytes
+/// Layout: [xmin:4][xmax:4][cid:2][flags:1][high byte of cid:1] = 12 bytes. Up to v1.0.1 the last
+/// byte is 0.
 pub const TUPLE_HEADER_SIZE: usize = 12;
 
 // ── Tuple Header ─────────────────────────
@@ -65,7 +69,7 @@ pub const TupleHeader = struct {
     /// Transaction ID that deleted/replaced this version (0 = live).
     xmax: u32,
     /// Command ID within the transaction (for intra-transaction visibility).
-    cid: u16,
+    cid: CommandId,
     /// Hint flags to avoid repeated transaction status lookups.
     flags: TupleFlags,
 
@@ -73,9 +77,9 @@ pub const TupleHeader = struct {
     pub fn serialize(self: TupleHeader, buf: *[TUPLE_HEADER_SIZE]u8) void {
         std.mem.writeInt(u32, buf[0..4], self.xmin, .little);
         std.mem.writeInt(u32, buf[4..8], self.xmax, .little);
-        std.mem.writeInt(u16, buf[8..10], self.cid, .little);
+        std.mem.writeInt(u16, buf[8..10], @truncate(self.cid), .little);
         buf[10] = @bitCast(self.flags);
-        buf[11] = 0; // padding
+        buf[11] = @intCast(self.cid >> 16);
     }
 
     /// Deserialize a tuple header from bytes.
@@ -83,13 +87,13 @@ pub const TupleHeader = struct {
         return .{
             .xmin = std.mem.readInt(u32, buf[0..4], .little),
             .xmax = std.mem.readInt(u32, buf[4..8], .little),
-            .cid = std.mem.readInt(u16, buf[8..10], .little),
+            .cid = @as(CommandId, buf[11]) << 16 | std.mem.readInt(u16, buf[8..10], .little),
             .flags = @bitCast(buf[10]),
         };
     }
 
     /// Create a header for a newly inserted row.
-    pub fn forInsert(xid: u32, cid: u16) TupleHeader {
+    pub fn forInsert(xid: u32, cid: CommandId) TupleHeader {
         return .{
             .xmin = xid,
             .xmax = INVALID_XID,
@@ -99,14 +103,14 @@ pub const TupleHeader = struct {
     }
 
     /// Mark this tuple as deleted by the given transaction.
-    pub fn markDeleted(self: *TupleHeader, xid: u32, cid: u16) void {
+    pub fn markDeleted(self: *TupleHeader, xid: u32, cid: CommandId) void {
         self.xmax = xid;
         self.cid = cid;
         self.flags.updated = false;
     }
 
     /// Mark this tuple as updated (deleted + replaced by new version).
-    pub fn markUpdated(self: *TupleHeader, xid: u32, cid: u16) void {
+    pub fn markUpdated(self: *TupleHeader, xid: u32, cid: CommandId) void {
         self.xmax = xid;
         self.cid = cid;
         self.flags.updated = true;
@@ -207,7 +211,7 @@ pub fn isTupleVisible(
     header: TupleHeader,
     snapshot: Snapshot,
     current_xid: u32,
-    current_cid: u16,
+    current_cid: CommandId,
 ) bool {
     return visibleWith(header, snapshot, current_xid, current_cid, null);
 }
@@ -222,7 +226,7 @@ pub fn isTupleVisibleWithTm(
     header: TupleHeader,
     snapshot: Snapshot,
     current_xid: u32,
-    current_cid: u16,
+    current_cid: CommandId,
     tm: ?*TransactionManager,
 ) bool {
     const status: ?StatusSource = if (tm) |t| .{ .io = io, .tm = t } else null;
@@ -236,7 +240,7 @@ fn visibleWith(
     header: TupleHeader,
     snapshot: Snapshot,
     current_xid: u32,
-    current_cid: u16,
+    current_cid: CommandId,
     status: ?StatusSource,
 ) bool {
     // Rule 1: Is the creating transaction visible?
@@ -325,7 +329,7 @@ pub const TransactionManager = struct {
         /// Snapshot taken at transaction start (for REPEATABLE READ / SERIALIZABLE).
         snapshot: ?Snapshot,
         /// Current command ID within this transaction.
-        current_cid: u16,
+        current_cid: CommandId,
     };
 
     pub fn init(allocator: Allocator) TransactionManager {
@@ -455,20 +459,20 @@ pub const TransactionManager = struct {
     }
 
     /// Advance the command ID for a transaction (called per statement).
-    pub fn advanceCid(self: *TransactionManager, io: Io, xid: u32) !u16 {
+    pub fn advanceCid(self: *TransactionManager, io: Io, xid: u32) !CommandId {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
         if (info.state != .active) return error.TransactionNotActive;
         const cid = info.current_cid;
-        if (cid == std.math.maxInt(u16)) return error.CommandIdOverflow;
+        if (cid == std.math.maxInt(CommandId)) return error.CommandIdOverflow;
         info.current_cid += 1;
         return cid;
     }
 
     /// Get the current command ID for a transaction.
-    pub fn getCurrentCid(self: *TransactionManager, io: Io, xid: u32) !u16 {
+    pub fn getCurrentCid(self: *TransactionManager, io: Io, xid: u32) !CommandId {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -477,7 +481,7 @@ pub const TransactionManager = struct {
     }
 
     /// Reset the command ID for a transaction (used by ROLLBACK TO SAVEPOINT).
-    pub fn resetCid(self: *TransactionManager, io: Io, xid: u32, cid: u16) !void {
+    pub fn resetCid(self: *TransactionManager, io: Io, xid: u32, cid: CommandId) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -1731,16 +1735,16 @@ test "TransactionManager — CID overflow" {
 
     const xid = try tm.begin(std.testing.io, .read_committed);
 
-    // Set CID near max via direct manipulation (skip 65534 calls)
+    // Set CID near max via direct manipulation (skip 16 million calls)
     const info = tm.active_txns.getPtr(xid).?;
-    info.current_cid = std.math.maxInt(u16);
+    info.current_cid = std.math.maxInt(CommandId);
 
     // Should return the max CID value but then error on next call
     // Actually, advanceCid returns current and increments, so at maxInt it should error
     try std.testing.expectError(error.CommandIdOverflow, tm.advanceCid(std.testing.io, xid));
 
     // Verify it didn't wrap
-    try std.testing.expectEqual(std.math.maxInt(u16), info.current_cid);
+    try std.testing.expectEqual(std.math.maxInt(CommandId), info.current_cid);
 
     try tm.commit(std.testing.io, xid);
 }

@@ -1205,7 +1205,7 @@ pub const MvccContext = struct {
     io: Io,
     snapshot: Snapshot,
     current_xid: u32,
-    current_cid: u16,
+    current_cid: mvcc_mod.CommandId,
     /// When true, rows carry MVCC headers and need visibility checks.
     enabled: bool = true,
     /// Optional reference to TransactionManager for commit/abort status lookup.

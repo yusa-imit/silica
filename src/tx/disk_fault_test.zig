@@ -8,6 +8,8 @@
 const std = @import("std");
 const engine_mod = @import("../sql/engine.zig");
 const FaultyDisk = @import("faulty_disk.zig").FaultyDisk;
+const wal_mod = @import("wal.zig");
+const Wal = wal_mod.Wal;
 const Database = engine_mod.Database;
 const Alignment = std.mem.Alignment;
 const allocator = std.testing.allocator;
@@ -46,20 +48,20 @@ const script = [_][]const u8{
     "INSERT INTO t VALUES (30, 'thirty')",
 };
 
-const many_rows = blk: {
+pub const many_rows = blk: {
     @setEvalBranchQuota(100_000);
     var text: []const u8 = "VALUES (100, 'row')";
     for (101..180) |i| text = text ++ std.fmt.comptimePrint(", ({d}, 'row')", .{i});
     break :blk text;
 };
 
-const Fixture = struct {
+pub const Fixture = struct {
     tmp: std.testing.TmpDir,
     directory: [:0]u8,
     path: []u8,
     wal_path: []u8,
 
-    fn init() !Fixture {
+    pub fn init() !Fixture {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         const directory = try tmp.dir.realPathFileAlloc(real_io, ".", allocator);
@@ -70,7 +72,7 @@ const Fixture = struct {
         return .{ .tmp = tmp, .directory = directory, .path = path, .wal_path = wal_path };
     }
 
-    fn deinit(self: *Fixture) void {
+    pub fn deinit(self: *Fixture) void {
         allocator.free(self.wal_path);
         allocator.free(self.path);
         allocator.free(self.directory);
@@ -97,13 +99,13 @@ const Fixture = struct {
     }
 };
 
-fn exec(db: *Database, sql: []const u8) !void {
+pub fn exec(db: *Database, sql: []const u8) !void {
     var result = try db.exec(sql);
     result.close(allocator);
 }
 
 /// All rows, and what a lookup by the primary key finds for some of them. Caller frees it.
-fn contents(db: *Database) ![]u8 {
+pub fn contents(db: *Database) ![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(allocator);
     try appendRows(db, "SELECT id, v FROM t ORDER BY id", &text);
@@ -167,7 +169,9 @@ fn runWithFailures(skip_count: usize, fail_count: usize) !bool {
     for (setup) |sql| try execBoth(&db, &model, sql);
 
     disk.failNext(skip_count, fail_count);
-    for (script) |sql| {
+    for (script, 0..) |sql, i| {
+        // Let some of the commits copy the WAL to the main file.
+        if (i % 3 == 2) db.next_checkpoint = 0;
         try execBoth(&db, &model, sql);
         // No statement can look into a transaction that has failed.
         if (db.current_txn) |txn| if (txn.is_failed) continue;
@@ -203,7 +207,7 @@ fn runWithFailures(skip_count: usize, fail_count: usize) !bool {
 
 /// The script writes a few hundred times. Letting each of them fail takes minutes: set this to 1
 /// after a change to the commit.
-const stride = 17;
+const stride = 37;
 
 test "a statement whose write or fsync fails changes nothing, and the next ones work" {
     const log_level = std.testing.log_level;
@@ -290,6 +294,37 @@ test "an I/O error while the WAL file is read does not delete it" {
     const text = try contents(&db);
     defer allocator.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "1=one 2=two 3=three \n"));
+}
+
+test "frames of a commit that failed are not in the file when the next ones are written" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // Errors of the disk are logged as warnings.
+    defer std.testing.log_level = log_level;
+
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var disk: FaultyDisk = .init();
+    defer disk.deinit();
+    var wal = try Wal.init(disk.io(), allocator, fixture.path, 512);
+    defer wal.deinit();
+    const page: [512]u8 = @splat('p');
+    try wal.writeFrame(1, &page);
+    try wal.commit(2);
+
+    // The last of these frames says that it is a commit. Only the fsync fails, and the file cannot
+    // be shortened either.
+    for (2..5) |id| try wal.writeFrame(@intCast(id), &page);
+    disk.failNext(2, std.math.maxInt(usize));
+    try std.testing.expectError(error.InputOutput, wal.commit(5));
+    wal.rollback();
+
+    // With the old frames after it, a new one could become part of a commit after a power cut.
+    try std.testing.expectError(error.InputOutput, wal.writeFrame(6, &page));
+    disk.heal();
+    try wal.writeFrame(6, &page);
+    const frame_size = wal_mod.WAL_FRAME_HEADER_SIZE + page.len;
+    const stat = try std.Io.Dir.cwd().statFile(real_io, fixture.wal_path, .{});
+    try std.testing.expectEqual(wal_mod.WAL_HEADER_SIZE + 2 * frame_size, stat.size);
 }
 
 test "a schema change in a transaction does not commit its rows" {

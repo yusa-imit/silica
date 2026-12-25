@@ -2072,13 +2072,48 @@ fn importCsvFile(
     };
     defer allocator.free(csv_content);
 
-    // Split CSV into lines
-    var lines = std.mem.splitScalar(u8, csv_content, '\n');
-    var rows_imported: u64 = 0;
+    // One commit for all rows, instead of one for each.
+    const is_own_transaction = db.current_txn == null;
+    if (is_own_transaction) {
+        _ = db.exec("BEGIN;") catch return printError(stderr, "Cannot begin a transaction");
+    }
+    const row_count = importCsvLines(
+        allocator,
+        db,
+        csv_content,
+        table_name,
+        csv_separator,
+        stderr,
+    ) catch {
+        printError(stderr, "Out of memory while importing. No row was imported");
+        if (is_own_transaction) _ = db.exec("ROLLBACK;") catch {};
+        return;
+    };
+    if (is_own_transaction) _ = db.exec("COMMIT;") catch {
+        return printError(stderr, "Cannot save the rows. No row was imported");
+    };
 
-    // Process each line
-    while (lines.next()) |line| {
-        // Skip empty lines
+    stdout.print(
+        "Imported {d} rows from {s} into {s}\n",
+        .{ row_count, csv_path, table_name },
+    ) catch {};
+}
+
+/// Insert a row for every line and return their number. A row that is rejected is reported and left
+/// out.
+fn importCsvLines(
+    allocator: std.mem.Allocator,
+    db: *Database,
+    csv_content: []const u8,
+    table_name: []const u8,
+    csv_separator: []const u8,
+    stderr: anytype,
+) error{OutOfMemory}!u64 {
+    var lines = std.mem.splitScalar(u8, csv_content, '\n');
+    var row_count: u64 = 0;
+    // After an error of the disk, the transaction takes no more rows.
+    while (!db.isTransactionFailed()) {
+        const line = lines.next() orelse break;
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
 
@@ -2087,25 +2122,12 @@ fn importCsvFile(
         defer values.deinit(allocator);
 
         var field_iter = std.mem.splitSequence(u8, trimmed, csv_separator);
-        while (field_iter.next()) |field| {
-            values.append(allocator, cleanCsvField(field)) catch {
-                printError(stderr, "Out of memory while parsing CSV");
-                return;
-            };
-        }
-
-        // Build INSERT statement
-        if (values.items.len == 0) continue;
+        while (field_iter.next()) |field| try values.append(allocator, cleanCsvField(field));
 
         var sql_buf: std.ArrayList(u8) = .empty;
         defer sql_buf.deinit(allocator);
+        try buildCsvInsert(allocator, &sql_buf, table_name, values.items);
 
-        buildCsvInsert(allocator, &sql_buf, table_name, values.items) catch {
-            printError(stderr, "Out of memory while building INSERT");
-            return;
-        };
-
-        // Execute INSERT
         const sql = sql_buf.items;
         _ = db.exec(sql) catch |err| {
             const msg = csvInsertErrorMessage(err);
@@ -2113,14 +2135,9 @@ fn importCsvFile(
             stderr.print("SQL: {s}\n", .{sql}) catch {};
             continue;
         };
-
-        rows_imported += 1;
+        row_count += 1;
     }
-
-    stdout.print(
-        "Imported {d} rows from {s} into {s}\n",
-        .{ rows_imported, csv_path, table_name },
-    ) catch {};
+    return row_count;
 }
 
 /// Map a CSV file read failure to the message shown to the user.

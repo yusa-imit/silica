@@ -250,7 +250,7 @@ Silica is organized into six layers:
 - **Page size**: 4096 bytes (default, configurable 512-65536)
 - **Page types**: header, internal, leaf, overflow, free
 - **Checksums**: CRC32C on every page
-- **Single-file database**: `mydb.db` + `mydb.db-wal` (during transactions)
+- **Single-file database**: `mydb.db`, and `mydb.db-wal` while it is open
 
 ### Storage Layout
 
@@ -281,6 +281,49 @@ WAL File (mydb.db-wal):
 
 ---
 
+## 💾 What a Commit Promises
+
+A statement outside a transaction, or a COMMIT, returns when its changes are in `mydb.db-wal` and the
+operating system has reported them as written to the disk. With the default settings:
+
+| | Statements that reported success | The one that was running |
+|---|---|---|
+| The process crashes or is killed (`kill -9`) | all are there | is there as a whole or not at all |
+| The system crashes or loses power, on Linux | all are there | is there as a whole or not at all |
+| The same on macOS | the last ones can be missing, see below | |
+| The disk is full or has an error | all are there | fails with an error, changes nothing |
+
+- On macOS, `fsync` hands the data to the drive and does not wait until the drive has written it from
+  its cache. A power cut can take the last commits and, if the drive has changed the order, damage the
+  file. SQLite has the same default there.
+- A disk with errors can also refuse to take a failed statement back out of `mydb.db-wal`. If the
+  process ends before that has worked, the statement can be there after the next `open`.
+- No database can keep more than the disk does. Some disks report data as written that is still in a
+  cache without a battery.
+- `mydb.db` and `mydb.db-wal` belong together. After a crash, the second file has the last commits
+  until the next `open`, which puts them into the first. A clean close deletes it. Do not delete or
+  move only one of them, and use `.backup` or `Database.backup` to copy a database that is open.
+- One process can have a file open at a time. Others get `error.FileLocked`.
+
+### What It Costs
+
+Each commit waits for the disk once, so many small commits are slow and rows in one transaction are
+not. Rows per second, with one INSERT for each row:
+
+| Rows in one commit | Default | `wal_mode = false` |
+|---|---|---|
+| 1 | 3,600 | 78,000 |
+| 100 | 105,000 | 182,000 |
+| 10,000 | 169,000 | 169,000 |
+
+Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` takes
+0.2 ms. The first line depends on that time alone: with an `fsync` of 5 ms, it is about 200.
+
+`OpenOptions.wal_mode = false` brings the old behaviour back for data that can be made again. A commit
+is then only in memory, and a process that is killed can lose all of it or leave a damaged file.
+
+---
+
 ## 🔬 Testing & Certification
 
 Silica has comprehensive test coverage across all layers:
@@ -291,7 +334,9 @@ Silica has comprehensive test coverage across all layers:
 - **TPC-C**: OLTP benchmark (new-order, payment transactions)
 - **TPC-H**: OLAP benchmark (Q1, Q3, Q6 queries)
 - **Jepsen-style**: 19 distributed consistency tests (isolation levels, replication)
-- **Crash Recovery**: WAL replay verification under simulated power failure
+- **Crash Recovery**: `zig build test-kill` kills processes at 200 random moments and compares what is
+  left with SQLite. Other tests let every write and fsync fail, and open the files that a power cut
+  can leave at every write
 
 Run all tests:
 ```bash

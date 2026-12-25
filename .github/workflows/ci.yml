@@ -45,6 +45,9 @@ jobs:
       - name: Compare with SQLite
         run: timeout 600 zig build test-sqlite
 
+      - name: Kill at 200 random moments
+        run: timeout 600 zig build test-kill
+
       - name: Run Benchmarks
         run: zig build bench
         continue-on-error: true  # Don't fail CI on benchmark failures

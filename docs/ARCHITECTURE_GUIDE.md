@@ -119,8 +119,7 @@ Silica uses a **single-file database format** with the following structure:
 └─────────────────────────────────────────────────────────────┘
 
 Companion files:
-- mydb.db-wal     : Write-Ahead Log (for crash recovery)
-- mydb.db-shm     : Shared memory index (WAL index)
+- mydb.db-wal     : Write-Ahead Log (while the database is open, and after a crash)
 ```
 
 ### Page Types
@@ -859,14 +858,19 @@ WAL File (mydb.db-wal):
    - Append commit frame (db_size != 0)
    - fsync WAL file
    - Return success
-4. **Checkpoint** (async):
+4. **Checkpoint** (by a commit that finds 1000 frames in the WAL, and by close):
    - Copy WAL frames to main database file
+   - fsync main database file
+   - Write a WAL header with new salts, so that the old frames do not count any more, and fsync it
    - Truncate WAL file
+
+A commit that fails is taken back: the WAL file is cut to the last commit, and the changed pages in
+the buffer pool are read again.
 
 **Crash recovery:**
 
 On database open:
-1. Check if WAL file exists
+1. Check if WAL file exists, also without `wal_mode`
 2. Read WAL header, validate checksum and salts
 3. Scan frames, validate checksums
 4. Find last complete transaction (last commit frame)
@@ -874,21 +878,11 @@ On database open:
 6. Discard frames after last commit (incomplete transaction)
 7. Checkpoint (copy frames to main DB)
 
-**WAL index (shared memory):**
+**WAL index:**
 
-The `.db-shm` file is a shared memory index for fast WAL frame lookup:
-
-```zig
-pub const WalIndex = struct {
-    frames: []FrameInfo,  // Page number → WAL frame offset
-
-    pub fn lookup(self: *WalIndex, page_num: u64) ?u64 {
-        // Returns WAL frame offset, or null if page not in WAL
-    }
-};
-```
-
-This avoids scanning the entire WAL for every page read.
+`Wal.page_index` maps a page number to its latest committed frame. It is in the memory of the process
+that has the database open, which is one reason why there can be only one: a lock on the main file
+keeps others out.
 
 ### Lock Manager
 

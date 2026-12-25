@@ -1,9 +1,10 @@
 //! One session of a database in a process of its own, for tests of what a reopen finds.
 //!
-//! Usage: session DATABASE SCRIPT [wal] [kill] [cache=PAGES] [page=BYTES]
+//! Usage: session DATABASE SCRIPT [nowal] [kill] [cache=PAGES] [page=BYTES]
 //!
 //! Runs the statements of the script, one per line, and prints one line for each:
 //! `ok <rows affected>`, `err <error>` or `rows <value>|<value>;<value>|<value>`.
+//! A line is written before the next statement starts.
 //! With `kill`, the process ends without closing the database.
 //!
 //! Two sessions inside one process are not enough. Silica keeps some state per process, and a
@@ -22,8 +23,8 @@ pub fn main(init: std.process.Init) !void {
     var options: silica.engine.OpenOptions = .{};
     var is_killed = false;
     for (args[3..]) |arg| {
-        if (std.mem.eql(u8, arg, "wal")) {
-            options.wal_mode = true;
+        if (std.mem.eql(u8, arg, "nowal")) {
+            options.wal_mode = false;
         } else if (std.mem.eql(u8, arg, "kill")) {
             is_killed = true;
         } else if (std.mem.startsWith(u8, arg, "cache=")) {
@@ -40,8 +41,10 @@ pub fn main(init: std.process.Init) !void {
 
     var db = try Database.open(io, init.gpa, args[1], options);
     var statements = std.mem.tokenizeScalar(u8, script, '\n');
-    while (statements.next()) |sql| try execute(&db, init.gpa, sql, &stdout.interface);
-    try stdout.interface.flush();
+    while (statements.next()) |sql| {
+        try execute(&db, init.gpa, sql, &stdout.interface);
+        try stdout.interface.flush();
+    }
 
     if (is_killed) std.process.exit(0);
     db.close();

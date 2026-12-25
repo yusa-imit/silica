@@ -168,6 +168,14 @@ pub fn build(b: *std.Build) void {
     const sqlite_test_step = b.step("test-sqlite", "Compare random sessions with SQLite");
     sqlite_test_step.dependOn(&compare_sqlite.step);
 
+    // The same, killed at random moments. Needs Python 3.
+    const kill_at_random = b.addSystemCommand(&.{"python3"});
+    kill_at_random.addFileArg(b.path("tests/reopen/kill_at_random.py"));
+    kill_at_random.addArtifactArg(session_exe);
+    kill_at_random.addPassthruArgs();
+    const kill_test_step = b.step("test-kill", "Kill sessions at random moments, compare with SQLite");
+    kill_test_step.dependOn(&kill_at_random.step);
+
     // Add lib-only test step for debugging
     const lib_test_step = b.step("test-lib", "Run library tests only");
     lib_test_step.dependOn(&run_lib_unit_tests.step);
