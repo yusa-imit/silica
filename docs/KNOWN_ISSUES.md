@@ -37,6 +37,23 @@ are in the file. A newer version reads them, and so does a larger `cache_size`.
 
 Queries that use such an index miss rows. Run `REINDEX DATABASE` once after the update.
 
+### Rejected and rolled back changes are in the file
+
+**Affects**: v1.0.0, v1.0.1
+
+After a reopen, the row of an INSERT that failed with a UNIQUE or PRIMARY KEY error is there. So are
+the changes of a transaction that was open when the database was closed. Such rows look like all
+others, so a newer version cannot remove them by itself. Look for duplicates with a query like
+`SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1` and delete what does not belong there.
+
+### Indexes miss rows after CREATE INDEX or UPDATE
+
+**Affects**: v1.0.0, v1.0.1
+
+CREATE INDEX leaves out the rows that the table has. UPDATE does not check UNIQUE, and then the
+index is wrong too. Run `REINDEX DATABASE` once after the update. It fails with
+`UniqueConstraintViolation` while a unique column has duplicates.
+
 ---
 
 ## Resolved Issues

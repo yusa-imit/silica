@@ -42,6 +42,9 @@ jobs:
         run: timeout 2400 zig build test  # 40 minute timeout (3200+ tests including integration)
         continue-on-error: false
 
+      - name: Compare with SQLite
+        run: timeout 600 zig build test-sqlite
+
       - name: Run Benchmarks
         run: zig build bench
         continue-on-error: true  # Don't fail CI on benchmark failures
