@@ -159,6 +159,24 @@ pub const Session = struct {
     }
 };
 
+/// An expression and its value as a text, or its error.
+pub const ExpressionCase = struct { []const u8, anyerror![]const u8 };
+
+pub fn expectCases(cases: []const ExpressionCase) !void {
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    for (cases) |case| {
+        const expression, const answer = case;
+        const sql = try std.mem.concat(allocator, u8, &.{ "SELECT ", expression });
+        defer allocator.free(sql);
+        if (answer) |text| {
+            try session.expect(sql, text);
+        } else |err| {
+            try session.expectError(err, sql);
+        }
+    }
+}
+
 fn print(value: Value, output: *Writer) !void {
     switch (value) {
         .null_value => try output.writeAll("NULL"),

@@ -4,7 +4,9 @@ const std = @import("std");
 const cast = @import("cast.zig");
 const joining = @import("joining.zig");
 const numeric = @import("numeric.zig");
-const Session = @import("answer_test.zig").Session;
+const answer_test = @import("answer_test.zig");
+const Session = answer_test.Session;
+const expectCases = answer_test.expectCases;
 const Value = @import("executor.zig").Value;
 const allocator = std.testing.allocator;
 
@@ -141,23 +143,6 @@ fn missingOperator(err: anyerror) !u8 {
 }
 
 // ── Values ──
-
-const Case = struct { []const u8, anyerror![]const u8 };
-
-fn expectCases(cases: []const Case) !void {
-    var session = try Session.init(&.{});
-    defer session.deinit();
-    for (cases) |case| {
-        const expression, const answer = case;
-        const sql = try std.mem.concat(allocator, u8, &.{ "SELECT ", expression });
-        defer allocator.free(sql);
-        if (answer) |text| {
-            try session.expect(sql, text);
-        } else |err| {
-            try session.expectError(err, sql);
-        }
-    }
-}
 
 test "integers that become too large are errors" {
     try expectCases(&.{
