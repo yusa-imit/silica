@@ -109,7 +109,7 @@ pub fn writeOverflowChain(
     defer pager.allocator.free(page_ids);
 
     for (0..num_pages) |i| {
-        page_ids[i] = try pager.allocPage();
+        page_ids[i] = try pool.allocPage();
     }
 
     // Write data into pages (forward order, linking each to the next)
@@ -176,7 +176,7 @@ pub fn readOverflowValue(
 
     while (current_page != 0 and offset < total_value_len) {
         const frame = try pool.fetchPage(current_page);
-        defer pool.unpinPage(current_page, false);
+        defer pool.unpinPage(frame.page_id, false);
 
         // Verify page type
         const hdr = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
@@ -209,11 +209,7 @@ pub fn readOverflowValue(
 
 /// Free all pages in an overflow chain starting at `first_page_id`.
 /// Follows the next-page pointers and frees each page back to the freelist.
-pub fn freeOverflowChain(
-    pool: *BufferPool,
-    pager: *Pager,
-    first_page_id: u32,
-) !void {
+pub fn freeOverflowChain(pool: *BufferPool, first_page_id: u32) !void {
     var current_page = first_page_id;
 
     while (current_page != 0) {
@@ -229,7 +225,7 @@ pub fn freeOverflowChain(
         const next_page = std.mem.readInt(u32, frame.data[PAGE_HEADER_SIZE..][0..4], .little);
         pool.unpinPage(current_page, false);
 
-        try pager.freePage(current_page);
+        try pool.freePage(current_page);
         current_page = next_page;
     }
 }
@@ -459,17 +455,17 @@ test "free overflow chain" {
     const pages_before = pager.page_count;
 
     // Free the chain
-    try freeOverflowChain(&pool, &pager, first_page);
+    try freeOverflowChain(&pool, first_page);
 
     // Allocating new pages should reuse freed ones
-    const new_page1 = try pager.allocPage();
-    const new_page2 = try pager.allocPage();
+    const new_page1 = try pool.allocPage();
+    const new_page2 = try pool.allocPage();
 
-    // The freed pages should be reused (page count shouldn't grow much)
-    _ = new_page1;
-    _ = new_page2;
-    // The total page count should not have grown since we freed and re-allocated
-    try std.testing.expect(pager.page_count <= pages_before);
+    // The chain is the only thing that was ever allocated, and it has two pages.
+    try std.testing.expect(new_page1 != new_page2);
+    try std.testing.expect(new_page1 >= first_page and new_page1 < pages_before);
+    try std.testing.expect(new_page2 >= first_page and new_page2 < pages_before);
+    try std.testing.expectEqual(pages_before, pager.page_count);
 }
 
 test "overflow chain - empty data returns zero" {
@@ -617,7 +613,7 @@ test "free and rewrite overflow chain" {
     const first1 = try writeOverflowChain(&pool, &pager, data1);
 
     // Free it
-    try freeOverflowChain(&pool, &pager, first1);
+    try freeOverflowChain(&pool, first1);
 
     // Write a different chain — should reuse pages
     const data2 = &@as([3000]u8, @splat('B'));
@@ -791,6 +787,6 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
     pool.unpinPage(bad_page_id, true);
 
     // Try to free this page as an overflow chain head — should return CorruptOverflowChain
-    const result = freeOverflowChain(&pool, &pager, bad_page_id);
+    const result = freeOverflowChain(&pool, bad_page_id);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }

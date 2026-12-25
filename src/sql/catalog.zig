@@ -36,6 +36,7 @@ const Cursor = btree_mod.Cursor;
 const BufferPool = buffer_pool_mod.BufferPool;
 const Pager = page_mod.Pager;
 const SCHEMA_ROOT_PAGE_ID = page_mod.SCHEMA_ROOT_PAGE_ID;
+const log = std.log.scoped(.catalog);
 
 pub const TableStats = stats_mod.TableStats;
 pub const ColumnStats = stats_mod.ColumnStats;
@@ -689,11 +690,80 @@ pub const Catalog = struct {
             pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
         }
 
-        return .{
+        var self: Catalog = .{
             .allocator = allocator,
             .tree = BTree.init(pool, SCHEMA_ROOT_PAGE_ID),
             .pool = pool,
         };
+        if (!is_new_db) try self.rejoinSchemaPages();
+        return self;
+    }
+
+    /// Bring back the tables that v1.0.x lost when it reopened a database with many of them.
+    ///
+    /// There, a full schema page 1 was split under a root on another page, but the next `open`
+    /// took page 1 for the root again and saw only the objects on it. The rest is still linked
+    /// from it, as the next leaves. This builds one tree of all of them, with its root on page 1.
+    fn rejoinSchemaPages(self: *Catalog) !void {
+        const saved_page = try self.allocator.alloc(u8, self.pool.pager.page_size);
+        defer self.allocator.free(saved_page);
+        {
+            const frame = try self.pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
+            defer self.pool.unpinPage(SCHEMA_ROOT_PAGE_ID, false);
+            const header = try frame.getHeader();
+            if (header.page_type != .leaf) return;
+            if (btree_mod.getNextLeaf(frame.data) == 0) return;
+            @memcpy(saved_page, frame.data);
+        }
+
+        var entries = std.ArrayListUnmanaged(Cursor.Entry).empty;
+        defer {
+            for (entries.items) |entry| {
+                self.allocator.free(entry.key);
+                self.allocator.free(entry.value);
+            }
+            entries.deinit(self.allocator);
+        }
+        self.readSchemaLeaves(&entries) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("cannot bring back the tables on later schema pages: {}", .{err});
+                return;
+            },
+        };
+
+        errdefer self.writeSchemaRoot(saved_page) catch {};
+        const empty_page = try self.allocator.alloc(u8, self.pool.pager.page_size);
+        defer self.allocator.free(empty_page);
+        btree_mod.initLeafPage(empty_page, self.pool.pager.page_size, SCHEMA_ROOT_PAGE_ID);
+        try self.writeSchemaRoot(empty_page);
+
+        for (entries.items) |entry| {
+            self.tree.insert(entry.key, entry.value) catch |err| switch (err) {
+                // Created again after it was lost: the leaves begin with what was written last.
+                error.DuplicateKey => {},
+                else => return err,
+            };
+        }
+    }
+
+    fn readSchemaLeaves(self: *Catalog, entries: *std.ArrayListUnmanaged(Cursor.Entry)) !void {
+        var cursor = Cursor.init(self.allocator, &self.tree);
+        defer cursor.deinit();
+        try cursor.seekFirst();
+        while (try cursor.next()) |entry| {
+            entries.append(self.allocator, entry) catch |err| {
+                self.allocator.free(entry.key);
+                self.allocator.free(entry.value);
+                return err;
+            };
+        }
+    }
+
+    fn writeSchemaRoot(self: *Catalog, contents: []const u8) !void {
+        const frame = try self.pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
+        defer self.pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
+        @memcpy(frame.data, contents);
     }
 
     /// Create a new table in the catalog.
@@ -813,17 +883,7 @@ pub const Catalog = struct {
             }
         }
 
-        // Allocate a new B+Tree root page for the table's row data.
-        // Write directly via pager (not buffer pool) since newly allocated pages
-        // have zero content which would fail header deserialization.
-        const pager = self.pool.pager;
-        const data_root_id = try pager.allocPage();
-        {
-            const raw = try pager.allocPageBuf();
-            defer pager.freePageBuf(raw);
-            btree_mod.initLeafPage(raw, pager.page_size, data_root_id);
-            try pager.writePage(data_root_id, raw);
-        }
+        const data_root_id = try BTree.create(self.pool);
 
         // Create secondary index B+Trees for PRIMARY KEY and UNIQUE columns
         var idx_list = std.ArrayListUnmanaged(IndexInfo).empty;
@@ -835,13 +895,7 @@ pub const Catalog = struct {
 
         for (columns, 0..) |col, ci| {
             if (col.flags.primary_key) {
-                const idx_root_id = try pager.allocPage();
-                {
-                    const raw = try pager.allocPageBuf();
-                    defer pager.freePageBuf(raw);
-                    btree_mod.initLeafPage(raw, pager.page_size, idx_root_id);
-                    try pager.writePage(idx_root_id, raw);
-                }
+                const idx_root_id = try BTree.create(self.pool);
                 try idx_list.append(self.allocator, .{
                     .column_name = col.name,
                     .column_index = @intCast(ci),
@@ -854,13 +908,7 @@ pub const Catalog = struct {
         // Create secondary index B+Trees for column-level UNIQUE columns
         for (columns, 0..) |col, ci| {
             if (col.flags.unique and !indexed_columns.contains(@intCast(ci))) {
-                const idx_root_id = try pager.allocPage();
-                {
-                    const raw = try pager.allocPageBuf();
-                    defer pager.freePageBuf(raw);
-                    btree_mod.initLeafPage(raw, pager.page_size, idx_root_id);
-                    try pager.writePage(idx_root_id, raw);
-                }
+                const idx_root_id = try BTree.create(self.pool);
                 try idx_list.append(self.allocator, .{
                     .column_name = col.name,
                     .column_index = @intCast(ci),
@@ -885,13 +933,7 @@ pub const Catalog = struct {
                 }
                 if (col_index) |ci| {
                     if (!indexed_columns.contains(ci)) {
-                        const idx_root_id = try pager.allocPage();
-                        {
-                            const raw = try pager.allocPageBuf();
-                            defer pager.freePageBuf(raw);
-                            btree_mod.initLeafPage(raw, pager.page_size, idx_root_id);
-                            try pager.writePage(idx_root_id, raw);
-                        }
+                        const idx_root_id = try BTree.create(self.pool);
                         try idx_list.append(self.allocator, .{
                             .column_name = col_name,
                             .column_index = ci,
@@ -8974,4 +9016,76 @@ test "backward compatibility: deserialize old format without composite_key defau
     try std.testing.expectEqual(false, idx.covering_storage);
     // CRITICAL: composite_key should default to false for backward compatibility
     try std.testing.expectEqual(false, idx.composite_key);
+}
+
+// ── Schema of many tables ─────────────────────
+
+/// Rearrange the schema pages as v1.0.x left them after a split: page 1 is the first leaf, and
+/// the root is on a page that nothing refers to.
+fn moveSchemaRootLikeV1(pool: *BufferPool) !void {
+    const root = try pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
+    defer pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
+    const root_header = try root.getHeader();
+    try std.testing.expectEqual(page_mod.PageType.internal, root_header.page_type);
+
+    const leaf_id = btree_mod.readInternalCell(root.data, pool.pager.page_size, 0).left_child;
+    const leaf = try pool.fetchPage(leaf_id);
+    defer pool.unpinPage(leaf_id, false);
+    var leaf_header = try leaf.getHeader();
+    try std.testing.expectEqual(page_mod.PageType.leaf, leaf_header.page_type);
+
+    @memcpy(root.data, leaf.data);
+    leaf_header.page_id = SCHEMA_ROOT_PAGE_ID;
+    leaf_header.serialize(root.data[0..page_mod.PAGE_HEADER_SIZE]);
+}
+
+test "Catalog: tables beyond the first schema page are found after a reopen" {
+    const allocator = std.testing.allocator;
+    var tc = try TestCatalog.setup(allocator, "test_catalog_many_tables.db");
+    defer tc.teardown(allocator);
+
+    const columns = [_]ColumnInfo{
+        .{ .name = "id", .column_type = .integer, .flags = .{ .primary_key = true } },
+        .{ .name = "description", .column_type = .text, .flags = .{} },
+    };
+    const table_count = 200;
+    var name_buffer: [32]u8 = undefined;
+    for (0..table_count) |i| {
+        const name = try std.fmt.bufPrint(&name_buffer, "table{d:0>4}", .{i});
+        try tc.catalog.createTable(name, &columns, &.{}, @intCast(1000 + i));
+    }
+
+    var reopened = try Catalog.init(allocator, tc.pool, false);
+    try expectTables(&reopened, table_count, table_count);
+
+    // A file of v1.0.x, where the user has created the last table once more.
+    try moveSchemaRootLikeV1(tc.pool);
+    var schema_page = BTree.init(tc.pool, SCHEMA_ROOT_PAGE_ID);
+    const value = try serializeTable(allocator, &columns, &.{}, 5000);
+    defer allocator.free(value);
+    try schema_page.insert("table0199", value);
+
+    for (0..2) |_| {
+        reopened = try Catalog.init(allocator, tc.pool, false);
+        try expectTables(&reopened, table_count, table_count - 1);
+        const last = try reopened.getTable("table0199");
+        defer last.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 5000), last.data_root_page_id);
+    }
+}
+
+/// Expect `count` tables, of which the first `original_count` have their first root page.
+fn expectTables(catalog: *Catalog, count: usize, original_count: usize) !void {
+    const allocator = std.testing.allocator;
+    const names = try catalog.listTables(allocator);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(count, names.len);
+    for (names[0..original_count], 0..) |name, i| {
+        const table = try catalog.getTable(name);
+        defer table.deinit(allocator);
+        try std.testing.expectEqual(1000 + i, table.data_root_page_id);
+    }
 }

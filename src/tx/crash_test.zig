@@ -412,3 +412,91 @@ test "crash: during recovery (double crash)" {
         try testing.expectEqualStrings("c", rows.items[2].values[1].text);
     }
 }
+
+/// Copy a file as the operating system has it when the process dies.
+fn copyFileIfExists(from: []const u8, to: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.copyFile(from, cwd, to, testing.io, .{}) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
+fn insertLongRows(db: *Database, first_id: usize, count: usize, letter: u8) !void {
+    const value: [5000]u8 = @splat(letter); // More than a page.
+    for (first_id..first_id + count) |id| {
+        var sql_buffer: [5100]u8 = undefined;
+        const sql =
+            try std.fmt.bufPrint(&sql_buffer, "INSERT INTO t VALUES ({d}, '{s}')", .{ id, &value });
+        try execSql(db, sql);
+    }
+}
+
+fn expectLongRows(db: *Database, letters: []const u8) !void {
+    var result = try db.exec("SELECT id, val FROM t ORDER BY id");
+    defer result.close(testing.allocator);
+    var rows = try materializeRows(testing.allocator, &result);
+    defer {
+        for (rows.items) |*row| row.deinit();
+        rows.deinit(testing.allocator);
+    }
+    try testing.expectEqual(letters.len, rows.items.len);
+    for (rows.items, letters, 0..) |row, letter, id| {
+        try testing.expectEqual(@as(i64, @intCast(id)), row.values[0].integer);
+        try testing.expectEqual(@as(usize, 5000), row.values[1].text.len);
+        try testing.expect(std.mem.allEqual(u8, row.values[1].text, letter));
+    }
+}
+
+test "crash: pages that an open transaction has freed are still in use" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir_path);
+    const db_path = try std.mem.concat(allocator, u8, &.{ dir_path, "/open.db" });
+    defer allocator.free(db_path);
+    const crashed_path = try std.mem.concat(allocator, u8, &.{ dir_path, "/crashed.db" });
+    defer allocator.free(crashed_path);
+
+    {
+        var db = try openTestDb(allocator, db_path);
+        defer db.close();
+        try execSql(&db, "CREATE TABLE t (id INTEGER, val TEXT)");
+        try insertLongRows(&db, 0, 10, 'a');
+    }
+    {
+        var db = try openTestDb(allocator, db_path);
+        defer db.close();
+        try execSql(&db, "BEGIN");
+        try execSql(&db, "DELETE FROM t");
+        try copyFileIfExists(db_path, crashed_path);
+        const wal_path = try std.mem.concat(allocator, u8, &.{ db_path, "-wal" });
+        defer allocator.free(wal_path);
+        const crashed_wal_path = try std.mem.concat(allocator, u8, &.{ crashed_path, "-wal" });
+        defer allocator.free(crashed_wal_path);
+        try copyFileIfExists(wal_path, crashed_wal_path);
+        try execSql(&db, "ROLLBACK");
+    }
+    for (0..2) |_| {
+        var db = try openTestDb(allocator, crashed_path);
+        defer db.close();
+        if (try countRows(&db) == 10) {
+            // Free the pages again, now for good, and use them.
+            inline for (.{ "9", "8", "7", "6", "5" }) |id| {
+                try execSql(&db, "DELETE FROM t WHERE id = " ++ id);
+            }
+            try insertLongRows(&db, 5, 10, 'b');
+        }
+        try expectLongRows(&db, "aaaaabbbbbbbbbb");
+    }
+}
+
+fn countRows(db: *Database) !i64 {
+    var result = try db.exec("SELECT count(*) FROM t");
+    defer result.close(testing.allocator);
+    var row = try result.rows.?.next() orelse return error.NoRow;
+    defer row.deinit();
+    return row.values[0].integer;
+}

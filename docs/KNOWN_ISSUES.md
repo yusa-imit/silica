@@ -14,6 +14,29 @@ transaction. DELETE and UPDATE report success and change nothing.
 Files of v1.0.x open as before. Rows that a DELETE left behind are still there, and DELETE works on
 them now. An UPDATE that did nothing has to be run again.
 
+### Pages of deleted rows are used twice
+
+**Affects**: v1.0.0, v1.0.1
+
+After many rows were deleted or rolled back, new rows can overwrite others. Rows get lost or show
+up twice, tables disappear, or a statement never ends.
+
+Tables that disappeared come back when a newer version opens the file. Rows that were overwritten
+are gone. Dump the tables and load them into a new file if a file shows signs of this.
+
+### Tables larger than the page cache cannot be read
+
+**Affects**: v1.0.0, v1.0.1
+
+A query that reads all rows of a table with more than about 8 MB fails with `StorageError`. The rows
+are in the file. A newer version reads them, and so does a larger `cache_size`.
+
+### Hash and GIN indexes are empty after a reopen
+
+**Affects**: v1.0.0, v1.0.1
+
+Queries that use such an index miss rows. Run `REINDEX DATABASE` once after the update.
+
 ---
 
 ## Resolved Issues
