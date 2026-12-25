@@ -771,8 +771,9 @@ pub const Connection = struct {
         defer self.allocator.free(fields);
 
         fields[0] = .{ .code = 'S', .value = "ERROR" };
-        fields[1] = .{ .code = 'C', .value = try self.getSQLState(err) };
-        fields[2] = .{ .code = 'M', .value = try self.getErrorMessage(err) };
+        const failure = silica.failure.describe(err);
+        fields[1] = .{ .code = 'C', .value = failure.sqlstate };
+        fields[2] = .{ .code = 'M', .value = failure.message };
 
         const err_resp = wire.ErrorResponse{ .fields = fields };
         try err_resp.write(writer);
@@ -862,44 +863,6 @@ pub const Connection = struct {
             return "SELECT"; // Placeholder
         }
         return "OK";
-    }
-
-    /// Map error to SQLSTATE code
-    fn getSQLState(self: *Connection, err: anyerror) ![]const u8 {
-        _ = self;
-        return switch (err) {
-            error.ParseError => "42601", // syntax_error
-            error.TableNotFound => "42P01", // undefined_table
-            error.ColumnNotFound => "42703", // undefined_column
-            error.DivisionByZero => "22012", // division_by_zero
-            error.OutOfMemory => "53200", // out_of_memory
-            error.StatementNotFound => "26000", // invalid_sql_statement_name
-            error.PortalNotFound => "34000", // invalid_cursor_name
-            error.ParameterCountMismatch => "07001", // wrong_number_of_parameters
-            error.DuplicateKey => "23505", // unique_violation
-            error.TableAlreadyExists => "42P07", // duplicate_table
-            error.SerializationFailure => "40001", // serialization_failure
-            error.DeadlockDetected => "40P01", // deadlock_detected
-            error.TransactionInProgress => "55P03", // lock_not_available
-            else => "XX000", // internal_error
-        };
-    }
-
-    /// Get human-readable error message
-    fn getErrorMessage(self: *Connection, err: anyerror) ![]const u8 {
-        _ = self;
-        return switch (err) {
-            error.ParseError => "syntax error",
-            error.TableNotFound => "table does not exist",
-            error.ColumnNotFound => "column does not exist",
-            error.DivisionByZero => "division by zero",
-            error.OutOfMemory => "out of memory",
-            error.StatementNotFound => "prepared statement does not exist",
-            error.PortalNotFound => "portal does not exist",
-            error.ParameterCountMismatch => "wrong number of parameters",
-            error.TransactionInProgress => "another connection is in a transaction",
-            else => "internal error",
-        };
     }
 };
 
@@ -1003,28 +966,6 @@ test "valueToText - null" {
     defer allocator.free(text);
 
     try std.testing.expectEqualStrings("NULL", text);
-}
-
-test "getSQLState - error mapping" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
-    defer db.close();
-
-    var conn = try Connection.init(allocator, &db, "user", "db");
-    defer conn.deinit();
-
-    const sqlstate = try conn.getSQLState(error.TableNotFound);
-    try std.testing.expectEqualStrings("42P01", sqlstate);
 }
 
 test "getCommandTag - OK" {
@@ -1703,34 +1644,6 @@ test "handleClose - nonexistent statement (no error)" {
     try std.testing.expectEqual(@as(u8, '3'), buf.written()[0]);
 }
 
-test "getSQLState - various errors" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate_all.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
-    defer db.close();
-
-    var conn = try Connection.init(allocator, &db, "user", "db");
-    defer conn.deinit();
-
-    try std.testing.expectEqualStrings("42601", try conn.getSQLState(error.ParseError));
-    try std.testing.expectEqualStrings("42703", try conn.getSQLState(error.ColumnNotFound));
-    try std.testing.expectEqualStrings("22012", try conn.getSQLState(error.DivisionByZero));
-    try std.testing.expectEqualStrings("53200", try conn.getSQLState(error.OutOfMemory));
-    try std.testing.expectEqualStrings("26000", try conn.getSQLState(error.StatementNotFound));
-    try std.testing.expectEqualStrings("34000", try conn.getSQLState(error.PortalNotFound));
-    try std.testing.expectEqualStrings("07001", try conn.getSQLState(error.ParameterCountMismatch));
-    try std.testing.expectEqualStrings("XX000", try conn.getSQLState(error.UnexpectedError));
-}
-
 test "SessionState - init with defaults" {
     const allocator = std.testing.allocator;
 
@@ -2038,33 +1951,6 @@ test "valueToText - blob with all byte values" {
 
     // Should be hex-encoded: \\x + 512 hex chars
     try std.testing.expect(result.len == 2 + 512 or result.len == 512);
-}
-
-test "getSQLState - comprehensive error mapping" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const db_path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_sqlstate_comprehensive.db", .{dir_path});
-
-    var db = try Database.open(std.testing.io, allocator, db_path, .{});
-    defer db.close();
-
-    var conn = try Connection.init(allocator, &db, "user", "db");
-    defer conn.deinit();
-
-    // Test additional error mappings
-    try std.testing.expectEqualStrings("23505", try conn.getSQLState(error.DuplicateKey));
-    try std.testing.expectEqualStrings("42P07", try conn.getSQLState(error.TableAlreadyExists));
-    try std.testing.expectEqualStrings("42P01", try conn.getSQLState(error.TableNotFound));
-    try std.testing.expectEqualStrings("40001", try conn.getSQLState(error.SerializationFailure));
-    try std.testing.expectEqualStrings("40P01", try conn.getSQLState(error.DeadlockDetected));
 }
 
 test "handleParse - very long statement name (255 chars)" {
