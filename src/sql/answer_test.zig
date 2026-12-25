@@ -2230,6 +2230,83 @@ test "a statement that fails leaves the database usable" {
     }
 }
 
+// ── CREATE TABLE AS ──
+
+test "CREATE TABLE AS takes the types from the query and not from the first row" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, n NUMERIC(6,2), v VARCHAR(3), d DATE, a INTEGER[])",
+        "INSERT INTO t VALUES (1, NULL, NULL, NULL, NULL), (2, 1.5, 'abc', '2024-02-29', '{1,2}')",
+        "CREATE TABLE c AS SELECT * FROM t ORDER BY id",
+        "INSERT INTO c VALUES ('3', '2.345', 'x', '2024-01-01', '{3}')",
+        "CREATE TABLE no_rows AS SELECT * FROM t WHERE false",
+        "INSERT INTO no_rows VALUES ('4', '4', 'y', '2024-01-02', '{4}')",
+        "CREATE TABLE made AS SELECT n * 1000 AS big, v || 'defg' AS long, id + 0.5 AS half, " ++
+            "CASE WHEN id = 1 THEN id ELSE 2.5 END AS mixed, 'x' AS word, NULL AS nothing " ++
+            "FROM t ORDER BY id",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM c ORDER BY id",
+        "1|NULL|NULL|NULL|NULL;2|1.50|abc|2024-02-29|{1,2};3|2.35|x|2024-01-01|{3}",
+    );
+    try session.expect("SELECT d + 1, a[1] FROM c WHERE id = 3", "2024-01-02|3");
+    try session.expect("SELECT * FROM no_rows", "4|4.00|y|2024-01-02|{4}");
+    try session.expect(
+        "SELECT * FROM made",
+        "NULL|NULL|1.5|1|x|NULL;1500.00|abcdefg|2.5|2.5|x|NULL",
+    );
+    try session.expectError(error.TypeMismatch, "INSERT INTO c (d) VALUES (1)");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO no_rows (v) VALUES ('abcd')");
+}
+
+test "CREATE TABLE AS takes all that a query can be" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, g TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'a'), (3, 'b')",
+        "CREATE TABLE sums AS WITH s AS (SELECT g, sum(id) AS total FROM t GROUP BY g) " ++
+            "SELECT * FROM s WHERE total > 2",
+        "CREATE TABLE both AS SELECT id FROM t UNION SELECT id + 2.5 FROM t",
+        "CREATE TABLE numbers AS WITH RECURSIVE r (i) AS " ++
+            "(SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 4) SELECT i, i * i AS square FROM r",
+        "CREATE VIEW w AS SELECT g, id FROM t",
+        "CREATE TABLE from_view AS SELECT * FROM w WHERE id IN (SELECT i FROM numbers WHERE i > 2)",
+        "CREATE TABLE ranks AS SELECT id, rank() OVER (ORDER BY g) FROM t",
+    });
+    defer session.deinit();
+    try session.expect("SELECT * FROM sums ORDER BY g", "a|3;b|3");
+    try session.expect("SELECT * FROM both ORDER BY id", "1;2;3;3.5;4.5;5.5");
+    try session.expect("SELECT sum(i), sum(square) FROM numbers", "10|30");
+    try session.expect("SELECT * FROM from_view", "b|3");
+    try session.expect("SELECT * FROM ranks ORDER BY id", "1|1;2|1;3|3");
+    // The names have to be different, and what fails leaves no table.
+    try session.expectError(error.AnalysisError, "CREATE TABLE two AS SELECT 1, 2");
+    try session.expectError(error.DivisionByZero, "CREATE TABLE bad AS SELECT 1 / (id - 2) FROM t");
+    try session.expectError(error.AnalysisError, "SELECT * FROM bad");
+    try session.expectError(error.TableAlreadyExists, "CREATE TABLE t AS SELECT 1");
+    try session.run("CREATE TABLE IF NOT EXISTS t AS SELECT 1");
+    try session.expect("SELECT count(*) FROM t", "3");
+}
+
+test "CREATE TABLE AS reads the rows of its transaction and changes with it" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1)",
+        "BEGIN",
+        "INSERT INTO t VALUES (2)",
+        "CREATE TABLE c AS SELECT id FROM t",
+        "INSERT INTO c VALUES (3)",
+        "UPDATE c SET id = id + 10 WHERE id < 3",
+        "DELETE FROM c WHERE id = 11",
+        "COMMIT",
+        "BEGIN",
+        "CREATE TABLE gone AS SELECT id FROM t",
+        "ROLLBACK",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM c ORDER BY id", "3;12");
+    try session.expect("SELECT count(*) FROM gone", "0");
+}
+
 test "LIKE and NOT leave AND and OR to the condition around them" {
     var session = try Session.init(&.{
         "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT, x INTEGER, ok BOOLEAN)",

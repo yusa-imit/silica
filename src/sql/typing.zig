@@ -365,10 +365,7 @@ const Typing = struct {
         for (columns, info.columns) |*to, *column| to.* = .{
             .table = alias orelse name,
             .name = try arena.dupe(u8, column.name),
-            .type = .{
-                .column_type = column.column_type,
-                .modifier = .{ .element = column.modifier.element },
-            },
+            .type = .ofColumn(column),
         };
         return columns;
     }
@@ -512,7 +509,7 @@ const Typing = struct {
         if (inner.* != .bind_parameter) return;
         if (inner.bind_parameter >= self.parameters.len) return;
         const parameter = &self.parameters[inner.bind_parameter];
-        if (!isTyped(parameter.*)) parameter.* = target;
+        if (!isTyped(parameter.*)) parameter.* = withoutLimits(target);
     }
 
     fn typesOf(
@@ -533,7 +530,17 @@ const Typing = struct {
         return target;
     }
 
+    /// The type of a value. What an operator or a function makes of a NUMERIC(4, 2) or a VARCHAR(4)
+    /// does not have to fit into it.
     fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
+        const target = try self.typeWithLimits(expr, scope);
+        return switch (expr.*) {
+            .column_ref, .paren, .cast, .subquery => target,
+            else => withoutLimits(target),
+        };
+    }
+
+    fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
         switch (expr.*) {
             .integer_literal => return plain(.integer),
             .float_literal => return plain(.real),
@@ -761,6 +768,13 @@ fn arrayOf(element: Target) Target {
     return .{ .column_type = .array, .modifier = .{ .element = element.column_type } };
 }
 
+fn withoutLimits(target: Target) Target {
+    return .{
+        .column_type = target.column_type,
+        .modifier = .{ .element = target.modifier.element },
+    };
+}
+
 fn elementOf(array: Target) Target {
     return if (array.column_type == .array) plain(array.modifier.element) else untyped;
 }
@@ -768,7 +782,8 @@ fn elementOf(array: Target) Target {
 /// The type of a place where values of both types can be.
 fn common(a: Target, b: Target) Target {
     if (!isTyped(a)) return b;
-    if (!isTyped(b) or a.column_type == b.column_type) return a;
+    if (!isTyped(b) or std.meta.eql(a, b)) return a;
+    if (a.column_type == b.column_type) return withoutLimits(a);
     if (isNumber(a.column_type) and isNumber(b.column_type)) {
         for ([_]ColumnType{ .real, .numeric }) |wider| {
             if (a.column_type == wider or b.column_type == wider) return plain(wider);
