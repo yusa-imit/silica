@@ -50,9 +50,10 @@ others, so a newer version cannot remove them by itself. Look for duplicates wit
 
 **Affects**: v1.0.0, v1.0.1
 
-CREATE INDEX leaves out the rows that the table has. UPDATE does not check UNIQUE, and then the
-index is wrong too. Run `REINDEX DATABASE` once after the update. It fails with
-`UniqueConstraintViolation` while a unique column has duplicates.
+CREATE INDEX leaves out the rows that the table has. An index that is not unique has only one row for
+each value. UPDATE does not check UNIQUE, and then the index is wrong too. Run `REINDEX DATABASE`
+once after the update. It fails with `UniqueConstraintViolation` while a unique column has
+duplicates.
 
 ---
 
