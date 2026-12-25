@@ -3,22 +3,21 @@
 # listed entry may only shrink; a function that grows past its recorded
 # limit, or a newly-offending function/file, fails the build.
 # `line_length` entries cap the number of lines over 100 columns per file.
-function_length:src/cli.zig:main:228
+function_length:src/cli.zig:main:224
 function_length:src/cli.zig:handleDotCommand:419
 function_length:src/tui.zig:renderUI:183
 function_length:src/tui.zig:renderCompletionPopup:105
 function_length:src/sql/catalog.zig:serializeTableFull:111
-function_length:src/sql/catalog.zig:deserializeTable:219
+function_length:src/sql/catalog.zig:deserializeTable:214
 function_length:src/sql/executor.zig:serializeValue:111
 function_length:src/sql/executor.zig:deserializeValue:106
-function_length:src/sql/executor.zig:evalExpr:254
+function_length:src/sql/executor.zig:evalExpr:237
 function_length:src/sql/executor.zig:evalArithmetic:123
-function_length:src/sql/executor.zig:evalCast:112
 function_length:src/sql/executor.zig:toCharTimestamp:230
 function_length:src/sql/executor.zig:toCharNumber:109
-function_length:src/sql/executor.zig:evalFunctionCall:3857
+function_length:src/sql/executor.zig:evalFunctionCall:3842
 function_length:src/sql/tokenizer.zig:lookupKeyword:262
-function_length:src/sql/planner.zig:deriveOutputSchemaFromNode:187
+function_length:src/sql/planner.zig:deriveOutputSchemaFromNode:181
 function_length:src/tx/jepsen_test.zig:phantomReadTest:132
 function_length:src/tx/jepsen_test.zig:dirtyReadTest:80
 function_length:src/tx/jepsen_test.zig:nonRepeatableReadTest:101

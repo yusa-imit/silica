@@ -239,6 +239,8 @@ pub const WindowFunctionExpr = struct {
     args: []const *const Expr = &.{},
     /// DISTINCT in function args (e.g., COUNT(DISTINCT x) OVER ...)
     distinct: bool = false,
+    /// FILTER (WHERE ...) before OVER
+    filter_clause: ?*const Expr = null,
     /// PARTITION BY expressions
     partition_by: []const *const Expr = &.{},
     /// ORDER BY within the window

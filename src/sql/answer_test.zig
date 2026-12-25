@@ -37,10 +37,36 @@ const Session = struct {
 
     fn expect(self: *Session, sql: []const u8, answer: []const u8) !void {
         errdefer std.log.err("{s}", .{sql});
-        var output: Writer.Allocating = .init(allocator);
-        defer output.deinit();
         var result = try self.db.exec(sql);
         defer result.close(allocator);
+        try expectRows(&result, answer);
+    }
+
+    /// Executes `sql` as a prepared statement, twice where it only reads: the first execution must
+    /// not leave its values in the plan.
+    fn expectBound(
+        self: *Session,
+        sql: []const u8,
+        parameters: []const Value,
+        answer: []const u8,
+    ) !void {
+        errdefer std.log.err("{s}", .{sql});
+        var statement = try self.db.prepare(allocator, sql);
+        defer statement.close();
+        if (std.mem.startsWith(u8, sql, "SELECT")) {
+            for (0..parameters.len) |i| try statement.bind(i, .null_value);
+            var result = statement.execute() catch return error.UnexpectedError;
+            result.close(allocator);
+        }
+        for (parameters, 0..) |parameter, i| try statement.bind(i, parameter);
+        var result = try statement.execute();
+        defer result.close(allocator);
+        try expectRows(&result, answer);
+    }
+
+    fn expectRows(result: *engine_mod.QueryResult, answer: []const u8) !void {
+        var output: Writer.Allocating = .init(allocator);
+        defer output.deinit();
         var rows = result.rows orelse return error.NoRows;
         var rows_count: u32 = 0;
         while (try rows.next()) |next_row| : (rows_count += 1) {
@@ -1231,4 +1257,578 @@ test "COPY refuses options that it does not have" {
         try session.expectError(error.ParseError, "COPY t TO '/nowhere/t.csv' (" ++ option ++ ")");
     }
     try session.expectError(error.ParseError, "COPY (SELECT 1) FROM '/nowhere/t.csv'");
+}
+
+test "each aggregate of a query has a value of its own" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, n NUMERIC, t " ++
+            "TEXT, g TEXT, d DATE, o BOOLEAN)",
+        "INSERT INTO a VALUES (1, 10, 3, '1.50', 'b', 'p', '2024-01-02', TRUE), (2, 20, " ++
+            "NULL, '2.25', 'a', 'q', '2024-01-01', FALSE), (3, 30, 5, NULL, 'c', 'p', " ++
+            "'2024-03-01', NULL), (4, NULL, 7, '0.10', NULL, NULL, NULL, TRUE), (5, 20, 1, " ++
+            "'9.99', 'a', 'q', '2023-12-31', TRUE)",
+        "CREATE TABLE empty (k INTEGER, v INTEGER)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT sum(id), sum(x) FROM a", "15|80");
+    try session.expect(
+        "SELECT max(x), min(x), max(id), min(t), max(t), max(d), min(d), max(n) FROM a",
+        "30|10|5|a|c|2024-03-01|2023-12-31|9.99",
+    );
+    try session.expect(
+        "SELECT count(*), count(x), count(DISTINCT x), count(t), count(DISTINCT t) FROM a",
+        "5|4|3|4|3",
+    );
+    try session.expect(
+        "SELECT sum(x) + 1, sum(x) * 2 - sum(y), abs(sum(y) - 100) FROM a",
+        "81|144|84",
+    );
+    try session.expect(
+        "SELECT sum(n), sum(DISTINCT x), sum(CASE WHEN x > 15 THEN 1 ELSE 0 END) FROM a",
+        "13.84|60|3",
+    );
+    try session.expect(
+        "SELECT sum(x) FILTER (WHERE y > 3), sum(x) FILTER (WHERE y < 3), count(*) " ++
+            "FILTER (WHERE o) FROM a",
+        "30|20|3",
+    );
+    try session.expect(
+        "SELECT string_agg(t, ',' ORDER BY id), string_agg(t, ',' ORDER BY t DESC, id) FROM a",
+        "b,a,c,a|c,b,a,a",
+    );
+    try session.expect(
+        "SELECT array_agg(x ORDER BY id), json_agg(t ORDER BY id DESC) FROM a",
+        "{10,20,30,NULL,20}|[\"a\", null, \"c\", \"a\", \"b\"]",
+    );
+    try session.expect(
+        "SELECT string_agg(DISTINCT t, '-'), bool_and(o), bool_or(o) FROM a",
+        "a-b-c|f|t",
+    );
+    try session.expect(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x), percentile_disc(0.5) " ++
+            "WITHIN GROUP (ORDER BY y DESC), mode() WITHIN GROUP (ORDER BY x) FROM a",
+        "20|5|20",
+    );
+    try session.expect(
+        "SELECT CASE WHEN count(*) > 3 THEN 'many' ELSE 'few' END, max(x) IN (30, 40), " ++
+            "sum(x) BETWEEN 10 AND 20 FROM a",
+        "many|t|f",
+    );
+    try session.expect(
+        "SELECT count(*), sum(v), max(v), count(v), coalesce(sum(v), 0), array_agg(v) FROM empty",
+        "0|NULL|NULL|0|0|NULL",
+    );
+    try session.expect("SELECT k, sum(v) FROM empty GROUP BY k", "");
+    try session.expect(
+        "SELECT max(a.x), max(b.x), min(b.id) FROM a JOIN a AS b ON a.id = b.id + 1",
+        "30|30|1",
+    );
+    try session.expect(
+        "SELECT (SELECT count(*) FROM empty), count(*), (SELECT max(b.id) FROM a b) FROM a",
+        "0|5|5",
+    );
+}
+
+test "HAVING and ORDER BY take aggregates that SELECT does not name" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, g TEXT)",
+        "INSERT INTO a VALUES (1, 10, 3, 'p'), (2, 20, NULL, 'q'), (3, 30, 5, 'p'), (4, " ++
+            "NULL, 7, NULL), (5, 20, 1, 'q')",
+    });
+    defer session.deinit();
+    try session.expect("SELECT g FROM a GROUP BY g HAVING sum(x) > 40 ORDER BY g", "");
+    try session.expect(
+        "SELECT g FROM a GROUP BY g HAVING count(*) > 1 AND min(y) < 5 ORDER BY g",
+        "p;q",
+    );
+    try session.expect(
+        "SELECT g, count(*) FROM a GROUP BY g HAVING g IS NOT NULL ORDER BY count(*), g DESC",
+        "q|2;p|2",
+    );
+    try session.expect("SELECT g FROM a GROUP BY g ORDER BY max(x) - min(x), g", "q;p;NULL");
+    try session.expect(
+        "SELECT g, sum(x) FROM a GROUP BY g ORDER BY sum(x) DESC NULLS LAST, max(id) DESC",
+        "q|40;p|40;NULL|NULL",
+    );
+    try session.expect("SELECT sum(x) FROM a HAVING count(*) > 10", "");
+    try session.expect("SELECT 1 FROM a HAVING count(*) > 1", "1");
+    try session.expect(
+        "SELECT g FROM a GROUP BY g HAVING count(*) = (SELECT max(id) - 3 FROM a) ORDER BY g",
+        "p;q",
+    );
+    try session.expect(
+        "SELECT g, (SELECT max(b.x) FROM a b WHERE b.g = a.g), count(*) FROM a GROUP BY " ++
+            "g ORDER BY 1",
+        "p|30|2;q|20|2;NULL|NULL|1",
+    );
+}
+
+test "GROUP BY takes positions, aliases and expressions" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, g TEXT)",
+        "INSERT INTO a VALUES (1, 10, 3, 'p'), (2, 20, NULL, 'q'), (3, 30, 5, 'p'), (4, " ++
+            "NULL, 7, NULL), (5, 20, 1, 'q')",
+        "CREATE TABLE dep (g TEXT PRIMARY KEY, label TEXT)",
+        "INSERT INTO dep VALUES ('p', 'Pee'), ('q', 'Queue')",
+    });
+    defer session.deinit();
+    try session.expect("SELECT g, count(*) FROM a GROUP BY 1 ORDER BY 1 DESC", "NULL|1;q|2;p|2");
+    try session.expect(
+        "SELECT upper(g) AS u, count(*) FROM a GROUP BY u ORDER BY 1",
+        "P|2;Q|2;NULL|1",
+    );
+    try session.expect(
+        "SELECT upper(g) || '!', length(upper(g)) FROM a GROUP BY upper(g) ORDER BY upper(g)",
+        "P!|1;Q!|1;NULL|NULL",
+    );
+    try session.expect(
+        "SELECT x + 1 + 1, count(*) FROM a GROUP BY x + 1 ORDER BY 1",
+        "12|1;22|2;32|1;NULL|1",
+    );
+    try session.expect(
+        "SELECT (x + 1) * 2, count(*) FROM a GROUP BY (x + 1) ORDER BY 1",
+        "22|1;42|2;62|1;NULL|1",
+    );
+    try session.expect("SELECT a.g, count(*) FROM a GROUP BY g ORDER BY a.g", "p|2;q|2;NULL|1");
+    try session.expect(
+        "SELECT x, y FROM a GROUP BY id ORDER BY id",
+        "10|3;20|NULL;30|5;NULL|7;20|1",
+    );
+    try session.expect(
+        "SELECT dep.label, count(*), sum(a.x) FROM a JOIN dep ON a.g = dep.g GROUP BY " ++
+            "dep.g ORDER BY 1",
+        "Pee|2|40;Queue|2|40",
+    );
+    try session.expect(
+        "SELECT g, sum(x) FROM a GROUP BY ROLLUP (g) ORDER BY g, 2",
+        "p|40;q|40;NULL|80;NULL|NULL",
+    );
+    try session.expect(
+        "SELECT g, y, sum(x), grouping(g), grouping(g, y) FROM a GROUP BY GROUPING SETS " ++
+            "((g), (y), ()) ORDER BY 4, 5, 1, 2",
+        "p|NULL|40|0|1;q|NULL|40|0|1;NULL|NULL|NULL|0|1;NULL|1|20|1|2;NULL|3|10|1|2;" ++
+            "NULL|5|30|1|2;NULL|7|NULL|1|2;NULL|NULL|20|1|2;NULL|NULL|80|1|3",
+    );
+    try session.expect(
+        "SELECT g, count(*) FROM a GROUP BY CUBE (g) HAVING count(*) > 1 ORDER BY 2, 1",
+        "p|2;q|2;NULL|5",
+    );
+    try session.expect(
+        "SELECT s.total FROM (SELECT g, sum(x) AS total FROM a GROUP BY g) s WHERE " ++
+            "s.total > 30 ORDER BY 1",
+        "40;40",
+    );
+    try session.expect(
+        "WITH c AS (SELECT g AS q, x FROM a) SELECT q, sum(x), max(x) FROM c GROUP BY q " ++
+            "ORDER BY 1",
+        "p|40|30;q|40|20;NULL|NULL|NULL",
+    );
+}
+
+test "a column that has no single value in its group is an error" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, g TEXT, d DATE)",
+        "INSERT INTO a VALUES (1, 10, 'p', '2024-01-02'), (2, 20, 'q', '2024-01-01'), " ++
+            "(3, 30, 'p', '2024-03-01')",
+    });
+    defer session.deinit();
+    try session.expectError(error.PlanError, "SELECT x FROM a GROUP BY g");
+    try session.expectError(error.PlanError, "SELECT g AS x, count(*) FROM a GROUP BY x");
+    try session.expectError(error.PlanError, "SELECT g, x, count(*) FROM a GROUP BY g");
+    try session.expectError(error.PlanError, "SELECT g, sum(x) FROM a");
+    try session.expectError(error.PlanError, "SELECT x FROM a HAVING true");
+    try session.expectError(error.PlanError, "SELECT count(*) FROM a ORDER BY id");
+    try session.expectError(error.PlanError, "SELECT x, count(*) FROM a GROUP BY 3");
+    try session.expectError(error.PlanError, "SELECT x FROM a GROUP BY sum(x)");
+    try session.expectError(error.PlanError, "SELECT x, count(*) FROM a GROUP BY 'a', x");
+    try session.expectError(error.PlanError, "SELECT sum(x) FROM a WHERE sum(x) > 1");
+    try session.expectError(error.PlanError, "SELECT sum(sum(x)) FROM a");
+    try session.expectError(error.PlanError, "SELECT grouping(x), count(*) FROM a GROUP BY g");
+    try session.expectError(error.PlanError, "SELECT max(x, id) FROM a");
+    try session.expectError(error.PlanError, "SELECT sum() FROM a");
+    try session.expectError(error.PlanError, "SELECT count() FROM a");
+    try session.expectError(error.TypeError, "SELECT sum(g) FROM a");
+    try session.expectError(error.TypeError, "SELECT sum(d) FROM a");
+    try session.expectError(error.DivisionByZero, "SELECT sum(x / 0) FROM a");
+}
+
+test "ORDER BY takes positions, aliases and expressions" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+        "INSERT INTO a VALUES (1, 10, 3), (2, 20, NULL), (3, 30, 5), (4, NULL, 7), (5, 20, 1)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT -id AS m FROM a ORDER BY 1", "-5;-4;-3;-2;-1");
+    try session.expect("SELECT x AS id, id AS x FROM a ORDER BY x", "10|1;20|2;30|3;NULL|4;20|5");
+    try session.expect(
+        "SELECT x AS y, y AS x FROM a GROUP BY x, y ORDER BY y, x",
+        "10|3;20|1;20|NULL;30|5;NULL|7",
+    );
+    try session.expect(
+        "SELECT * FROM a ORDER BY 2, 1 DESC",
+        "1|10|3;5|20|1;2|20|NULL;3|30|5;4|NULL|7",
+    );
+    try session.expect(
+        "SELECT id, x FROM a ORDER BY 2 DESC NULLS LAST, 1",
+        "3|30;2|20;5|20;1|10;4|NULL",
+    );
+    try session.expect("SELECT id FROM a ORDER BY x - y, id", "1;5;3;2;4");
+    try session.expect("SELECT DISTINCT x FROM a ORDER BY 1 DESC", "NULL;30;20;10");
+    try session.expect(
+        "SELECT DISTINCT ON (x) x, id FROM a ORDER BY x, id DESC",
+        "10|1;20|5;30|3;NULL|4",
+    );
+    try session.expect(
+        "SELECT DISTINCT ON (1) x, id FROM a ORDER BY 1, 2",
+        "10|1;20|2;30|3;NULL|4",
+    );
+    try session.expect(
+        "SELECT DISTINCT x FROM a ORDER BY x FETCH FIRST 2 ROWS WITH TIES",
+        "10;20",
+    );
+    try session.expect(
+        "SELECT id, x FROM a WHERE x IS NOT NULL ORDER BY x DESC FETCH FIRST 2 ROWS WITH TIES",
+        "3|30;2|20;5|20",
+    );
+    try session.expect(
+        "SELECT id, (SELECT b.x + a.id AS s FROM a b ORDER BY s DESC NULLS LAST LIMIT 1) " ++
+            "FROM a ORDER BY id",
+        "1|31;2|32;3|33;4|34;5|35",
+    );
+    try session.expect(
+        "SELECT id FROM a UNION SELECT x FROM a ORDER BY 1 DESC",
+        "NULL;30;20;10;5;4;3;2;1",
+    );
+    try session.expect(
+        "SELECT id AS z FROM a UNION ALL SELECT x FROM a ORDER BY z LIMIT 3",
+        "1;2;3",
+    );
+    try session.expectError(error.PlanError, "SELECT id, x FROM a ORDER BY 3");
+    try session.expectError(error.PlanError, "SELECT id, x FROM a ORDER BY 0");
+    try session.expectError(error.PlanError, "SELECT id, x FROM a ORDER BY 'x'");
+    try session.expectError(error.PlanError, "SELECT id AS k, x AS k FROM a ORDER BY k");
+    try session.expectError(error.PlanError, "SELECT DISTINCT x FROM a ORDER BY y");
+    try session.expectError(error.PlanError, "SELECT DISTINCT ON (x) x, y FROM a ORDER BY y");
+    try session.expectError(
+        error.AnalysisError,
+        "SELECT id FROM a UNION SELECT x FROM a ORDER BY id + 1",
+    );
+    try session.expectError(error.ParseError, "SELECT id FROM a FETCH FIRST 2 ROWS WITH TIES");
+    try session.expectError(error.DivisionByZero, "SELECT x FROM a ORDER BY 1 / (id - 1)");
+}
+
+test "set operations go from left to right, and INTERSECT first" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, NULL), (5, 20)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5",
+        "1;2;3;4;5",
+    );
+    try session.expect("SELECT 1 EXCEPT SELECT 1 UNION SELECT 2", "2");
+    try session.expect(
+        "SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 2 UNION ALL SELECT 5",
+        "1;2;5",
+    );
+    try session.expect("SELECT 1 UNION SELECT 1 UNION ALL SELECT 1", "1;1");
+    try session.expect("SELECT 1 UNION ALL SELECT 1 UNION SELECT 1", "1");
+    try session.expect(
+        "SELECT DISTINCT x FROM a UNION ALL SELECT id FROM a WHERE id = 1 ORDER BY 1",
+        "1;10;20;30;NULL",
+    );
+    try session.expect("SELECT count(*) FROM a UNION SELECT max(x) FROM a ORDER BY 1", "5;30");
+    try session.expect(
+        "SELECT id, x FROM a UNION SELECT x, id FROM a WHERE x > 25 ORDER BY 2 DESC, 1",
+        "4|NULL;3|30;2|20;5|20;1|10;30|3",
+    );
+    try session.expectError(error.AnalysisError, "SELECT 1, 2 UNION SELECT 1");
+}
+
+test "window functions" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, g TEXT)",
+        "INSERT INTO a VALUES (1, 10, 'p'), (2, 20, 'q'), (3, 30, 'p'), (4, NULL, NULL), " ++
+            "(5, 20, 'q')",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT id, row_number() OVER (ORDER BY id), row_number() OVER (ORDER BY id " ++
+            "DESC) FROM a ORDER BY id",
+        "1|1|5;2|2|4;3|3|3;4|4|2;5|5|1",
+    );
+    try session.expect(
+        "SELECT id, sum(x) OVER (PARTITION BY g ORDER BY id) + 1, sum(id) OVER (ORDER BY " ++
+            "id) FROM a ORDER BY id",
+        "1|11|1;2|21|3;3|41|6;4|NULL|10;5|41|15",
+    );
+    try session.expect(
+        "SELECT *, row_number() OVER (ORDER BY id DESC) AS rn FROM a ORDER BY rn",
+        "5|20|q|1;4|NULL|NULL|2;3|30|p|3;2|20|q|4;1|10|p|5",
+    );
+    try session.expect(
+        "SELECT id FROM a ORDER BY row_number() OVER (ORDER BY id DESC)",
+        "5;4;3;2;1",
+    );
+    try session.expect(
+        "SELECT g, sum(x), rank() OVER (ORDER BY sum(x) DESC NULLS LAST) FROM a GROUP BY " ++
+            "g ORDER BY 3, 1",
+        "p|40|1;q|40|1;NULL|NULL|3",
+    );
+    try session.expect(
+        "SELECT g, sum(sum(x)) OVER (ORDER BY g) FROM a GROUP BY g ORDER BY 1",
+        "p|40;q|80;NULL|80",
+    );
+    try session.expect(
+        "SELECT id, lag(x) OVER (ORDER BY id), lead(x) OVER (ORDER BY id), lag(x, 2, 0) " ++
+            "OVER (ORDER BY id) FROM a ORDER BY id",
+        "1|NULL|20|0;2|10|30|0;3|20|NULL|10;4|30|20|20;5|NULL|NULL|30",
+    );
+    try session.expect(
+        "SELECT id, rank() OVER (ORDER BY x DESC), dense_rank() OVER (ORDER BY x), " ++
+            "cume_dist() OVER (ORDER BY x), ntile(2) OVER (ORDER BY id) FROM a ORDER BY id",
+        "1|5|1|0.2|1;2|3|2|0.6|1;3|2|3|0.8|1;4|1|4|1|2;5|3|2|0.6|2",
+    );
+    try session.expect(
+        "SELECT id, first_value(id) OVER w, last_value(id) OVER w, nth_value(id, 2) OVER " ++
+            "w FROM a WINDOW w AS (ORDER BY id) ORDER BY id",
+        "1|1|1|NULL;2|1|2|2;3|1|3|2;4|1|4|2;5|1|5|2",
+    );
+    try session.expect(
+        "SELECT id, count(*) FILTER (WHERE x > 10) OVER (ORDER BY id), string_agg(g, " ++
+            "',') OVER (ORDER BY id) FROM a ORDER BY id",
+        "1|0|p;2|1|p,q;3|2|p,q,p;4|2|p,q,p;5|3|p,q,p,q",
+    );
+    try session.expect("SELECT DISTINCT count(*) OVER (PARTITION BY g) FROM a ORDER BY 1", "1;2");
+    try session.expect(
+        "SELECT s.id FROM (SELECT id, row_number() OVER (PARTITION BY g ORDER BY x DESC, " ++
+            "id) AS rn FROM a) s WHERE s.rn = 1 ORDER BY 1",
+        "2;3;4",
+    );
+    try session.expect("SELECT id, row_number() OVER () FROM a WHERE id > 100", "");
+    try session.expectError(
+        error.PlanError,
+        "SELECT id FROM a WHERE row_number() OVER (ORDER BY id) = 1",
+    );
+    try session.expectError(
+        error.PlanError,
+        "SELECT row_number() OVER (ORDER BY row_number() OVER ()) FROM a",
+    );
+    try session.expectError(error.PlanError, "SELECT sum(row_number() OVER ()) FROM a");
+    try session.expectError(error.PlanError, "SELECT id, row_number() OVER nowhere FROM a");
+    try session.expectError(error.PlanError, "SELECT id, count(DISTINCT x) OVER () FROM a");
+    try session.expectError(
+        error.AnalysisError,
+        "SELECT id, row_number() OVER (ORDER BY typo) FROM a",
+    );
+    try session.expectError(error.PlanError, "SELECT id, foo() OVER () FROM a");
+    try session.expectError(
+        error.DivisionByZero,
+        "SELECT row_number() OVER (ORDER BY x / 0) FROM a",
+    );
+}
+
+test "frames of window functions" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, NULL), (5, 20)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY x) FROM a ORDER BY id",
+        "1|1;2|8;3|11;4|15;5|8",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " ++
+            "FROM a ORDER BY id",
+        "1|3;2|6;3|9;4|12;5|9",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) " ++
+            "FROM a ORDER BY id",
+        "1|NULL;2|1;3|3;4|6;5|9",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) " ++
+            "FROM a ORDER BY id",
+        "1|9;2|12;3|9;4|5;5|NULL",
+    );
+    try session.expect(
+        "SELECT id, max(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) " ++
+            "FROM a ORDER BY id",
+        "1|NULL;2|10;3|20;4|30;5|NULL",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN 10 PRECEDING AND CURRENT " ++
+            "ROW) FROM a ORDER BY id",
+        "1|1;2|3;3|3;4|1;5|3",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x DESC RANGE BETWEEN 10 PRECEDING AND 0 " ++
+            "FOLLOWING) FROM a ORDER BY id",
+        "1|3;2|3;3|1;4|1;5|3",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN 5 FOLLOWING AND 15 " ++
+            "FOLLOWING) FROM a ORDER BY id",
+        "1|2;2|1;3|0;4|1;5|1",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x NULLS FIRST RANGE BETWEEN UNBOUNDED " ++
+            "PRECEDING AND 5 FOLLOWING) FROM a ORDER BY id",
+        "1|2;2|4;3|5;4|1;5|4",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT " ++
+            "ROW) FROM a ORDER BY id",
+        "1|1;2|3;3|3;4|2;5|3",
+    );
+    try session.expect(
+        "SELECT id, count(*) OVER (ORDER BY x GROUPS BETWEEN 1 FOLLOWING AND 1 " ++
+            "FOLLOWING) FROM a ORDER BY id",
+        "1|2;2|1;3|1;4|0;5|1",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY x, id ROWS BETWEEN UNBOUNDED PRECEDING AND " ++
+            "UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM a ORDER BY id",
+        "1|14;2|13;3|12;4|11;5|10",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND " ++
+            "UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM a ORDER BY id",
+        "1|14;2|8;3|12;4|11;5|8",
+    );
+    try session.expect(
+        "SELECT id, sum(id) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND " ++
+            "UNBOUNDED FOLLOWING EXCLUDE TIES) FROM a ORDER BY id",
+        "1|15;2|10;3|15;4|15;5|13",
+    );
+    try session.expectError(
+        error.ValueOutOfRange,
+        "SELECT id, sum(x) OVER (ORDER BY id ROWS -1 PRECEDING) FROM a",
+    );
+    try session.expectError(
+        error.ValueOutOfRange,
+        "SELECT id, ntile(0) OVER (ORDER BY id) FROM a",
+    );
+}
+
+test "a parameter counts wherever it stands" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, g TEXT, t TEXT)",
+        "INSERT INTO a VALUES (1, 10, 'p', 'b'), (2, 20, 'q', NULL), (3, 30, 'p', 'Bc'), " ++
+            "(4, NULL, NULL, 'd'), (5, 20, 'q', 'cb')",
+    });
+    defer session.deinit();
+    const Case = struct { []const u8, []const Value, []const u8 };
+    const cases = [_]Case{
+        .{
+            "SELECT id FROM a ORDER BY (id - $1) * (id - $1), id",
+            &.{.{ .integer = 3 }},
+            "3;2;4;1;5",
+        },
+        .{
+            "SELECT id > $1, count(*) FROM a GROUP BY id > $1 ORDER BY 1",
+            &.{.{ .integer = 2 }},
+            "f|2;t|3",
+        },
+        .{
+            "SELECT sum(x + $1), sum(x) FILTER (WHERE id < $2) FROM a",
+            &.{ .{ .integer = 1 }, .{ .integer = 3 } },
+            "84|30",
+        },
+        .{
+            "SELECT g FROM a GROUP BY g HAVING count(*) = $1 ORDER BY g",
+            &.{.{ .integer = 2 }},
+            "p;q",
+        },
+        .{ "SELECT string_agg(t, $1 ORDER BY id) FROM a", &.{.{ .text = "-" }}, "b-Bc-d-cb" },
+        .{
+            "SELECT id FROM a WHERE (id = $1) OR (x IS NULL AND id < $2) ORDER BY id",
+            &.{ .{ .integer = 2 }, .{ .integer = 9 } },
+            "2;4",
+        },
+        .{
+            "SELECT ($1 || t) IS NULL, CAST($2 AS INTEGER) + id FROM a ORDER BY id",
+            &.{ .{ .text = "a" }, .{ .integer = 7 } },
+            "f|8;t|9;f|10;f|11;f|12",
+        },
+        .{ "SELECT id FROM a WHERE t ILIKE $1 ORDER BY id", &.{.{ .text = "B%" }}, "1;3" },
+        .{
+            "SELECT id FROM a WHERE id IN ($1, $2) OR id BETWEEN $3 AND $3 ORDER BY id",
+            &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 5 } },
+            "1;2;5",
+        },
+        .{
+            "SELECT id, CASE WHEN id = $1 THEN $2 ELSE t END FROM a ORDER BY id",
+            &.{ .{ .integer = 3 }, .{ .text = "three" } },
+            "1|b;2|NULL;3|three;4|d;5|cb",
+        },
+        .{
+            "SELECT id FROM a WHERE x = (SELECT max(x) FROM a WHERE id < $1) ORDER BY id",
+            &.{.{ .integer = 3 }},
+            "2;5",
+        },
+        .{
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.id = a.id + $1) ORDER " ++
+                "BY id",
+            &.{.{ .integer = 3 }},
+            "1;2",
+        },
+        .{
+            "SELECT id, sum(id * $1) OVER (ORDER BY id) FROM a ORDER BY id",
+            &.{.{ .integer = 10 }},
+            "1|10;2|30;3|60;4|100;5|150",
+        },
+        .{
+            "SELECT s.id FROM (SELECT id FROM a WHERE id > $1) s WHERE s.id < $2 ORDER BY 1",
+            &.{ .{ .integer = 1 }, .{ .integer = 4 } },
+            "2;3",
+        },
+        .{
+            "SELECT id FROM a ORDER BY id LIMIT $1 OFFSET $2",
+            &.{ .{ .integer = 2 }, .{ .integer = 1 } },
+            "2;3",
+        },
+        .{
+            "SELECT a.id, b.id FROM a JOIN a b ON b.id = a.id + $1 ORDER BY 1",
+            &.{.{ .integer = 3 }},
+            "1|4;2|5",
+        },
+        .{
+            "SELECT id FROM a WHERE id = $1 UNION SELECT id FROM a WHERE id = $2 ORDER BY 1",
+            &.{ .{ .integer = 4 }, .{ .integer = 2 } },
+            "2;4",
+        },
+        .{
+            "WITH c AS (SELECT id FROM a WHERE id > $1) SELECT count(*) FROM c",
+            &.{.{ .integer = 3 }},
+            "2",
+        },
+        .{
+            "INSERT INTO a (id, x) VALUES ($1, $2) RETURNING id, x + $2",
+            &.{ .{ .integer = 6 }, .{ .integer = 60 } },
+            "6|120",
+        },
+        .{
+            "INSERT INTO a (id, x) VALUES ($1, 1) ON CONFLICT (id) DO UPDATE SET x = $2 " ++
+                "RETURNING x",
+            &.{ .{ .integer = 6 }, .{ .integer = 61 } },
+            "61",
+        },
+        .{
+            "UPDATE a SET x = $1 WHERE id = (SELECT max(id) FROM a WHERE id <= $2) " ++
+                "RETURNING id, x",
+            &.{ .{ .integer = 5 }, .{ .integer = 5 } },
+            "5|5",
+        },
+        .{ "DELETE FROM a WHERE id > $1 RETURNING id", &.{.{ .integer = 5 }}, "6" },
+        .{
+            "SELECT count(*), max(x) FROM a WHERE x IS NOT NULL AND x <> $1",
+            &.{.{ .integer = 0 }},
+            "4|30",
+        },
+    };
+    for (cases) |case| try session.expectBound(case[0], case[1], case[2]);
 }

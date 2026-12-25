@@ -342,7 +342,18 @@ SELECT
     AVG(views) as avg_views
 FROM posts
 GROUP BY DATE(created_at);
+
+-- By the name or the number of a column of the result, and by several groupings at once
+SELECT upper(category) AS name, COUNT(*) FROM products GROUP BY name ORDER BY 2 DESC;
+SELECT category, brand, SUM(sales) FROM products GROUP BY ROLLUP (category, brand);
+
+-- Conditions and an order inside of an aggregate
+SELECT COUNT(*) FILTER (WHERE price > 100), string_agg(name, ', ' ORDER BY price) FROM products;
 ```
+
+Every column of the select list, of HAVING and of ORDER BY has to be in GROUP BY or in an aggregate.
+If the primary key of a table is in GROUP BY, all of its columns can be used. In `GROUP BY name`, a
+column of the table comes before an alias; in `ORDER BY name`, the alias comes first.
 
 ### Subqueries
 
@@ -435,6 +446,10 @@ EXCEPT
 SELECT username FROM banned_users;
 ```
 
+Several set operations go from left to right, and INTERSECT comes before the others. ORDER BY and
+LIMIT behind the last query are for the whole result. ORDER BY takes names and numbers of columns
+there, and no expressions.
+
 ### Window Functions
 
 ```sql
@@ -457,6 +472,13 @@ FROM table;
 - `FIRST_VALUE(expr)` — First value in window frame
 - `LAST_VALUE(expr)` — Last value in window frame
 - `NTH_VALUE(expr, n)` — Nth value in window frame
+- `NTILE(n)`, `PERCENT_RANK()`, `CUME_DIST()` — Place of the row within its partition
+- All aggregate functions, also with FILTER
+
+**Frames:** `{ROWS | RANGE | GROUPS} BETWEEN start AND end`, where an end is `UNBOUNDED PRECEDING`,
+`n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`. `EXCLUDE CURRENT ROW`,
+`EXCLUDE GROUP` or `EXCLUDE TIES` can follow. Without a frame, a window with ORDER BY has the rows
+from the start of the partition to the current row and the ones that are equal to it.
 
 **Examples:**
 ```sql
@@ -870,6 +892,8 @@ SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
 | `max(expr)` | Maximum | `SELECT max(score) FROM games` |
 | `string_agg(expr, delim)` | Concat strings | `SELECT string_agg(name, ', ') FROM users` |
 | `array_agg(expr)` | Collect array | `SELECT array_agg(tag) FROM tags` |
+| `json_agg(expr)` | JSON array | `SELECT json_agg(tag) FROM tags` |
+| `json_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 

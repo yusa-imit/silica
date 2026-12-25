@@ -181,6 +181,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Aggregates, window functions and ORDER BY gave wrong answers without an error.** The result of a
+  function was looked up by its name, so `SELECT sum(id), sum(x)` gave the first sum twice. Now:
+  - Each aggregate and each window function has a value of its own, also within an expression, in
+    HAVING and in ORDER BY. `sum(x) + 1` and `HAVING sum(x) > 1` were refused.
+  - ORDER BY, GROUP BY and DISTINCT ON take the number or the name of a column of the result.
+    `ORDER BY 1` did not sort. GROUP BY takes expressions, ROLLUP, CUBE and GROUPING SETS.
+  - A column that is neither in GROUP BY nor in an aggregate is an error, except if the primary key
+    is in GROUP BY. It had the value of any row of the group.
+  - `sum` and `avg` take NUMERIC. They gave NULL.
+  - An error in ORDER BY, GROUP BY, an aggregate or a window ends the statement. It was a NULL.
+  - Window functions keep to their frame: ROWS, RANGE and GROUPS with an offset, and EXCLUDE. Without
+    a frame, `last_value` and `nth_value` see the rows up to the current one, as in PostgreSQL.
+  - `array_agg` gives an array, and no JSON text. JSON aggregates have the spaces of PostgreSQL.
+- **A chain of four or more set operations lost the queries in the middle.** `SELECT 1 UNION ALL
+  SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4` gave two rows. Set operations go from left to right
+  now, and INTERSECT comes first.
+- **Parameters of prepared statements count wherever they stand.** In ORDER BY, GROUP BY, aggregates,
+  windows, subqueries, RETURNING and ON CONFLICT, and behind IS NULL, CAST and ILIKE, they had no
+  value. A subquery in a prepared statement could crash.
+- GROUP BY on a table without rows crashed the process.
 - **COPY and `.import` read and write CSV as PostgreSQL does.** Values changed on the way without a
   word:
   - `COPY ... TO` left BOOLEAN, DATE, TIME, TIMESTAMP, UUID, NUMERIC and array values empty, and
