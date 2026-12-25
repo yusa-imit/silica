@@ -29,8 +29,8 @@ const Value = executor_mod.Value;
 const mvcc_mod = @import("mvcc.zig");
 const IsolationLevel = mvcc_mod.IsolationLevel;
 
-/// The connections of a test are several databases on one file.
-const shared: engine_mod.OpenOptions = .{ .exclusive = false };
+/// The connections of a test are several databases on one file. Each would write its own WAL.
+const shared: engine_mod.OpenOptions = .{ .exclusive = false, .wal_mode = false };
 
 // ════════════════════════════════
 // Test Helpers

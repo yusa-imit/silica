@@ -236,7 +236,7 @@ pub const Pager = struct {
 
         const db_header = try DatabaseHeader.deserialize(&header_buf);
 
-        return Pager{
+        var self = Pager{
             .io = io,
             .backing = .{ .file = file },
             .page_size = db_header.page_size,
@@ -246,6 +246,11 @@ pub const Pager = struct {
             .next_xid = db_header.next_xid,
             .allocator = allocator,
         };
+        if (self.page_count == 2 and stat.size < 2 * @as(u64, self.page_size)) {
+            // The process that made the file was killed before it wrote the second page.
+            try self.writeEmptyPage(SCHEMA_ROOT_PAGE_ID, .leaf);
+        }
+        return self;
     }
 
     fn lockFile(io: Io, file: Io.File, path: []const u8) !void {

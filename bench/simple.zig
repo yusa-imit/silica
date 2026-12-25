@@ -27,6 +27,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Insert 1000 test rows
     {
+        try exec(&db, "BEGIN");
         var i: usize = 0;
         while (i < 1000) : (i += 1) {
             var buf: [256]u8 = undefined;
@@ -34,6 +35,7 @@ pub fn main(init: std.process.Init) !void {
             var result = try db.exec(insert);
             result.close(allocator);
         }
+        try exec(&db, "COMMIT");
     }
 
     // Benchmark 1: Point lookup (PRD target: < 5 µs cached)
@@ -59,24 +61,21 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Point lookup (PK, cached): {d:.2} µs (target: < 5.0 µs) - {s}\n", .{ mean_us, if (mean_us < 5.0) "PASS" else "FAIL" });
     }
 
-    // Benchmark 2: Sequential insert (PRD target: > 100K rows/sec)
-    {
-        const rows = 10000;
-        const start = std.Io.Clock.awake.now(io);
-
-        var i: usize = 0;
-        while (i < rows) : (i += 1) {
-            var buf: [256]u8 = undefined;
-            const query = try std.fmt.bufPrint(&buf, "INSERT INTO bench_table VALUES ({d}, 'row{d}')", .{ i + 10000, i });
-            var result = try db.exec(query);
-            result.close(allocator);
-        }
-
-        const end = std.Io.Clock.awake.now(io);
-        const elapsed_sec = @as(f64, @floatFromInt(start.durationTo(end).toNanoseconds())) / 1_000_000_000.0;
-        const rows_per_sec = @as(f64, @floatFromInt(rows)) / elapsed_sec;
-
-        std.debug.print("Sequential insert: {d:.0} rows/sec (target: > 100K rows/sec) - {s}\n", .{ rows_per_sec, if (rows_per_sec > 100000.0) "PASS" else "FAIL" });
+    // Benchmark 2: Insert (PRD target: > 100K rows/sec for a bulk insert)
+    // Each commit waits for the disk, so the first lines are about the disk more than about Silica.
+    // Without the WAL, a commit is lost when the process is killed.
+    for ([_]usize{ 1, 100, 10_000 }) |rows_per_commit| {
+        const with_wal = try insertRate(io, allocator, true, rows_per_commit);
+        const without_wal = try insertRate(io, allocator, false, rows_per_commit);
+        std.debug.print(
+            "Insert, {d} row(s) per commit: {d:.0} rows/sec, without WAL {d:.0} rows/sec",
+            .{ rows_per_commit, with_wal, without_wal },
+        );
+        if (rows_per_commit == 10_000) std.debug.print(
+            " (target: > 100K rows/sec) - {s}",
+            .{if (with_wal > 100_000.0) "PASS" else "FAIL"},
+        );
+        std.debug.print("\n", .{});
     }
 
     // Benchmark 3: Range scan (PRD target: > 500K rows/sec)
@@ -104,4 +103,43 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print("\nBenchmarks complete!\n", .{});
+}
+
+fn exec(db: *silica.engine.Database, sql: []const u8) !void {
+    var result = try db.exec(sql);
+    result.close(db.allocator);
+}
+
+/// Insert rows into a new database and return the number of rows per second.
+fn insertRate(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    wal_mode: bool,
+    rows_per_commit: usize,
+) !f64 {
+    const path = "bench_insert.db";
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, path ++ "-wal") catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var db = try silica.engine.Database.open(io, allocator, path, .{ .wal_mode = wal_mode });
+    defer db.close();
+    try exec(&db, "CREATE TABLE bench_table (id INTEGER PRIMARY KEY, name TEXT)");
+
+    const row_count: usize = if (rows_per_commit == 1) 2_000 else 10_000;
+    const start = std.Io.Clock.awake.now(io);
+    for (0..row_count) |i| {
+        if (rows_per_commit > 1 and i % rows_per_commit == 0) try exec(&db, "BEGIN");
+        var buf: [256]u8 = undefined;
+        try exec(&db, try std.fmt.bufPrint(
+            &buf,
+            "INSERT INTO bench_table VALUES ({d}, 'row{d}')",
+            .{ i, i },
+        ));
+        if (rows_per_commit > 1 and i % rows_per_commit == rows_per_commit - 1) {
+            try exec(&db, "COMMIT");
+        }
+    }
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
+    return @as(f64, @floatFromInt(row_count)) * std.time.ns_per_s /
+        @as(f64, @floatFromInt(elapsed.toNanoseconds()));
 }

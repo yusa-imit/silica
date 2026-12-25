@@ -693,7 +693,10 @@ fn collectOrLeaves(
 pub const OpenOptions = struct {
     page_size: u32 = 4096,
     cache_size: u32 = 2000,
-    wal_mode: bool = false,
+    /// Write each commit to `<path>-wal` and wait until it is on the disk before the statement
+    /// returns. Without this, a process that is killed loses its commits and can leave a file that
+    /// is damaged. No effect in memory.
+    wal_mode: bool = true,
     /// Fail with `error.FileLocked` while another `Database` has the file open, in this process
     /// or in another. Two of them overwrite each other's rows, because each has its own page cache.
     /// The lock ends with `close` or with the process, also if it is killed.
@@ -775,7 +778,7 @@ const StoredRow = struct {
 /// A named savepoint within a transaction.
 pub const Savepoint = struct {
     name: []const u8,
-    cid: u16,
+    cid: mvcc_mod.CommandId,
     undo_len: usize,
 };
 
@@ -1389,6 +1392,13 @@ pub const Database = struct {
     /// transaction, after more than one error of the disk. Every statement fails until the database
     /// is opened again.
     is_unusable: bool = false,
+    /// See `checkpointIfDue`.
+    next_checkpoint: u32 = checkpoint_interval,
+
+    /// With this many frames in the WAL, a commit copies them to the main file. As in SQLite: with
+    /// more, the WAL file grows and `open` after a crash takes longer. With less, more commits wait
+    /// for the two files.
+    const checkpoint_interval = 1000;
 
     /// Open or create a database file.
     pub fn open(
@@ -1554,7 +1564,12 @@ pub const Database = struct {
         w.* = try Wal.init(pager.io, allocator, path, pager.page_size);
         errdefer w.deinit();
         if (pager.is_new and w.hasCommits()) try w.setAsideOrphan();
-        if (wal_mode) return w;
+        if (wal_mode) {
+            // The first commit has only the pages that it changed. The others must not depend on
+            // whether the process that wrote them has flushed them: without a WAL, none does.
+            try pager.sync();
+            return w;
+        }
 
         try w.checkpoint(pager);
         w.deleteFile() catch |err| log.warn("cannot delete {s}: {t}", .{ w.wal_path, err });
@@ -1594,6 +1609,11 @@ pub const Database = struct {
             };
             w.checkpoint(self.pager) catch |err| {
                 log.warn("{s} still has changes for the next open: {t}", .{ w.wal_path, err });
+            };
+            // A replica counts its position from the checkpoints in the header of the file.
+            const is_replicated = w.min_retained_lsn_fn != null;
+            if (!w.hasCommits() and !w.hasPending() and !is_replicated) w.deleteFile() catch |err| {
+                log.warn("cannot delete {s}: {t}", .{ w.wal_path, err });
             };
         }
 
@@ -2836,7 +2856,7 @@ pub const Database = struct {
 
     /// Advance the command ID for the current transaction.
     /// Returns the CID to use for this statement's writes.
-    fn advanceStatementCid(self: *Database) EngineError!u16 {
+    fn advanceStatementCid(self: *Database) EngineError!mvcc_mod.CommandId {
         if (self.current_txn) |txn| {
             return self.tm.advanceCid(self.io, txn.xid) catch return EngineError.TransactionError;
         }
@@ -3114,9 +3134,15 @@ pub const Database = struct {
             else => null,
         };
 
-        // Advance CID in explicit transactions (one CID per statement)
+        // Advance CID in explicit transactions (one CID per statement). Without a new one, the
+        // statement does not see what the ones before it have done.
         if (self.current_txn != null) {
-            _ = self.advanceStatementCid() catch {};
+            _ = self.advanceStatementCid() catch |err| {
+                arena.deinit();
+                self.allocator.destroy(arena);
+                if (statement) |started| try self.undoWrite(started, err);
+                return err;
+            };
         }
 
         var result = switch (plan.plan_type) {
@@ -3234,6 +3260,18 @@ pub const Database = struct {
                 else => EngineError.StorageError,
             };
         };
+        self.checkpointIfDue();
+    }
+
+    /// Copy the WAL to the main file if it has become long. The commits are safe in the WAL, so an
+    /// error is not one of the statement: later commits try again.
+    fn checkpointIfDue(self: *Database) void {
+        const w = self.wal.?;
+        if (w.committed_frame_count < self.next_checkpoint) return;
+        w.checkpoint(self.pager) catch |err| {
+            log.warn("{s} stays long: {t}", .{ w.wal_path, err });
+        };
+        self.next_checkpoint = w.committed_frame_count +| checkpoint_interval;
     }
 
     /// Go back to the pages of the last commit. Only with a WAL.
@@ -9887,8 +9925,24 @@ pub const Database = struct {
             .limited(100 * 1024 * 1024),
         ) catch return EngineError.ExecutionError;
 
+        // One commit for all rows, instead of one for each.
+        const statement = try self.beginWrite();
+        self.copyRows(stmt, table_name, content, arena_alloc) catch |err| {
+            try self.undoWrite(statement, err);
+            return err;
+        };
+        try self.finishWrite(statement);
+        return .{ .message = "COPY" };
+    }
+
+    fn copyRows(
+        self: *Database,
+        stmt: *const ast_mod.CopyStmt,
+        table_name: []const u8,
+        content: []const u8,
+        arena_alloc: Allocator,
+    ) EngineError!void {
         var lines = std.mem.splitScalar(u8, content, '\n');
-        var row_count: u64 = 0;
         var first = true;
 
         while (lines.next()) |line| {
@@ -9930,10 +9984,7 @@ pub const Database = struct {
             try sql_buf.appendSlice(arena_alloc, ")");
 
             _ = try self.execSQLUnlocked(sql_buf.items);
-            row_count += 1;
         }
-
-        return .{ .message = "COPY" };
     }
 
     fn executeCopyTo(self: *Database, stmt: *const ast_mod.CopyStmt) EngineError!QueryResult {
@@ -44351,6 +44402,71 @@ test "COPY (query) TO exports query result subset" {
     try testing.expect(std.mem.containsAtLeast(u8, content, 1, "1"));
     try testing.expect(std.mem.containsAtLeast(u8, content, 1, "3"));
     try testing.expect(!std.mem.containsAtLeast(u8, content, 1, "pending"));
+}
+
+test "a transaction sees its rows after more than 65535 statements" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var db = try Database.open(testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    const script = [_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 0)",
+        "BEGIN",
+        "UPDATE t SET n = n + 1",
+        "UPDATE t SET n = n + 1",
+        "INSERT INTO t VALUES (2, 0)",
+        "UPDATE t SET n = n + 1",
+    };
+    for (script, 0..) |sql, i| {
+        var result = try db.execSQL(sql);
+        result.close(allocator);
+        if (i == 2) { // As if there had been many statements.
+            const xid = db.current_txn.?.xid;
+            db.tm.active_txns.getPtr(xid).?.current_cid = std.math.maxInt(u16) - 1;
+        }
+    }
+    var rows = try db.execSQL("SELECT n FROM t ORDER BY id");
+    defer rows.close(allocator);
+    for ([_]i64{ 3, 1 }) |expected| {
+        var row = (try rows.rows.?.next()).?;
+        defer row.deinit();
+        try testing.expectEqual(expected, row.values[0].integer);
+    }
+
+    const xid = db.current_txn.?.xid;
+    db.tm.active_txns.getPtr(xid).?.current_cid = std.math.maxInt(mvcc_mod.CommandId);
+    try testing.expectError(EngineError.TransactionError, db.execSQL("UPDATE t SET n = 9"));
+}
+
+test "COPY FROM leaves no rows if one of them is rejected" {
+    if (!ENABLE_TESTS) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rows_csv = "2,b\n3,c\n1,again\n4,d\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rows.csv", .data = rows_csv });
+    const csv_path = try tmp.dir.realPathFileAlloc(testing.io, "rows.csv", allocator);
+    defer allocator.free(csv_path);
+    const sql = try std.fmt.allocPrint(allocator, "COPY t FROM '{s}'", .{csv_path});
+    defer allocator.free(sql);
+
+    var db = try Database.open(testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    for ([_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+        "INSERT INTO t VALUES (1, 'a')",
+    }) |setup| {
+        var result = try db.execSQL(setup);
+        result.close(allocator);
+    }
+    try testing.expectError(EngineError.UniqueConstraintViolation, db.execSQL(sql));
+    var rows = try db.execSQL("SELECT id FROM t");
+    defer rows.close(allocator);
+    var row = (try rows.rows.?.next()).?;
+    defer row.deinit();
+    try testing.expectEqual(1, row.values[0].integer);
+    try testing.expectEqual(null, try rows.rows.?.next());
 }
 
 test "COPY FROM nonexistent file returns error" {

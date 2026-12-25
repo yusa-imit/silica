@@ -4,6 +4,14 @@
 
 Lost data in v1.0.x, fixed after v1.0.1 and not released yet:
 
+### Commits are lost when the process is killed
+
+**Affects**: v1.0.0, v1.0.1
+
+By default, a commit is only in memory until the database is closed. After a crash or `kill -9`, the
+rows are gone, and often their tables too. Open the database with `wal_mode = true`. The `silica`
+program has no option for it.
+
 ### A commit that failed is reported as a success
 
 **Affects**: v1.0.0, v1.0.1, with `wal_mode`
@@ -167,22 +175,14 @@ Multi-page posting trees will be implemented in a future release for very high-c
 
 ---
 
-### Crash Test Infrastructure
+### Power Cuts on macOS and Windows
 
-**Status**: Test infrastructure enhancement
-**Severity**: Low
-**Affects**: Crash recovery testing
+**Status**: Open
+**Affects**: Commits just before a power cut
 
-#### Description
-Some crash recovery tests require crash injection infrastructure (torn page simulation, mid-checkpoint crashes, etc.) that is not yet implemented.
-
-#### Impact
-- 7 tests are skipped pending crash simulation infrastructure
-- Manual crash recovery testing has been performed
-- WAL recovery is functional and verified through other tests
-
-#### Next Steps
-Crash injection infrastructure will be added in future milestones to enable comprehensive crash recovery testing.
+On macOS, Silica calls `fsync`, which does not wait for the cache of the drive (`F_FULLFSYNC` would).
+The power cut tests simulate a disk that keeps what an fsync has reported. On macOS and Windows, only
+the build is checked in CI.
 
 ---
 

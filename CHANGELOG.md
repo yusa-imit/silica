@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Commits survive a crash by default.** `OpenOptions.wal_mode` is `true` now, in the library, the
+  shell and the server. Before, a commit was only in memory until the database was closed, and a
+  process that was killed lost it. See "What a Commit Promises" in the README. What changes with it:
+  - A commit waits for the disk. Put rows that belong together into one transaction, or see the
+    README for what single commits cost. `wal_mode = false` brings the old behaviour back.
+  - `<database>-wal` is next to the database file while it is open and after a crash. A clean close
+    deletes it. Keep the two files together.
+  - Statements can fail with `StorageError` when the disk is full.
+- A commit copies the WAL to the main file when it has 1000 pages. The WAL file grew until `close`.
+- `COPY ... FROM` and `.import` commit all rows at once instead of one by one. A COPY that fails
+  leaves no rows; `.import` leaves out the rows that are rejected, as before.
 - **A database file can be open once at a time.** Opening it again, in the same or another process,
   fails with `error.FileLocked` (in the shell: "Another process has the database open."). Before,
   the rows of one of the two were lost without an error. The lock ends with `close` or with the
@@ -165,6 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- A file could not be opened when the process that made it was killed after the first write.
+- A transaction with more than 65,535 statements, those of triggers included, did not see its own
+  rows from there on: a trigger that counts missed rows. The limit is 16,777,215 now, and the
+  statement after that fails.
 - **`.backup` and `.save` left out changes**: the copy missed what the running shell had committed
   but not written to the main file yet. `.save` of a database in memory stored values such as dates
   as NULL and left out views and triggers; it is an exact copy now. Neither works in the middle of a

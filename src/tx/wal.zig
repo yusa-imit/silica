@@ -485,6 +485,11 @@ pub const Wal = struct {
         };
     }
 
+    /// Whether the current transaction has written anything to the WAL.
+    pub fn hasPending(self: *const Wal) bool {
+        return self.pending_index.count() > 0;
+    }
+
     /// Whether the current transaction has written the page to the WAL.
     pub fn isPending(self: *const Wal, page_id: u32) bool {
         return self.pending_index.contains(page_id);

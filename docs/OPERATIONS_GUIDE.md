@@ -158,8 +158,7 @@ sudo systemctl status silica
 ```
 /var/lib/silica/           # Data directory
 ├── silica.db              # Main database file
-├── silica.db-wal          # Write-Ahead Log
-├── silica.db-shm          # Shared memory file (WAL index)
+├── silica.db-wal          # Write-Ahead Log: belongs to silica.db, never delete it alone
 ├── base/                  # Tablespaces (future)
 └── pg_wal/                # WAL archive (for PITR)
 

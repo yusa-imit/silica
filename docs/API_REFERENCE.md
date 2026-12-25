@@ -65,7 +65,8 @@ pub fn open(
 pub const OpenOptions = struct {
     page_size: u32 = 4096,           // Page size in bytes (512-65536)
     cache_size: u32 = 2000,          // Buffer pool size (pages)
-    wal_enabled: bool = true,        // Enable write-ahead log
+    wal_mode: bool = true,           // Commits survive a crash: see "What a Commit Promises"
+                                     // in the README
     exclusive: bool = true,          // Fail if the file is open already, in any process
     isolation_level: IsolationLevel = .read_committed,
     // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
@@ -107,10 +108,10 @@ pub fn close(self: *Database) void
 ```
 
 **Notes:**
-- Automatically commits active transaction (if any)
-- Flushes buffer pool dirty pages to disk
-- Closes WAL file
-- Safe to call multiple times (idempotent)
+- Rolls back a transaction that is still open
+- Copies the WAL file to the main file and deletes it. If that fails, for example because the disk is
+  full, the WAL file stays, and the next `open` does it
+- Must be called once
 
 **Example:**
 ```zig

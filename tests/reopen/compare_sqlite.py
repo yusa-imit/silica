@@ -20,10 +20,11 @@ import tempfile
 # transaction, and the small pages make its trees deep.
 CONFIGURATIONS = [
     [],
-    ["wal"],
-    ["wal", "kill"],
+    ["nowal"],
+    ["kill"],
     ["cache=30", "page=512"],
-    ["wal", "kill", "cache=30", "page=512"],
+    ["nowal", "cache=30", "page=512"],
+    ["kill", "cache=30", "page=512"],
 ]
 TABLES = [
     "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, k INTEGER, v TEXT)",
