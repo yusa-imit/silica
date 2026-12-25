@@ -211,16 +211,17 @@ pub fn vacuumTable(
     for (dead_keys.items, 0..) |key, idx| {
         // Remove index entries for this dead row
         if (idx < dead_values.items.len) {
-            deleteIndexEntries(allocator, pool, table_info, dead_values.items[idx]);
+            try deleteIndexEntries(allocator, pool, table_info, dead_values.items[idx]);
         }
 
-        tree.delete(key) catch {};
+        tree.delete(key) catch |err| if (err != error.KeyNotFound) return err;
     }
 
-    // Phase 3: Freeze old tuples (delete + re-insert with frozen header)
+    // Phase 3: Freeze old tuples (delete + re-insert with frozen header). Between the two, the row
+    // is gone, so an error must not be ignored.
     for (freeze_entries.items) |entry| {
-        tree.delete(entry.key) catch {};
-        tree.insert(entry.key, entry.data) catch {};
+        try tree.delete(entry.key);
+        try tree.insert(entry.key, entry.data);
     }
 
     // Phase 4: Update Free Space Map for modified leaf pages
@@ -237,15 +238,16 @@ fn deleteIndexEntries(
     pool: *BufferPool,
     table_info: *catalog_mod.TableInfo,
     values: []const Value,
-) void {
+) !void {
     for (table_info.indexes) |idx| {
+        if (idx.index_type != .btree) continue;
         if (idx.column_index >= values.len) continue;
 
-        const idx_key = valueToIndexKey(allocator, values[idx.column_index]) catch continue;
+        const idx_key = try valueToIndexKey(allocator, values[idx.column_index]);
         defer allocator.free(idx_key);
 
         var idx_tree = BTree.init(pool, idx.root_page_id);
-        idx_tree.delete(idx_key) catch {};
+        idx_tree.delete(idx_key) catch |err| if (err != error.KeyNotFound) return err;
     }
 }
 

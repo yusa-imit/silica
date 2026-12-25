@@ -171,6 +171,8 @@ pub const Pager = struct {
     is_header_in_wal: bool = false,
     /// The header has changes that are not in the WAL yet.
     is_header_changed: bool = false,
+    /// With a WAL, the header of the last commit, to go back to if the next one fails.
+    committed_header: DatabaseHeader = .{},
 
     pub const InitOptions = struct {
         page_size: u32 = DEFAULT_PAGE_SIZE,
@@ -243,7 +245,10 @@ pub const Pager = struct {
         assert(page.len == self.page_size);
         const db_header = try DatabaseHeader.deserialize(page[0..DB_HEADER_SIZE]);
         if (db_header.page_size != self.page_size) return error.InvalidPageSize;
+        self.setHeader(db_header);
+    }
 
+    fn setHeader(self: *Pager, db_header: DatabaseHeader) void {
         self.page_count = db_header.page_count;
         self.freelist_head = db_header.freelist_head;
         self.schema_version = db_header.schema_version;
@@ -251,18 +256,31 @@ pub const Pager = struct {
         self.is_header_changed = false;
     }
 
-    /// The current contents of the header page.
-    pub fn fillHeaderPage(self: *const Pager, page: []u8) void {
-        assert(page.len == self.page_size);
-        @memset(page, 0);
-        const db_header = DatabaseHeader{
+    fn currentHeader(self: *const Pager) DatabaseHeader {
+        return .{
             .page_size = self.page_size,
             .page_count = self.page_count,
             .freelist_head = self.freelist_head,
             .schema_version = self.schema_version,
             .next_xid = self.next_xid,
         };
-        db_header.serialize(page[0..DB_HEADER_SIZE]);
+    }
+
+    /// The header as it is now is the one that `restoreHeader` goes back to.
+    pub fn rememberHeader(self: *Pager) void {
+        self.committed_header = self.currentHeader();
+    }
+
+    /// Go back to the header of the last commit.
+    pub fn restoreHeader(self: *Pager) void {
+        self.setHeader(self.committed_header);
+    }
+
+    /// The current contents of the header page.
+    pub fn fillHeaderPage(self: *const Pager, page: []u8) void {
+        assert(page.len == self.page_size);
+        @memset(page, 0);
+        self.currentHeader().serialize(page[0..DB_HEADER_SIZE]);
     }
 
     /// Initialize an in-memory database.
