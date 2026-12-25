@@ -39,6 +39,7 @@ const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
 const trigger_mod = @import("trigger.zig");
+const typing = @import("typing.zig");
 const Triggers = trigger_mod.Triggers;
 const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
@@ -1738,6 +1739,16 @@ pub const Database = struct {
             return statement.executeUnlocked();
         }
 
+        /// See `Database.describe`.
+        pub fn describe(
+            self: Exclusive,
+            arena: *AstArena,
+            sql: []const u8,
+            given: []const cast.Target,
+        ) EngineError!typing.Description {
+            return self.db.describeUnlocked(arena, sql, given);
+        }
+
         /// See `Database.schemaProvider`. Table descriptions are valid until the next statement.
         pub fn schemaProvider(self: Exclusive) SchemaProvider {
             return self.db.schemaProvider();
@@ -1857,6 +1868,46 @@ pub const Database = struct {
             .text = text,
             .bound_params = bound_params,
             .bound_flags = bound_flags,
+        };
+    }
+
+    /// The columns that a statement gives and the parameters that it takes, without running it.
+    /// `arena` owns the result. `given` has the types of the first parameters, `untyped` for the
+    /// ones that the statement decides.
+    pub fn describe(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+        given: []const cast.Target,
+    ) EngineError!typing.Description {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        return self.describeUnlocked(arena, sql, given);
+    }
+
+    fn describeUnlocked(
+        self: *Database,
+        arena: *AstArena,
+        sql: []const u8,
+        given: []const cast.Target,
+    ) EngineError!typing.Description {
+        const gpa = arena.allocator();
+        var parser = Parser.init(gpa, sql, arena) catch return EngineError.ParseError;
+        const stmt = (parser.parseOnlyStatement() catch return EngineError.ParseError) orelse
+            return EngineError.ParseError;
+        switch (stmt) {
+            .select, .insert, .update, .delete, .merge, .explain => try self.checkStatement(stmt),
+            else => {},
+        }
+        const parameters = try gpa.alloc(cast.Target, @max(countParameters(&stmt), given.len));
+        @memset(parameters, .{ .column_type = .untyped });
+        @memcpy(parameters[0..given.len], given);
+        const schema = self.schemaProvider();
+        return typing.describe(arena, &self.catalog, schema, stmt, parameters) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.StatementTooComplex => error.AnalysisError,
+            };
         };
     }
 

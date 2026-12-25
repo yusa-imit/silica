@@ -13,6 +13,7 @@
 //!   'E' - Execute
 //!   'C' - Close
 //!   'S' - Sync
+//!   'H' - Flush
 //!   'X' - Terminate
 //!
 //! Backend (Server) Messages:
@@ -34,6 +35,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+// ── Startup ─────────────────────────
+
+/// Version 3.0 of the protocol. The numbers after it stand in its place in a startup message.
+pub const version_3_0 = 196_608;
+pub const cancel_request = 80_877_102;
+pub const ssl_request = 80_877_103;
+pub const gssenc_request = 80_877_104;
+
 // ── Message Types ─────────────────────────
 
 /// Frontend message types (client → server)
@@ -45,9 +54,13 @@ pub const FrontendMessageType = enum(u8) {
     execute = 'E',
     close = 'C',
     sync = 'S',
+    flush = 'H',
     terminate = 'X',
     password = 'p',
-    _,
+    function_call = 'F',
+    copy_data = 'd',
+    copy_done = 'c',
+    copy_fail = 'f',
 };
 
 /// Backend message types (server → client)
@@ -132,13 +145,10 @@ pub const Parse = struct {
 
         // Parameter type OIDs
         if (offset + 2 > payload.len) return error.InvalidMessage;
-        const param_count = std.mem.readInt(i16, payload[offset..][0..2], .big);
+        const param_count = std.mem.readInt(u16, payload[offset..][0..2], .big);
         offset += 2;
 
-        // Validate param_count is non-negative
-        if (param_count < 0) return error.InvalidMessage;
-
-        const param_types = try allocator.alloc(i32, @intCast(param_count));
+        const param_types = try allocator.alloc(i32, param_count);
         errdefer allocator.free(param_types);
 
         for (param_types) |*oid| {
@@ -164,7 +174,7 @@ pub const Bind = struct {
     portal_name: []const u8,
     statement_name: []const u8,
     param_formats: []const i16, // 0 = text, 1 = binary
-    param_values: []const []const u8,
+    param_values: []const ?[]const u8, // null = NULL
     result_formats: []const i16,
 
     pub fn parse(payload: []const u8, allocator: Allocator) !Bind {
@@ -184,13 +194,10 @@ pub const Bind = struct {
 
         // Parameter formats
         if (offset + 2 > payload.len) return error.InvalidMessage;
-        const format_count = std.mem.readInt(i16, payload[offset..][0..2], .big);
+        const format_count = std.mem.readInt(u16, payload[offset..][0..2], .big);
         offset += 2;
 
-        // Validate format_count is non-negative
-        if (format_count < 0) return error.InvalidMessage;
-
-        const param_formats = try allocator.alloc(i16, @intCast(format_count));
+        const param_formats = try allocator.alloc(i16, format_count);
         errdefer allocator.free(param_formats);
 
         for (param_formats) |*fmt| {
@@ -201,13 +208,10 @@ pub const Bind = struct {
 
         // Parameter values
         if (offset + 2 > payload.len) return error.InvalidMessage;
-        const param_count = std.mem.readInt(i16, payload[offset..][0..2], .big);
+        const param_count = std.mem.readInt(u16, payload[offset..][0..2], .big);
         offset += 2;
 
-        // Validate param_count is non-negative
-        if (param_count < 0) return error.InvalidMessage;
-
-        const param_values = try allocator.alloc([]const u8, @intCast(param_count));
+        const param_values = try allocator.alloc(?[]const u8, param_count);
         errdefer allocator.free(param_values);
 
         for (param_values) |*val| {
@@ -216,8 +220,7 @@ pub const Bind = struct {
             offset += 4;
 
             if (val_len == -1) {
-                // NULL value
-                val.* = &[_]u8{};
+                val.* = null;
             } else if (val_len < 0) {
                 // Invalid negative length (other than -1 which means NULL)
                 return error.InvalidMessage;
@@ -231,13 +234,10 @@ pub const Bind = struct {
 
         // Result column formats
         if (offset + 2 > payload.len) return error.InvalidMessage;
-        const result_format_count = std.mem.readInt(i16, payload[offset..][0..2], .big);
+        const result_format_count = std.mem.readInt(u16, payload[offset..][0..2], .big);
         offset += 2;
 
-        // Validate result_format_count is non-negative
-        if (result_format_count < 0) return error.InvalidMessage;
-
-        const result_formats = try allocator.alloc(i16, @intCast(result_format_count));
+        const result_formats = try allocator.alloc(i16, result_format_count);
         errdefer allocator.free(result_formats);
 
         for (result_formats) |*fmt| {
@@ -347,7 +347,7 @@ pub const ParameterDescription = struct {
         try writer.writeInt(i32, total_len, .big);
 
         // Parameter count
-        try writer.writeInt(i16, @intCast(self.param_types.len), .big);
+        try writer.writeInt(u16, @intCast(self.param_types.len), .big);
 
         // Parameter OIDs
         for (self.param_types) |oid| {
@@ -379,7 +379,7 @@ pub const RowDescription = struct {
 
     fields: []const Field,
 
-    pub fn write(self: RowDescription, writer: anytype, allocator: Allocator) !void {
+    pub fn write(self: RowDescription, writer: anytype) !void {
         try writer.writeByte(@backingInt(BackendMessageType.row_description));
 
         // Calculate total length
@@ -403,8 +403,6 @@ pub const RowDescription = struct {
             try writer.writeInt(i32, field.type_modifier, .big);
             try writer.writeInt(i16, field.format_code, .big);
         }
-
-        _ = allocator;
     }
 
     pub fn deinit(self: RowDescription, allocator: Allocator) void {
@@ -414,7 +412,7 @@ pub const RowDescription = struct {
 
 /// DataRow message (single row of query results)
 pub const DataRow = struct {
-    columns: []const []const u8,
+    columns: []const ?[]const u8, // null = NULL
 
     pub fn write(self: DataRow, writer: anytype) !void {
         try writer.writeByte(@backingInt(BackendMessageType.data_row));
@@ -422,7 +420,7 @@ pub const DataRow = struct {
         // Calculate total length
         var total_len: i32 = 4 + 2; // length field + column count
         for (self.columns) |col| {
-            total_len += 4 + @as(i32, @intCast(col.len));
+            total_len += 4 + @as(i32, @intCast(if (col) |bytes| bytes.len else 0));
         }
         try writer.writeInt(i32, total_len, .big);
 
@@ -431,8 +429,12 @@ pub const DataRow = struct {
 
         // Column values
         for (self.columns) |col| {
-            try writer.writeInt(i32, @intCast(col.len), .big);
-            try writer.writeAll(col);
+            const bytes = col orelse {
+                try writer.writeInt(i32, -1, .big);
+                continue;
+            };
+            try writer.writeInt(i32, @intCast(bytes.len), .big);
+            try writer.writeAll(bytes);
         }
     }
 };
@@ -469,17 +471,18 @@ pub const ReadyForQuery = struct {
     }
 };
 
-/// ErrorResponse message
+/// ErrorResponse message, or a NoticeResponse, which has the same fields
 pub const ErrorResponse = struct {
     pub const Field = struct {
         code: u8, // 'S' = severity, 'C' = SQLSTATE, 'M' = message, etc.
         value: []const u8,
     };
 
+    message_type: BackendMessageType = .error_response,
     fields: []const Field,
 
     pub fn write(self: ErrorResponse, writer: anytype) !void {
-        try writer.writeByte(@backingInt(BackendMessageType.error_response));
+        try writer.writeByte(@backingInt(self.message_type));
 
         // Calculate total length
         var total_len: i32 = 4 + 1; // length field + terminator
@@ -561,6 +564,16 @@ pub const Startup = struct {
     }
 };
 
+/// NegotiateProtocolVersion message: the server goes on with version 3.0
+pub const NegotiateProtocolVersion = struct {
+    pub fn write(_: NegotiateProtocolVersion, writer: anytype) !void {
+        try writer.writeByte('v');
+        try writer.writeInt(i32, 4 + 4 + 4, .big);
+        try writer.writeInt(i32, 0, .big); // The newest minor version
+        try writer.writeInt(i32, 0, .big); // Options that the server does not know
+    }
+};
+
 /// PasswordMessage (client response to authentication request)
 pub const PasswordMessage = struct {
     password: []const u8,
@@ -615,43 +628,41 @@ pub fn readMessage(reader: *std.Io.Reader, allocator: Allocator) !struct {
     msg_type: u8,
     payload: []u8,
 } {
-    // Read message type
     const msg_type = try reader.takeByte();
-
-    // Read message length (includes itself, so subtract 4)
-    const length = try reader.takeInt(i32, .big);
-    if (length < 4) return error.InvalidMessage;
-    const payload_len: usize = @intCast(length - 4);
-
-    // Read payload
-    const payload = try allocator.alloc(u8, payload_len);
-    errdefer allocator.free(payload);
-
-    const n = try reader.readSliceShort(payload);
-    if (n != payload_len) return error.UnexpectedEof;
-
     return .{
         .msg_type = msg_type,
-        .payload = payload,
+        .payload = try readPayload(reader, allocator, message_size_max),
     };
 }
 
 /// Read startup message (no type byte, just length + payload).
 /// The reader needs a buffer of at least 4 bytes.
 pub fn readStartupMessage(reader: *std.Io.Reader, allocator: Allocator) ![]u8 {
-    // Read message length (includes itself)
+    return readPayload(reader, allocator, startup_message_size_max);
+}
+
+/// The limits of PostgreSQL. A client sends the startup message before it has given a password.
+const message_size_max = 1 << 30;
+const startup_message_size_max = 10_000;
+
+/// Reads the length of a message, and then the rest in pieces: a length without the bytes must not
+/// cost memory.
+fn readPayload(reader: *std.Io.Reader, allocator: Allocator, size_max: usize) ![]u8 {
     const length = try reader.takeInt(i32, .big);
-    if (length < 4) return error.InvalidMessage;
-    const payload_len: usize = @intCast(length - 4);
+    if (length < 4) return error.InvalidMessage; // It includes itself.
+    var rest: usize = @intCast(length - 4);
+    if (rest > size_max) return error.InvalidMessage;
 
-    // Read payload
-    const payload = try allocator.alloc(u8, payload_len);
-    errdefer allocator.free(payload);
-
-    const n = try reader.readSliceShort(payload);
-    if (n != payload_len) return error.UnexpectedEof;
-
-    return payload;
+    const piece_size = 64 * 1024;
+    var payload: std.ArrayList(u8) = .empty;
+    errdefer payload.deinit(allocator);
+    try payload.ensureTotalCapacityPrecise(allocator, @min(rest, piece_size));
+    while (rest > 0) {
+        const piece = try payload.addManyAsSlice(allocator, @min(rest, piece_size));
+        if (try reader.readSliceShort(piece) != piece.len) return error.UnexpectedEof;
+        rest -= piece.len;
+    }
+    return payload.toOwnedSlice(allocator);
 }
 
 // ── Tests ────────────────────────────
@@ -709,7 +720,7 @@ test "RowDescription serialization" {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
 
-    try row_desc.write(&buf.writer, allocator);
+    try row_desc.write(&buf.writer);
 
     // Verify message type
     try std.testing.expectEqual(@as(u8, 'T'), buf.written()[0]);
@@ -721,7 +732,7 @@ test "RowDescription serialization" {
 test "DataRow serialization" {
     const allocator = std.testing.allocator;
 
-    const columns = &[_][]const u8{ "1", "Alice" };
+    const columns = &[_]?[]const u8{ "1", "Alice" };
     const data_row = DataRow{ .columns = columns };
 
     var buf: std.Io.Writer.Allocating = .init(allocator);
@@ -833,7 +844,7 @@ test "Bind message parsing" {
     try std.testing.expectEqualStrings("portal1", bind_msg.portal_name);
     try std.testing.expectEqualStrings("stmt1", bind_msg.statement_name);
     try std.testing.expectEqual(@as(usize, 1), bind_msg.param_values.len);
-    try std.testing.expectEqualStrings("42", bind_msg.param_values[0]);
+    try std.testing.expectEqualStrings("42", bind_msg.param_values[0].?);
 }
 
 test "readMessage helper" {
@@ -1004,7 +1015,7 @@ test "Bind message - NULL param value" {
 
     try std.testing.expectEqual(@as(usize, 1), bind_msg.param_values.len);
     // NULL represented as empty slice
-    try std.testing.expectEqual(@as(usize, 0), bind_msg.param_values[0].len);
+    try std.testing.expectEqual(null, bind_msg.param_values[0]);
 }
 
 test "Bind message - truncated result format count" {
@@ -1114,7 +1125,7 @@ test "Authentication message - without salt" {
 
 test "DataRow - empty columns" {
     const allocator = std.testing.allocator;
-    const data_row = DataRow{ .columns = &[_][]const u8{} };
+    const data_row = DataRow{ .columns = &.{} };
 
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
@@ -1133,7 +1144,7 @@ test "RowDescription - zero fields" {
     var buf: std.Io.Writer.Allocating = .init(allocator);
     defer buf.deinit();
 
-    try row_desc.write(&buf.writer, allocator);
+    try row_desc.write(&buf.writer);
 
     try std.testing.expectEqual(@as(u8, 'T'), buf.written()[0]);
     const field_count = std.mem.readInt(i16, buf.written()[5..7], .big);
@@ -1414,4 +1425,27 @@ test "Close message distinguishes Describe from Close (sanity check)" {
     const describe = try Describe.parse(describe_payload.items);
     try std.testing.expectEqual(@as(u8, 'S'), describe.target_type);
     try std.testing.expectEqualStrings("stmt1", describe.name);
+}
+
+test "a message of many pieces is whole, and a length without bytes costs no memory" {
+    const allocator = std.testing.allocator;
+    const size = 200_000;
+    const bytes = try allocator.alloc(u8, 5 + size);
+    defer allocator.free(bytes);
+    for (bytes, 0..) |*byte, i| byte.* = @truncate(i * 7);
+    bytes[0] = 'd';
+    std.mem.writeInt(i32, bytes[1..5], size + 4, .big);
+    var whole: std.Io.Reader = .fixed(bytes);
+    const message = try readMessage(&whole, allocator);
+    defer allocator.free(message.payload);
+    try std.testing.expectEqualSlices(u8, bytes[5..], message.payload);
+
+    var buffer: [100_000]u8 = undefined;
+    var little: std.heap.FixedBufferAllocator = .init(&buffer);
+    var no_bytes: std.Io.Reader = .fixed("Q\x3f\xff\xff\xff");
+    const missing = readMessage(&no_bytes, little.allocator());
+    try std.testing.expectError(error.UnexpectedEof, missing);
+    var too_long: std.Io.Reader = .fixed("\x00\x00\x27\x15");
+    const refused = readStartupMessage(&too_long, allocator);
+    try std.testing.expectError(error.InvalidMessage, refused);
 }

@@ -11352,7 +11352,19 @@ pub const SetOpOp = struct {
             if (try self.left.next()) |row| return row;
             self.reading_left = false;
         }
-        return self.right.next();
+        return self.nextRight();
+    }
+
+    /// The next row of the right side of a UNION, with the names of the left side.
+    fn nextRight(self: *SetOpOp) ExecError!?Row {
+        var row = try self.right.next() orelse return null;
+        const names = self.left.columns(row.allocator) catch {
+            row.deinit();
+            return error.OutOfMemory;
+        };
+        row.allocator.free(row.columns);
+        row.columns = names;
+        return row;
     }
 
     fn nextUnion(self: *SetOpOp) ExecError!?Row {
@@ -11385,7 +11397,7 @@ pub const SetOpOp = struct {
 
         // Right side
         while (true) {
-            var row = try self.right.next() orelse return null;
+            var row = try self.nextRight() orelse return null;
             const key = self.rowKey(&row) catch {
                 row.deinit();
                 return ExecError.OutOfMemory;

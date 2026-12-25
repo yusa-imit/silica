@@ -1,0 +1,1028 @@
+//! The types of the columns of a query and of the parameters of a statement, before it runs. A
+//! client of the server asks for both, and reads and writes the values as it is told.
+//!
+//! A value has its type at run time, so this is a forecast. `untyped` stands for one that cannot be
+//! made: the kind of `NULL`, of `'text'`, and of functions that give what they find.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+const analyzer = @import("analyzer.zig");
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
+const catalog = @import("catalog.zig");
+const Catalog = catalog.Catalog;
+const ColumnType = catalog.ColumnType;
+const Parser = @import("parser.zig").Parser;
+const planner = @import("planner.zig");
+const PlanNode = planner.PlanNode;
+const rewrite = @import("rewrite.zig");
+const Target = @import("cast.zig").Target;
+
+pub const Column = struct {
+    /// The table or its alias, for a column inside a query.
+    table: []const u8 = "",
+    name: []const u8,
+    type: Target = untyped,
+};
+
+pub const Description = struct {
+    /// Null if the statement gives no rows.
+    columns: ?[]const Column,
+    parameters: []const Target,
+};
+
+const untyped: Target = .{ .column_type = .untyped };
+
+fn plain(column_type: ColumnType) Target {
+    return .{ .column_type = column_type };
+}
+
+pub const Error = Allocator.Error || error{
+    /// Views read views too deep.
+    StatementTooComplex,
+};
+
+/// `arena` owns the result. `parameters` has the types that the client gives, and gets the ones
+/// that the statement gives.
+pub fn describe(
+    arena: *ast.AstArena,
+    db_catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    stmt: ast.Stmt,
+    parameters: []Target,
+) Error!Description {
+    var typing: Typing = .{
+        .arena = arena,
+        .catalog = db_catalog,
+        .schema = schema,
+        .parameters = parameters,
+    };
+    return .{ .columns = try typing.statement(stmt), .parameters = parameters };
+}
+
+/// The columns that the expressions of a query can name.
+const Scope = struct {
+    columns: []const Column = &.{},
+    outer: ?*const Scope = null,
+
+    fn find(self: *const Scope, name: ast.Name) Target {
+        var scope: ?*const Scope = self;
+        while (scope) |inner| : (scope = inner.outer) {
+            for (inner.columns) |column| {
+                const table = name.prefix orelse column.table;
+                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
+            }
+        }
+        return untyped;
+    }
+};
+
+const Typing = struct {
+    arena: *ast.AstArena,
+    catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    parameters: []Target,
+    /// The WITH queries that can be read, the inner ones last.
+    ctes: std.ArrayList(Cte) = .empty,
+    view_depth: u8 = 0,
+
+    const view_depth_max = 32;
+
+    const Cte = struct { name: []const u8, columns: []const Column };
+
+    fn statement(self: *Typing, stmt: ast.Stmt) Error!?[]const Column {
+        const no_columns: Scope = .{};
+        switch (stmt) {
+            .select => |select| return try self.query(&select, &no_columns),
+            .insert => |insert| return self.insertRows(&insert),
+            .update => |update| {
+                const scope: Scope = .{ .columns = try self.tableColumns(update.table, null) };
+                try self.assign(update.assignments, &scope);
+                if (update.where) |where| try self.want(where, &scope, .boolean);
+                return self.returning(update.returning, &scope);
+            },
+            .delete => |delete| {
+                const scope: Scope = .{ .columns = try self.tableColumns(delete.table, null) };
+                if (delete.where) |where| try self.want(where, &scope, .boolean);
+                return self.returning(delete.returning, &scope);
+            },
+            .merge => |merge| {
+                try self.mergeRows(&merge);
+                return null;
+            },
+            .explain => |explain| {
+                _ = try self.statement(explain.stmt.*);
+                return try self.textColumns(&.{"QUERY PLAN"});
+            },
+            .show => return try self.textColumns(&.{ "name", "value" }),
+            else => return null,
+        }
+    }
+
+    fn textColumns(self: *Typing, names: []const []const u8) Error![]const Column {
+        const columns = try self.arena.allocator().alloc(Column, names.len);
+        for (columns, names) |*column, name| column.* = .{ .name = name, .type = plain(.text) };
+        return columns;
+    }
+
+    fn insertRows(self: *Typing, insert: *const ast.InsertStmt) Error!?[]const Column {
+        const columns = try self.tableColumns(insert.table, null);
+        const scope: Scope = .{ .columns = columns };
+        for (insert.values) |row| for (row, 0..) |value, i| {
+            const target = if (insert.columns) |names|
+                if (i < names.len) scope.find(.{ .name = names[i] }) else untyped
+            else if (i < columns.len) columns[i].type else untyped;
+            _ = try self.typeOf(value, &.{});
+            self.give(value, target);
+        };
+        if (insert.on_conflict) |clause| {
+            const arena = self.arena.allocator();
+            const excluded = try self.tableColumns(insert.table, "excluded");
+            const both: Scope = .{
+                .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
+            };
+            try self.assign(clause.assignments, &both);
+        }
+        return self.returning(insert.returning, &scope);
+    }
+
+    fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
+        const target = try self.tableColumns(merge.target, merge.target_alias);
+        const source = try self.fromColumns(merge.source, &.{});
+        const both: Scope = .{
+            .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
+        };
+        const target_scope: Scope = .{ .columns = target };
+        try self.want(merge.on, &both, .boolean);
+        for (merge.when_clauses) |clause| {
+            if (clause.extra_cond) |condition| try self.want(condition, &both, .boolean);
+            switch (clause.action) {
+                .delete, .nothing => {},
+                .update => |update| try self.assign(update.assignments, &both),
+                .insert => |insert| for (insert.values, 0..) |value, i| {
+                    _ = try self.typeOf(value, &both);
+                    self.give(value, if (insert.columns) |names|
+                        if (i < names.len) target_scope.find(.{ .name = names[i] }) else untyped
+                    else if (i < target.len) target[i].type else untyped);
+                },
+            }
+        }
+    }
+
+    fn assign(self: *Typing, assignments: []const ast.Assignment, scope: *const Scope) Error!void {
+        for (assignments) |assignment| {
+            _ = try self.typeOf(assignment.value, scope);
+            self.give(assignment.value, scope.find(.{ .name = assignment.column }));
+        }
+    }
+
+    fn returning(
+        self: *Typing,
+        clause: ?[]const ast.ResultColumn,
+        scope: *const Scope,
+    ) Error!?[]const Column {
+        return try self.outputs(clause orelse return null, scope);
+    }
+
+    // ── Queries ──
+
+    fn query(self: *Typing, stmt: *const ast.SelectStmt, outer: *const Scope) Error![]const Column {
+        const arena = self.arena.allocator();
+        const cte_count = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(cte_count);
+        for (stmt.ctes) |*cte| try self.addCte(cte, stmt.recursive, outer);
+
+        var scope: Scope = .{ .outer = outer };
+        if (stmt.from) |from| scope.columns = try self.fromColumns(from, outer);
+        for (stmt.joins) |join| {
+            const joined = try self.fromColumns(join.table, &scope);
+            scope.columns = try std.mem.concat(arena, Column, &.{ scope.columns, joined });
+            if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
+        }
+
+        const columns = try self.outputs(stmt.columns, &scope);
+        for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
+            try self.want(condition orelse continue, &scope, .boolean);
+        }
+        for (stmt.distinct_on) |key| _ = try self.typeOf(key, &scope);
+        for (stmt.group_by) |key| _ = try self.typeOf(key, &scope);
+        for (stmt.order_by) |item| _ = try self.typeOf(item.expr, &scope);
+        for ([_]?*const Expr{ stmt.limit, stmt.offset }) |count| {
+            try self.want(count orelse continue, &scope, .integer);
+        }
+
+        const operation = stmt.set_operation orelse return columns;
+        const right = try self.query(operation.right, outer);
+        const both = try arena.dupe(Column, columns);
+        for (both, 0..) |*column, i| {
+            if (i < right.len) column.type = common(column.type, right[i].type);
+        }
+        return both;
+    }
+
+    fn addCte(
+        self: *Typing,
+        cte: *const ast.CteDefinition,
+        is_recursive: bool,
+        outer: *const Scope,
+    ) Error!void {
+        const arena = self.arena.allocator();
+        if (is_recursive and cte.select.set_operation != null) {
+            // The part that does not read the query itself has the types.
+            var first = cte.select.*;
+            first.set_operation = null;
+            try self.ctes.append(arena, .{
+                .name = cte.name,
+                .columns = try self.cteColumns(cte, try self.query(&first, outer)),
+            });
+            _ = try self.query(cte.select, outer);
+            return;
+        }
+        const columns = try self.cteColumns(cte, try self.query(cte.select, outer));
+        try self.ctes.append(arena, .{ .name = cte.name, .columns = columns });
+    }
+
+    fn cteColumns(
+        self: *Typing,
+        cte: *const ast.CteDefinition,
+        own: []const Column,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        const columns = try arena.alloc(Column, own.len + @intFromBool(cte.cycle != null));
+        for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
+            .table = cte.name,
+            .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
+            .type = column.type,
+        };
+        if (cte.cycle) |cycle| columns[own.len] = .{
+            .table = cte.name,
+            .name = cycle.cycle_column,
+            .type = try self.typeOf(cycle.cycle_value, &.{}),
+        };
+        return columns;
+    }
+
+    /// The columns that a SELECT list or a RETURNING clause gives.
+    fn outputs(
+        self: *Typing,
+        items: []const ast.ResultColumn,
+        scope: *const Scope,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        var columns: std.ArrayList(Column) = .empty;
+        for (items) |item| switch (item) {
+            .all_columns => for (scope.columns) |column| {
+                try columns.append(arena, .{ .name = column.name, .type = column.type });
+            },
+            .table_all_columns => |table| for (scope.columns) |column| {
+                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                try columns.append(arena, .{ .name = column.name, .type = column.type });
+            },
+            .expr => |output| try columns.append(arena, .{
+                .name = output.alias orelse ast.outputName(output.value),
+                .type = try self.typeOf(output.value, scope),
+            }),
+        };
+        return columns.items;
+    }
+
+    // ── Tables ──
+
+    /// `scope` has the tables before this one, which a LATERAL query and a function can read.
+    fn fromColumns(
+        self: *Typing,
+        ref: *const ast.TableRef,
+        scope: *const Scope,
+    ) Error![]const Column {
+        switch (ref.*) {
+            .table_name => |table| {
+                var i = self.ctes.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const cte = self.ctes.items[i];
+                    if (!std.ascii.eqlIgnoreCase(cte.name, table.name)) continue;
+                    return self.withTable(cte.columns, table.alias orelse table.name, &.{});
+                }
+                return self.tableColumns(table.name, table.alias);
+            },
+            .subquery => |subquery| {
+                const outer: *const Scope = if (subquery.is_lateral) scope else &.{};
+                return self.withTable(try self.query(subquery.select, outer), subquery.alias, &.{});
+            },
+            .table_function => |function| {
+                const arguments = try self.typesOf(function.args, scope);
+                return self.functionColumns(.{
+                    .function_name = function.name,
+                    .args = function.args,
+                    .alias = function.alias,
+                    .with_ordinality = function.with_ordinality,
+                    .column_names = function.column_names,
+                }, arguments);
+            },
+            .values_table => |values| return self.valuesColumns(
+                values.rows,
+                values.alias,
+                values.column_names,
+                scope,
+            ),
+            .match_recognize => |match| {
+                const source: Scope = .{ .columns = try self.fromColumns(match.source, scope) };
+                return self.plannedColumns(ref, &source);
+            },
+        }
+    }
+
+    fn withTable(
+        self: *Typing,
+        columns: []const Column,
+        table: []const u8,
+        names: []const []const u8,
+    ) Error![]const Column {
+        const result = try self.arena.allocator().dupe(Column, columns);
+        for (result, 0..) |*column, i| {
+            column.table = table;
+            if (i < names.len) column.name = names[i];
+        }
+        return result;
+    }
+
+    fn tableColumns(self: *Typing, name: []const u8, alias: ?[]const u8) Error![]const Column {
+        const arena = self.arena.allocator();
+        const info = self.catalog.getTable(name) catch {
+            if (try self.viewColumns(name)) |columns| {
+                return self.withTable(columns, alias orelse name, &.{});
+            }
+            // The planner has the tables of the system.
+            const ref = try self.arena.create(ast.TableRef, .{
+                .table_name = .{ .name = name, .alias = alias },
+            });
+            return self.plannedColumns(ref, &.{});
+        };
+        defer info.deinit(self.catalog.allocator);
+        const columns = try arena.alloc(Column, info.columns.len);
+        for (columns, info.columns) |*to, *column| to.* = .{
+            .table = alias orelse name,
+            .name = try arena.dupe(u8, column.name),
+            .type = .{
+                .column_type = column.column_type,
+                .modifier = .{ .element = column.modifier.element },
+            },
+        };
+        return columns;
+    }
+
+    fn viewColumns(self: *Typing, name: []const u8) Error!?[]const Column {
+        const arena = self.arena.allocator();
+        const view = self.catalog.getView(name) catch return null;
+        defer view.deinit();
+        if (self.view_depth >= view_depth_max) return error.StatementTooComplex;
+
+        var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
+        const stmt = (parser.parseStatement() catch return null) orelse return null;
+        const select = switch (stmt) {
+            .create_view => |create| create.select,
+            .select => |select| select,
+            else => return null,
+        };
+        // A view sees neither the WITH queries nor the parameters of the statement.
+        var inside: Typing = .{
+            .arena = self.arena,
+            .catalog = self.catalog,
+            .schema = self.schema,
+            .parameters = &.{},
+            .view_depth = self.view_depth + 1,
+        };
+        const names = try arena.alloc([]const u8, view.column_names.len);
+        for (names, view.column_names) |*to, from| to.* = try arena.dupe(u8, from);
+        return try self.withTable(try inside.query(&select, &.{}), name, names);
+    }
+
+    /// The columns that the planner gives a table, with the types of the ones that `source` has.
+    fn plannedColumns(
+        self: *Typing,
+        ref: *const ast.TableRef,
+        source: *const Scope,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        var table_planner: planner.Planner = .init(self.arena, self.schema);
+        const node = table_planner.planTableRef(ref) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{},
+        };
+        const planned = try planner.planColumns(arena, node);
+        const columns = try arena.alloc(Column, planned.len);
+        for (columns, planned) |*to, column| {
+            const own = plain(column.col_type.toColumnType());
+            to.* = .{
+                .table = column.table,
+                .name = try arena.dupe(u8, column.column),
+                .type = if (isTyped(own)) own else source.find(.{ .name = column.column }),
+            };
+        }
+        return columns;
+    }
+
+    fn valuesColumns(
+        self: *Typing,
+        rows: []const []const *const Expr,
+        alias: []const u8,
+        names: []const []const u8,
+        scope: *const Scope,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        if (rows.len == 0) return &.{};
+        const columns = try arena.alloc(Column, rows[0].len);
+        for (columns, 0..) |*column, i| {
+            const default = try std.fmt.allocPrint(arena, "column{d}", .{i + 1});
+            const cells = try arena.alloc(*const Expr, rows.len);
+            for (cells, rows) |*cell, row| {
+                if (row.len != columns.len) return &.{}; // The analyzer refuses it.
+                cell.* = row[i];
+            }
+            column.* = .{
+                .table = alias,
+                .name = if (i < names.len) names[i] else default,
+                .type = try self.oneType(cells, scope),
+            };
+        }
+        return columns;
+    }
+
+    fn functionColumns(
+        self: *Typing,
+        scan: PlanNode.TableFunctionScan,
+        arguments: []const Target,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        const table = scan.alias orelse scan.function_name;
+        if (try self.returnedColumns(scan.function_name)) |own| {
+            return self.withTable(own, table, scan.column_names);
+        }
+        const names = try planner.tableFunctionColumns(arena, scan);
+        const columns = try arena.alloc(Column, names.len);
+        for (columns, names, 0..) |*column, name, i| {
+            const is_ordinality = scan.with_ordinality and i + 1 == names.len;
+            column.* = .{
+                .table = table,
+                .name = name,
+                .type = if (is_ordinality)
+                    plain(.integer)
+                else
+                    rowFunctionType(scan.function_name, name, arguments),
+            };
+        }
+        return columns;
+    }
+
+    /// The columns of a function that a user has made, or null if it is not one.
+    fn returnedColumns(self: *Typing, name: []const u8) Error!?[]const Column {
+        const arena = self.arena.allocator();
+        const function = self.catalog.getFunction(name) catch return null;
+        defer function.deinit();
+        switch (function.return_type) {
+            .scalar, .setof => |data_type| {
+                const column = try arena.alloc(Column, 1);
+                column[0] = .{ .name = name, .type = .fromAst(data_type, .{}) };
+                return column;
+            },
+            .table => |own| {
+                const columns = try arena.alloc(Column, own.len);
+                for (columns, own) |*to, column| to.* = .{
+                    .name = try arena.dupe(u8, column.name),
+                    .type = .fromAst(column.data_type, .{}),
+                };
+                return columns;
+            },
+        }
+    }
+
+    // ── Expressions ──
+
+    /// Look through a value that has to be of a type. If it is a parameter, it gets this type.
+    fn want(self: *Typing, expr: *const Expr, scope: *const Scope, wanted: ColumnType) Error!void {
+        _ = try self.typeOf(expr, scope);
+        self.give(expr, plain(wanted));
+    }
+
+    /// If `expr` is a parameter without a type, it has this one.
+    fn give(self: *Typing, expr: *const Expr, target: Target) void {
+        const inner = rewrite.bare(expr);
+        if (inner.* != .bind_parameter) return;
+        if (inner.bind_parameter >= self.parameters.len) return;
+        const parameter = &self.parameters[inner.bind_parameter];
+        if (!isTyped(parameter.*)) parameter.* = target;
+    }
+
+    fn typesOf(
+        self: *Typing,
+        exprs: []const *const Expr,
+        scope: *const Scope,
+    ) Error![]const Target {
+        const types = try self.arena.allocator().alloc(Target, exprs.len);
+        for (types, exprs) |*to, expr| to.* = try self.typeOf(expr, scope);
+        return types;
+    }
+
+    /// The type that all of the values get. Parameters among them get it too.
+    fn oneType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
+        var target = untyped;
+        for (try self.typesOf(exprs, scope)) |own| target = common(target, own);
+        for (exprs) |expr| self.give(expr, target);
+        return target;
+    }
+
+    fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
+        switch (expr.*) {
+            .integer_literal => return plain(.integer),
+            .float_literal => return plain(.real),
+            .numeric_literal => return plain(.numeric),
+            .blob_literal => return plain(.blob),
+            .boolean_literal => return plain(.boolean),
+            .string_literal, .null_literal, .column_default => return untyped,
+            .column_ref => |name| return scope.find(name),
+            .bind_parameter => |i| {
+                return if (i < self.parameters.len) self.parameters[i] else untyped;
+            },
+            .paren => |inner| return self.typeOf(inner, scope),
+            .unary_op => |unary| switch (unary.op) {
+                .negate => return self.typeOf(unary.operand, scope),
+                .not => {
+                    try self.want(unary.operand, scope, .boolean);
+                    return plain(.boolean);
+                },
+                .bitwise_not => {
+                    try self.want(unary.operand, scope, .integer);
+                    return plain(.integer);
+                },
+            },
+            .binary_op => |binary| {
+                return self.operatorType(binary.op, binary.left, binary.right, scope);
+            },
+            .cast => |conversion| {
+                const target: Target = .fromAst(conversion.target_type, conversion.modifier);
+                _ = try self.typeOf(conversion.expr, scope);
+                self.give(conversion.expr, target);
+                return target;
+            },
+            .case_expr => |case| return self.caseType(&case, scope),
+            .subquery => |subquery| {
+                const columns = try self.query(subquery, scope);
+                return if (columns.len > 0) columns[0].type else untyped;
+            },
+            .function_call => |call| {
+                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
+                for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
+                return self.functionType(call.name, call.args, scope);
+            },
+            .window_function => |call| {
+                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
+                _ = try self.typesOf(call.partition_by, scope);
+                for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
+                return self.functionType(call.name, call.args, scope);
+            },
+            .ordered_set_agg => |call| {
+                _ = try self.typesOf(call.args, scope);
+                const key = if (call.order_by.len > 0)
+                    try self.typeOf(call.order_by[0].expr, scope)
+                else
+                    untyped;
+                const is_between = std.ascii.eqlIgnoreCase(call.name, "percentile_cont");
+                return if (is_between) plain(.real) else key;
+            },
+            .array_constructor => |elements| return arrayOf(try self.oneType(elements, scope)),
+            .array_subscript => |subscript| {
+                const array = try self.typeOf(subscript.array, scope);
+                try self.want(subscript.index, scope, .integer);
+                return elementOf(array);
+            },
+            .row_constructor => |values| {
+                _ = try self.typesOf(values, scope);
+                return untyped;
+            },
+            else => {
+                try self.conditionTypes(expr, scope);
+                return plain(.boolean);
+            },
+        }
+    }
+
+    /// What the expressions inside a condition are.
+    fn conditionTypes(self: *Typing, expr: *const Expr, scope: *const Scope) Error!void {
+        switch (expr.*) {
+            .between => |between| {
+                _ = try self.oneType(&.{ between.expr, between.low, between.high }, scope);
+            },
+            .in_list => |in| {
+                const values = try self.arena.allocator().alloc(*const Expr, in.list.len + 1);
+                values[0] = in.expr;
+                @memcpy(values[1..], in.list);
+                _ = try self.oneType(values, scope);
+            },
+            .is_null => |is_null| _ = try self.typeOf(is_null.expr, scope),
+            .is_distinct_from => |two| _ = try self.oneType(&.{ two.left, two.right }, scope),
+            .is_json => |is_json| try self.want(is_json.expr, scope, .text),
+            .like => |like| {
+                try self.want(like.expr, scope, .text);
+                try self.want(like.pattern, scope, .text);
+            },
+            .exists => |exists| _ = try self.query(exists.subquery, scope),
+            inline .any, .all => |each| {
+                const value = try self.typeOf(each.expr, scope);
+                const array = try self.typeOf(each.array, scope);
+                self.give(each.array, arrayOf(value));
+                self.give(each.expr, elementOf(array));
+            },
+            else => unreachable, // `typeOf` has the others.
+        }
+    }
+
+    fn caseType(
+        self: *Typing,
+        case: *const @FieldType(Expr, "case_expr"),
+        scope: *const Scope,
+    ) Error!Target {
+        const arena = self.arena.allocator();
+        var conditions: std.ArrayList(*const Expr) = .empty;
+        var results: std.ArrayList(*const Expr) = .empty;
+        if (case.operand) |operand| try conditions.append(arena, operand);
+        for (case.when_clauses) |when| {
+            try conditions.append(arena, when.condition);
+            try results.append(arena, when.result);
+        }
+        if (case.else_expr) |result| try results.append(arena, result);
+        _ = try self.oneType(conditions.items, scope);
+        return self.oneType(results.items, scope);
+    }
+
+    fn operatorType(
+        self: *Typing,
+        op: ast.BinaryOp,
+        left: *const Expr,
+        right: *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        const a = try self.typeOf(left, scope);
+        const b = try self.typeOf(right, scope);
+        switch (op) {
+            .add, .subtract, .multiply, .divide, .modulo => {
+                // A date plus something can be a number or an interval.
+                if (isNumber(b.column_type)) self.give(left, b);
+                if (isNumber(a.column_type)) self.give(right, a);
+                return arithmeticType(op, a, b);
+            },
+            .equal,
+            .not_equal,
+            .less_than,
+            .greater_than,
+            .less_than_or_equal,
+            .greater_than_or_equal,
+            => {
+                self.give(left, b);
+                self.give(right, a);
+                return plain(.boolean);
+            },
+            .@"and", .@"or" => {
+                self.give(left, plain(.boolean));
+                self.give(right, plain(.boolean));
+                return plain(.boolean);
+            },
+            .concat => {
+                if (a.column_type == .array) return a;
+                if (b.column_type == .array) return b;
+                self.give(left, plain(.text));
+                self.give(right, plain(.text));
+                return plain(.text);
+            },
+            .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
+                self.give(left, plain(.integer));
+                self.give(right, plain(.integer));
+                return plain(.integer);
+            },
+            .json_extract, .json_path_extract => {
+                return if (isTyped(a)) a else plain(.json);
+            },
+            .json_extract_text, .json_path_extract_text => return plain(.text),
+            .json_delete_path => return plain(.jsonb),
+            .json_contains,
+            .json_contained_by,
+            .json_key_exists,
+            .json_any_key_exists,
+            .json_all_keys_exist,
+            .ts_match,
+            => return plain(.boolean),
+        }
+    }
+
+    fn functionType(
+        self: *Typing,
+        name: []const u8,
+        args: []const *const Expr,
+        scope: *const Scope,
+    ) Error!Target {
+        var buffer: [32]u8 = undefined;
+        const lower = if (name.len <= buffer.len) std.ascii.lowerString(&buffer, name) else name;
+        const result = function_results.get(lower) orelse {
+            _ = try self.typesOf(args, scope);
+            const columns = try self.returnedColumns(name) orelse return untyped;
+            return if (columns.len > 0) columns[0].type else untyped;
+        };
+        if (result == .common) return self.oneType(args, scope);
+        const types = try self.typesOf(args, scope);
+        const first = if (types.len > 0) types[0] else untyped;
+        return switch (result) {
+            .common => unreachable,
+            .first => first,
+            .rounded => if (first.column_type == .integer) plain(.real) else first,
+            .second => if (types.len > 1) types[1] else untyped,
+            .array_of_first => arrayOf(first),
+            .text_array => arrayOf(plain(.text)),
+            .integer_array => arrayOf(plain(.integer)),
+            .plain => |column_type| plain(column_type),
+        };
+    }
+};
+
+// ── Types ──
+
+fn isTyped(target: Target) bool {
+    return target.column_type != .untyped;
+}
+
+fn isNumber(column_type: ColumnType) bool {
+    return switch (column_type) {
+        .integer, .numeric, .real => true,
+        else => false,
+    };
+}
+
+fn arrayOf(element: Target) Target {
+    return .{ .column_type = .array, .modifier = .{ .element = element.column_type } };
+}
+
+fn elementOf(array: Target) Target {
+    return if (array.column_type == .array) plain(array.modifier.element) else untyped;
+}
+
+/// The type of a place where values of both types can be.
+fn common(a: Target, b: Target) Target {
+    if (!isTyped(a)) return b;
+    if (!isTyped(b) or a.column_type == b.column_type) return a;
+    if (isNumber(a.column_type) and isNumber(b.column_type)) {
+        for ([_]ColumnType{ .real, .numeric }) |wider| {
+            if (a.column_type == wider or b.column_type == wider) return plain(wider);
+        }
+    }
+    const is_moment = a.column_type == .date or a.column_type == .timestamp;
+    if (is_moment and (b.column_type == .date or b.column_type == .timestamp)) {
+        return plain(.timestamp);
+    }
+    return a;
+}
+
+fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
+    const left = a.column_type;
+    const right = b.column_type;
+    if (isNumber(left) and isNumber(right)) return common(a, b);
+    if (!isTyped(a) and isNumber(right)) return b;
+    if (!isTyped(b) and isNumber(left)) return a;
+    if (left == .interval and right == .interval) return a;
+    if (left == .interval and op == .add) return arithmeticType(op, b, a);
+    if (right == .interval and (left == .date or left == .timestamp)) return plain(.timestamp);
+    if (left == .date and right == .integer) return a;
+    if (left == right and op == .subtract and (left == .date or left == .timestamp)) {
+        return plain(.integer);
+    }
+    return untyped;
+}
+
+fn rowFunctionType(name: []const u8, column: []const u8, arguments: []const Target) Target {
+    const is = std.ascii.eqlIgnoreCase;
+    const first = if (arguments.len > 0) arguments[0] else untyped;
+    if (is(name, "unnest")) return elementOf(first);
+    if (is(name, "generate_series")) return first;
+    if (std.ascii.findIgnoreCase(name, "_text") != null or is(column, "key")) return plain(.text);
+    if (std.ascii.findIgnoreCase(name, "json") != null) return plain(.json);
+    return untyped;
+}
+
+const Result = union(enum) {
+    plain: ColumnType,
+    /// The type of the first argument, or of the second one.
+    first,
+    second,
+    /// The type of the first argument, but REAL for an INTEGER.
+    rounded,
+    /// The type that all arguments get.
+    common,
+    array_of_first,
+    text_array,
+    integer_array,
+};
+
+fn gives(column_type: ColumnType) Result {
+    return .{ .plain = column_type };
+}
+
+/// What a function gives. The ones that give what they find in a text are not here.
+const function_results = std.StaticStringMap(Result).initComptime(.{
+    // Aggregates and window functions
+    .{ "array_agg", .array_of_first },
+    .{ "avg", gives(.real) },
+    .{ "bit_and", gives(.integer) },
+    .{ "bit_or", gives(.integer) },
+    .{ "bool_and", gives(.boolean) },
+    .{ "bool_or", gives(.boolean) },
+    .{ "corr", gives(.real) },
+    .{ "count", gives(.integer) },
+    .{ "covar_pop", gives(.real) },
+    .{ "covar_samp", gives(.real) },
+    .{ "cume_dist", gives(.real) },
+    .{ "dense_rank", gives(.integer) },
+    .{ "every", gives(.boolean) },
+    .{ "first_value", .first },
+    .{ "grouping", gives(.integer) },
+    .{ "json_agg", gives(.json) },
+    .{ "json_object_agg", gives(.json) },
+    .{ "lag", .first },
+    .{ "last_value", .first },
+    .{ "lead", .first },
+    .{ "max", .first },
+    .{ "min", .first },
+    .{ "nth_value", .first },
+    .{ "ntile", gives(.integer) },
+    .{ "percent_rank", gives(.real) },
+    .{ "rank", gives(.integer) },
+    .{ "regr_avgx", gives(.real) },
+    .{ "regr_avgy", gives(.real) },
+    .{ "regr_count", gives(.integer) },
+    .{ "regr_intercept", gives(.real) },
+    .{ "regr_r2", gives(.real) },
+    .{ "regr_slope", gives(.real) },
+    .{ "regr_sxx", gives(.real) },
+    .{ "regr_sxy", gives(.real) },
+    .{ "regr_syy", gives(.real) },
+    .{ "row_number", gives(.integer) },
+    .{ "stddev", gives(.real) },
+    .{ "stddev_pop", gives(.real) },
+    .{ "stddev_samp", gives(.real) },
+    .{ "string_agg", gives(.text) },
+    .{ "sum", .first },
+    .{ "var_pop", gives(.real) },
+    .{ "var_samp", gives(.real) },
+    .{ "variance", gives(.real) },
+    // One of the arguments
+    .{ "coalesce", .common },
+    .{ "greatest", .common },
+    .{ "least", .common },
+    .{ "nullif", .first },
+    // Numbers
+    .{ "abs", .first },
+    .{ "acos", gives(.real) },
+    .{ "asin", gives(.real) },
+    .{ "atan", gives(.real) },
+    .{ "atan2", gives(.real) },
+    .{ "ceil", .rounded },
+    .{ "ceiling", .rounded },
+    .{ "cos", gives(.real) },
+    .{ "cot", gives(.real) },
+    .{ "degrees", gives(.real) },
+    .{ "exp", gives(.real) },
+    .{ "floor", .rounded },
+    .{ "ln", gives(.real) },
+    .{ "log", gives(.real) },
+    .{ "mod", .first },
+    .{ "pi", gives(.real) },
+    .{ "pow", gives(.real) },
+    .{ "power", gives(.real) },
+    .{ "radians", gives(.real) },
+    .{ "random", gives(.real) },
+    .{ "round", .rounded },
+    .{ "sign", .rounded },
+    .{ "sin", gives(.real) },
+    .{ "sqrt", gives(.real) },
+    .{ "tan", gives(.real) },
+    .{ "to_number", gives(.real) },
+    .{ "trunc", .rounded },
+    .{ "width_bucket", gives(.integer) },
+    // Text
+    .{ "ascii", gives(.integer) },
+    .{ "char_length", gives(.integer) },
+    .{ "character_length", gives(.integer) },
+    .{ "chr", gives(.text) },
+    .{ "concat", gives(.text) },
+    .{ "concat_ws", gives(.text) },
+    .{ "encode", gives(.text) },
+    .{ "format", gives(.text) },
+    .{ "initcap", gives(.text) },
+    .{ "left", gives(.text) },
+    .{ "length", gives(.integer) },
+    .{ "lower", gives(.text) },
+    .{ "lpad", gives(.text) },
+    .{ "ltrim", gives(.text) },
+    .{ "md5", gives(.text) },
+    .{ "octet_length", gives(.integer) },
+    .{ "overlay", gives(.text) },
+    .{ "quote_ident", gives(.text) },
+    .{ "quote_literal", gives(.text) },
+    .{ "regexp_count", gives(.integer) },
+    .{ "regexp_instr", gives(.integer) },
+    .{ "regexp_like", gives(.boolean) },
+    .{ "regexp_match", .text_array },
+    .{ "regexp_replace", gives(.text) },
+    .{ "regexp_substr", gives(.text) },
+    .{ "repeat", gives(.text) },
+    .{ "replace", gives(.text) },
+    .{ "reverse", gives(.text) },
+    .{ "right", gives(.text) },
+    .{ "rpad", gives(.text) },
+    .{ "rtrim", gives(.text) },
+    .{ "split_part", gives(.text) },
+    .{ "string_to_array", .text_array },
+    .{ "strpos", gives(.integer) },
+    .{ "substr", gives(.text) },
+    .{ "substring", gives(.text) },
+    .{ "to_char", gives(.text) },
+    .{ "to_hex", gives(.text) },
+    .{ "translate", gives(.text) },
+    .{ "trim", gives(.text) },
+    .{ "upper", gives(.text) },
+    // Dates and times
+    .{ "age", gives(.interval) },
+    .{ "clock_timestamp", gives(.timestamp) },
+    .{ "current_date", gives(.date) },
+    .{ "current_time", gives(.time) },
+    .{ "current_timestamp", gives(.timestamp) },
+    .{ "date_part", gives(.real) },
+    .{ "date_trunc", gives(.timestamp) },
+    .{ "make_date", gives(.date) },
+    .{ "make_time", gives(.time) },
+    .{ "make_timestamp", gives(.timestamp) },
+    .{ "now", gives(.timestamp) },
+    .{ "to_date", gives(.date) },
+    .{ "to_timestamp", gives(.timestamp) },
+    // Arrays
+    .{ "array_append", .first },
+    .{ "array_cat", .first },
+    .{ "array_dims", gives(.text) },
+    .{ "array_fill", .array_of_first },
+    .{ "array_length", gives(.integer) },
+    .{ "array_lower", gives(.integer) },
+    .{ "array_ndims", gives(.integer) },
+    .{ "array_position", gives(.integer) },
+    .{ "array_positions", .integer_array },
+    .{ "array_prepend", .second },
+    .{ "array_remove", .first },
+    .{ "array_replace", .first },
+    .{ "array_to_string", gives(.text) },
+    .{ "array_upper", gives(.integer) },
+    .{ "cardinality", gives(.integer) },
+    // JSON
+    .{ "json_array_length", gives(.integer) },
+    .{ "json_build_array", gives(.json) },
+    .{ "json_build_object", gives(.json) },
+    .{ "json_extract_path", gives(.json) },
+    .{ "json_extract_path_text", gives(.text) },
+    .{ "json_key_exists", gives(.boolean) },
+    .{ "json_object", gives(.json) },
+    .{ "json_pretty", gives(.text) },
+    .{ "json_set", gives(.json) },
+    .{ "json_strip_nulls", gives(.json) },
+    .{ "json_typeof", gives(.text) },
+    .{ "json_value", gives(.text) },
+    .{ "jsonb_array_length", gives(.integer) },
+    .{ "jsonb_build_array", gives(.jsonb) },
+    .{ "jsonb_build_object", gives(.jsonb) },
+    .{ "jsonb_exists", gives(.boolean) },
+    .{ "jsonb_extract_path", gives(.jsonb) },
+    .{ "jsonb_extract_path_text", gives(.text) },
+    .{ "jsonb_insert", gives(.jsonb) },
+    .{ "jsonb_object", gives(.jsonb) },
+    .{ "jsonb_pretty", gives(.text) },
+    .{ "jsonb_set", gives(.jsonb) },
+    .{ "jsonb_strip_nulls", gives(.jsonb) },
+    .{ "jsonb_typeof", gives(.text) },
+    .{ "row_to_json", gives(.json) },
+    .{ "to_json", gives(.json) },
+    .{ "to_jsonb", gives(.jsonb) },
+    // Search in text
+    .{ "to_tsquery", gives(.tsquery) },
+    .{ "to_tsvector", gives(.tsvector) },
+    .{ "ts_headline", gives(.text) },
+    .{ "ts_rank", gives(.real) },
+    .{ "ts_rank_cd", gives(.real) },
+    // The database
+    .{ "current_database", gives(.text) },
+    .{ "current_schema", gives(.text) },
+    .{ "current_user", gives(.text) },
+    .{ "gen_random_uuid", gives(.uuid) },
+    .{ "num_nonnulls", gives(.integer) },
+    .{ "num_nulls", gives(.integer) },
+    .{ "pg_database_size", gives(.integer) },
+    .{ "pg_table_size", gives(.integer) },
+    .{ "pg_total_relation_size", gives(.integer) },
+    .{ "txid_current", gives(.integer) },
+    .{ "typeof", gives(.text) },
+    .{ "version", gives(.text) },
+});

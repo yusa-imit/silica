@@ -127,7 +127,7 @@ After=network.target
 Type=simple
 User=silica
 Group=silica
-ExecStart=/usr/local/bin/silica server --config /etc/silica/silica.conf --data-dir /var/lib/silica
+ExecStart=/usr/local/bin/silica server --port 5433 /var/lib/silica/mydb.db
 Restart=on-failure
 RestartSec=5s
 

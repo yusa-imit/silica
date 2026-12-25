@@ -102,21 +102,13 @@ pub fn build(b: *std.Build) void {
     // include library test blocks that create test DB files in the working directory.
     run_cli_unit_tests.step.dependOn(&run_lib_unit_tests.step);
 
-    // Queries through the server's protocol handlers. `connection` is a module and not a file
-    // import, so that this binary does not take in the tests inside it.
-    const server_connection_mod = b.createModule(.{
-        .root_source_file = b.path("src/server/connection.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    server_connection_mod.addImport("silica", mod);
+    // Queries through the server's protocol handlers.
     const server_test_mod = b.createModule(.{
         .root_source_file = b.path("src/server/query_test.zig"),
         .target = target,
         .optimize = optimize,
     });
     server_test_mod.addImport("silica", mod);
-    server_test_mod.addImport("connection", server_connection_mod);
     const server_tests = b.addTest(.{
         .root_module = server_test_mod,
         .filters = test_filters,

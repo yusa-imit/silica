@@ -11726,8 +11726,3 @@ test "readLine - a line that is longer than the buffer of the reader" {
     try std.testing.expectEqualStrings("last", line.written());
     try std.testing.expect(!try readLine(&reader, &line));
 }
-
-// Import wire_fuzz tests
-test {
-    _ = @import("server/wire_fuzz.zig");
-}

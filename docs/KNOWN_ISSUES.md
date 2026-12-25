@@ -35,6 +35,16 @@ While a client is in a transaction, the statements of the others are a part of i
 success, and are gone if that client rolls back. If it disconnects without COMMIT, nothing is
 committed any more until somebody sends a COMMIT. Use BEGIN only while one client is connected.
 
+### The server changes values on the way
+
+**Affects**: v1.0.0, v1.0.1
+
+A client of `silica server` gets NULL as the text `NULL`, and a date or a time as a number. A
+parameter that looks like a number is stored as one, so `007` becomes `7` in a TEXT column, the text
+`null` becomes NULL, and NULL becomes an empty text. Parameters in the binary format, which many
+drivers use for numbers, are stored as garbage. The rows cannot be repaired: load them again after
+the update if programs wrote them with parameters.
+
 ### Copies of an open database are incomplete
 
 **Affects**: v1.0.0, v1.0.1

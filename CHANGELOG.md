@@ -181,6 +181,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **The server gives and takes values as PostgreSQL does.** Statements ran right, but the values
+  changed on their way to and from a client, without an error. If a program has written to a server
+  of an older version with parameters, look at the rows: see "The server changes values on the way"
+  in KNOWN_ISSUES.
+  - NULL came as the text `NULL`, dates and times as numbers, BOOLEAN as `true`, BLOB without `\x`.
+  - A parameter that was NULL was stored as an empty text, `007` as `7`, `null` as NULL, and binary
+    values as their bytes. Now each parameter has the type of what it is used with, or the one that
+    the client gives, and a value that does not fit is an error.
+  - A column has its type also if the first row is NULL or there is no row.
+  - Both directions support the binary format, for all types but TSVECTOR and TSQUERY.
+  - A client can leave out the types of parameters, as most drivers do. That was an error.
+  - Execute gives as many rows as it is asked for, and the rest later.
+  - After an error, the messages up to the next Sync do nothing. INSERT, UPDATE, DELETE and MERGE
+    between two Syncs are one transaction.
+  - `COMMIT` and `ROLLBACK` without a transaction give a warning, and `ROLLBACK TO` an unknown
+    savepoint an error. All of them were reported as done.
+  - psql, and other clients that first ask for TLS, can connect without further options.
+  - A message is refused if it says that it is longer than 1 GiB, or 10,000 bytes before the login.
+- The columns of a UNION have the names of its first query, whichever row is first.
 - **SET with an unknown name does not end the process.** `SET datestyle TO 'ISO'`, which psycopg2 sends
   when it connects, freed memory twice. In server mode this cut off all clients. It is an error now.
 - **Triggers read the row that changes, and an error in one is an error.** `NEW.x` and `OLD.x` in the

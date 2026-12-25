@@ -534,7 +534,7 @@ brew reinstall silica
 ```bash
 journalctl -u silica -n 50  # Check logs
 systemctl cat silica  # View service file
-sudo -u silica /usr/bin/silica server --data-dir /var/lib/silica --port 5433  # Test manually
+sudo -u silica /usr/bin/silica server --port 5433 /var/lib/silica/mydb.db  # Test manually
 ```
 
 **Permissions: Data directory not writable**

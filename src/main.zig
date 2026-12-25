@@ -40,6 +40,7 @@ pub const select_plan = @import("sql/select_plan.zig");
 pub const sort_key = @import("sql/sort_key.zig");
 pub const sql_function = @import("sql/sql_function.zig");
 pub const trigger = @import("sql/trigger.zig");
+pub const typing = @import("sql/typing.zig");
 pub const aggregate = @import("sql/aggregate.zig");
 pub const window = @import("sql/window.zig");
 pub const analyzer = @import("sql/analyzer.zig");
@@ -62,6 +63,7 @@ pub const answer_test = @import("sql/answer_test.zig");
 pub const policy_test = @import("sql/policy_test.zig");
 pub const subquery_test = @import("sql/subquery_test.zig");
 pub const trigger_test = @import("sql/trigger_test.zig");
+pub const typing_test = @import("sql/typing_test.zig");
 
 // Transaction modules
 pub const wal = @import("tx/wal.zig");
@@ -93,9 +95,8 @@ pub const replication_switchover = @import("replication/switchover.zig");
 pub const replication_transport = @import("replication/transport.zig");
 pub const replication_integration_test = @import("replication/integration_test.zig");
 
-// Note: Server modules (wire, connection, server) are not imported here
-// to avoid circular dependencies (they import "silica"). Their tests
-// are run via the CLI test module which has proper module setup.
+// The modules of the server are not here, because they import this one as "silica". Their tests are
+// in the run of `src/server/query_test.zig`.
 
 test {
     // Pull in tests from all imported modules
