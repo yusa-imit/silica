@@ -1917,7 +1917,7 @@ pub const Parser = struct {
         if (self.match(.kw_default)) {
             // Without AND, OR, NOT and the like, as in PostgreSQL: NOT NULL can follow.
             const start = self.peek().start;
-            const expr = try self.parseExpr(comparison_precedence);
+            const expr = try self.parseExpr(precedence.comparison);
             return .{ .default = .{ .expr = expr, .sql = self.sourceSince(start) } };
         }
 
@@ -3864,7 +3864,7 @@ pub const Parser = struct {
             },
             .minus => {
                 _ = self.advance();
-                const operand = try self.parsePrimary();
+                const operand = try self.parseExpr(precedence.sign);
                 return self.arena.create(ast.Expr, .{ .unary_op = .{
                     .op = .negate,
                     .operand = operand,
@@ -3873,7 +3873,7 @@ pub const Parser = struct {
             .plus => {
                 // Unary plus — just skip it
                 _ = self.advance();
-                return self.parsePrimary();
+                return self.parseExpr(precedence.sign);
             },
             .kw_not => {
                 _ = self.advance();
@@ -3892,7 +3892,7 @@ pub const Parser = struct {
                         .negated = true,
                     } }) catch return error.OutOfMemory;
                 }
-                const operand = try self.parseExpr(12);
+                const operand = try self.parseExpr(precedence.not);
                 return self.arena.create(ast.Expr, .{ .unary_op = .{
                     .op = .not,
                     .operand = operand,
@@ -3900,7 +3900,7 @@ pub const Parser = struct {
             },
             .bitwise_not => {
                 _ = self.advance();
-                const operand = try self.parsePrimary();
+                const operand = try self.parseExpr(precedence.other + 1);
                 return self.arena.create(ast.Expr, .{ .unary_op = .{
                     .op = .bitwise_not,
                     .operand = operand,
@@ -4358,7 +4358,7 @@ pub const Parser = struct {
         // IS [NOT] DISTINCT FROM expr
         if (self.match(.kw_distinct)) {
             _ = try self.expect(.kw_from);
-            const right = try self.parseExpr(0);
+            const right = try self.parseExpr(precedence.is + 1);
             return self.arena.create(ast.Expr, .{ .is_distinct_from = .{
                 .left = left,
                 .right = right,
@@ -4431,9 +4431,9 @@ pub const Parser = struct {
 
     fn parseBetweenExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         _ = try self.expect(.kw_between);
-        const low = try self.parseExpr(6);
+        const low = try self.parseExpr(precedence.membership + 1);
         _ = try self.expect(.kw_and);
-        const high = try self.parseExpr(6);
+        const high = try self.parseExpr(precedence.membership + 1);
         return self.arena.create(ast.Expr, .{ .between = .{
             .expr = expr,
             .low = low,
@@ -4482,7 +4482,7 @@ pub const Parser = struct {
 
     fn parseLikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         _ = try self.expect(.kw_like);
-        const pattern = try self.parseExpr(0);
+        const pattern = try self.parseExpr(precedence.membership + 1);
         return self.arena.create(ast.Expr, .{ .like = .{
             .expr = expr,
             .pattern = pattern,
@@ -4492,7 +4492,7 @@ pub const Parser = struct {
 
     fn parseIlikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         _ = try self.expect(.kw_ilike);
-        const pattern = try self.parseExpr(0);
+        const pattern = try self.parseExpr(precedence.membership + 1);
         return self.arena.create(ast.Expr, .{ .like = .{
             .expr = expr,
             .pattern = pattern,
@@ -4508,7 +4508,7 @@ pub const Parser = struct {
     ) Error!*const ast.Expr {
         _ = try self.expect(.kw_similar);
         _ = try self.expect(.kw_to);
-        const pattern = try self.parseExpr(0);
+        const pattern = try self.parseExpr(precedence.membership + 1);
         return self.arena.create(ast.Expr, .{ .like = .{
             .expr = expr,
             .pattern = pattern,
@@ -4519,36 +4519,53 @@ pub const Parser = struct {
 
     // ── Operator precedence ──────────────────────
 
-    const comparison_precedence = 5;
+    /// Which of two operators takes the operand between them: the one with the higher number. The
+    /// order is the one of PostgreSQL.
+    const precedence = struct {
+        const @"or" = 1;
+        const @"and" = 2;
+        const not = 3;
+        const is = 4;
+        const comparison = 5;
+        /// BETWEEN, IN, LIKE, ILIKE and SIMILAR TO.
+        const membership = 6;
+        /// All that have no line of their own here, such as `||`, `&` and `->`.
+        const other = 7;
+        const sum = 8;
+        const product = 9;
+        /// `-` in front of its operand.
+        const sign = 10;
+    };
 
     fn currentPrecedence(self: *const Parser) u8 {
-        const t = self.peek().type;
-        return switch (t) {
-            .kw_or => 1,
-            .kw_and => 2,
-            .kw_not => if (self.peekNot()) 3 else 0,
-            .kw_is => 4,
-            .kw_between, .kw_in, .kw_like, .kw_ilike, .kw_glob, .kw_similar => 4,
+        return switch (self.peek().type) {
+            .kw_or => precedence.@"or",
+            .kw_and => precedence.@"and",
+            .kw_is => precedence.is,
             .equals,
             .not_equals,
             .less_than,
             .greater_than,
             .less_than_or_equal,
             .greater_than_or_equal,
-            => comparison_precedence,
-            .bitwise_and, .bitwise_or => 6,
-            .left_shift, .right_shift => 7,
-            .plus, .minus => 8,
-            .star, .slash, .percent => 9,
-            .concat => 10,
-            // JSON operators have high precedence (11) - similar to member access
-            .json_extract, .json_extract_text => 11,
-            .json_contains, .json_contained_by => 11,
+            => precedence.comparison,
+            .kw_not => if (self.peekNot()) precedence.membership else 0,
+            .kw_between,
+            .kw_in,
+            .kw_like,
+            .kw_ilike,
+            .kw_glob,
+            .kw_similar,
+            => precedence.membership,
+            .concat, .bitwise_and, .bitwise_or, .left_shift, .right_shift => precedence.other,
             // NOTE: .json_key_exists (?) is now used as bind parameter, not binary op
-            .json_any_key_exists, .json_all_keys_exist => 11,
-            .json_path_extract, .json_path_extract_text, .json_delete_path => 11,
-            // Full-text search operator @@ has comparison precedence (7)
-            .ts_match => 7,
+            .json_extract, .json_extract_text => precedence.other,
+            .json_contains, .json_contained_by => precedence.other,
+            .json_any_key_exists, .json_all_keys_exist => precedence.other,
+            .json_path_extract, .json_path_extract_text, .json_delete_path => precedence.other,
+            .ts_match => precedence.other,
+            .plus, .minus => precedence.sum,
+            .star, .slash, .percent => precedence.product,
             else => 0,
         };
     }
