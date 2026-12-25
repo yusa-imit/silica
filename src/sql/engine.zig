@@ -1610,7 +1610,7 @@ pub const Database = struct {
     ) !Conversions {
         var updates: std.ArrayList(RowUpdate) = .empty;
         var left: usize = 0;
-        var scan: WriteScan = undefined;
+        var scan: RowScan = undefined;
         try scan.init(self, table);
         defer scan.deinit();
         if (first_key.len > 0) try scan.cursor.seek(first_key);
@@ -6613,14 +6613,17 @@ pub const Database = struct {
     ) EngineError!void {
         switch (value.*) {
             .null_value => value.* = .{
-                .integer = self.catalog.getSeqNextVal(table_name, column_name) catch
-                    return EngineError.ExecutionError,
+                .integer = self.catalog.getSeqNextVal(table_name, column_name) catch |err|
+                    return if (err == error.ValueOutOfRange)
+                        EngineError.ValueOutOfRange
+                    else
+                        catalogError(err),
             },
             .integer => |number| self.catalog.advanceSeqIfGreater(
                 table_name,
                 column_name,
                 number,
-            ) catch return EngineError.ExecutionError,
+            ) catch |err| return catalogError(err),
             else => {},
         }
     }
@@ -7724,7 +7727,7 @@ pub const Database = struct {
     ) EngineError![]const RowUpdate {
         const gpa = arena.allocator();
         var updates: std.ArrayList(RowUpdate) = .empty;
-        var scan: WriteScan = undefined;
+        var scan: RowScan = undefined;
         try scan.init(self, &target.table);
         defer scan.deinit();
         while (try scan.next()) |stored| {
@@ -7750,8 +7753,9 @@ pub const Database = struct {
         return updates.items;
     }
 
-    /// Reads the rows of a table that an UPDATE or a DELETE can change.
-    const WriteScan = struct {
+    /// Reads the rows of a table that an UPDATE or a DELETE can change: all that the statement
+    /// sees. Row security does not hide any.
+    pub const RowScan = struct {
         db: *Database,
         table: *const catalog_mod.TableInfo,
         tree: BTree,
@@ -7760,11 +7764,16 @@ pub const Database = struct {
         /// Owns the row that `next` gave last.
         scratch: std.heap.ArenaAllocator,
 
-        const StoredEntry = struct { key: []const u8, data: []const u8, values: []Value };
+        pub const StoredEntry = struct {
+            key: []const u8,
+            data: []const u8,
+            /// One for each column.
+            values: []Value,
+        };
 
         /// In place, because the cursor points to `tree`.
-        fn init(
-            self: *WriteScan,
+        pub fn init(
+            self: *RowScan,
             db: *Database,
             table: *const catalog_mod.TableInfo,
         ) EngineError!void {
@@ -7781,7 +7790,7 @@ pub const Database = struct {
             self.cursor.seekFirst() catch return EngineError.StorageError;
         }
 
-        fn deinit(self: *WriteScan) void {
+        pub fn deinit(self: *RowScan) void {
             self.cursor.deinit();
             self.scratch.deinit();
             const txn = self.db.current_txn orelse return;
@@ -7791,7 +7800,7 @@ pub const Database = struct {
         }
 
         /// The result is valid until the next call.
-        fn next(self: *WriteScan) EngineError!?StoredEntry {
+        pub fn next(self: *RowScan) EngineError!?StoredEntry {
             const gpa = self.db.allocator;
             while (self.cursor.next() catch return EngineError.StorageError) |entry| {
                 defer {
@@ -7814,7 +7823,7 @@ pub const Database = struct {
 
         /// Whether the statement sees a version of a row. An error if another transaction has
         /// changed the row.
-        fn isWritable(self: *const WriteScan, data: []const u8) EngineError!bool {
+        fn isWritable(self: *const RowScan, data: []const u8) EngineError!bool {
             const mvcc = self.mvcc orelse return true;
             if (!isVersionedRowData(data)) return true;
             const header = TupleHeader.deserialize(data[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
@@ -7906,9 +7915,9 @@ pub const Database = struct {
         gpa: Allocator,
         target: *const WriteTarget,
         predicate: ?*const ast_mod.Expr,
-    ) EngineError![]const WriteScan.StoredEntry {
-        var deletes: std.ArrayList(WriteScan.StoredEntry) = .empty;
-        var scan: WriteScan = undefined;
+    ) EngineError![]const RowScan.StoredEntry {
+        var deletes: std.ArrayList(RowScan.StoredEntry) = .empty;
+        var scan: RowScan = undefined;
         try scan.init(self, &target.table);
         defer scan.deinit();
         while (try scan.next()) |stored| {
@@ -9231,7 +9240,7 @@ pub const Database = struct {
             defer arena.deinit();
             const gpa = arena.allocator();
             var tree = BTree.init(self.db.pool, self.new.data_root_page_id);
-            var scan: WriteScan = undefined;
+            var scan: RowScan = undefined;
             try scan.init(self.db, self.old);
             defer scan.deinit();
             while (try scan.next()) |stored| {
@@ -9363,6 +9372,11 @@ pub const Database = struct {
                 if (column.flags.primary_key) return EngineError.AnalysisError;
                 column.flags.not_null = false;
             },
+            .restart => |next| {
+                if (!column.flags.autoincrement) return EngineError.AnalysisError;
+                return self.catalog.setSequence(table.name, column.name, next -| 1) catch |err|
+                    return catalogError(err);
+            },
         }
         column.flags.has_default = column.default_expr.len > 0;
 
@@ -9387,7 +9401,7 @@ pub const Database = struct {
         table: *const catalog_mod.TableInfo,
         column: u16,
     ) EngineError!void {
-        var scan: WriteScan = undefined;
+        var scan: RowScan = undefined;
         try scan.init(self, table);
         defer scan.deinit();
         while (try scan.next()) |stored| {
@@ -9399,7 +9413,7 @@ pub const Database = struct {
     fn hasShortRows(self: *Database, table: *const catalog_mod.TableInfo) EngineError!bool {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        var scan: WriteScan = undefined;
+        var scan: RowScan = undefined;
         try scan.init(self, table);
         defer scan.deinit();
         while (try scan.next()) |stored| {

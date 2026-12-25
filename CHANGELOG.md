@@ -181,6 +181,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **`.dump` writes the whole database, or says that it cannot.** It is a backup, but UUID, DATE,
+  TIME, TIMESTAMP, INTERVAL, NUMERIC and array values were `NULL` in it. DEFAULT, CHECK, generated
+  columns, lengths of types, views, functions, triggers, row security policies, types and roles
+  were left out, names were not in quotes, and rows that a policy hides were missing. What comes
+  with it:
+  - Loading a dump gives the same database. It was not possible for a table with a SERIAL column or
+    a hash index.
+  - The dump goes to the `.output` or `.once` file: `.output backup.sql`, then `.dump`.
+  - It ends with `COMMIT` only if it is complete. It stops with an error where a column has a value
+    of another type, which a file of an older version can have. Passwords of roles are not in it,
+    and the shell says so.
+  - `.schema` shows the same statements.
+- **A second statement wrote over the first in an `.output` file.** `.log` kept only the last
+  statements, too. Both write one after the other now.
+- `CREATE INDEX i ON t USING HASH (a)`, as PostgreSQL has it and the reference says, was a syntax
+  error. `USING` behind the columns still works.
+- `ALTER TABLE t ALTER COLUMN id RESTART WITH 100` sets the next number of a SERIAL column. A
+  column that has given its last number ended the process, and is an error now.
 - **A column without a value gets its DEFAULT.** CREATE TABLE kept that there is a DEFAULT, but not
   which one, and stored NULL. The DEFAULT can be any expression without columns now, such as
   `CURRENT_TIMESTAMP`, `gen_random_uuid()` or `1 + 2`, and has to fit the type of the column. The

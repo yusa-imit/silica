@@ -879,6 +879,11 @@ pub const Tokenizer = struct {
     }
 };
 
+/// Whether a name has to stand in quotes, because it means something else without them.
+pub fn isKeyword(name: []const u8) bool {
+    return lookupKeyword(name) != null;
+}
+
 /// Case-insensitive keyword lookup
 fn lookupKeyword(text: []const u8) ?TokenType {
     // Convert to lowercase for comparison (stack buffer, max keyword length 12)

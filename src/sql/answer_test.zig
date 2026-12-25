@@ -1131,3 +1131,34 @@ test "a new table takes nothing over from a dropped one" {
     defer session.deinit();
     try session.expect("SELECT * FROM t", "1|5");
 }
+
+test "RESTART sets the next number of a SERIAL column, and the last number is an end" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id SERIAL, a INTEGER)",
+        "ALTER TABLE t ALTER COLUMN id RESTART WITH 100",
+        "INSERT INTO t (a) VALUES (1), (2)",
+        "ALTER TABLE t ALTER COLUMN id RESTART",
+        "INSERT INTO t (a) VALUES (3)",
+        "INSERT INTO t VALUES (9223372036854775807, 4)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM t ORDER BY a", "100;101;1;9223372036854775807");
+    try session.expectError(error.ValueOutOfRange, "INSERT INTO t (a) VALUES (5)");
+    try session.expectError(error.AnalysisError, "ALTER TABLE t ALTER COLUMN a RESTART WITH 5");
+    try session.expectError(error.ParseError, "ALTER TABLE t ALTER COLUMN id RESTART WITH -5");
+}
+
+test "CREATE INDEX takes the method before the columns, or behind them" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (a INTEGER, b INTEGER)",
+        "INSERT INTO t VALUES (1, 2), (3, 4)",
+        "CREATE INDEX t_a ON t USING HASH (a)",
+        "CREATE INDEX t_b ON t (b) USING HASH",
+    });
+    defer session.deinit();
+    try session.expect("SELECT a FROM t WHERE a = 3", "3");
+    const table = try session.db.catalog.getTable("t");
+    defer table.deinit(allocator);
+    try std.testing.expectEqual(2, table.indexes.len);
+    for (table.indexes) |index| try std.testing.expectEqual(.hash, index.index_type);
+}

@@ -1132,6 +1132,8 @@ pub const AlterColumnAction = union(enum) {
     drop_default,
     set_not_null,
     drop_not_null,
+    /// The next value of a SERIAL column.
+    restart: i64,
 };
 
 /// ALTER TABLE structural mutations (ADD/DROP/RENAME COLUMN)

@@ -1304,18 +1304,81 @@ pub const Catalog = struct {
         return false;
     }
 
-    /// Whether a catalog key is the name of a table. All other objects have a prefix, and what is
-    /// stored for them cannot be read as a table.
-    fn isTableKey(key: []const u8) bool {
-        const object_prefixes = [_][]const u8{
-            VIEW_KEY_PREFIX, STATS_KEY_PREFIX, "generated:", "default:", "check:", "modifier:",
-            "seq:",          "type:",          "domain:",    "func:",    "trig:",  "policy:",
-            "rls_enabled:",  "rolemember:",    "role:",      "perm:",
-        };
-        for (object_prefixes) |prefix| {
-            if (std.mem.startsWith(u8, key, prefix)) return false;
+    /// What the catalog has entries for, in the order in which a dump has to write them.
+    pub const EntryKind = enum {
+        type,
+        domain,
+        role,
+        role_member,
+        function,
+        table,
+        column_default,
+        column_generated,
+        column_check,
+        column_modifier,
+        column_sequence,
+        view,
+        permission,
+        policy,
+        row_security,
+        trigger,
+        statistics,
+
+        /// What the key has before the name. The names of tables stand alone.
+        fn prefix(kind: EntryKind) []const u8 {
+            return switch (kind) {
+                .type => "type:",
+                .domain => "domain:",
+                .role => "role:",
+                .role_member => "rolemember:",
+                .function => "func:",
+                .table => "",
+                .column_default => "default:",
+                .column_generated => "generated:",
+                .column_check => "check:",
+                .column_modifier => "modifier:",
+                .column_sequence => "seq:",
+                .view => VIEW_KEY_PREFIX,
+                .permission => "perm:",
+                .policy => "policy:",
+                .row_security => "rls_enabled:",
+                .trigger => "trig:",
+                .statistics => STATS_KEY_PREFIX,
+            };
         }
-        return true;
+
+        fn ofKey(key: []const u8) EntryKind {
+            for (std.enums.values(EntryKind)) |kind| {
+                if (kind != .table and std.mem.startsWith(u8, key, kind.prefix())) return kind;
+            }
+            return .table;
+        }
+    };
+
+    pub const Entry = struct {
+        /// The key without the prefix of its kind.
+        name: []const u8,
+        value: []const u8,
+    };
+
+    /// All entries of a kind, in the order of their names.
+    pub fn listEntries(self: *Catalog, arena: Allocator, kind: EntryKind) ![]const Entry {
+        var cursor = Cursor.init(arena, &self.tree);
+        defer cursor.deinit();
+        try cursor.seekFirst();
+        var entries: std.ArrayList(Entry) = .empty;
+        while (try cursor.next()) |entry| {
+            if (EntryKind.ofKey(entry.key) != kind) continue;
+            const name = entry.key[kind.prefix().len..];
+            try entries.append(arena, .{ .name = name, .value = entry.value });
+        }
+        return entries.items;
+    }
+
+    /// Whether a catalog key is the name of a table. What is stored for other objects cannot be
+    /// read as a table.
+    fn isTableKey(key: []const u8) bool {
+        return EntryKind.ofKey(key) == .table;
     }
 
     /// List all table names. Caller must free each name and the returned slice.
@@ -1603,42 +1666,43 @@ pub const Catalog = struct {
         return std.fmt.allocPrint(self.allocator, "seq:{s}:{s}", .{ table, col });
     }
 
-    /// Atomically increment the sequence for (table, col) and return the new value.
-    /// Sequence starts at 1 on first call.
-    pub fn getSeqNextVal(self: *Catalog, table: []const u8, col: []const u8) !i64 {
+    /// The last value that a sequence gave, or null if it gave none.
+    pub fn sequenceValue(self: *Catalog, table: []const u8, col: []const u8) !?i64 {
         const key = try self.makeSeqKey(table, col);
         defer self.allocator.free(key);
-        const existing = try self.tree.get(self.allocator, key);
-        const current: i64 = if (existing) |bytes| blk: {
-            defer self.allocator.free(bytes);
-            if (bytes.len < 8) break :blk 0;
-            break :blk std.mem.readInt(i64, bytes[0..8], .big);
-        } else 0;
-        const next = current + 1;
-        var buf: [8]u8 = undefined;
-        std.mem.writeInt(i64, &buf, next, .big);
-        _ = self.tree.delete(key) catch {};
-        try self.tree.insert(key, &buf);
+        const bytes = try self.tree.get(self.allocator, key) orelse return null;
+        defer self.allocator.free(bytes);
+        if (bytes.len != 8) return error.InvalidSchemaData;
+        return std.mem.readInt(i64, bytes[0..8], .big);
+    }
+
+    /// The next value of the sequence is `value + 1`.
+    pub fn setSequence(self: *Catalog, table: []const u8, col: []const u8, value: i64) !void {
+        const key = try self.makeSeqKey(table, col);
+        defer self.allocator.free(key);
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(i64, &bytes, value, .big);
+        try self.deleteEntry(key);
+        try self.tree.insert(key, &bytes);
+    }
+
+    /// Take the next value of the sequence. The first is 1.
+    pub fn getSeqNextVal(self: *Catalog, table: []const u8, col: []const u8) !i64 {
+        const last = try self.sequenceValue(table, col) orelse 0;
+        const next = std.math.add(i64, last, 1) catch return error.ValueOutOfRange;
+        try self.setSequence(table, col, next);
         return next;
     }
 
-    /// If val > current sequence value, advance the sequence to val.
-    /// Called when user explicitly provides a value for a SERIAL column.
-    pub fn advanceSeqIfGreater(self: *Catalog, table: []const u8, col: []const u8, val: i64) !void {
-        const key = try self.makeSeqKey(table, col);
-        defer self.allocator.free(key);
-        const existing = try self.tree.get(self.allocator, key);
-        const current: i64 = if (existing) |bytes| blk: {
-            defer self.allocator.free(bytes);
-            if (bytes.len < 8) break :blk 0;
-            break :blk std.mem.readInt(i64, bytes[0..8], .big);
-        } else 0;
-        if (val > current) {
-            var buf: [8]u8 = undefined;
-            std.mem.writeInt(i64, &buf, val, .big);
-            _ = self.tree.delete(key) catch {};
-            try self.tree.insert(key, &buf);
-        }
+    /// Let the sequence go on after `value`, which a statement gave for the column.
+    pub fn advanceSeqIfGreater(
+        self: *Catalog,
+        table: []const u8,
+        col: []const u8,
+        value: i64,
+    ) !void {
+        const last = try self.sequenceValue(table, col) orelse 0;
+        if (value > last) try self.setSequence(table, col, value);
     }
 
     // ── ENUM Types ─────────────────────────

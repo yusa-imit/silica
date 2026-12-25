@@ -2175,6 +2175,8 @@ pub const Parser = struct {
         const name = try self.expectIdentifier();
         _ = try self.expect(.kw_on);
         const table = try self.expectIdentifier();
+        // PostgreSQL has it here. Behind the columns, it is Silica's own.
+        const index_type = try self.parseIndexMethod();
         _ = try self.expect(.left_paren);
 
         var cols = std.ArrayListUnmanaged(ast.OrderByItem).empty;
@@ -2245,13 +2247,6 @@ pub const Parser = struct {
                 }
             }
 
-            // Parse optional USING clause
-            var index_type: ?[]const u8 = null;
-            if (self.match(.kw_using)) {
-                const type_token = try self.expectIdentifier();
-                index_type = type_token;
-            }
-
             return .{
                 .if_not_exists = if_not_exists,
                 .unique = unique,
@@ -2260,15 +2255,8 @@ pub const Parser = struct {
                 .table = table,
                 .columns = indexed_cols,
                 .included_columns = included_cols.toOwnedSlice(a) catch return error.OutOfMemory,
-                .index_type = index_type,
+                .index_type = index_type orelse try self.parseIndexMethod(),
             };
-        }
-
-        // Parse optional USING clause
-        var index_type: ?[]const u8 = null;
-        if (self.match(.kw_using)) {
-            const type_token = try self.expectIdentifier();
-            index_type = type_token;
         }
 
         return .{
@@ -2278,8 +2266,12 @@ pub const Parser = struct {
             .name = name,
             .table = table,
             .columns = cols.toOwnedSlice(a) catch return error.OutOfMemory,
-            .index_type = index_type,
+            .index_type = index_type orelse try self.parseIndexMethod(),
         };
+    }
+
+    fn parseIndexMethod(self: *Parser) Error!?[]const u8 {
+        return if (self.match(.kw_using)) try self.expectIdentifier() else null;
     }
 
     // ── DROP ───────────────────────────
@@ -2977,7 +2969,18 @@ pub const Parser = struct {
                 );
                 return error.ParseFailed;
             }
-            try self.addError(self.peek(), "expected SET or DROP after ALTER COLUMN col_name");
+            const token = self.peek();
+            if (std.ascii.eqlIgnoreCase(self.lexeme(token), "restart")) {
+                _ = self.advance();
+                return .{ .alter_table = .{
+                    .table_name = table_name,
+                    .action = .{ .alter_column = .{
+                        .col_name = col_name,
+                        .action = .{ .restart = try self.parseRestart() },
+                    } },
+                } };
+            }
+            try self.addError(token, "expected SET, DROP or RESTART after ALTER COLUMN col_name");
             return error.ParseFailed;
         }
 
@@ -2986,6 +2989,16 @@ pub const Parser = struct {
             "expected ADD, DROP, RENAME, ALTER, ENABLE, DISABLE, FORCE, or NO after ALTER TABLE",
         );
         return error.ParseFailed;
+    }
+
+    /// The number after `RESTART`, with or without `WITH` before it.
+    fn parseRestart(self: *Parser) Error!i64 {
+        if (!self.match(.kw_with) and !self.check(.integer_literal)) return 1;
+        const token = try self.expect(.integer_literal);
+        return std.fmt.parseInt(i64, self.lexeme(token), 10) catch {
+            try self.addError(token, "number out of range");
+            return error.ParseFailed;
+        };
     }
 
     fn parseAlterTableRLS(self: *Parser, table_name: []const u8, enable: bool) Error!ast.Stmt {
