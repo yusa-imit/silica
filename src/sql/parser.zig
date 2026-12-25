@@ -110,6 +110,13 @@ pub const Parser = struct {
         return t.lexeme(self.source);
     }
 
+    /// The text that a string literal token stands for. It lives as long as the source and the
+    /// arena of the AST.
+    fn stringText(self: *Parser, t: Token) Error![]const u8 {
+        std.debug.assert(t.type == .string_literal);
+        return tokenizer.unquoteString(self.alloc(), self.lexeme(t));
+    }
+
     fn addError(self: *Parser, t: Token, msg: []const u8) Error!void {
         self.errors.append(
             self.infra_alloc,
@@ -3542,9 +3549,7 @@ pub const Parser = struct {
         const value = switch (value_token.type) {
             .string_literal => blk: {
                 _ = self.advance();
-                const text = self.lexeme(value_token);
-                // Strip quotes from string literals
-                break :blk if (text.len >= 2) text[1 .. text.len - 1] else text;
+                break :blk try self.stringText(value_token);
             },
             .integer_literal => blk: {
                 _ = self.advance();
@@ -3630,11 +3635,7 @@ pub const Parser = struct {
 
         // Parse path (string literal)
         const path_tok = try self.expect(.string_literal);
-        const raw = self.lexeme(path_tok);
-        const path = if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'')
-            raw[1 .. raw.len - 1]
-        else
-            raw;
+        const path = try self.stringText(path_tok);
 
         // Parse optional WITH (options...)
         var options = ast.CopyOptions{};
@@ -3659,9 +3660,8 @@ pub const Parser = struct {
                 } else if (std.ascii.eqlIgnoreCase(opt_name, "delimiter")) {
                     _ = self.advance();
                     const delim_tok = try self.expect(.string_literal);
-                    const d = self.lexeme(delim_tok);
-                    const inner = if (d.len >= 2 and d[0] == '\'') d[1 .. d.len - 1] else d;
-                    options.delimiter = if (inner.len > 0) inner[0] else ',';
+                    const delimiter = try self.stringText(delim_tok);
+                    options.delimiter = if (delimiter.len > 0) delimiter[0] else ',';
                 } else if (std.ascii.eqlIgnoreCase(opt_name, "format")) {
                     _ = self.advance(); // skip format value (CSV, TEXT, etc.)
                 } else {
@@ -3792,11 +3792,9 @@ pub const Parser = struct {
             },
             .string_literal => {
                 _ = self.advance();
-                const text = self.lexeme(t);
-                const inner = if (text.len >= 2) text[1 .. text.len - 1] else text;
                 return self.arena.create(
                     ast.Expr,
-                    .{ .string_literal = inner },
+                    .{ .string_literal = try self.stringText(t) },
                 ) catch return error.OutOfMemory;
             },
             .blob_literal => {

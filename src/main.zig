@@ -45,6 +45,7 @@ pub const bitmap = @import("sql/bitmap.zig");
 // Fixed: Tests now use unique DB paths instead of shared :memory: (Session 58)
 pub const conformance_test = @import("sql/conformance_test.zig");
 pub const open_test = @import("sql/open_test.zig");
+pub const answer_test = @import("sql/answer_test.zig");
 
 // Transaction modules
 pub const wal = @import("tx/wal.zig");
