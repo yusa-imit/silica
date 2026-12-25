@@ -17,6 +17,8 @@ const wire = @import("wire.zig");
 const silica = @import("silica");
 const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
+const StatementIterator = silica.tokenizer.StatementIterator;
+const Tokenizer = silica.tokenizer.Tokenizer;
 const PreparedPlan = silica.engine.PreparedStatement;
 const Value = silica.executor.Value;
 
@@ -210,7 +212,10 @@ pub const Connection = struct {
     }
 
     /// Handle simple query protocol
-    /// Reads a Query message, executes it, and writes the response
+    /// Reads a Query message, executes its statements, and writes the response
+    ///
+    /// Several statements in one message are one transaction, as in PostgreSQL: the first one that
+    /// fails undoes the others. A message that begins or ends a transaction itself is left alone.
     ///
     /// `writer` must collect the response in memory. The database is held while rows are
     /// written to it, so a socket would make every connection wait for the slowest client.
@@ -219,13 +224,70 @@ pub const Connection = struct {
         query_msg: wire.Query,
         writer: anytype,
     ) !void {
-        const db = self.beginStatement() catch |err| return self.sendError(writer, err);
+        const is_block = self.transaction_status == .idle and isTransactionBlock(query_msg.query);
+        self.runSimpleQuery(query_msg.query, is_block, writer) catch |err| {
+            if (is_block) {
+                self.rollBackOpenTransaction();
+                self.endStatement();
+            }
+            return self.sendError(writer, err);
+        };
+
+        // Send ReadyForQuery
+        const ready = wire.ReadyForQuery{ .status = self.transaction_status };
+        try ready.write(writer);
+    }
+
+    /// Whether the text has more than one statement and none that begins or ends a transaction.
+    fn isTransactionBlock(query: []const u8) bool {
+        var statements = StatementIterator.init(query);
+        var count: usize = 0;
+        while (statements.next() orelse statements.last()) |statement| {
+            var tokenizer = Tokenizer.init(statement);
+            switch (tokenizer.next().type) {
+                .kw_begin, .kw_commit, .kw_rollback, .kw_savepoint, .kw_release => return false,
+                else => count += 1,
+            }
+        }
+        return count > 1;
+    }
+
+    /// Run the statements of a simple query up to the first one that fails.
+    fn runSimpleQuery(
+        self: *Connection,
+        query: []const u8,
+        is_block: bool,
+        writer: anytype,
+    ) !void {
+        if (is_block) try self.runWithoutAnswer("BEGIN");
+        var statements = StatementIterator.init(query);
+        var count: usize = 0;
+        while (statements.next() orelse statements.last()) |statement| {
+            try self.runSimpleStatement(statement, writer);
+            count += 1;
+        }
+        if (is_block) try self.runWithoutAnswer("COMMIT");
+        if (count == 0) try (wire.EmptyQueryResponse{}).write(writer);
+    }
+
+    fn runWithoutAnswer(self: *Connection, statement: []const u8) !void {
+        const db = try self.beginStatement();
+        defer db.release();
+        const outcome = db.execSQL(statement);
+        self.endStatement();
+        var result = try outcome;
+        result.close(self.allocator);
+    }
+
+    /// Execute one statement and write its rows and CommandComplete.
+    fn runSimpleStatement(self: *Connection, statement: []const u8, writer: anytype) !void {
+        const db = try self.beginStatement();
         defer db.release();
 
         // Execute query
-        const outcome = db.execSQL(query_msg.query);
+        const outcome = db.execSQL(statement);
         self.endStatement();
-        var result = outcome catch |err| return self.sendError(writer, err);
+        var result = try outcome;
         defer result.close(self.allocator);
 
         // Determine if query returns rows
@@ -254,10 +316,6 @@ pub const Connection = struct {
         const tag = try self.getCommandTag(&result);
         const cmd_complete = wire.CommandComplete{ .tag = tag };
         try cmd_complete.write(writer);
-
-        // Send ReadyForQuery
-        const ready = wire.ReadyForQuery{ .status = self.transaction_status };
-        try ready.write(writer);
     }
 
     /// Handle Parse message (extended query protocol)
@@ -3568,6 +3626,52 @@ test "handleSync - resets awaiting_sync and sends ReadyForQuery" {
 
     try std.testing.expect(!conn.awaiting_sync);
     try std.testing.expectEqual(@as(u8, 'Z'), buf.written()[0]);
+}
+
+/// The types of the messages in a response, and the text of its last DataRow.
+fn simpleQueryAnswer(conn: *Connection, query: []const u8, buf: []u8) ![]const u8 {
+    var response: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer response.deinit();
+    try conn.handleSimpleQuery(.{ .query = query }, &response.writer);
+    var types: std.Io.Writer = .fixed(buf);
+    var reader: std.Io.Reader = .fixed(response.written());
+    while (reader.takeByte()) |message_type| {
+        const payload = try reader.take(@intCast(try reader.takeInt(i32, .big) - 4));
+        try types.writeByte(message_type);
+        // One column: its count (2 bytes) and its length (4 bytes) come first.
+        if (message_type == 'D') try types.writeAll(payload[6..]);
+        if (message_type == 'Z') try types.writeAll(payload);
+    } else |err| if (err != error.EndOfStream) return err;
+    return types.buffered();
+}
+
+test "handleSimpleQuery - every statement of the message runs, in one transaction" {
+    const allocator = std.testing.allocator;
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    var conn = try Connection.init(allocator, &db, "user", "db");
+    defer conn.deinit();
+
+    const cases = [_]struct { query: []const u8, answer: []const u8 }{
+        .{ .query = "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1)", .answer = "CCZI" },
+        .{ .query = "INSERT INTO t VALUES (2); SELECT count(*) FROM t;", .answer = "CTD2CZI" },
+        .{ .query = "", .answer = "IZI" },
+        .{ .query = " ; -- nothing", .answer = "IZI" },
+        // The first statement is undone, because the second one fails.
+        .{ .query = "INSERT INTO t VALUES (3); SELECT id FROM nope", .answer = "CEZI" },
+        .{ .query = "SELECT count(*) FROM t", .answer = "TD2CZI" },
+        .{ .query = "INSERT INTO t VALUES (3) junk; DELETE FROM t", .answer = "EZI" },
+        // The client opens the transaction itself.
+        .{ .query = "BEGIN; INSERT INTO t VALUES (3)", .answer = "CCZT" },
+        .{ .query = "INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)", .answer = "CCZT" },
+        .{ .query = "ROLLBACK; SELECT count(*) FROM t", .answer = "CTD2CZI" },
+    };
+    for (cases) |case| {
+        var buf: [64]u8 = undefined;
+        const answer = try simpleQueryAnswer(&conn, case.query, &buf);
+        errdefer std.debug.print("query: {s}\n", .{case.query});
+        try std.testing.expectEqualStrings(case.answer, answer);
+    }
 }
 
 test "handleSimpleQuery - error does not set awaiting_sync and sends ReadyForQuery" {

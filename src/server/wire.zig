@@ -58,6 +58,7 @@ pub const BackendMessageType = enum(u8) {
     row_description = 'T',
     data_row = 'D',
     command_complete = 'C',
+    empty_query_response = 'I',
     error_response = 'E',
     notice_response = 'N',
     parse_complete = '1',
@@ -446,6 +447,14 @@ pub const CommandComplete = struct {
         try writer.writeInt(i32, len, .big);
         try writer.writeAll(self.tag);
         try writer.writeByte(0); // null terminator
+    }
+};
+
+/// EmptyQueryResponse message (instead of CommandComplete, for a query without a statement)
+pub const EmptyQueryResponse = struct {
+    pub fn write(_: EmptyQueryResponse, writer: anytype) !void {
+        try writer.writeByte(@backingInt(BackendMessageType.empty_query_response));
+        try writer.writeInt(i32, 4, .big);
     }
 };
 

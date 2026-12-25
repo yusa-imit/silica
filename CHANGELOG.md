@@ -181,6 +181,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Text after a statement is an error.** The parser left it out, so `DELETE FROM t WEHRE id = 1`
+  deleted every row and `UPDATE t SET a = 0 WHERE id = 1 ADN b = 2` changed too many. `JOIN ... USING`
+  and other SQL that silica does not know was left out in the same way. Also an error: a block
+  comment without its `*/`.
+- **Every statement of a line runs.** Of `INSERT ...; INSERT ...;` on one line, the shell ran the
+  first and left out the other without a word. So did `.read`, the server and `Database.exec`. The
+  shell, `.read` and the server run all of them now. In the server they are one transaction, as in
+  PostgreSQL. `Database.exec` and `prepare` take one statement and give an error for more;
+  `tokenizer.StatementIterator` cuts a text into statements.
+- The shell and `.read` keep the text of a literal that goes over several lines. They took off the
+  blanks around each line, and left out empty lines and lines that begin with `--`. A line that ends
+  in `;` inside of a literal no longer ends the statement.
+- The shell reads lines of any length. A line of more than 8 KB made it print "Failed to read input."
+  forever. It says so when the last statement has no `;` and was not executed.
+- `LIMIT` after `FOR UPDATE` works, as in `... FOR UPDATE SKIP LOCKED LIMIT 1`. It was left out, and
+  every row was locked. So does `OFFSET` before `LIMIT`.
 - A file could not be opened when the process that made it was killed after the first write.
 - A transaction with more than 65,535 statements, those of triggers included, did not see its own
   rows from there on: a trigger that counts missed rows. The limit is 16,777,215 now, and the
