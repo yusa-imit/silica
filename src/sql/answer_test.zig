@@ -619,3 +619,149 @@ test "a subquery sees the row of the query around it" {
         "2)");
     try session.expectError(error.AnalysisError, "DELETE FROM a WHERE id IN (SELECT nope FROM b)");
 }
+
+test "UPDATE reads each row as it was before" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER, y INTEGER)",
+        "INSERT INTO a VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
+    });
+    defer session.deinit();
+    try session.run("UPDATE a SET x = y, y = x WHERE id < 3");
+    try session.expect("SELECT id, x, y FROM a ORDER BY id", "1|100|10;2|200|20;3|30|300");
+    try session.expect("UPDATE a SET x = y, y = x WHERE id = 1 RETURNING id, x, y", "1|10|100");
+    try session.expect("UPDATE a SET y = y + 1 WHERE id = 3 RETURNING *, x * 2", "3|30|301|60");
+    try session.run("UPDATE a SET y = (SELECT sum(id) FROM a)");
+    try session.expect("SELECT id, y FROM a ORDER BY id", "1|6;2|6;3|6");
+    try session.run("UPDATE a SET y = (SELECT sum(y) FROM a)");
+    try session.expect("SELECT id, y FROM a ORDER BY id", "1|18;2|18;3|18");
+    try session.expect(
+        "UPDATE a SET y = 1 WHERE id = (SELECT max(id) FROM a) RETURNING id, (SELECT " ++
+            "sum(y) FROM a)",
+        "3|54",
+    );
+}
+
+test "a subquery in UPDATE and DELETE" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER)",
+        "CREATE TABLE b (id INTEGER, x INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "INSERT INTO b VALUES (1, 1), (2, 2), (2, 22), (4, 4)",
+    });
+    defer session.deinit();
+    try session.run("UPDATE a SET x = 5 WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id " ++
+        "AND b.x > 20)");
+    try session.expect("SELECT id, x FROM a ORDER BY id", "1|10;2|5;3|30;4|40");
+    try session.run("UPDATE a SET x = (SELECT max(x) FROM b WHERE b.id = a.id)");
+    try session.expect("SELECT id, x FROM a ORDER BY id", "1|1;2|22;3|NULL;4|4");
+    try session.run("UPDATE a SET x = 7 WHERE id IN (SELECT id FROM b WHERE x < 4)");
+    try session.expect("SELECT id, x FROM a ORDER BY id", "1|7;2|7;3|NULL;4|4");
+    try session.expect(
+        "DELETE FROM a WHERE id NOT IN (SELECT id FROM b) RETURNING id, (SELECT count(*) FROM a)",
+        "3|4",
+    );
+    try session.expect(
+        "DELETE FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id AND b.x = 22) RETURNING *",
+        "2|7",
+    );
+    try session.run("DELETE FROM a WHERE id = (SELECT max(id) FROM a)");
+    try session.expect("SELECT id, x FROM a ORDER BY id", "1|7");
+    try session.expect(
+        "INSERT INTO a VALUES ((SELECT count(*) FROM a), 0), ((SELECT count(*) FROM a), " ++
+            "0) RETURNING id",
+        "1;1",
+    );
+}
+
+test "an error in an expression ends UPDATE and DELETE" {
+    var session = try Session.init(&.{
+        "CREATE TABLE a (id INTEGER, x INTEGER)",
+        "CREATE TABLE q (id INTEGER, n INTEGER NOT NULL CHECK (n > 0), u INTEGER CHECK " ++
+            "(10 / u > 1))",
+        "CREATE TABLE z (d INTEGER, g INTEGER GENERATED ALWAYS AS (10 / d) STORED)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO q VALUES (1, 1, 1), (2, 2, NULL)",
+        "INSERT INTO z (d) VALUES (5), (NULL)",
+    });
+    defer session.deinit();
+    try session.expectError(error.ExecutionError, "UPDATE a SET x = 10 / (id - 2)");
+    try session.expectError(error.ExecutionError, "UPDATE a SET x = 1 WHERE 10 / (id - 2) > 0");
+    try session.expectError(error.ExecutionError, "DELETE FROM a WHERE 10 / (id - 2) < 0");
+    try session.expectError(error.ExecutionError, "DELETE FROM a WHERE id = 1 RETURNING 1 / 0");
+    try session.expect("SELECT id, x FROM a ORDER BY id", "1|10;2|20;3|30");
+    try session.expectError(error.ConstraintViolation, "UPDATE q SET n = NULL");
+    try session.expectError(error.CheckConstraintViolation, "UPDATE q SET n = n - 1");
+    try session.expectError(error.ExecutionError, "UPDATE q SET u = 0");
+    try session.expectError(error.ExecutionError, "INSERT INTO q VALUES (3, 3, 0)");
+    try session.expectError(error.ConstraintViolation, "INSERT INTO q VALUES (3, NULL, 1)");
+    try session.expect("SELECT id, n, u FROM q ORDER BY id", "1|1|1;2|2|NULL");
+    try session.expectError(error.ExecutionError, "UPDATE z SET d = 0");
+    try session.expectError(error.GeneratedColumnViolation, "UPDATE z SET g = 1");
+    try session.expect("SELECT d, g FROM z ORDER BY d", "5|2;NULL|NULL");
+}
+
+test "ON CONFLICT changes the row that has the named column" {
+    var session = try Session.init(&.{
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, email TEXT UNIQUE, n INTEGER CHECK (n < " ++
+            "100), d INTEGER GENERATED ALWAYS AS (n * 2) STORED)",
+        "INSERT INTO c (id, email, n) VALUES (1, 'a', 1), (2, 'b', 2)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "INSERT INTO c (id, email, n) VALUES (1, 'x', 5) ON CONFLICT (id) DO UPDATE SET " ++
+            "n = excluded.n + c.n RETURNING *",
+        "1|a|6|12",
+    );
+    try session.expect(
+        "INSERT INTO c (id, email, n) VALUES (9, 'b', 7) ON CONFLICT (email) DO UPDATE " ++
+            "SET n = (SELECT count(*) FROM c), email = 'bb' RETURNING id, email, n, d",
+        "2|bb|2|4",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "INSERT INTO c (id, email, n) VALUES (9, 'a', 7) ON CONFLICT (id) DO UPDATE SET n = 0",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "INSERT INTO c (id, email, n) VALUES (9, 'a', 7) ON CONFLICT (id) DO NOTHING",
+    );
+    try session.expectError(
+        error.CheckConstraintViolation,
+        "INSERT INTO c (id, email, n) VALUES (1, 'x', 50) ON CONFLICT (id) DO UPDATE SET " ++
+            "n = excluded.n * 2",
+    );
+    try session.expectError(
+        error.ExecutionError,
+        "INSERT INTO c (id, email, n) VALUES (1, 'x', 50) ON CONFLICT (id) DO UPDATE SET " ++
+            "n = 1 / 0",
+    );
+    try session.expect(
+        "INSERT INTO c (id, email, n) VALUES (1, 'x', 50), (3, 'c', 3) ON CONFLICT DO " ++
+            "NOTHING RETURNING id",
+        "3",
+    );
+    try session.expect("SELECT id, email, n, d FROM c ORDER BY id", "1|a|6|12;2|bb|2|4;3|c|3|6");
+}
+
+test "UPDATE and DELETE through a view use the names of the view" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, n INTEGER, s TEXT)",
+        "CREATE VIEW v (k, m) AS SELECT id, n FROM t WHERE n < 100",
+        "CREATE VIEW w AS SELECT n AS id, id AS n, id * 10 AS ten FROM t",
+        "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 300, 'c')",
+    });
+    defer session.deinit();
+    try session.expect("UPDATE v SET m = m + 1 WHERE k > 1 RETURNING *", "2|21");
+    try session.expect("UPDATE v SET k = k + 100, m = k WHERE m = 10 RETURNING m, k", "1|101");
+    try session.expect("SELECT id, n, s FROM t ORDER BY id", "2|21|b;3|300|c;101|1|a");
+    try session.expect(
+        "UPDATE w SET n = 5 WHERE id = 21 AND ten = 20 RETURNING n, id, ten",
+        "5|21|50",
+    );
+    try session.expect("SELECT id, n, s FROM t ORDER BY id", "3|300|c;5|21|b;101|1|a");
+    try session.expect("DELETE FROM v WHERE k > 0 AND m = 21 RETURNING k", "5");
+    try session.expect("DELETE FROM w WHERE ten > 1000 RETURNING *", "1|101|1010");
+    try session.expect("SELECT id, n, s FROM t ORDER BY id", "3|300|c");
+    try session.expectError(error.AnalysisError, "UPDATE v SET n = 1");
+    try session.expectError(error.AnalysisError, "DELETE FROM v WHERE id = 1");
+}

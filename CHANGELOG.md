@@ -181,6 +181,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **UPDATE and DELETE passed over rows with an error.** A row whose `WHERE` or `SET` had an error
+  stayed as it was, and the statement said that it was done. Every subquery was such an error:
+  `DELETE FROM a WHERE id IN (SELECT id FROM b)` deleted nothing. Subqueries work now, and an error
+  ends the statement and takes back its changes. The same fix covers:
+  - `SET a = b, b = a`, which wrote one value twice. Every expression reads the old row now.
+  - `UPDATE` to NULL in a NOT NULL or PRIMARY KEY column, which was allowed.
+  - `CHECK` with an error, which was skipped, and a generated column with an error, which was NULL.
+  - `ON CONFLICT ... DO UPDATE`, which lost errors, did not check the new row and did not compute
+    generated columns. A conflict in a column that `ON CONFLICT (...)` does not name is an error,
+    with `DO NOTHING` too.
+  - UPDATE and DELETE through a view that renames columns, which changed nothing. A view with
+    LIMIT or OFFSET cannot be changed.
+  - `RETURNING *, expression`, which left out the expression.
+  - A row security policy that cannot be read. It was left out, so more rows were in reach.
+- A generated column can be NULL when its expression is.
 - **A join read columns of the wrong table.** Rows had column names without the table, and the
   first column of that name won: `SELECT users.id, posts.id FROM users JOIN posts ON posts.uid =
   users.id` gave the same id twice, and `WHERE posts.id = 3` compared `users.id`. Only an alias on

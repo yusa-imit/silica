@@ -897,7 +897,6 @@ pub const Catalog = struct {
             // Check for GENERATED ALWAYS AS
             if (col_def.generated_expr_sql != null) {
                 flags.is_generated = true;
-                flags.not_null = true; // Generated columns are always non-null
             }
             columns[i] = .{
                 .name = col_def.name,
