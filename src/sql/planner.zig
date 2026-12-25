@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
+const select_plan = @import("select_plan.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
@@ -96,6 +97,8 @@ pub const ColumnRef = struct {
     column: []const u8,
     /// `.null_type` if only the values tell.
     col_type: ValueType = .null_type,
+    /// Whether the column is the whole primary key of its table.
+    is_key: bool = false,
 };
 
 // ── Aggregate Function ───────────────────────
@@ -138,6 +141,61 @@ pub const AggFunc = enum {
     mode,
     grouping,
     json_object_agg,
+
+    /// How many arguments a call has in its parentheses. Null if it is not called that way.
+    pub fn argsLen(self: AggFunc) ?usize {
+        return switch (self) {
+            .corr,
+            .covar_pop,
+            .covar_samp,
+            .regr_slope,
+            .regr_intercept,
+            .regr_r2,
+            .regr_count,
+            .regr_avgx,
+            .regr_avgy,
+            .regr_sxx,
+            .regr_syy,
+            .regr_sxy,
+            .string_agg,
+            .json_object_agg,
+            => 2,
+            .count_star, .percentile_cont, .percentile_disc, .mode, .grouping => null,
+            else => 1,
+        };
+    }
+};
+
+/// Functions that need OVER. All aggregates can have it too.
+pub const WindowFunc = enum {
+    row_number,
+    rank,
+    dense_rank,
+    percent_rank,
+    cume_dist,
+    ntile,
+    lag,
+    lead,
+    first_value,
+    last_value,
+    nth_value,
+
+    pub fn fromName(name: []const u8) ?WindowFunc {
+        var buffer: [16]u8 = undefined;
+        if (name.len > buffer.len) return null;
+        return std.meta.stringToEnum(WindowFunc, std.ascii.lowerString(&buffer, name));
+    }
+
+    pub const ArgsLen = struct { min: usize, max: usize };
+
+    pub fn argsLen(self: WindowFunc) ArgsLen {
+        return switch (self) {
+            .row_number, .rank, .dense_rank, .percent_rank, .cume_dist => .{ .min = 0, .max = 0 },
+            .ntile, .first_value, .last_value => .{ .min = 1, .max = 1 },
+            .lag, .lead => .{ .min = 1, .max = 3 },
+            .nth_value => .{ .min = 2, .max = 2 },
+        };
+    }
 };
 
 // ── Logical Plan Node ────────────────────────
@@ -189,6 +247,8 @@ pub const PlanNode = union(enum) {
         table: []const u8,
         alias: ?[]const u8 = null,
         columns: []const ColumnRef = &.{},
+        /// Whether `table` is a query in WITH, and not a table that can have the same name.
+        is_cte: bool = false,
         /// Index-only scan flag: if true, all required columns are in the index, no heap fetch
         /// needed
         index_only: bool = false,
@@ -227,8 +287,11 @@ pub const PlanNode = union(enum) {
     };
 
     pub const ProjectColumn = struct {
+        /// The expression as the statement has it, for the name and the type of the column.
         expr: *const ast.Expr,
         alias: ?[]const u8 = null,
+        /// What gives the value, if some of `expr` is computed before.
+        value: ?*const ast.Expr = null,
     };
 
     pub const JoinAlgorithm = enum {
@@ -252,30 +315,34 @@ pub const PlanNode = union(enum) {
     pub const Sort = struct {
         input: *const PlanNode,
         order_by: []const ast.OrderByItem,
+        /// The columns that keep the values of `order_by` for the nodes above. Empty if none does.
+        kept_as: []const ?[]const u8 = &.{},
     };
 
     pub const Aggregate = struct {
         input: *const PlanNode,
         group_by: []const *const ast.Expr,
+        /// The columns with the values of `group_by`, null for one that keeps its name. Empty if
+        /// all do.
+        group_names: []const ?[]const u8 = &.{},
         aggregates: []const AggregateExpr = &.{},
-        grouping_sets: ?[]const []const *const ast.Expr = null,
+        /// The places of the keys in `group_by` for each set of GROUPING SETS, ROLLUP and CUBE.
+        grouping_sets: ?[]const []const usize = null,
     };
 
     pub const AggregateExpr = struct {
         func: AggFunc,
-        arg: ?*const ast.Expr = null,
-        arg2: ?*const ast.Expr = null,
-        alias: ?[]const u8 = null,
-        distinct: bool = false,
-        separator: ?*const ast.Expr = null,
-        /// For ordered-set aggregates: expressions to sort by
-        order_exprs: []const *const ast.Expr = &.{},
-        /// For ordered-set aggregates: sort directions (asc/desc)
-        order_dirs: []const ast.OrderDirection = &.{},
-        /// For FILTER clause: expressions to filter aggregate rows
-        filter_expr: ?*const ast.Expr = null,
-        /// For GROUPING(): multi-argument column list
+        /// The arguments. The first is the value, for the regression functions Y.
         args: []const *const ast.Expr = &.{},
+        distinct: bool = false,
+        /// In which order the function gets the values.
+        order_by: []const ast.OrderByItem = &.{},
+        /// FILTER (WHERE ...)
+        filter: ?*const ast.Expr = null,
+        /// The places in `group_by` of the arguments of grouping().
+        keys: []const usize = &.{},
+        /// The column with the result.
+        alias: ?[]const u8 = null,
     };
 
     pub const Limit = struct {
@@ -295,11 +362,10 @@ pub const PlanNode = union(enum) {
 
     pub const Window = struct {
         input: *const PlanNode,
-        /// Window function expressions from SELECT columns.
-        /// Each entry is a pointer to a window_function Expr node.
+        /// Each entry is a `window_function` expression without the name of a window.
         funcs: []const *const ast.Expr,
-        /// Aliases for each window function (from SELECT AS clause).
-        aliases: []const ?[]const u8,
+        /// The columns with the results.
+        names: []const []const u8,
     };
 
     pub const MatchRecognize = struct {
@@ -571,12 +637,12 @@ fn deriveOutputSchemaFromNode(
                 const col_type = switch (agg_expr.func) {
                     .count, .count_star => 20, // INT8
                     .sum, .avg => 1700, // NUMERIC
-                    .min, .max => if (agg_expr.arg) |arg| resolveExprType(
-                        arg,
+                    .min, .max => resolveExprType(
+                        agg_expr.args[0],
                         schema,
                         allocator,
                         default_table,
-                    ) else 25,
+                    ),
                     else => 25, // default to TEXT for other aggregates
                 };
 
@@ -686,6 +752,7 @@ fn deriveOutputSchemaFromNode(
         .limit => |l| return deriveOutputSchemaFromNode(l.input, schema, allocator),
         .distinct => |d| return deriveOutputSchemaFromNode(d.input, schema, allocator),
         .subquery_scan => |s| return deriveOutputSchemaFromNode(s.input, schema, allocator),
+        .set_op => |s| return deriveOutputSchemaFromNode(s.left, schema, allocator),
         .join => {
             // JOIN should have been wrapped in a Project node
             // If not, return empty schema
@@ -762,6 +829,7 @@ pub const PlanType = enum {
 pub const PlanError = error{
     OutOfMemory,
     UnsupportedStatement,
+    /// The statement breaks a rule, such as reading a column that GROUP BY does not keep.
     InvalidPlan,
 };
 
@@ -769,8 +837,8 @@ pub const PlanError = error{
 pub const Planner = struct {
     arena: *ast.AstArena,
     schema: SchemaProvider,
-    /// CTE names currently in scope (for planTableRef to recognize CTE references).
-    cte_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// The columns of the WITH queries that can be read here.
+    ctes: std.StringHashMapUnmanaged([]const ColumnRef) = .empty,
 
     pub fn init(arena: *ast.AstArena, schema: SchemaProvider) Planner {
         return .{
@@ -829,234 +897,67 @@ pub const Planner = struct {
     // ── SELECT planning ───────────────────────
 
     fn planSelect(self: *Planner, stmt: ast.SelectStmt) PlanError!LogicalPlan {
-        // Build up the plan bottom-up:
-        // CTEs → SelectBody → [SetOp(body, right_body)] → Sort → Limit
-
-        // 0. Plan CTEs (in definition order)
         const alloc = self.arena.allocator();
-        var cte_plans = std.ArrayListUnmanaged(CtePlan).empty;
-        for (stmt.ctes) |cte| {
-            // For recursive CTEs, register name BEFORE planning so self-reference resolves
-            if (stmt.recursive) {
-                self.cte_names.put(alloc, cte.name, {}) catch return error.OutOfMemory;
-            }
-            // Plan each CTE's inner SELECT
-            const cte_inner = try self.planSelect(cte.select.*);
-            // A CTE is recursive if WITH RECURSIVE is set and the inner
-            // SELECT has a UNION ALL set operation (anchor UNION ALL recursive).
+        const ctes = try alloc.alloc(CtePlan, stmt.ctes.len);
+        for (ctes, stmt.ctes) |*to, *cte| {
             const is_recursive = stmt.recursive and cte.select.set_operation != null;
-            cte_plans.append(alloc, .{
+            const node = try select_plan.planQuery(
+                self,
+                cte.select,
+                if (is_recursive) cte else null,
+            );
+            to.* = .{
                 .name = cte.name,
-                .plan = cte_inner.root,
+                .plan = node,
                 .column_names = cte.column_names,
                 .recursive = is_recursive,
                 .cycle = cte.cycle,
-            }) catch return error.OutOfMemory;
-            // Register CTE name so later CTEs and the main query recognize it
-            if (!stmt.recursive) {
-                self.cte_names.put(alloc, cte.name, {}) catch return error.OutOfMemory;
-            }
+            };
+            if (!is_recursive) try self.addCte(cte, node);
         }
-
-        // 1. Plan the left SELECT body (without Project — see below)
-        var node = try self.planSelectBody(&stmt);
-
-        // 2. Handle set operations (UNION, INTERSECT, EXCEPT)
-        if (stmt.set_operation) |set_op| {
-            // For set ops, both sides need Project before the set op to match column counts
-            const left_proj_cols = try self.buildProjectColumns(stmt.columns);
-            node = try self.createNode(.{ .project = .{
-                .input = node,
-                .columns = left_proj_cols,
-            } });
-            const right_node = try self.planSetOpRight(set_op.right);
-            node = try self.createNode(.{ .set_op = .{
-                .op = set_op.op,
-                .left = node,
-                .right = right_node,
-            } });
-        }
-
-        // 3. ORDER BY → Sort (before Project so it can reference non-selected columns)
-        if (stmt.order_by.len > 0) {
-            node = try self.createNode(.{ .sort = .{
-                .input = node,
-                .order_by = stmt.order_by,
-            } });
-        }
-
-        // 3.4. DISTINCT ON — before Project, because its expressions read the tables and not the
-        // SELECT list.
-        const is_distinct_on = stmt.distinct_on.len > 0 and stmt.set_operation == null;
-        if (stmt.distinct and is_distinct_on) {
-            node = try self.createNode(.{ .distinct = .{
-                .input = node,
-                .on_exprs = stmt.distinct_on,
-            } });
-        }
-
-        // 3.5. WITH TIES Limit — must come BEFORE Project so ORDER BY key columns are still
-        // accessible when the tie-boundary comparison runs inside LimitOp.
-        if (stmt.with_ties) {
-            node = try self.createNode(.{ .limit = .{
-                .input = node,
-                .limit_expr = stmt.limit,
-                .offset_expr = stmt.offset,
-                .with_ties = true,
-                .order_by = stmt.order_by,
-            } });
-        }
-
-        // 3.6. Project — applied after Sort (and after WITH TIES Limit if present)
-        // (for set ops, Project was already applied above before the set op)
-        if (stmt.set_operation == null) {
-            const proj_cols = try self.buildProjectColumns(stmt.columns);
-            node = try self.createNode(.{ .project = .{
-                .input = node,
-                .columns = proj_cols,
-            } });
-        }
-
-        // 4. DISTINCT → Distinct (after project, before limit)
-        if (stmt.distinct and !is_distinct_on) {
-            node = try self.createNode(.{ .distinct = .{
-                .input = node,
-                .on_exprs = stmt.distinct_on,
-            } });
-        }
-
-        // 4. Regular LIMIT/OFFSET (no WITH TIES — that was handled above before Project)
-        if ((stmt.limit != null or stmt.offset != null) and !stmt.with_ties) {
-            node = try self.createNode(.{ .limit = .{
-                .input = node,
-                .limit_expr = stmt.limit,
-                .offset_expr = stmt.offset,
-            } });
-        }
-
         return .{
-            .root = node,
+            .root = try select_plan.planQuery(self, &stmt, null),
             .plan_type = .select_query,
-            .ctes = if (cte_plans.items.len > 0)
-                cte_plans.toOwnedSlice(alloc) catch return error.OutOfMemory
-            else
-                &.{},
+            .ctes = ctes,
             .locking_clauses = stmt.locking_clauses,
         };
     }
 
-    /// Plan the body of a SELECT statement (FROM, JOINs, WHERE, GROUP BY, HAVING, Project).
-    fn planSelectBody(self: *Planner, stmt: *const ast.SelectStmt) PlanError!*const PlanNode {
-        // 1. FROM clause → base scan or joins
-        var node: *const PlanNode = if (stmt.from) |from|
-            try self.planTableRef(from)
-        else
-            try self.createNode(.{ .empty = .{ .description = "dual" } });
-
-        // 2. JOINs
-        for (stmt.joins) |join_clause| {
-            const right = try self.planTableRef(join_clause.table);
-            node = try self.createNode(.{ .join = .{
-                .left = node,
-                .right = right,
-                .join_type = join_clause.join_type,
-                .on_condition = join_clause.on_condition,
-            } });
+    /// Let the queries that follow read a WITH query. `node` gives its rows.
+    pub fn addCte(
+        self: *Planner,
+        cte: *const ast.CteDefinition,
+        node: *const PlanNode,
+    ) PlanError!void {
+        const alloc = self.arena.allocator();
+        const own = try planColumns(alloc, node);
+        const columns = try alloc.alloc(ColumnRef, own.len + @intFromBool(cte.cycle != null));
+        for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
+            .table = cte.name,
+            .column = if (i < cte.column_names.len) cte.column_names[i] else column.column,
+            .col_type = column.col_type,
+        };
+        if (cte.cycle) |cycle| {
+            columns[own.len] = .{ .table = cte.name, .column = cycle.cycle_column };
         }
-
-        // 3. WHERE → Filter
-        if (stmt.where) |where_expr| {
-            node = try self.createNode(.{ .filter = .{
-                .input = node,
-                .predicate = where_expr,
-            } });
-        }
-
-        // 4. GROUP BY → Aggregate
-        const aggs = try self.extractAggregates(stmt.columns);
-        if (stmt.group_by.len > 0 or aggs.len > 0 or stmt.group_by_spec != null) {
-            const alloc = self.arena.allocator();
-            var gs_plan: ?[]const []const *const ast.Expr = null;
-            var effective_group_by = stmt.group_by;
-
-            if (stmt.group_by_spec) |spec| {
-                const expanded = try expandGroupBySpec(alloc, spec);
-                gs_plan = expanded.sets;
-                effective_group_by = expanded.all_cols;
-            }
-
-            node = try self.createNode(.{ .aggregate = .{
-                .input = node,
-                .group_by = effective_group_by,
-                .aggregates = aggs,
-                .grouping_sets = gs_plan,
-            } });
-        }
-
-        // 5. HAVING → Filter on aggregated result
-        if (stmt.having) |having_expr| {
-            node = try self.createNode(.{ .filter = .{
-                .input = node,
-                .predicate = having_expr,
-            } });
-        }
-
-        // 6. Window functions → Window node (before project)
-        const win_result = try self.extractWindowFunctions(stmt.columns, stmt.window_defs);
-        if (win_result.funcs.len > 0) {
-            node = try self.createNode(.{ .window = .{
-                .input = node,
-                .funcs = win_result.funcs,
-                .aliases = win_result.aliases,
-            } });
-        }
-
-        // Note: Project is NOT added here — it's added in planSelect/planSetOpRight
-        // after Sort, so ORDER BY can reference columns not in the SELECT list.
-
-        return node;
+        try self.ctes.put(alloc, cte.name, columns);
     }
 
-    /// Plan the right side of a set operation, recursively handling chained set ops.
-    fn planSetOpRight(self: *Planner, stmt: *const ast.SelectStmt) PlanError!*const PlanNode {
-        var node = try self.planSelectBody(stmt);
-
-        // Add Project for set op branches (column count must match across sides)
-        const proj_cols = try self.buildProjectColumns(stmt.columns);
-        node = try self.createNode(.{ .project = .{
-            .input = node,
-            .columns = proj_cols,
-        } });
-
-        // Handle chained set operations on the right side
-        if (stmt.set_operation) |set_op| {
-            const right_node = try self.planSetOpRight(set_op.right);
-            node = try self.createNode(.{ .set_op = .{
-                .op = set_op.op,
-                .left = node,
-                .right = right_node,
-            } });
-        }
-
-        return node;
-    }
-
-    fn planTableRef(self: *Planner, ref: *const ast.TableRef) PlanError!*const PlanNode {
+    pub fn planTableRef(self: *Planner, ref: *const ast.TableRef) PlanError!*const PlanNode {
         return switch (ref.*) {
             .table_name => |tn| {
                 var columns: []const ColumnRef = &.{};
                 const alloc = self.arena.allocator();
 
-                // Check CTE scope first — CTE columns are resolved at execution time
-                if (self.cte_names.contains(tn.name)) {
-                    return self.createNode(.{
-                        .scan = .{
-                            .table = tn.name,
-                            .alias = tn.alias,
-                            .columns = &.{}, // columns resolved at execution time
-                            .tablesample = tn.tablesample,
-                        },
-                    });
+                // A WITH query comes before a table with the same name.
+                if (self.ctes.get(tn.name)) |cte_columns| {
+                    return self.createNode(.{ .scan = .{
+                        .table = tn.name,
+                        .alias = tn.alias,
+                        .columns = cte_columns,
+                        .is_cte = true,
+                        .tablesample = tn.tablesample,
+                    } });
                 }
 
                 // Check for system tables (pg_stat_activity, pg_locks)
@@ -1161,11 +1062,14 @@ pub const Planner = struct {
                 // Resolve column metadata from schema
                 if (self.schema.getTable(alloc, tn.name)) |info| {
                     var cols = std.ArrayListUnmanaged(ColumnRef).empty;
+                    var key_columns: usize = 0;
+                    for (info.columns) |col| key_columns += @intFromBool(col.flags.primary_key);
                     for (info.columns) |col| {
                         cols.append(alloc, .{
                             .table = tn.name,
                             .column = col.name,
                             .col_type = ValueType.fromColumnType(col.column_type),
+                            .is_key = col.flags.primary_key and key_columns == 1,
                         }) catch return error.OutOfMemory;
                     }
                     columns = cols.toOwnedSlice(alloc) catch return error.OutOfMemory;
@@ -1214,229 +1118,6 @@ pub const Planner = struct {
                     .alias = mr.alias,
                 } });
             },
-        };
-    }
-
-    fn buildProjectColumns(
-        self: *Planner,
-        columns: []const ast.ResultColumn,
-    ) PlanError![]const PlanNode.ProjectColumn {
-        const alloc = self.arena.allocator();
-        var result = std.ArrayListUnmanaged(PlanNode.ProjectColumn).empty;
-
-        for (columns) |col| {
-            switch (col) {
-                .all_columns => {
-                    // SELECT * — will be expanded during execution
-                    const star = self.arena.create(
-                        ast.Expr,
-                        .{ .column_ref = .{ .name = "*" } },
-                    ) catch
-                        return error.OutOfMemory;
-                    result.append(alloc, .{ .expr = star }) catch return error.OutOfMemory;
-                },
-                .table_all_columns => |table| {
-                    // t.* — will be expanded during execution
-                    const star = self.arena.create(ast.Expr, .{
-                        .column_ref = .{ .name = "*", .prefix = table },
-                    }) catch return error.OutOfMemory;
-                    result.append(alloc, .{ .expr = star }) catch return error.OutOfMemory;
-                },
-                .expr => |e| {
-                    result.append(alloc, .{
-                        .expr = e.value,
-                        .alias = e.alias,
-                    }) catch return error.OutOfMemory;
-                },
-            }
-        }
-
-        return result.toOwnedSlice(alloc) catch return error.OutOfMemory;
-    }
-
-    fn extractAggregates(
-        self: *Planner,
-        columns: []const ast.ResultColumn,
-    ) PlanError![]const PlanNode.AggregateExpr {
-        const alloc = self.arena.allocator();
-        var aggs = std.ArrayListUnmanaged(PlanNode.AggregateExpr).empty;
-
-        for (columns) |col| {
-            switch (col) {
-                .expr => |e| {
-                    if (self.isAggregateExpr(e.value)) {
-                        const agg = self.exprToAggregate(e.value, e.alias);
-                        if (agg) |a| {
-                            aggs.append(alloc, a) catch return error.OutOfMemory;
-                        }
-                    }
-                },
-                else => {},
-            }
-        }
-
-        return aggs.toOwnedSlice(alloc) catch return error.OutOfMemory;
-    }
-
-    const WindowExtractResult = struct {
-        funcs: []const *const ast.Expr,
-        aliases: []const ?[]const u8,
-    };
-
-    fn extractWindowFunctions(
-        self: *Planner,
-        columns: []const ast.ResultColumn,
-        window_defs: []const ast.WindowDef,
-    ) PlanError!WindowExtractResult {
-        const alloc = self.arena.allocator();
-        var funcs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-        var aliases = std.ArrayListUnmanaged(?[]const u8).empty;
-
-        for (columns) |col| {
-            switch (col) {
-                .expr => |e| {
-                    if (e.value.* == .window_function) {
-                        const resolved = try self.resolveWindowRef(e.value, window_defs);
-                        funcs.append(alloc, resolved) catch return error.OutOfMemory;
-                        aliases.append(alloc, e.alias) catch return error.OutOfMemory;
-                    }
-                },
-                else => {},
-            }
-        }
-
-        return .{
-            .funcs = funcs.toOwnedSlice(alloc) catch return error.OutOfMemory,
-            .aliases = aliases.toOwnedSlice(alloc) catch return error.OutOfMemory,
-        };
-    }
-
-    /// Resolve a window function expression that references a named window definition.
-    /// If the expression has a window_name, merge the named definition's spec into it.
-    fn resolveWindowRef(
-        self: *Planner,
-        expr: *const ast.Expr,
-        window_defs: []const ast.WindowDef,
-    ) PlanError!*const ast.Expr {
-        const wf = expr.window_function;
-        const win_name = wf.window_name orelse return expr;
-
-        // Look up the named window definition
-        for (window_defs) |def| {
-            if (std.mem.eql(u8, def.name, win_name)) {
-                // Create a new expression with the named definition's spec merged in.
-                // Inline spec (if any) overrides the named definition.
-                return self.arena.create(ast.Expr, .{ .window_function = .{
-                    .name = wf.name,
-                    .args = wf.args,
-                    .distinct = wf.distinct,
-                    .partition_by = if (wf.partition_by.len > 0)
-                        wf.partition_by
-                    else
-                        def.partition_by,
-                    .order_by = if (wf.order_by.len > 0) wf.order_by else def.order_by,
-                    .frame = if (wf.frame != null) wf.frame else def.frame,
-                    .window_name = null,
-                } }) catch return error.OutOfMemory;
-            }
-        }
-
-        // Named window not found — return as-is (analyzer should catch this)
-        return expr;
-    }
-
-    fn isAggregateExpr(_: *Planner, expr: *const ast.Expr) bool {
-        return switch (expr.*) {
-            .function_call => |fc| isAggregateName(fc.name),
-            .ordered_set_agg => true,
-            else => false,
-        };
-    }
-
-    fn exprToAggregate(
-        self: *Planner,
-        expr: *const ast.Expr,
-        alias: ?[]const u8,
-    ) ?PlanNode.AggregateExpr {
-        return switch (expr.*) {
-            .function_call => |fc| {
-                var func = aggFuncFromName(fc.name) orelse return null;
-                // Distinguish COUNT(*) from COUNT(expr)
-                if (func == .count and fc.args.len > 0 and
-                    fc.args[0].* == .column_ref and
-                    std.mem.eql(u8, fc.args[0].column_ref.name, "*"))
-                {
-                    func = .count_star;
-                }
-                // For two-argument aggregates (regression functions, json_object_agg), populate
-                // arg2
-                const is_two_arg_agg = func == .corr or func == .covar_pop or func == .covar_samp or
-                    func == .regr_slope or func == .regr_intercept or func == .regr_r2 or
-                    func == .regr_count or func == .regr_avgx or func == .regr_avgy or
-                    func == .regr_sxx or func == .regr_syy or func == .regr_sxy or
-                    func == .json_object_agg;
-
-                // For GROUPING(): store all args
-                if (func == .grouping) {
-                    return .{
-                        .func = func,
-                        .args = fc.args,
-                        .alias = alias,
-                    };
-                }
-
-                // Thread inline ORDER BY (e.g. string_agg(col, ',' ORDER BY col)) into plan
-                const a = self.arena.allocator();
-                var fc_order_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                var fc_order_dirs = std.ArrayListUnmanaged(ast.OrderDirection).empty;
-                for (fc.order_by) |item| {
-                    fc_order_exprs.append(a, item.expr) catch return null;
-                    fc_order_dirs.append(a, item.direction) catch return null;
-                }
-
-                return .{
-                    .func = func,
-                    .arg = if (func == .count_star)
-                        null
-                    else if (fc.args.len > 0)
-                        fc.args[0]
-                    else
-                        null,
-                    .arg2 = if (is_two_arg_agg and fc.args.len > 1) fc.args[1] else null,
-                    .alias = alias,
-                    .distinct = fc.distinct,
-                    .separator = if (func == .string_agg and fc.args.len > 1) fc.args[1] else null,
-                    .filter_expr = fc.filter_clause,
-                    .order_exprs = fc_order_exprs.toOwnedSlice(a) catch return null,
-                    .order_dirs = fc_order_dirs.toOwnedSlice(a) catch return null,
-                };
-            },
-            .ordered_set_agg => |osa| {
-                const func: AggFunc = blk: {
-                    if (std.ascii.eqlIgnoreCase(osa.name, "percentile_cont"))
-                        break :blk .percentile_cont;
-                    if (std.ascii.eqlIgnoreCase(osa.name, "percentile_disc"))
-                        break :blk .percentile_disc;
-                    if (std.ascii.eqlIgnoreCase(osa.name, "mode")) break :blk .mode;
-                    return null;
-                };
-                // Collect order_by expressions and directions
-                const a = self.arena.allocator();
-                var order_exprs = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                var order_dirs = std.ArrayListUnmanaged(ast.OrderDirection).empty;
-                for (osa.order_by) |item| {
-                    order_exprs.append(a, item.expr) catch return null;
-                    order_dirs.append(a, item.direction) catch return null;
-                }
-                return .{
-                    .func = func,
-                    .arg = if (osa.args.len > 0) osa.args[0] else null,
-                    .alias = alias,
-                    .order_exprs = order_exprs.toOwnedSlice(a) catch return null,
-                    .order_dirs = order_dirs.toOwnedSlice(a) catch return null,
-                };
-            },
-            else => null,
         };
     }
 
@@ -1564,65 +1245,195 @@ pub const Planner = struct {
 
     // ── Helper ──────────────────────────
 
-    fn createNode(self: *Planner, value: PlanNode) PlanError!*const PlanNode {
+    pub fn createNode(self: *Planner, value: PlanNode) PlanError!*const PlanNode {
         return self.arena.create(PlanNode, value) catch return error.OutOfMemory;
     }
 };
 
 // ── Aggregate Function Helpers ─────────────────────
 
-fn isAggregateName(name: []const u8) bool {
-    return aggFuncFromName(name) != null;
+const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
+    .{ "count", .count },
+    .{ "sum", .sum },
+    .{ "avg", .avg },
+    .{ "min", .min },
+    .{ "max", .max },
+    .{ "json_agg", .json_agg },
+    .{ "json_arrayagg", .json_agg },
+    .{ "array_agg", .array_agg },
+    .{ "string_agg", .string_agg },
+    .{ "bool_and", .bool_and },
+    .{ "bool_or", .bool_or },
+    .{ "bit_and", .bit_and },
+    .{ "bit_or", .bit_or },
+    .{ "var_pop", .var_pop },
+    .{ "var_samp", .var_samp },
+    .{ "variance", .variance },
+    .{ "stddev_pop", .stddev_pop },
+    .{ "stddev_samp", .stddev_samp },
+    .{ "stddev", .stddev },
+    .{ "every", .every },
+    .{ "corr", .corr },
+    .{ "covar_pop", .covar_pop },
+    .{ "covar_samp", .covar_samp },
+    .{ "regr_slope", .regr_slope },
+    .{ "regr_intercept", .regr_intercept },
+    .{ "regr_r2", .regr_r2 },
+    .{ "regr_count", .regr_count },
+    .{ "regr_avgx", .regr_avgx },
+    .{ "regr_avgy", .regr_avgy },
+    .{ "regr_sxx", .regr_sxx },
+    .{ "regr_syy", .regr_syy },
+    .{ "regr_sxy", .regr_sxy },
+    .{ "percentile_cont", .percentile_cont },
+    .{ "percentile_disc", .percentile_disc },
+    .{ "mode", .mode },
+    .{ "grouping", .grouping },
+    .{ "json_object_agg", .json_object_agg },
+    .{ "json_objectagg", .json_object_agg },
+    .{ "jsonb_object_agg", .json_object_agg },
+});
+
+/// The aggregate with this name, in any case.
+pub fn aggFuncFromName(name: []const u8) ?AggFunc {
+    var buffer: [16]u8 = undefined;
+    comptime std.debug.assert(agg_func_names.max_len <= buffer.len);
+    if (name.len > buffer.len) return null;
+    return agg_func_names.get(std.ascii.lowerString(&buffer, name));
 }
 
-fn aggFuncFromName(name: []const u8) ?AggFunc {
-    var buf: [16]u8 = undefined;
-    const len = @min(name.len, buf.len);
-    for (name[0..len], 0..) |c, i| {
-        buf[i] = std.ascii.toLower(c);
-    }
-    const lower = buf[0..len];
+// ── Columns of a plan ────────────────────
 
-    if (std.mem.eql(u8, lower, "count")) return .count;
-    if (std.mem.eql(u8, lower, "sum")) return .sum;
-    if (std.mem.eql(u8, lower, "avg")) return .avg;
-    if (std.mem.eql(u8, lower, "min")) return .min;
-    if (std.mem.eql(u8, lower, "max")) return .max;
-    if (std.mem.eql(u8, lower, "json_agg")) return .json_agg;
-    if (std.mem.eql(u8, lower, "json_arrayagg")) return .json_agg;
-    if (std.mem.eql(u8, lower, "array_agg")) return .array_agg;
-    if (std.mem.eql(u8, lower, "string_agg")) return .string_agg;
-    if (std.mem.eql(u8, lower, "bool_and")) return .bool_and;
-    if (std.mem.eql(u8, lower, "bool_or")) return .bool_or;
-    if (std.mem.eql(u8, lower, "bit_and")) return .bit_and;
-    if (std.mem.eql(u8, lower, "bit_or")) return .bit_or;
-    if (std.mem.eql(u8, lower, "var_pop")) return .var_pop;
-    if (std.mem.eql(u8, lower, "var_samp")) return .var_samp;
-    if (std.mem.eql(u8, lower, "variance")) return .variance;
-    if (std.mem.eql(u8, lower, "stddev_pop")) return .stddev_pop;
-    if (std.mem.eql(u8, lower, "stddev_samp")) return .stddev_samp;
-    if (std.mem.eql(u8, lower, "stddev")) return .stddev;
-    if (std.mem.eql(u8, lower, "every")) return .every;
-    if (std.mem.eql(u8, lower, "corr")) return .corr;
-    if (std.mem.eql(u8, lower, "covar_pop")) return .covar_pop;
-    if (std.mem.eql(u8, lower, "covar_samp")) return .covar_samp;
-    if (std.mem.eql(u8, lower, "regr_slope")) return .regr_slope;
-    if (std.mem.eql(u8, lower, "regr_intercept")) return .regr_intercept;
-    if (std.mem.eql(u8, lower, "regr_r2")) return .regr_r2;
-    if (std.mem.eql(u8, lower, "regr_count")) return .regr_count;
-    if (std.mem.eql(u8, lower, "regr_avgx")) return .regr_avgx;
-    if (std.mem.eql(u8, lower, "regr_avgy")) return .regr_avgy;
-    if (std.mem.eql(u8, lower, "regr_sxx")) return .regr_sxx;
-    if (std.mem.eql(u8, lower, "regr_syy")) return .regr_syy;
-    if (std.mem.eql(u8, lower, "regr_sxy")) return .regr_sxy;
-    if (std.mem.eql(u8, lower, "percentile_cont")) return .percentile_cont;
-    if (std.mem.eql(u8, lower, "percentile_disc")) return .percentile_disc;
-    if (std.mem.eql(u8, lower, "mode")) return .mode;
-    if (std.mem.eql(u8, lower, "grouping")) return .grouping;
-    if (std.mem.eql(u8, lower, "json_object_agg") or
-        std.mem.eql(u8, lower, "json_objectagg") or
-        std.mem.eql(u8, lower, "jsonb_object_agg")) return .json_object_agg;
-    return null;
+/// The columns of the rows that a plan gives, with the tables that they belong to.
+pub fn planColumns(
+    arena: Allocator,
+    node: *const PlanNode,
+) Allocator.Error![]const ColumnRef {
+    switch (node.*) {
+        .scan => |s| return withTable(arena, s.columns, s.alias orelse s.table),
+        .subquery_scan => |s| {
+            return withTable(arena, try planColumns(arena, s.input), s.alias);
+        },
+        .table_function_scan => |function| {
+            const names = try tableFunctionColumns(arena, function);
+            const columns = try arena.alloc(ColumnRef, names.len);
+            for (columns, names) |*column, name| column.* = .{
+                .table = function.alias orelse function.function_name,
+                .column = name,
+            };
+            return columns;
+        },
+        .values_table_scan => |values| {
+            const width = if (values.rows.len == 0) 0 else values.rows[0].len;
+            const columns = try arena.alloc(ColumnRef, width);
+            for (columns, 0..) |*column, i| column.* = .{
+                .table = values.alias,
+                .column = if (i < values.column_names.len)
+                    values.column_names[i]
+                else
+                    try std.fmt.allocPrint(arena, "column{d}", .{i + 1}),
+            };
+            return columns;
+        },
+        .project => |p| return projectColumns(arena, p),
+        .join => |j| {
+            const left = try planColumns(arena, j.left);
+            return std.mem.concat(arena, ColumnRef, &.{ left, try planColumns(arena, j.right) });
+        },
+        .filter => |f| return planColumns(arena, f.input),
+        .sort => |s| return planColumns(arena, s.input),
+        .limit => |l| return planColumns(arena, l.input),
+        .aggregate => |a| return planColumns(arena, a.input),
+        .distinct => |d| return planColumns(arena, d.input),
+        .window => |w| return planColumns(arena, w.input),
+        .match_recognize => |mr| return matchColumns(arena, mr),
+        .set_op => |s| return planColumns(arena, s.left),
+        .values, .empty => return &.{},
+    }
+}
+
+fn withTable(
+    arena: Allocator,
+    columns: []const ColumnRef,
+    table: []const u8,
+) Allocator.Error![]const ColumnRef {
+    const result = try arena.dupe(ColumnRef, columns);
+    for (result) |*column| column.table = table;
+    return result;
+}
+
+/// The names of the columns of a table function. Caller owns the slice, but not the names.
+pub fn tableFunctionColumns(
+    gpa: Allocator,
+    function: PlanNode.TableFunctionScan,
+) Allocator.Error![][]const u8 {
+    const defaults: []const []const u8 =
+        if (std.mem.find(u8, function.function_name, "_each") != null)
+            &.{ "key", "value" }
+        else if (std.mem.find(u8, function.function_name, "array_elements") != null)
+            &.{"value"}
+        else
+            &.{function.function_name};
+    const names = try gpa.alloc([]const u8, defaults.len + @intFromBool(function.with_ordinality));
+    for (names, 0..) |*name, i| {
+        name.* = if (i < function.column_names.len)
+            function.column_names[i]
+        else if (i < defaults.len) defaults[i] else "ordinality";
+    }
+    return names;
+}
+
+fn matchColumns(
+    arena: Allocator,
+    match: PlanNode.MatchRecognize,
+) Allocator.Error![]const ColumnRef {
+    var columns = std.ArrayListUnmanaged(ColumnRef).empty;
+    if (match.spec.rows_per_match == .one_row) {
+        for (match.spec.partition_by) |expr| {
+            try columns.append(arena, .{ .table = "", .column = ast.outputName(expr) });
+        }
+    } else {
+        try columns.appendSlice(arena, try planColumns(arena, match.input));
+    }
+    for (match.spec.measures) |measure| {
+        try columns.append(arena, .{ .table = "", .column = measure.alias });
+    }
+    return columns.items;
+}
+
+/// The columns of a SELECT list.
+fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![]const ColumnRef {
+    const input = try planColumns(arena, project.input);
+    var columns = std.ArrayListUnmanaged(ColumnRef).empty;
+    for (project.columns) |item| {
+        const name: ast.Name = if (item.expr.* == .column_ref) item.expr.column_ref else {
+            const output = item.alias orelse ast.outputName(item.expr);
+            try columns.append(arena, .{ .table = "", .column = output });
+            continue;
+        };
+        const is_star = std.mem.eql(u8, name.name, "*");
+        var found: ?ColumnRef = null;
+        for (input) |column| {
+            const table = name.prefix orelse column.table;
+            if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+            if (is_star) {
+                try columns.append(arena, .{
+                    .table = "",
+                    .column = column.column,
+                    .col_type = column.col_type,
+                });
+            } else if (found == null and std.ascii.eqlIgnoreCase(name.name, column.column)) {
+                found = column;
+            }
+        }
+        if (is_star) continue;
+        try columns.append(arena, .{
+            .table = "",
+            .column = item.alias orelse name.name,
+            .col_type = if (found) |column| column.col_type else .null_type,
+        });
+    }
+    return columns.toOwnedSlice(arena);
 }
 
 // ── Plan Display (for EXPLAIN) ─────────────────────
@@ -1768,97 +1579,6 @@ fn parseAndPlan(
 
     var planner = Planner.init(arena, schema.provider());
     return planner.plan(stmt.?);
-}
-
-/// Structural equality for AST expressions (column refs and simple literals).
-fn astExprsEq(a: *const ast.Expr, b: *const ast.Expr) bool {
-    if (a == b) return true;
-    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
-    switch (a.*) {
-        .column_ref => |na| {
-            const nb = b.column_ref;
-            if (!std.mem.eql(u8, na.name, nb.name)) return false;
-            if ((na.prefix == null) != (nb.prefix == null)) return false;
-            if (na.prefix) |pa| return std.mem.eql(u8, pa, nb.prefix.?);
-            return true;
-        },
-        .integer_literal => |n| return n == b.integer_literal,
-        else => return false,
-    }
-}
-
-/// Expand a GroupBySpec (ROLLUP/CUBE/GROUPING SETS) into:
-/// - all_cols: the ordered union of all group-by column expressions
-/// - sets: the list of concrete grouping sets
-fn expandGroupBySpec(alloc: std.mem.Allocator, spec: *const ast.GroupBySpec) !struct {
-    all_cols: []const *const ast.Expr,
-    sets: []const []const *const ast.Expr,
-} {
-    switch (spec.*) {
-        .regular => |cols| {
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-            try sets.append(alloc, cols);
-            return .{
-                .all_cols = cols,
-                .sets = try sets.toOwnedSlice(alloc),
-            };
-        },
-        .rollup => |cols| {
-            // ROLLUP(c1,...,cn) → n+1 sets: (c1..cn), (c1..cn-1), ..., (c1), ()
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-            var i: usize = cols.len + 1;
-            while (i > 0) {
-                i -= 1;
-                try sets.append(alloc, cols[0..i]);
-            }
-            return .{
-                .all_cols = cols,
-                .sets = try sets.toOwnedSlice(alloc),
-            };
-        },
-        .cube => |cols| {
-            // CUBE(c1,...,cn) → 2^n sets (all subsets), largest first
-            const n = cols.len;
-            const num_sets: usize = @as(usize, 1) << @as(u6, @intCast(n));
-            var sets = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-            var m: usize = num_sets;
-            while (m > 0) : (m -= 1) {
-                const cur_mask = m - 1;
-                var subset = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                for (cols, 0..) |col, j| {
-                    const shift = @as(u6, @intCast(j));
-                    if ((cur_mask >> shift) & 1 == 1) {
-                        try subset.append(alloc, col);
-                    }
-                }
-                try sets.append(alloc, try subset.toOwnedSlice(alloc));
-            }
-            return .{
-                .all_cols = cols,
-                .sets = try sets.toOwnedSlice(alloc),
-            };
-        },
-        .grouping_sets => |gsets| {
-            // Deduplicate columns across all sets using structural equality
-            var all_cols_list = std.ArrayListUnmanaged(*const ast.Expr).empty;
-            for (gsets) |gset| {
-                for (gset) |col| {
-                    var found = false;
-                    for (all_cols_list.items) |existing| {
-                        if (astExprsEq(existing, col)) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) try all_cols_list.append(alloc, col);
-                }
-            }
-            return .{
-                .all_cols = try all_cols_list.toOwnedSlice(alloc),
-                .sets = gsets,
-            };
-        },
-    }
 }
 
 test "plan simple SELECT" {
@@ -2588,13 +2308,14 @@ test "plan simple CTE" {
     try testing.expectEqual(@as(usize, 1), plan.ctes.len);
     try testing.expectEqualStrings("cte", plan.ctes[0].name);
 
-    // Main query scans the CTE (no schema columns — resolved at execution)
+    // The main query scans the CTE and knows its columns.
     switch (plan.root.*) {
         .project => |p| {
             switch (p.input.*) {
                 .scan => |s| {
                     try testing.expectEqualStrings("cte", s.table);
-                    try testing.expectEqual(@as(usize, 0), s.columns.len);
+                    try testing.expect(s.is_cte);
+                    try testing.expectEqual(@as(usize, 1), s.columns.len);
                 },
                 else => return error.InvalidPlan,
             }
@@ -2810,13 +2531,13 @@ test "plan chained set operations" {
         &schema,
     );
 
-    // Root: SetOp(union, left, SetOp(except, ...))
+    // From left to right: SetOp(except, SetOp(union, ...), users)
     switch (plan.root.*) {
         .set_op => |s| {
-            try testing.expectEqual(ast.SetOpType.@"union", s.op);
-            switch (s.right.*) {
+            try testing.expectEqual(ast.SetOpType.except, s.op);
+            switch (s.left.*) {
                 .set_op => |inner| {
-                    try testing.expectEqual(ast.SetOpType.except, inner.op);
+                    try testing.expectEqual(ast.SetOpType.@"union", inner.op);
                 },
                 else => return error.InvalidPlan,
             }

@@ -15,6 +15,7 @@ const ast = @import("ast.zig");
 const planner_mod = @import("planner.zig");
 const cost_mod = @import("cost.zig");
 const catalog_mod = @import("catalog.zig");
+const rewrite = @import("rewrite.zig");
 
 const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
@@ -143,6 +144,8 @@ pub const Optimizer = struct {
                 try self.collectColumnRefsFromNode(p.input, allocator, scan_names, result);
                 for (p.columns) |col| {
                     try self.collectColumnRefsFromExpr(col.expr, allocator, scan_names, result);
+                    const value = col.value orelse continue;
+                    try self.collectColumnRefsFromExpr(value, allocator, scan_names, result);
                 }
             },
             .subquery_scan => |s| {
@@ -167,24 +170,19 @@ pub const Optimizer = struct {
                     try self.collectColumnRefsFromExpr(expr, allocator, scan_names, result);
                 }
                 for (a.aggregates) |agg| {
-                    if (agg.arg) |arg|
+                    for (agg.args) |arg| {
                         try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
-                    if (agg.arg2) |arg|
-                        try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
-                    if (agg.filter_expr) |filt|
-                        try self.collectColumnRefsFromExpr(filt, allocator, scan_names, result);
-                    for (agg.order_exprs) |expr| {
-                        try self.collectColumnRefsFromExpr(expr, allocator, scan_names, result);
                     }
-                    for (agg.args) |expr| {
-                        try self.collectColumnRefsFromExpr(expr, allocator, scan_names, result);
+                    for (agg.order_by) |item| {
+                        try self.collectColumnRefsFromExpr(
+                            item.expr,
+                            allocator,
+                            scan_names,
+                            result,
+                        );
                     }
-                }
-                if (a.grouping_sets) |sets| {
-                    for (sets) |set| {
-                        for (set) |expr| {
-                            try self.collectColumnRefsFromExpr(expr, allocator, scan_names, result);
-                        }
+                    if (agg.filter) |filter| {
+                        try self.collectColumnRefsFromExpr(filter, allocator, scan_names, result);
                     }
                 }
             },
@@ -237,264 +235,76 @@ pub const Optimizer = struct {
     }
 
     fn collectColumnRefsFromExpr(
-        self: *Optimizer,
+        _: *Optimizer,
         expr: *const ast.Expr,
         allocator: std.mem.Allocator,
         scan_names: *const std.StringHashMapUnmanaged(void),
         result: *std.StringHashMapUnmanaged(RequiredColumns),
     ) std.mem.Allocator.Error!void {
-        switch (expr.*) {
-            // Literals and bind parameters — no column refs
-            .integer_literal,
-            .float_literal,
-            .numeric_literal,
-            .string_literal,
-            .blob_literal,
-            .boolean_literal,
-            .null_literal,
-            .column_default,
-            .bind_parameter,
-            => {},
-
-            // Column reference — the core case
-            .column_ref => |cr| {
-                if (std.mem.eql(u8, cr.name, "*")) {
-                    // Wildcard: SELECT * or t.*
-                    if (cr.prefix) |prefix| {
-                        // Qualified wildcard: only widen that specific table
-                        if (result.getPtr(prefix)) |req| {
-                            req.all = true;
-                        }
-                    } else {
-                        // Unqualified wildcard: conservative, widen everything
-                        var iter = result.valueIterator();
-                        while (iter.next()) |req| {
-                            req.all = true;
-                        }
-                    }
-                } else {
-                    // Regular column reference
-                    if (cr.prefix) |prefix| {
-                        // Qualified: attribute to that specific table
-                        if (result.getPtr(prefix)) |req| {
-                            if (!req.all) {
-                                try self.addColumnIfNotPresent(&req.columns, cr.name, allocator);
-                            }
-                        }
-                    } else {
-                        // Unqualified: check table scope
-                        if (scan_names.count() == 1) {
-                            // Single table — safe to attribute
-                            var iter = result.valueIterator();
-                            if (iter.next()) |req| {
-                                if (!req.all) {
-                                    try self.addColumnIfNotPresent(
-                                        &req.columns,
-                                        cr.name,
-                                        allocator,
-                                    );
-                                }
-                            }
-                        } else if (scan_names.count() > 1) {
-                            // Multiple tables — ambiguous, conservative bailout
-                            var iter = result.valueIterator();
-                            while (iter.next()) |req| {
-                                req.all = true;
-                            }
-                        }
-                    }
-                }
-            },
-
-            // Single-operand expressions
-            .unary_op => |op| try self.collectColumnRefsFromExpr(
-                op.operand,
-                allocator,
-                scan_names,
-                result,
-            ),
-            .is_null => |isn| try self.collectColumnRefsFromExpr(
-                isn.expr,
-                allocator,
-                scan_names,
-                result,
-            ),
-            .is_json => |isj| try self.collectColumnRefsFromExpr(
-                isj.expr,
-                allocator,
-                scan_names,
-                result,
-            ),
-            .cast => |c| try self.collectColumnRefsFromExpr(c.expr, allocator, scan_names, result),
-            .paren => |inner| try self.collectColumnRefsFromExpr(
-                inner,
-                allocator,
-                scan_names,
-                result,
-            ),
-
-            // Binary operations
-            .binary_op => |op| {
-                try self.collectColumnRefsFromExpr(op.left, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(op.right, allocator, scan_names, result);
-            },
-            .is_distinct_from => |idf| {
-                try self.collectColumnRefsFromExpr(idf.left, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(idf.right, allocator, scan_names, result);
-            },
-            .like => |lk| {
-                try self.collectColumnRefsFromExpr(lk.expr, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(lk.pattern, allocator, scan_names, result);
-            },
-
-            // BETWEEN
-            .between => |b| {
-                try self.collectColumnRefsFromExpr(b.expr, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(b.low, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(b.high, allocator, scan_names, result);
-            },
-
-            // IN list
-            .in_list => |il| {
-                try self.collectColumnRefsFromExpr(il.expr, allocator, scan_names, result);
-                for (il.list) |item| {
-                    try self.collectColumnRefsFromExpr(item, allocator, scan_names, result);
-                }
-            },
-
-            // Function call
-            .function_call => |fc| {
-                for (fc.args) |arg| {
-                    try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
-                }
-                if (fc.filter_clause) |filt| {
-                    try self.collectColumnRefsFromExpr(filt, allocator, scan_names, result);
-                }
-                for (fc.order_by) |item| {
-                    try self.collectColumnRefsFromExpr(item.expr, allocator, scan_names, result);
-                }
-            },
-
-            // CASE expression
-            .case_expr => |ce| {
-                if (ce.operand) |op|
-                    try self.collectColumnRefsFromExpr(op, allocator, scan_names, result);
-                for (ce.when_clauses) |wc| {
-                    try self.collectColumnRefsFromExpr(wc.condition, allocator, scan_names, result);
-                    try self.collectColumnRefsFromExpr(wc.result, allocator, scan_names, result);
-                }
-                if (ce.else_expr) |ee|
-                    try self.collectColumnRefsFromExpr(ee, allocator, scan_names, result);
-            },
-
-            // Subquery and EXISTS — unhandled, conservative bailout
-            .subquery, .exists => {
-                var iter = result.valueIterator();
-                while (iter.next()) |req| {
-                    req.all = true;
-                }
-            },
-
-            // Window function
-            .window_function => |wf| {
-                for (wf.args) |arg| {
-                    try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
-                }
-                for (wf.partition_by) |part_expr| {
-                    try self.collectColumnRefsFromExpr(part_expr, allocator, scan_names, result);
-                }
-                for (wf.order_by) |item| {
-                    try self.collectColumnRefsFromExpr(item.expr, allocator, scan_names, result);
-                }
-                if (wf.frame) |frame| {
-                    switch (frame.start) {
-                        .expr_preceding => |e| try self.collectColumnRefsFromExpr(
-                            e,
-                            allocator,
-                            scan_names,
-                            result,
-                        ),
-                        .expr_following => |e| try self.collectColumnRefsFromExpr(
-                            e,
-                            allocator,
-                            scan_names,
-                            result,
-                        ),
-                        else => {},
-                    }
-                    switch (frame.end) {
-                        .expr_preceding => |e| try self.collectColumnRefsFromExpr(
-                            e,
-                            allocator,
-                            scan_names,
-                            result,
-                        ),
-                        .expr_following => |e| try self.collectColumnRefsFromExpr(
-                            e,
-                            allocator,
-                            scan_names,
-                            result,
-                        ),
-                        else => {},
-                    }
-                }
-            },
-
-            // Ordered-set aggregate
-            .ordered_set_agg => |osa| {
-                for (osa.args) |arg| {
-                    try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
-                }
-                for (osa.order_by) |item| {
-                    try self.collectColumnRefsFromExpr(item.expr, allocator, scan_names, result);
-                }
-            },
-
-            // Array/row constructors
-            .array_constructor => |items| {
-                for (items) |item| {
-                    try self.collectColumnRefsFromExpr(item, allocator, scan_names, result);
-                }
-            },
-            .row_constructor => |items| {
-                for (items) |item| {
-                    try self.collectColumnRefsFromExpr(item, allocator, scan_names, result);
-                }
-            },
-
-            // Array subscript
-            .array_subscript => |asub| {
-                try self.collectColumnRefsFromExpr(asub.array, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(asub.index, allocator, scan_names, result);
-            },
-
-            // ANY / ALL
-            .any => |a| {
-                try self.collectColumnRefsFromExpr(a.expr, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(a.array, allocator, scan_names, result);
-            },
-            .all => |a| {
-                try self.collectColumnRefsFromExpr(a.expr, allocator, scan_names, result);
-                try self.collectColumnRefsFromExpr(a.array, allocator, scan_names, result);
-            },
-        }
+        var is_out_of_memory = false;
+        const collector: ColumnCollector = .{
+            .allocator = allocator,
+            .has_one_scan = scan_names.count() == 1,
+            .result = result,
+            .is_out_of_memory = &is_out_of_memory,
+        };
+        _ = rewrite.any(collector, *const ast.Expr, expr);
+        if (is_out_of_memory) return error.OutOfMemory;
     }
 
-    fn addColumnIfNotPresent(
-        _: *Optimizer,
-        columns: *std.ArrayListUnmanaged([]const u8),
-        name: []const u8,
+    /// Adds the columns that an expression reads to those that its table needs.
+    const ColumnCollector = struct {
         allocator: std.mem.Allocator,
-    ) std.mem.Allocator.Error!void {
-        // Check if column already exists (case-insensitive)
-        for (columns.items) |existing| {
-            if (std.ascii.eqlIgnoreCase(existing, name)) {
-                return; // Already present
+        has_one_scan: bool,
+        result: *std.StringHashMapUnmanaged(RequiredColumns),
+        is_out_of_memory: *bool,
+
+        pub const enters_queries = false;
+
+        pub fn holds(self: ColumnCollector, expr: *const ast.Expr) ?bool {
+            switch (expr.*) {
+                .column_ref => |name| self.add(name) catch {
+                    self.is_out_of_memory.* = true;
+                    return true;
+                },
+                // A query can read columns of the tables around it.
+                .subquery, .exists => self.needAll(),
+                else => {},
             }
+            return null;
         }
-        // Add it
-        try columns.append(allocator, name);
-    }
+
+        fn needAll(self: ColumnCollector) void {
+            var required = self.result.valueIterator();
+            while (required.next()) |columns| columns.all = true;
+        }
+
+        fn add(self: ColumnCollector, name: ast.Name) std.mem.Allocator.Error!void {
+            const is_star = std.mem.eql(u8, name.name, "*");
+            const required = if (name.prefix) |table|
+                self.requiredOf(table) orelse return
+            else required: {
+                // Without a table, the name can belong to any of several.
+                if (is_star or !self.has_one_scan) return self.needAll();
+                var tables = self.result.valueIterator();
+                break :required tables.next() orelse return;
+            };
+            if (is_star) required.all = true;
+            if (required.all) return;
+            for (required.columns.items) |column| {
+                if (std.ascii.eqlIgnoreCase(column, name.name)) return;
+            }
+            try required.columns.append(self.allocator, name.name);
+        }
+
+        fn requiredOf(self: ColumnCollector, table: []const u8) ?*RequiredColumns {
+            var entries = self.result.iterator();
+            while (entries.next()) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, table)) return entry.value_ptr;
+            }
+            return null;
+        }
+    };
 
     fn optimizeNode(self: *Optimizer, node: *const PlanNode) error{OutOfMemory}!*const PlanNode {
         return switch (node.*) {
@@ -507,12 +317,9 @@ pub const Optimizer = struct {
             .set_op => |s| self.optimizeSetOp(s),
             .distinct => |d| self.optimizeDistinct(d),
             .window => |w| {
-                const opt_input = try self.optimizeNode(w.input);
-                return self.createNode(.{ .window = .{
-                    .input = opt_input,
-                    .funcs = w.funcs,
-                    .aliases = w.aliases,
-                } });
+                var optimized = w;
+                optimized.input = try self.optimizeNode(w.input);
+                return self.createNode(.{ .window = optimized });
             },
             .match_recognize => |mr| {
                 const opt_input = try self.optimizeNode(mr.input);
@@ -613,7 +420,7 @@ pub const Optimizer = struct {
     // ── Scan Optimization ──────────────────────
 
     fn optimizeScan(self: *Optimizer, scan: PlanNode.Scan) !*const PlanNode {
-        if (self.catalog == null or scan.columns.len == 0) {
+        if (self.catalog == null or scan.columns.len == 0 or scan.is_cte) {
             return self.createNode(.{ .scan = scan });
         }
         const cat = self.catalog.?;
@@ -805,22 +612,17 @@ pub const Optimizer = struct {
         // If sorting with no keys, eliminate
         if (sort.order_by.len == 0) return opt_input;
 
-        return self.createNode(.{ .sort = .{
-            .input = opt_input,
-            .order_by = sort.order_by,
-        } });
+        var optimized = sort;
+        optimized.input = opt_input;
+        return self.createNode(.{ .sort = optimized });
     }
 
     // ── Aggregate Optimization ─────────────────────
 
     fn optimizeAggregate(self: *Optimizer, agg: PlanNode.Aggregate) !*const PlanNode {
-        const opt_input = try self.optimizeNode(agg.input);
-        return self.createNode(.{ .aggregate = .{
-            .input = opt_input,
-            .group_by = agg.group_by,
-            .aggregates = agg.aggregates,
-            .grouping_sets = agg.grouping_sets,
-        } });
+        var optimized = agg;
+        optimized.input = try self.optimizeNode(agg.input);
+        return self.createNode(.{ .aggregate = optimized });
     }
 
     // ── Limit Optimization ──────────────────────
@@ -1861,11 +1663,11 @@ test "optimize window function node" {
         .order_by = &[_]ast.OrderByItem{},
     } });
     const funcs = &[_]*const ast.Expr{row_number_expr};
-    const aliases = &[_]?[]const u8{"rn"};
+    const names = &[_][]const u8{"rn"};
     const window = try arena.create(PlanNode, .{ .window = .{
         .input = scan,
         .funcs = funcs,
-        .aliases = aliases,
+        .names = names,
     } });
 
     var opt = Optimizer.init(&arena);
@@ -3122,7 +2924,7 @@ test "collectRequiredColumns: aggregate and window function columns collected" {
     const col_b = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "b" } });
 
     const agg_expr = [_]planner_mod.PlanNode.AggregateExpr{
-        .{ .func = .count, .arg = col_b },
+        .{ .func = .count, .args = &.{col_b} },
     };
 
     const aggregate = try arena.create(PlanNode, .{ .aggregate = .{

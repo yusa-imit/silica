@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
+const rewrite = @import("rewrite.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
@@ -485,8 +486,45 @@ pub const Analyzer = struct {
             );
         }
 
-        for (stmt.order_by) |o| self.analyzeExpr(o.expr);
+        for (stmt.order_by) |item| {
+            if (isOutputName(columns, item.expr)) continue;
+            if (stmt.set_operation != null and item.expr.* != .integer_literal) {
+                self.addError(
+                    .invalid_expression,
+                    "ORDER BY of a set operation needs a column of the result",
+                    .{},
+                );
+                continue;
+            }
+            self.analyzeExpr(item.expr);
+        }
         return columns;
+    }
+
+    /// Whether an item of ORDER BY is the name of a column of the result.
+    fn isOutputName(columns: []const ColumnInfo, item: *const ast.Expr) bool {
+        const expr = rewrite.bare(item);
+        if (expr.* != .column_ref or expr.column_ref.prefix != null) return false;
+        for (columns) |column| {
+            if (std.ascii.eqlIgnoreCase(column.name, expr.column_ref.name)) return true;
+        }
+        return false;
+    }
+
+    /// GROUP BY reads the columns of FROM, and then those of the result.
+    fn analyzeGroupKeys(
+        self: *Analyzer,
+        columns: []const ColumnInfo,
+        items: []const *const ast.Expr,
+    ) void {
+        for (items) |item| {
+            const expr = rewrite.bare(item);
+            if (expr.* == .column_ref) {
+                const found = findColumnIn(self.currentTables(), expr.column_ref);
+                if (found == .no_column and isOutputName(columns, expr)) continue;
+            }
+            self.analyzeExpr(item);
+        }
     }
 
     fn analyzeSetOperationSide(
@@ -598,10 +636,15 @@ pub const Analyzer = struct {
         // WHERE
         if (stmt.where) |w| self.analyzeExpr(w);
 
-        for (stmt.distinct_on) |expr| self.analyzeExpr(expr);
+        const columns = self.outputColumns(stmt);
+        for (stmt.distinct_on) |expr| if (!isOutputName(columns, expr)) self.analyzeExpr(expr);
 
         // GROUP BY
-        for (stmt.group_by) |g| self.analyzeExpr(g);
+        self.analyzeGroupKeys(columns, stmt.group_by);
+        if (stmt.group_by_spec) |spec| switch (spec.*) {
+            .regular, .rollup, .cube => |items| self.analyzeGroupKeys(columns, items),
+            .grouping_sets => |sets| for (sets) |items| self.analyzeGroupKeys(columns, items),
+        };
 
         // HAVING
         if (stmt.having) |h| self.analyzeExpr(h);
@@ -618,6 +661,7 @@ pub const Analyzer = struct {
             // Analyze expressions in the window definition
             for (def.partition_by) |pb| self.analyzeExpr(pb);
             for (def.order_by) |ob| self.analyzeExpr(ob.expr);
+            self.analyzeFrame(def.frame);
         }
 
         // Validate window function references to named windows
@@ -1651,6 +1695,8 @@ pub const Analyzer = struct {
                     }
                     self.analyzeExpr(arg);
                 }
+                if (f.filter_clause) |condition| self.analyzeExpr(condition);
+                for (f.order_by) |item| self.analyzeExpr(item.expr);
             },
             .between => |b| {
                 self.analyzeExpr(b.expr);
@@ -1710,6 +1756,8 @@ pub const Analyzer = struct {
                 for (wf.partition_by) |pb| self.analyzeExpr(pb);
                 // Analyze ORDER BY expressions
                 for (wf.order_by) |ob| self.analyzeExpr(ob.expr);
+                if (wf.filter_clause) |condition| self.analyzeExpr(condition);
+                self.analyzeFrame(wf.frame);
             },
             .array_constructor => |elements| {
                 for (elements) |elem| self.analyzeExpr(elem);
@@ -1738,6 +1786,14 @@ pub const Analyzer = struct {
             },
             .bind_parameter => {},
         }
+    }
+
+    fn analyzeFrame(self: *Analyzer, frame: ?*const ast.WindowFrameSpec) void {
+        const spec = frame orelse return;
+        for ([_]ast.WindowFrameBound{ spec.start, spec.end }) |bound| switch (bound) {
+            .expr_preceding, .expr_following => |expr| self.analyzeExpr(expr),
+            else => {},
+        };
     }
 
     // ── Helpers ──────────────────────────

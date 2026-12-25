@@ -35,6 +35,7 @@ const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
 const cast = @import("cast.zig");
 const csv = @import("csv.zig");
+const rewrite = @import("rewrite.zig");
 const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
@@ -215,92 +216,7 @@ pub fn cleanupGlobalTmRegistry(io: Io) void {
 // ── View Column Extraction ──────────────────────
 
 const ColumnRef = planner_mod.ColumnRef;
-
-/// The columns of the rows that a plan gives, with the tables that they belong to.
-fn planColumns(arena: Allocator, node: *const PlanNode) Allocator.Error![]const ColumnRef {
-    switch (node.*) {
-        .scan => |s| return withTable(arena, s.columns, s.alias orelse s.table),
-        .subquery_scan => |s| {
-            return withTable(arena, try planColumns(arena, s.input), s.alias);
-        },
-        .table_function_scan => |tfs| {
-            const names = try tfsColumns(arena, tfs);
-            const columns = try arena.alloc(ColumnRef, names.len);
-            for (columns, names) |*column, name| {
-                const bare = executor_mod.bareName(name);
-                column.* = .{ .table = tfs.alias orelse tfs.function_name, .column = bare };
-            }
-            return columns;
-        },
-        .values_table_scan => |values| {
-            const width = if (values.rows.len == 0) 0 else values.rows[0].len;
-            const columns = try arena.alloc(ColumnRef, width);
-            for (columns, 0..) |*column, i| column.* = .{
-                .table = values.alias,
-                .column = if (i < values.column_names.len)
-                    values.column_names[i]
-                else
-                    try std.fmt.allocPrint(arena, "column{d}", .{i + 1}),
-            };
-            return columns;
-        },
-        .project => |p| return projectColumns(arena, p),
-        .join => |j| {
-            const left = try planColumns(arena, j.left);
-            return std.mem.concat(arena, ColumnRef, &.{ left, try planColumns(arena, j.right) });
-        },
-        .filter => |f| return planColumns(arena, f.input),
-        .sort => |s| return planColumns(arena, s.input),
-        .limit => |l| return planColumns(arena, l.input),
-        .aggregate => |a| return planColumns(arena, a.input),
-        .distinct => |d| return planColumns(arena, d.input),
-        .window => |w| return planColumns(arena, w.input),
-        .match_recognize => |mr| return planColumns(arena, mr.input),
-        .set_op => |s| return planColumns(arena, s.left),
-        .values, .empty => return &.{},
-    }
-}
-
-fn withTable(
-    arena: Allocator,
-    columns: []const ColumnRef,
-    table: []const u8,
-) Allocator.Error![]const ColumnRef {
-    const result = try arena.dupe(ColumnRef, columns);
-    for (result) |*column| column.table = table;
-    return result;
-}
-
-/// The columns of a SELECT list. The type of an expression is TEXT here.
-fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![]const ColumnRef {
-    const input = try planColumns(arena, project.input);
-    var columns = std.ArrayListUnmanaged(ColumnRef).empty;
-    for (project.columns) |item| {
-        const name: ast_mod.Name = if (item.expr.* == .column_ref) item.expr.column_ref else {
-            const output = item.alias orelse ast_mod.outputName(item.expr);
-            try columns.append(arena, .{ .table = "", .column = output });
-            continue;
-        };
-        const is_star = std.mem.eql(u8, name.name, "*");
-        var found: ?ColumnRef = null;
-        for (input) |column| {
-            const table = name.prefix orelse column.table;
-            if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
-            if (is_star) {
-                try columns.append(arena, column);
-            } else if (found == null and std.ascii.eqlIgnoreCase(name.name, column.column)) {
-                found = column;
-            }
-        }
-        if (is_star) continue;
-        try columns.append(arena, .{
-            .table = "",
-            .column = item.alias orelse name.name,
-            .col_type = if (found) |column| column.col_type else .null_type,
-        });
-    }
-    return columns.toOwnedSlice(arena);
-}
+const planColumns = planner_mod.planColumns;
 
 // ── MVCC Row Detection ───────────────────────
 
@@ -898,6 +814,7 @@ pub const PreparedStatement = struct {
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
         if (self.db.is_unusable) return error.StorageError;
         if (self.db.isTransactionFailed()) return error.TransactionError;
+        self.db.setStatementContext();
 
         // Validate all parameters are bound
         for (self.bound_flags, 0..) |bound, i| {
@@ -920,7 +837,6 @@ pub const PreparedStatement = struct {
         // It will be freed by the executor (in executeInsert/Update/Delete/Select/etc) even on
         // error.
         return self.db.executePlanWithParams(
-            self.template_arena,
             execution_arena,
             self.plan,
             self.bound_params,
@@ -1132,35 +1048,16 @@ fn scanColumn(gpa: Allocator, scan: PlanNode.Scan, column: []const u8) Allocator
     return executor_mod.qualifiedName(gpa, scan.alias orelse scan.table, column);
 }
 
-/// The name of a column of a table function in its rows. `default` is its name if the query has no
-/// list of names.
-fn tfsColumn(
-    gpa: Allocator,
-    tfs: PlanNode.TableFunctionScan,
-    index: usize,
-    default: []const u8,
-) Allocator.Error![]const u8 {
-    const column = if (index < tfs.column_names.len) tfs.column_names[index] else default;
-    return executor_mod.qualifiedName(gpa, tfs.alias orelse tfs.function_name, column);
-}
-
 /// The names of all columns of a table function. Caller owns the slice and its elements.
 fn tfsColumns(gpa: Allocator, tfs: PlanNode.TableFunctionScan) Allocator.Error![]const []const u8 {
-    const defaults: []const []const u8 = if (std.mem.find(u8, tfs.function_name, "_each") != null)
-        &.{ "key", "value" }
-    else if (std.mem.find(u8, tfs.function_name, "array_elements") != null)
-        &.{"value"}
-    else
-        &.{tfs.function_name};
-
-    const names = try gpa.alloc([]const u8, defaults.len + @intFromBool(tfs.with_ordinality));
+    const names = try planner_mod.tableFunctionColumns(gpa, tfs);
     var count: usize = 0;
     errdefer {
         for (names[0..count]) |name| gpa.free(name);
         gpa.free(names);
     }
-    for (names, 0..) |*name, i| {
-        name.* = try tfsColumn(gpa, tfs, i, if (i < defaults.len) defaults[i] else "ordinality");
+    for (names) |*name| {
+        name.* = try executor_mod.qualifiedName(gpa, tfs.alias orelse tfs.function_name, name.*);
         count += 1;
     }
     return names;
@@ -1922,148 +1819,34 @@ pub const Database = struct {
         };
     }
 
-    /// Helper to merge two optional max indices.
-    fn mergeMaxIndex(a: ?u32, b: ?u32) ?u32 {
-        if (a == null) return b;
-        if (b == null) return a;
-        return @max(a.?, b.?);
-    }
-
     /// Count parameter placeholders (?, $N) in an AST using max index approach.
     fn countParameters(stmt: *const ast_mod.Stmt) usize {
-        const max_idx = switch (stmt.*) {
-            .select => |s| maxParamInSelect(&s),
-            .insert => |i| maxParamInInsert(&i),
-            .update => |u| maxParamInUpdate(&u),
-            .delete => |d| maxParamInDelete(&d),
-            else => null,
-        } orelse return 0;
-        return @as(usize, max_idx) + 1;
-    }
-
-    fn maxParamInSelect(select: *const ast_mod.SelectStmt) ?u32 {
-        var max: ?u32 = null;
-        // Max in WHERE clause
-        if (select.where) |where| {
-            max = mergeMaxIndex(max, maxParamInExpr(where));
-        }
-        // Max in projections
-        for (select.columns) |col| {
-            switch (col) {
-                .expr => |e| max = mergeMaxIndex(max, maxParamInExpr(e.value)),
-                else => {},
-            }
-        }
-        // Max in ORDER BY
-        for (select.order_by) |order| {
-            max = mergeMaxIndex(max, maxParamInExpr(order.expr));
-        }
-        // Max in HAVING
-        if (select.having) |having| {
-            max = mergeMaxIndex(max, maxParamInExpr(having));
-        }
-        // Max in JOINs
-        for (select.joins) |join| {
-            if (join.on_condition) |on| {
-                max = mergeMaxIndex(max, maxParamInExpr(on));
-            }
-        }
-        return max;
-    }
-
-    fn maxParamInInsert(insert: *const ast_mod.InsertStmt) ?u32 {
-        var max: ?u32 = null;
-        for (insert.values) |row| {
-            for (row) |val| {
-                max = mergeMaxIndex(max, maxParamInExpr(val));
-            }
-        }
-        return max;
-    }
-
-    fn maxParamInUpdate(update: *const ast_mod.UpdateStmt) ?u32 {
-        var max: ?u32 = null;
-        for (update.assignments) |assign| {
-            max = mergeMaxIndex(max, maxParamInExpr(assign.value));
-        }
-        if (update.where) |where| {
-            max = mergeMaxIndex(max, maxParamInExpr(where));
-        }
-        return max;
-    }
-
-    fn maxParamInDelete(delete: *const ast_mod.DeleteStmt) ?u32 {
-        var max: ?u32 = null;
-        if (delete.where) |where| {
-            max = mergeMaxIndex(max, maxParamInExpr(where));
-        }
-        return max;
-    }
-
-    fn maxParamInExpr(expr: *const ast_mod.Expr) ?u32 {
-        return switch (expr.*) {
-            .bind_parameter => |idx| idx,
-            .binary_op => |b| mergeMaxIndex(maxParamInExpr(b.left), maxParamInExpr(b.right)),
-            .unary_op => |u| maxParamInExpr(u.operand),
-            .function_call => |f| blk: {
-                var max: ?u32 = null;
-                for (f.args) |arg| max = mergeMaxIndex(max, maxParamInExpr(arg));
-                break :blk max;
-            },
-            .case_expr => |c| blk: {
-                var max: ?u32 = null;
-                if (c.operand) |v| max = mergeMaxIndex(max, maxParamInExpr(v));
-                for (c.when_clauses) |when| {
-                    max = mergeMaxIndex(max, maxParamInExpr(when.condition));
-                    max = mergeMaxIndex(max, maxParamInExpr(when.result));
-                }
-                if (c.else_expr) |e| max = mergeMaxIndex(max, maxParamInExpr(e));
-                break :blk max;
-            },
-            .in_list => |i| blk: {
-                var max: ?u32 = maxParamInExpr(i.expr);
-                for (i.list) |v| max = mergeMaxIndex(max, maxParamInExpr(v));
-                break :blk max;
-            },
-            .between => |b| mergeMaxIndex(
-                mergeMaxIndex(maxParamInExpr(b.expr), maxParamInExpr(b.low)),
-                maxParamInExpr(b.high),
-            ),
-            .cast => |c| maxParamInExpr(c.expr),
-            .is_null => |i| maxParamInExpr(i.expr),
-            .like => |l| mergeMaxIndex(maxParamInExpr(l.expr), maxParamInExpr(l.pattern)),
-            .paren => |p| maxParamInExpr(p),
-            .array_subscript => |a| mergeMaxIndex(maxParamInExpr(a.array), maxParamInExpr(a.index)),
-            .any => |a| mergeMaxIndex(maxParamInExpr(a.expr), maxParamInExpr(a.array)),
-            .all => |a| mergeMaxIndex(maxParamInExpr(a.expr), maxParamInExpr(a.array)),
-            .array_constructor => |arr| blk: {
-                var max: ?u32 = null;
-                for (arr) |elem| max = mergeMaxIndex(max, maxParamInExpr(elem));
-                break :blk max;
-            },
-            .window_function => |w| blk: {
-                var max: ?u32 = null;
-                for (w.args) |arg| max = mergeMaxIndex(max, maxParamInExpr(arg));
-                // Max in PARTITION BY
-                for (w.partition_by) |part_expr| max = mergeMaxIndex(
-                    max,
-                    maxParamInExpr(part_expr),
-                );
-                // Max in ORDER BY
-                for (w.order_by) |order| max = mergeMaxIndex(max, maxParamInExpr(order.expr));
-                break :blk max;
-            },
-            .exists => null, // Subquery params handled separately
-            .subquery => null, // Subquery params handled separately
-            else => null,
+        var count: usize = 0;
+        const parameters: Parameters = .{ .count = &count };
+        const is_found = switch (stmt.*) {
+            .select => |s| rewrite.any(parameters, ast_mod.SelectStmt, s),
+            .insert => |s| rewrite.any(parameters, ast_mod.InsertStmt, s),
+            .update => |s| rewrite.any(parameters, ast_mod.UpdateStmt, s),
+            .delete => |s| rewrite.any(parameters, ast_mod.DeleteStmt, s),
+            else => false,
         };
+        assert(!is_found); // `holds` never says so, and all expressions are looked at.
+        return count;
     }
 
-    /// Backwards compatibility wrapper for countParamsInExpr (now uses max-index).
-    fn countParamsInExpr(expr: *const ast_mod.Expr) usize {
-        const max = maxParamInExpr(expr) orelse return 0;
-        return @as(usize, max) + 1;
-    }
+    /// Finds the highest number of a parameter. `$1` has the number 0.
+    const Parameters = struct {
+        count: *usize,
+
+        pub const enters_queries = true;
+
+        pub fn holds(self: Parameters, expr: *const ast_mod.Expr) ?bool {
+            if (expr.* == .bind_parameter) {
+                self.count.* = @max(self.count.*, @as(usize, expr.bind_parameter) + 1);
+            }
+            return null;
+        }
+    };
 
     /// Whether the current transaction takes nothing but its end, after an error of the disk.
     pub fn isTransactionFailed(self: *const Database) bool {
@@ -2073,19 +1856,14 @@ pub const Database = struct {
     /// Execute a plan with bound parameters (used by PreparedStatement).
     fn executePlanWithParams(
         self: *Database,
-        template_arena: *AstArena,
         execution_arena: *AstArena,
         plan: LogicalPlan,
         params: []const ?Value,
     ) EngineError!QueryResult {
-        // Substitute bound parameters in the plan tree.
-        // Read from template_arena (cached plan), allocate new nodes in execution_arena.
-        const new_root = substituteParamsInNode(
-            template_arena,
-            execution_arena,
-            plan.root,
-            params,
-        ) catch |err| {
+        // The plan stays as it is for the next execution.
+        var bound: BoundParameters = .{ .arena = execution_arena, .params = params };
+        const alloc = execution_arena.allocator();
+        const substituted_plan = rewrite.map(alloc, &bound, LogicalPlan, plan) catch |err| {
             // If substitution fails, free the execution_arena (executor hasn't taken ownership yet)
             execution_arena.deinit();
             self.allocator.destroy(execution_arena);
@@ -2093,11 +1871,6 @@ pub const Database = struct {
                 EngineError.OutOfMemory
             else
                 EngineError.ExecutionError;
-        };
-        const substituted_plan = LogicalPlan{
-            .root = new_root,
-            .plan_type = plan.plan_type,
-            .ctes = plan.ctes,
         };
         // Pass execution_arena to executor — it will be freed in executor's defer block
         const failure_count = self.pool.failure_count;
@@ -2107,419 +1880,53 @@ pub const Database = struct {
         );
     }
 
-    /// Recursively substitute bind parameters in a PlanNode tree.
-    /// Reads from template nodes (via `node`), allocates new nodes in `execution_arena`.
-    fn substituteParamsInNode(
-        template_arena: *AstArena,
-        execution_arena: *AstArena,
-        node: *const PlanNode,
+    /// Puts the values of parameters in their places.
+    const BoundParameters = struct {
+        arena: *AstArena,
         params: []const ?Value,
-    ) !*const PlanNode {
-        const new_node = try execution_arena.allocator().create(PlanNode);
-        new_node.* = switch (node.*) {
-            .scan, .empty, .table_function_scan => node.*, // No expressions to substitute
-            .values_table_scan => |vts| blk: {
-                // Substitute bind parameters in VALUES table expressions
-                var new_rows = try execution_arena.allocator().alloc(
-                    []const *const ast_mod.Expr,
-                    vts.rows.len,
-                );
-                for (vts.rows, 0..) |row, i| {
-                    var new_row = try execution_arena.allocator().alloc(
-                        *const ast_mod.Expr,
-                        row.len,
-                    );
-                    for (row, 0..) |expr, j| {
-                        new_row[j] = try substituteExpr(
-                            template_arena,
-                            execution_arena,
-                            expr,
-                            params,
-                        );
-                    }
-                    new_rows[i] = new_row;
-                }
-                break :blk .{ .values_table_scan = .{
-                    .rows = new_rows,
-                    .alias = vts.alias,
-                    .column_names = vts.column_names,
-                } };
-            },
-            .values => |v| blk: {
-                // Substitute bind parameters in VALUES expressions
-                var new_rows = try execution_arena.allocator().alloc(
-                    []const *const ast_mod.Expr,
-                    v.rows.len,
-                );
-                for (v.rows, 0..) |row, i| {
-                    var new_row = try execution_arena.allocator().alloc(
-                        *const ast_mod.Expr,
-                        row.len,
-                    );
-                    for (row, 0..) |expr, j| {
-                        new_row[j] = try substituteExpr(
-                            template_arena,
-                            execution_arena,
-                            expr,
-                            params,
-                        );
-                    }
-                    new_rows[i] = new_row;
-                }
-                break :blk .{ .values = .{
-                    .table = v.table,
-                    .columns = v.columns,
-                    .rows = new_rows,
-                } };
-            },
-            .subquery_scan => |s| .{ .subquery_scan = .{
-                .input = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    s.input,
-                    params,
-                ),
-                .alias = s.alias,
-            } },
-            .filter => |f| .{ .filter = .{
-                .input = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    f.input,
-                    params,
-                ),
-                .predicate = try substituteExpr(
-                    template_arena,
-                    execution_arena,
-                    f.predicate,
-                    params,
-                ),
-            } },
-            .project => |p| blk: {
-                var new_cols = try execution_arena.allocator().alloc(
-                    PlanNode.ProjectColumn,
-                    p.columns.len,
-                );
-                for (p.columns, 0..) |col, i| {
-                    new_cols[i] = .{
-                        .expr = try substituteExpr(
-                            template_arena,
-                            execution_arena,
-                            col.expr,
-                            params,
-                        ),
-                        .alias = col.alias,
-                    };
-                }
-                break :blk .{ .project = .{
-                    .input = try substituteParamsInNode(
-                        template_arena,
-                        execution_arena,
-                        p.input,
-                        params,
-                    ),
-                    .columns = new_cols,
-                } };
-            },
-            .join => |j| .{ .join = .{
-                .left = try substituteParamsInNode(template_arena, execution_arena, j.left, params),
-                .right = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    j.right,
-                    params,
-                ),
-                .join_type = j.join_type,
-                .on_condition = if (j.on_condition) |cond| try substituteExpr(
-                    template_arena,
-                    execution_arena,
-                    cond,
-                    params,
-                ) else null,
-                .algorithm = j.algorithm,
-            } },
-            .sort => |s| .{
-                .sort = .{
-                    .input = try substituteParamsInNode(
-                        template_arena,
-                        execution_arena,
-                        s.input,
-                        params,
-                    ),
-                    // OrderByItem contains expressions but they're rarely bind parameters
-                    .order_by = s.order_by,
-                },
-            },
-            .aggregate => |a| .{
-                .aggregate = .{
-                    .input = try substituteParamsInNode(
-                        template_arena,
-                        execution_arena,
-                        a.input,
-                        params,
-                    ),
-                    .group_by = a.group_by, // Could have bind parameters, but rare
-                    // Aggregate args could have bind parameters, but rare
-                    .aggregates = a.aggregates,
-                    .grouping_sets = a.grouping_sets,
-                },
-            },
-            .limit => |l| .{ .limit = .{
-                .input = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    l.input,
-                    params,
-                ),
-                .limit_expr = if (l.limit_expr) |expr| try substituteExpr(
-                    template_arena,
-                    execution_arena,
-                    expr,
-                    params,
-                ) else null,
-                .offset_expr = if (l.offset_expr) |expr| try substituteExpr(
-                    template_arena,
-                    execution_arena,
-                    expr,
-                    params,
-                ) else null,
-                .with_ties = l.with_ties,
-                .order_by = l.order_by,
-            } },
-            .distinct => |d| .{ .distinct = .{
-                .input = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    d.input,
-                    params,
-                ),
-                .on_exprs = d.on_exprs,
-            } },
-            .set_op => |s| .{ .set_op = .{
-                .op = s.op,
-                .left = try substituteParamsInNode(template_arena, execution_arena, s.left, params),
-                .right = try substituteParamsInNode(
-                    template_arena,
-                    execution_arena,
-                    s.right,
-                    params,
-                ),
-            } },
-            .window => |w| .{
-                .window = .{
-                    .input = try substituteParamsInNode(
-                        template_arena,
-                        execution_arena,
-                        w.input,
-                        params,
-                    ),
-                    .funcs = w.funcs, // Window function exprs could have bind parameters, but rare
-                    .aliases = w.aliases,
-                },
-            },
-            .match_recognize => |mr| .{
-                .match_recognize = .{
-                    .input = try substituteParamsInNode(
-                        template_arena,
-                        execution_arena,
-                        mr.input,
-                        params,
-                    ),
-                    // PARTITION BY/ORDER BY/MEASURES/DEFINE exprs could have bind parameters, but
-                    // rare
-                    .spec = mr.spec,
-                    .alias = mr.alias,
-                },
-            },
-        };
-        return new_node;
-    }
 
-    /// Recursively substitute bind parameters in an expression.
-    /// Reads from template expressions (via `expr`), allocates new expressions in
-    /// `execution_arena`.
-    fn substituteExpr(
-        template_arena: *AstArena,
-        execution_arena: *AstArena,
-        expr: *const ast_mod.Expr,
-        params: []const ?Value,
-    ) !*const ast_mod.Expr {
-        return switch (expr.*) {
-            .bind_parameter => |idx| blk: {
-                // Replace bind parameter with the corresponding value literal
-                if (idx >= params.len) return error.InvalidParameterIndex;
-                const value = params[idx] orelse return error.UnboundParameter;
-                const alloc = execution_arena.allocator();
-                const literal: ast_mod.Expr = e: {
-                    switch (value) {
-                        .integer => |i| break :e .{ .integer_literal = i },
-                        .real => |r| break :e .{ .float_literal = r },
-                        .text => |t| break :e .{ .string_literal = t },
-                        .blob => |b| break :e .{ .blob_literal = b },
-                        .null_value => break :e .null_literal,
-                        .boolean => |b| break :e .{ .boolean_literal = b },
-                        // Advanced types: produce CAST('formatted_value' AS type) so that
-                        // Value.compare() receives matching types (date vs date, not date vs text).
-                        .date => |d| {
-                            const s = try executor_mod.formatDate(alloc, d);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{ .cast = .{ .expr = inner, .target_type = .type_date } };
-                        },
-                        .time => |t| {
-                            const s = try executor_mod.formatTime(alloc, t);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{ .cast = .{ .expr = inner, .target_type = .type_time } };
-                        },
-                        .timestamp => |ts| {
-                            const s = try executor_mod.formatTimestamp(alloc, ts);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{
-                                .cast = .{ .expr = inner, .target_type = .type_timestamp },
-                            };
-                        },
-                        .interval => |iv| {
-                            const s = try executor_mod.formatInterval(alloc, iv);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{ .cast = .{ .expr = inner, .target_type = .type_interval } };
-                        },
-                        .numeric => |n| {
-                            const s = try executor_mod.formatNumeric(alloc, n);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{ .cast = .{ .expr = inner, .target_type = .type_numeric } };
-                        },
-                        .uuid => |u| {
-                            const s = try executor_mod.formatUuid(alloc, u);
-                            const inner = try execution_arena.create(
-                                ast_mod.Expr,
-                                .{ .string_literal = s },
-                            );
-                            break :e .{ .cast = .{ .expr = inner, .target_type = .type_uuid } };
-                        },
-                        .array => |arr| break :e .{
-                            .string_literal = try executor_mod.formatArray(alloc, arr),
-                        },
-                        .tsvector => |v| break :e .{ .string_literal = v },
-                        .tsquery => |v| break :e .{ .string_literal = v },
-                    }
-                };
-                break :blk execution_arena.create(
-                    ast_mod.Expr,
-                    literal,
-                ) catch return error.OutOfMemory;
-            },
-            .binary_op => |b| execution_arena.create(ast_mod.Expr, .{ .binary_op = .{
-                .op = b.op,
-                .left = try substituteExpr(template_arena, execution_arena, b.left, params),
-                .right = try substituteExpr(template_arena, execution_arena, b.right, params),
-            } }) catch return error.OutOfMemory,
-            .unary_op => |u| execution_arena.create(ast_mod.Expr, .{ .unary_op = .{
-                .op = u.op,
-                .operand = try substituteExpr(template_arena, execution_arena, u.operand, params),
-            } }) catch return error.OutOfMemory,
-            .function_call => |f| blk: {
-                var new_args = try execution_arena.allocator().alloc(
-                    *const ast_mod.Expr,
-                    f.args.len,
-                );
-                for (f.args, 0..) |arg, i| {
-                    new_args[i] = try substituteExpr(template_arena, execution_arena, arg, params);
-                }
-                break :blk execution_arena.create(ast_mod.Expr, .{ .function_call = .{
-                    .name = f.name,
-                    .args = new_args,
-                    .distinct = f.distinct,
-                } }) catch return error.OutOfMemory;
-            },
-            .case_expr => |c| blk: {
-                var new_whens = try execution_arena.allocator().alloc(
-                    ast_mod.WhenClause,
-                    c.when_clauses.len,
-                );
-                for (c.when_clauses, 0..) |when, i| {
-                    new_whens[i] = .{
-                        .condition = try substituteExpr(
-                            template_arena,
-                            execution_arena,
-                            when.condition,
-                            params,
-                        ),
-                        .result = try substituteExpr(
-                            template_arena,
-                            execution_arena,
-                            when.result,
-                            params,
-                        ),
-                    };
-                }
-                break :blk execution_arena.create(ast_mod.Expr, .{ .case_expr = .{
-                    .operand = if (c.operand) |op| try substituteExpr(
-                        template_arena,
-                        execution_arena,
-                        op,
-                        params,
-                    ) else null,
-                    .when_clauses = new_whens,
-                    .else_expr = if (c.else_expr) |els| try substituteExpr(
-                        template_arena,
-                        execution_arena,
-                        els,
-                        params,
-                    ) else null,
-                } }) catch return error.OutOfMemory;
-            },
-            .in_list => |i| blk: {
-                var new_list = try execution_arena.allocator().alloc(
-                    *const ast_mod.Expr,
-                    i.list.len,
-                );
-                for (i.list, 0..) |val, idx| {
-                    new_list[idx] = try substituteExpr(
-                        template_arena,
-                        execution_arena,
-                        val,
-                        params,
-                    );
-                }
-                break :blk execution_arena.create(ast_mod.Expr, .{ .in_list = .{
-                    .expr = try substituteExpr(template_arena, execution_arena, i.expr, params),
-                    .list = new_list,
-                    .negated = i.negated,
-                } }) catch return error.OutOfMemory;
-            },
-            .between => |b| execution_arena.create(ast_mod.Expr, .{ .between = .{
-                .expr = try substituteExpr(template_arena, execution_arena, b.expr, params),
-                .low = try substituteExpr(template_arena, execution_arena, b.low, params),
-                .high = try substituteExpr(template_arena, execution_arena, b.high, params),
-                .negated = b.negated,
-            } }) catch return error.OutOfMemory,
-            .like => |l| execution_arena.create(ast_mod.Expr, .{ .like = .{
-                .expr = try substituteExpr(template_arena, execution_arena, l.expr, params),
-                .pattern = try substituteExpr(template_arena, execution_arena, l.pattern, params),
-                .negated = l.negated,
-            } }) catch return error.OutOfMemory,
-            .array_subscript => |s| execution_arena.create(ast_mod.Expr, .{ .array_subscript = .{
-                .array = try substituteExpr(template_arena, execution_arena, s.array, params),
-                .index = try substituteExpr(template_arena, execution_arena, s.index, params),
-            } }) catch return error.OutOfMemory,
-            // Literals and column refs don't need substitution
-            else => expr,
-        };
-    }
+        pub const Error = error{ OutOfMemory, InvalidParameterIndex, UnboundParameter };
+        pub const enters_queries = true;
+
+        pub fn expr(
+            self: *BoundParameters,
+            from: *const ast_mod.Expr,
+        ) Error!*const ast_mod.Expr {
+            const alloc = self.arena.allocator();
+            if (from.* != .bind_parameter) return rewrite.children(alloc, self, from);
+            const index = from.bind_parameter;
+            if (index >= self.params.len) return error.InvalidParameterIndex;
+            const value = self.params[index] orelse return error.UnboundParameter;
+            return self.arena.create(ast_mod.Expr, try self.literalOf(value));
+        }
+
+        fn literalOf(self: *BoundParameters, value: Value) Error!ast_mod.Expr {
+            const target: ast_mod.DataType = switch (value) {
+                .integer => |integer| return .{ .integer_literal = integer },
+                .real => |real| return .{ .float_literal = real },
+                .text, .tsvector, .tsquery => |text| return .{ .string_literal = text },
+                .blob => |bytes| return .{ .blob_literal = bytes },
+                .null_value => return .null_literal,
+                .boolean => |boolean| return .{ .boolean_literal = boolean },
+                .array => |elements| return .{
+                    .string_literal = try executor_mod.formatArray(
+                        self.arena.allocator(),
+                        elements,
+                    ),
+                },
+                .date => .type_date,
+                .time => .type_time,
+                .timestamp => .type_timestamp,
+                .interval => .type_interval,
+                .numeric => .type_numeric,
+                .uuid => .type_uuid,
+            };
+            // CAST('2024-01-01' AS DATE), so that the value keeps its type.
+            const text = try cast.format(self.arena.allocator(), value);
+            const inner = try self.arena.create(ast_mod.Expr, .{ .string_literal = text });
+            return .{ .cast = .{ .expr = inner, .target_type = target } };
+        }
+    };
 
     // ── Transaction Management ─────────────────────
 
@@ -3629,11 +3036,8 @@ pub const Database = struct {
             }
 
             const unnest_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try self.allocator.alloc([]const u8, unnest_ctx_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "unnest");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == unnest_ctx_n_cols);
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
             for (array_value.array, 1..) |elem, ord| {
@@ -3696,11 +3100,8 @@ pub const Database = struct {
             defer if (step_val) |sv| sv.free(self.allocator);
 
             const gs_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try self.allocator.alloc([]const u8, gs_ctx_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "generate_series");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == gs_ctx_n_cols);
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -3832,12 +3233,8 @@ pub const Database = struct {
 
             // NULL → empty result
             if (json_val == .null_value) {
-                const col_names = try self.allocator.alloc([]const u8, je_ctx_n_cols);
-                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
-                if (tfs.with_ordinality) {
-                    col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
-                }
+                const col_names = try tfsColumns(self.allocator, tfs);
+                assert(col_names.len == je_ctx_n_cols);
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -3850,12 +3247,8 @@ pub const Database = struct {
                 else => return EngineError.ExecutionError,
             };
 
-            const col_names = try self.allocator.alloc([]const u8, je_ctx_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
-            col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
-            if (tfs.with_ordinality) {
-                col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == je_ctx_n_cols);
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -3976,11 +3369,8 @@ pub const Database = struct {
 
             // NULL → empty result
             if (json_val == .null_value) {
-                const col_names = try self.allocator.alloc([]const u8, jae_ctx_n_cols);
-                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
-                if (tfs.with_ordinality) {
-                    col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-                }
+                const col_names = try tfsColumns(self.allocator, tfs);
+                assert(col_names.len == jae_ctx_n_cols);
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -3993,11 +3383,8 @@ pub const Database = struct {
                 else => return EngineError.ExecutionError,
             };
 
-            const col_names = try self.allocator.alloc([]const u8, jae_ctx_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == jae_ctx_n_cols);
 
             var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
 
@@ -4132,11 +3519,8 @@ pub const Database = struct {
 
             // Build column names (1 or 2 if WITH ORDINALITY)
             const unnest_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try self.allocator.alloc([]const u8, unnest_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "unnest");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == unnest_n_cols);
 
             // Convert array elements into rows (with 1-based ordinality if requested)
             var rows = std.ArrayListUnmanaged([]Value).empty;
@@ -4211,11 +3595,8 @@ pub const Database = struct {
 
             // Build column names (1 or 2 if WITH ORDINALITY)
             const gs_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try self.allocator.alloc([]const u8, gs_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "generate_series");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == gs_n_cols);
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
 
@@ -4345,12 +3726,8 @@ pub const Database = struct {
 
             // NULL → empty result
             if (json_val == .null_value) {
-                const col_names = try self.allocator.alloc([]const u8, je_n_cols);
-                col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
-                if (tfs.with_ordinality) {
-                    col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
-                }
+                const col_names = try tfsColumns(self.allocator, tfs);
+                assert(col_names.len == je_n_cols);
                 const mat_op = try self.allocator.create(MaterializedOp);
                 mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
                 ops.materialized = mat_op;
@@ -4363,12 +3740,8 @@ pub const Database = struct {
                 else => return EngineError.ExecutionError,
             };
 
-            const col_names = try self.allocator.alloc([]const u8, je_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "key");
-            col_names[1] = try tfsColumn(self.allocator, tfs, 1, "value");
-            if (tfs.with_ordinality) {
-                col_names[2] = try tfsColumn(self.allocator, tfs, 2, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == je_n_cols);
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
 
@@ -4483,11 +3856,8 @@ pub const Database = struct {
 
             // Build column names (1 or 2 if WITH ORDINALITY)
             const jae_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try self.allocator.alloc([]const u8, jae_n_cols);
-            col_names[0] = try tfsColumn(self.allocator, tfs, 0, "value");
-            if (tfs.with_ordinality) {
-                col_names[1] = try tfsColumn(self.allocator, tfs, 1, "ordinality");
-            }
+            const col_names = try tfsColumns(self.allocator, tfs);
+            assert(col_names.len == jae_n_cols);
 
             var rows = std.ArrayListUnmanaged([]Value).empty;
 
@@ -5923,6 +5293,7 @@ pub const Database = struct {
         limit_op.* = LimitOp.init(self.io, self.allocator, input, limit_count, offset_count);
         limit_op.with_ties = limit.with_ties;
         limit_op.order_by = limit.order_by;
+        limit_op.catalog = &self.catalog;
         ops.limit = limit_op;
         return limit_op.iterator();
     }
@@ -5936,6 +5307,7 @@ pub const Database = struct {
         const sort_op = self.allocator.create(SortOp) catch return EngineError.OutOfMemory;
         sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
         sort_op.catalog = &self.catalog;
+        sort_op.kept_as = sort.kept_as;
         ops.sort = sort_op;
         return sort_op.iterator();
     }
@@ -5948,7 +5320,9 @@ pub const Database = struct {
         const input = try self.buildIterator(agg.input, ops);
         const agg_op = self.allocator.create(AggregateOp) catch return EngineError.OutOfMemory;
         agg_op.* = AggregateOp.init(self.io, self.allocator, input, agg.group_by, agg.aggregates);
-        if (agg.grouping_sets) |gs| agg_op.grouping_sets = gs;
+        agg_op.catalog = &self.catalog;
+        agg_op.group_names = agg.group_names;
+        agg_op.grouping_sets = agg.grouping_sets;
         ops.aggregate = agg_op;
         return agg_op.iterator();
     }
@@ -6033,6 +5407,7 @@ pub const Database = struct {
         const input = try self.buildIterator(d.input, ops);
         const distinct_op = self.allocator.create(DistinctOp) catch return EngineError.OutOfMemory;
         distinct_op.* = DistinctOp.init(self.io, self.allocator, input, d.on_exprs);
+        distinct_op.catalog = &self.catalog;
         ops.distinct = distinct_op;
         return distinct_op.iterator();
     }
@@ -6044,7 +5419,8 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         const input = try self.buildIterator(w.input, ops);
         const window_op = self.allocator.create(WindowOp) catch return EngineError.OutOfMemory;
-        window_op.* = WindowOp.init(self.io, self.allocator, input, w.funcs, w.aliases);
+        window_op.* = WindowOp.init(self.io, self.allocator, input, w.funcs, w.names);
+        window_op.catalog = &self.catalog;
         ops.window = window_op;
         return window_op.iterator();
     }
@@ -9140,7 +8516,7 @@ pub const Database = struct {
         const indexes = try arena.allocator().dupe(catalog_mod.IndexInfo, altered.indexes);
         for (indexes) |*index| index.* = try self.emptyIndex(&altered, index.*);
 
-        var rewrite: TableRewrite = .{
+        var table_rewrite: TableRewrite = .{
             .db = self,
             .old = table,
             .new = altered,
@@ -9148,12 +8524,12 @@ pub const Database = struct {
             .sources = sources,
             .added = added,
         };
-        rewrite.new.indexes = indexes;
-        rewrite.new.data_root_page_id = BTree.create(self.pool) catch |err|
+        table_rewrite.new.indexes = indexes;
+        table_rewrite.new.data_root_page_id = BTree.create(self.pool) catch |err|
             return catalogError(err);
-        try rewrite.copyRows();
-        try rewrite.changeUndoLog();
-        self.catalog.replaceTable(&rewrite.new) catch |err| return catalogError(err);
+        try table_rewrite.copyRows();
+        try table_rewrite.changeUndoLog();
+        self.catalog.replaceTable(&table_rewrite.new) catch |err| return catalogError(err);
     }
 
     const TableRewrite = struct {
@@ -9490,7 +8866,7 @@ pub const Database = struct {
     }
 
     /// Has to run for each statement: a `Database` can be moved between two of them.
-    fn setSubqueryEvaluator(self: *Database) void {
+    fn setStatementContext(self: *Database) void {
         self.subquery_evaluator_vtable = .{
             .ptr = self,
             .eval_scalar_fn = &Database.sqEvalScalar,
@@ -9498,6 +8874,8 @@ pub const Database = struct {
             .eval_contains_fn = &Database.sqEvalContains,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
+        // For txid_current(). A statement outside of an explicit transaction has no xid here.
+        self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;
     }
 
     fn sqEvalScalar(
@@ -9681,11 +9059,7 @@ pub const Database = struct {
     fn runSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
         // Reset schema arena from previous exec call
         _ = self.schema_arena.reset(.retain_capacity);
-        // Set up subquery evaluation
-        self.setSubqueryEvaluator();
-        // Reflect the active explicit transaction's xid so txid_current() can
-        // return the real value; autocommit statements have no explicit xid.
-        self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;
+        self.setStatementContext();
 
         // Parse first to determine statement type
         var arena: ?*AstArena = self.allocator.create(
@@ -24213,14 +23587,14 @@ test "NTH_VALUE() window function" {
     _ = try db.exec("INSERT INTO t VALUES (20)");
     _ = try db.exec("INSERT INTO t VALUES (30)");
 
-    // NTH_VALUE(val, 2) — return the 2nd row's value in ordered partition
+    // The frame ends at the row itself, so the first row has no second value yet.
     var r = try db.exec("SELECT val, NTH_VALUE(val, 2) OVER (ORDER BY val) FROM t");
     defer r.close(testing.allocator);
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqual(@as(i64, 10), row1.values[0].integer);
-    try testing.expectEqual(@as(i64, 20), row1.values[1].integer);
+    try testing.expect(row1.values[1] == .null_value);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
@@ -42860,9 +42234,9 @@ test "json_object_agg: basic aggregation of text key and integer value" {
         defer row.deinit();
         try testing.expect(row.values[0] == .text);
         const obj = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"alpha\":1"));
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"beta\":2"));
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"gamma\":3"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"alpha\" : 1"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"beta\" : 2"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"gamma\" : 3"));
     } else return error.TestUnexpectedResult;
 }
 
@@ -42883,8 +42257,8 @@ test "json_object_agg: jsonb_object_agg alias produces same result" {
         defer row.deinit();
         try testing.expect(row.values[0] == .text);
         const obj = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"x\":10"));
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"y\":20"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"x\" : 10"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"y\" : 20"));
     } else return error.TestUnexpectedResult;
 }
 
@@ -42905,7 +42279,7 @@ test "json_object_agg: text value is JSON-escaped" {
         defer row.deinit();
         try testing.expect(row.values[0] == .text);
         const obj = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"key\":\"hello world\""));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"key\" : \"hello world\""));
     } else return error.TestUnexpectedResult;
 }
 
@@ -42949,10 +42323,10 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
         try testing.expect(row.values[0] == .text);
         try testing.expect(row.values[1] == .text);
         if (std.mem.eql(u8, row.values[0].text, "A")) {
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"x\":1"));
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"y\":2"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"x\" : 1"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"y\" : 2"));
         } else if (std.mem.eql(u8, row.values[0].text, "B")) {
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"p\":9"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"p\" : 9"));
         }
     }
     try testing.expectEqual(@as(usize, 2), count);
@@ -42975,8 +42349,8 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
         defer row.deinit();
         try testing.expect(row.values[0] == .text);
         const obj = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"foo\":42"));
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"bar\":99"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"foo\" : 42"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"bar\" : 99"));
     } else return error.TestUnexpectedResult;
 }
 
@@ -42989,19 +42363,14 @@ test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
     _ = try db.exec("CREATE TABLE nums (id INTEGER, val INTEGER)");
     _ = try db.exec("INSERT INTO nums VALUES (1, 10), (2, 20), (3, 30)");
 
-    var r = try db.exec("SELECT JSON_ARRAYAGG(val) FROM nums ORDER BY id");
+    var r = try db.exec("SELECT JSON_ARRAYAGG(val ORDER BY id) FROM nums");
     defer r.close(allocator);
 
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
         try testing.expect(row.values[0] == .text);
-        const arr = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, arr, 1, "["));
-        try testing.expect(std.mem.containsAtLeast(u8, arr, 1, "]"));
-        try testing.expect(std.mem.containsAtLeast(u8, arr, 1, "10"));
-        try testing.expect(std.mem.containsAtLeast(u8, arr, 1, "20"));
-        try testing.expect(std.mem.containsAtLeast(u8, arr, 1, "30"));
+        try testing.expectEqualStrings("[10, 20, 30]", row.values[0].text);
     } else return error.TestUnexpectedResult;
 }
 
@@ -43047,7 +42416,7 @@ test "string_agg ORDER BY DESC produces reverse alphabetically sorted result" {
     } else return error.TestUnexpectedResult;
 }
 
-test "array_agg ORDER BY produces sorted JSON array" {
+test "array_agg ORDER BY produces a sorted array" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
@@ -43062,10 +42431,9 @@ test "array_agg ORDER BY produces sorted JSON array" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        // Should be JSON array in sorted order: [1,2,5,8]
-        const arr = row.values[0].text;
-        try testing.expectEqualStrings("[1,2,5,8]", arr);
+        try testing.expectEqualDeep(executor_mod.Value{ .array = &.{
+            .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 5 }, .{ .integer = 8 },
+        } }, row.values[0]);
     } else return error.TestUnexpectedResult;
 }
 
@@ -43145,7 +42513,7 @@ test "json_agg ORDER BY different column returns array in specified order" {
         try testing.expect(row.values[0] == .text);
         // Sorted by id: alice(1), bob(2), charlie(3)
         const arr = row.values[0].text;
-        try testing.expectEqualStrings("[\"alice\",\"bob\",\"charlie\"]", arr);
+        try testing.expectEqualStrings("[\"alice\", \"bob\", \"charlie\"]", arr);
     } else return error.TestUnexpectedResult;
 }
 
@@ -43253,9 +42621,11 @@ test "array_agg ORDER BY DESC with integers (reverse numeric order)" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        // Reverse numeric order: 100, 50, 25, 10, 1
-        try testing.expectEqualStrings("[100,50,25,10,1]", row.values[0].text);
+        const array = row.values[0].array;
+        try testing.expectEqual(@as(usize, 5), array.len);
+        for (array, [_]i64{ 100, 50, 25, 10, 1 }) |value, expected| {
+            try testing.expectEqual(expected, value.integer);
+        }
     } else return error.TestUnexpectedResult;
 }
 
@@ -43283,11 +42653,11 @@ test "json_agg ORDER BY with GROUP BY: per-group ordered arrays" {
         const cat = row.values[0].text;
         const arr = row.values[1].text;
         if (std.mem.eql(u8, cat, "X")) {
-            // X values: 30, 10 -> sorted: [10,30]
-            try testing.expectEqualStrings("[10,30]", arr);
+            // X values: 30, 10 -> sorted: [10, 30]
+            try testing.expectEqualStrings("[10, 30]", arr);
         } else if (std.mem.eql(u8, cat, "Y")) {
-            // Y values: 20, 40 -> sorted: [20,40]
-            try testing.expectEqualStrings("[20,40]", arr);
+            // Y values: 20, 40 -> sorted: [20, 40]
+            try testing.expectEqualStrings("[20, 40]", arr);
         }
     }
     try testing.expectEqual(@as(usize, 2), count);

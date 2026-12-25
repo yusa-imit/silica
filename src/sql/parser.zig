@@ -287,76 +287,12 @@ pub const Parser = struct {
         // Parse the core SELECT body (without ORDER BY / LIMIT for compound queries)
         stmt = try self.parseSelectBody(stmt);
 
-        // Check for set operations: UNION [ALL], INTERSECT, EXCEPT
-        if (self.peekIsSetOpKeyword()) {
-            const set_op_type = try self.parseSetOpKeyword();
-            // Parse the right-hand SELECT body (no CTEs, no ORDER BY / LIMIT)
-            var right_stmt = ast.SelectStmt{};
-            right_stmt = try self.parseSelectBody(right_stmt);
-
-            // Chain further set operations on the right side
-            while (self.peekIsSetOpKeyword()) {
-                const next_op = try self.parseSetOpKeyword();
-                var next_stmt = ast.SelectStmt{};
-                next_stmt = try self.parseSelectBody(next_stmt);
-                const next_right = self.arena.create(
-                    ast.SelectStmt,
-                    next_stmt,
-                ) catch return error.OutOfMemory;
-                right_stmt.set_operation = self.arena.create(ast.SetOperation, .{
-                    .op = next_op,
-                    .right = next_right,
-                }) catch return error.OutOfMemory;
-            }
-
-            const right_ptr = self.arena.create(
-                ast.SelectStmt,
-                right_stmt,
-            ) catch return error.OutOfMemory;
-            stmt.set_operation = self.arena.create(ast.SetOperation, .{
-                .op = set_op_type,
-                .right = right_ptr,
-            }) catch return error.OutOfMemory;
-        }
+        stmt.set_operation = try self.parseSetOperations();
 
         // ORDER BY and LIMIT/OFFSET apply to the entire compound query
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
-            var items = std.ArrayListUnmanaged(ast.OrderByItem).empty;
-            while (true) {
-                const expr = try self.parseExpr(0);
-                var dir: ast.OrderDirection = .asc;
-                if (self.match(.kw_desc)) {
-                    dir = .desc;
-                } else {
-                    _ = self.match(.kw_asc);
-                }
-
-                // Parse NULLS FIRST / NULLS LAST
-                var nulls: ?ast.NullsOrder = null;
-                if (self.peek().type == .identifier and
-                    std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "nulls"))
-                {
-                    _ = self.advance(); // consume "nulls"
-                    if (self.peek().type == .identifier) {
-                        const kw = self.lexeme(self.peek());
-                        if (std.ascii.eqlIgnoreCase(kw, "first")) {
-                            _ = self.advance();
-                            nulls = .first;
-                        } else if (std.ascii.eqlIgnoreCase(kw, "last")) {
-                            _ = self.advance();
-                            nulls = .last;
-                        }
-                    }
-                }
-
-                items.append(
-                    a,
-                    .{ .expr = expr, .direction = dir, .nulls = nulls },
-                ) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            stmt.order_by = items.toOwnedSlice(a) catch return error.OutOfMemory;
+            stmt.order_by = try self.parseOrderByItems();
         }
 
         try self.parseSelectLimit(&stmt);
@@ -412,6 +348,56 @@ pub const Parser = struct {
         }
 
         return stmt;
+    }
+
+    /// UNION [ALL], INTERSECT and EXCEPT with the queries behind them, in the order of the text.
+    fn parseSetOperations(self: *Parser) Error!?*const ast.SetOperation {
+        const a = self.alloc();
+        const Side = struct { op: ast.SetOpType, query: *ast.SelectStmt };
+        var sides = std.ArrayListUnmanaged(Side).empty;
+        while (self.peekIsSetOpKeyword()) {
+            const op = try self.parseSetOpKeyword();
+            // Parse the right-hand SELECT body (no CTEs, no ORDER BY / LIMIT)
+            const query = try a.create(ast.SelectStmt);
+            query.* = try self.parseSelectBody(.{});
+            try sides.append(a, .{ .op = op, .query = query });
+        }
+        // Each query has the operation that follows it.
+        var next: ?*const ast.SetOperation = null;
+        while (sides.pop()) |side| {
+            side.query.set_operation = next;
+            next = try self.arena.create(
+                ast.SetOperation,
+                .{ .op = side.op, .right = side.query },
+            );
+        }
+        return next;
+    }
+
+    /// The items behind ORDER BY: `x DESC NULLS LAST, y`.
+    fn parseOrderByItems(self: *Parser) Error![]const ast.OrderByItem {
+        const a = self.alloc();
+        var items = std.ArrayListUnmanaged(ast.OrderByItem).empty;
+        while (true) {
+            var item: ast.OrderByItem = .{ .expr = try self.parseExpr(0) };
+            if (self.match(.kw_desc)) {
+                item.direction = .desc;
+            } else {
+                _ = self.match(.kw_asc);
+            }
+            if (self.matchWord("nulls")) {
+                if (self.matchWord("first")) {
+                    item.nulls = .first;
+                } else if (self.matchWord("last")) {
+                    item.nulls = .last;
+                } else {
+                    try self.addError(self.peek(), "expected FIRST or LAST");
+                    return error.ParseFailed;
+                }
+            }
+            try items.append(a, item);
+            if (!self.match(.comma)) return items.toOwnedSlice(a);
+        }
     }
 
     /// Parse LIMIT n, OFFSET n and FETCH FIRST n ROWS, each at most once, in any order.
@@ -578,11 +564,10 @@ pub const Parser = struct {
                 }
                 stmt.group_by = exprs.toOwnedSlice(a) catch return error.OutOfMemory;
             }
-
-            if (self.match(.kw_having)) {
-                stmt.having = try self.parseExpr(0);
-            }
         }
+
+        // HAVING without GROUP BY is about the one group of all rows.
+        if (self.match(.kw_having)) stmt.having = try self.parseExpr(0);
 
         // Parse optional WINDOW clause: WINDOW name AS (...), ...
         if (self.match(.kw_window)) {
@@ -606,23 +591,10 @@ pub const Parser = struct {
                 }
 
                 // Parse ORDER BY
-                var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
+                var order_by: []const ast.OrderByItem = &.{};
                 if (self.match(.kw_order)) {
                     _ = try self.expect(.kw_by);
-                    while (true) {
-                        const expr = try self.parseExpr(0);
-                        var dir: ast.OrderDirection = .asc;
-                        if (self.match(.kw_desc)) {
-                            dir = .desc;
-                        } else {
-                            _ = self.match(.kw_asc);
-                        }
-                        order_by.append(
-                            a,
-                            .{ .expr = expr, .direction = dir },
-                        ) catch return error.OutOfMemory;
-                        if (!self.match(.comma)) break;
-                    }
+                    order_by = try self.parseOrderByItems();
                 }
 
                 // Parse frame specification
@@ -636,7 +608,7 @@ pub const Parser = struct {
                 defs.append(a, .{
                     .name = win_name,
                     .partition_by = partition_by.toOwnedSlice(a) catch return error.OutOfMemory,
-                    .order_by = order_by.toOwnedSlice(a) catch return error.OutOfMemory,
+                    .order_by = order_by,
                     .frame = frame,
                 }) catch return error.OutOfMemory;
 
@@ -4168,7 +4140,7 @@ pub const Parser = struct {
         var distinct = false;
         var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
 
-        var agg_order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
+        var agg_order_by: []const ast.OrderByItem = &.{};
 
         if (self.match(.star)) {
             const star_expr = self.arena.create(
@@ -4187,38 +4159,7 @@ pub const Parser = struct {
                 if (self.check(.kw_order) and self.checkAhead(.kw_by, 1)) {
                     _ = self.advance(); // consume ORDER
                     _ = self.advance(); // consume BY
-                    while (true) {
-                        const ob_expr = try self.parseExpr(0);
-                        const ob_dir: ast.OrderDirection =
-                            if (self.match(.kw_desc)) .desc else blk: {
-                                _ = self.match(.kw_asc);
-                                break :blk .asc;
-                            };
-                        // NULLS FIRST / NULLS LAST (identifier-based, not keywords)
-                        var ob_nulls: ?ast.NullsOrder = null;
-                        if (self.peek().type == .identifier and
-                            std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "nulls"))
-                        {
-                            _ = self.advance();
-                            if (self.peek().type == .identifier) {
-                                const kw = self.lexeme(self.peek());
-                                if (std.ascii.eqlIgnoreCase(kw, "first")) {
-                                    _ = self.advance();
-                                    ob_nulls = .first;
-                                } else if (std.ascii.eqlIgnoreCase(kw, "last")) {
-                                    _ = self.advance();
-                                    ob_nulls = .last;
-                                }
-                            }
-                        }
-                        agg_order_by.append(
-                            a,
-                            .{ .expr = ob_expr, .direction = ob_dir, .nulls = ob_nulls },
-                        ) catch return error.OutOfMemory;
-                        // ORDER BY items separated by commas, but stop before `)`
-                        if (self.check(.right_paren)) break;
-                        if (!self.match(.comma)) break;
-                    }
+                    agg_order_by = try self.parseOrderByItems();
                     break; // ORDER BY terminates the arg list
                 }
                 if (!self.match(.comma)) break;
@@ -4233,24 +4174,12 @@ pub const Parser = struct {
             _ = try self.expect(.left_paren);
             _ = try self.expect(.kw_order);
             _ = try self.expect(.kw_by);
-            var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
-            while (true) {
-                const expr = try self.parseExpr(0);
-                const dir: ast.OrderDirection = if (self.match(.kw_desc)) .desc else blk: {
-                    _ = self.match(.kw_asc);
-                    break :blk .asc;
-                };
-                order_by.append(
-                    a,
-                    .{ .expr = expr, .direction = dir },
-                ) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
+            const order_by = try self.parseOrderByItems();
             _ = try self.expect(.right_paren);
             return self.arena.create(ast.Expr, .{ .ordered_set_agg = .{
                 .name = name,
                 .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
-                .order_by = order_by.toOwnedSlice(a) catch return error.OutOfMemory,
+                .order_by = order_by,
             } }) catch return error.OutOfMemory;
         }
 
@@ -4263,112 +4192,66 @@ pub const Parser = struct {
             _ = try self.expect(.right_paren);
         }
 
+        const call_args = args.toOwnedSlice(a) catch return error.OutOfMemory;
         // Check for OVER clause — converts to window function
         if (self.check(.kw_over)) {
-            return self.parseWindowSpec(
-                name,
-                args.toOwnedSlice(a) catch return error.OutOfMemory,
-                distinct,
-            );
+            if (agg_order_by.len > 0) {
+                try self.addError(self.peek(), "ORDER BY in a window function goes behind OVER");
+                return error.ParseFailed;
+            }
+            return self.arena.create(ast.Expr, .{
+                .window_function = try self.parseWindowSpec(.{
+                    .name = name,
+                    .args = call_args,
+                    .distinct = distinct,
+                    .filter_clause = filter_clause,
+                }),
+            }) catch return error.OutOfMemory;
         }
 
         return self.arena.create(ast.Expr, .{ .function_call = .{
             .name = name,
-            .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
+            .args = call_args,
             .distinct = distinct,
             .filter_clause = filter_clause,
-            .order_by = agg_order_by.toOwnedSlice(a) catch return error.OutOfMemory,
+            .order_by = agg_order_by,
         } }) catch return error.OutOfMemory;
     }
 
     /// Parse OVER (...) or OVER window_name after a function call.
     fn parseWindowSpec(
         self: *Parser,
-        name: []const u8,
-        func_args: []const *const ast.Expr,
-        distinct: bool,
-    ) Error!*const ast.Expr {
+        base: ast.WindowFunctionExpr,
+    ) Error!ast.WindowFunctionExpr {
         const a = self.alloc();
+        var call = base;
         _ = try self.expect(.kw_over);
 
         // OVER window_name — named window reference
         if (self.check(.identifier)) {
-            const win_name = try self.expectIdentifier();
-            return self.arena.create(ast.Expr, .{ .window_function = .{
-                .name = name,
-                .args = func_args,
-                .distinct = distinct,
-                .window_name = win_name,
-            } }) catch return error.OutOfMemory;
+            call.window_name = try self.expectIdentifier();
+            return call;
         }
 
         _ = try self.expect(.left_paren);
-
-        // Parse PARTITION BY
-        var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
         if (self.match(.kw_partition)) {
             _ = try self.expect(.kw_by);
+            var partition_by = std.ArrayListUnmanaged(*const ast.Expr).empty;
             while (true) {
                 partition_by.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
             }
+            call.partition_by = partition_by.toOwnedSlice(a) catch return error.OutOfMemory;
         }
-
-        // Parse ORDER BY
-        var order_by = std.ArrayListUnmanaged(ast.OrderByItem).empty;
         if (self.match(.kw_order)) {
             _ = try self.expect(.kw_by);
-            while (true) {
-                const expr = try self.parseExpr(0);
-                var dir: ast.OrderDirection = .asc;
-                if (self.match(.kw_desc)) {
-                    dir = .desc;
-                } else {
-                    _ = self.match(.kw_asc);
-                }
-
-                // Parse NULLS FIRST / NULLS LAST
-                var nulls: ?ast.NullsOrder = null;
-                if (self.peek().type == .identifier and
-                    std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "nulls"))
-                {
-                    _ = self.advance(); // consume "nulls"
-                    if (self.peek().type == .identifier) {
-                        const kw = self.lexeme(self.peek());
-                        if (std.ascii.eqlIgnoreCase(kw, "first")) {
-                            _ = self.advance();
-                            nulls = .first;
-                        } else if (std.ascii.eqlIgnoreCase(kw, "last")) {
-                            _ = self.advance();
-                            nulls = .last;
-                        }
-                    }
-                }
-
-                order_by.append(
-                    a,
-                    .{ .expr = expr, .direction = dir, .nulls = nulls },
-                ) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
+            call.order_by = try self.parseOrderByItems();
         }
-
-        // Parse frame specification: ROWS | RANGE | GROUPS [BETWEEN ... AND ...]
-        var frame: ?*const ast.WindowFrameSpec = null;
         if (self.check(.kw_rows) or self.check(.kw_range) or self.check(.kw_groups)) {
-            frame = try self.parseFrameSpec();
+            call.frame = try self.parseFrameSpec();
         }
-
         _ = try self.expect(.right_paren);
-
-        return self.arena.create(ast.Expr, .{ .window_function = .{
-            .name = name,
-            .args = func_args,
-            .distinct = distinct,
-            .partition_by = partition_by.toOwnedSlice(a) catch return error.OutOfMemory,
-            .order_by = order_by.toOwnedSlice(a) catch return error.OutOfMemory,
-            .frame = frame,
-        } }) catch return error.OutOfMemory;
+        return call;
     }
 
     /// Parse ROWS/RANGE/GROUPS BETWEEN ... AND ... frame specification.
