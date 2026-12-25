@@ -585,6 +585,13 @@ pub const Wal = struct {
                 // Read the frame's page data
                 try self.readFrameData(file, frame_idx, page_buf);
 
+                if (page_id == page_mod.HEADER_PAGE_ID) {
+                    // Written by `flushHeader` below, with a page count that fits the WAL.
+                    try pager.loadHeaderPage(page_buf);
+                    pager.page_count = @max(pager.page_count, max_db_page_count);
+                    continue;
+                }
+
                 // Write to main DB
                 try pager.writePage(page_id, page_buf);
             }

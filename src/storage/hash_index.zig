@@ -51,7 +51,16 @@ pub const HashIndex = struct {
     pool: *BufferPool,
     root_page_id: u32,
 
-    /// Initialize a new hash index using the given root page ID.
+    /// Allocate the root page of a new, empty index and return its page ID.
+    pub fn create(pool: *BufferPool) !u32 {
+        const root_id = try pool.allocPage();
+        const frame = try pool.fetchNewPage(root_id);
+        initRootPage(frame.data, pool.pager.page_size, root_id);
+        pool.unpinPage(root_id, true);
+        return root_id;
+    }
+
+    /// Open the index with the given root page, which `create` has made.
     pub fn init(pool: *BufferPool, root_page_id: u32) HashIndex {
         return .{
             .pool = pool,
@@ -61,8 +70,7 @@ pub const HashIndex = struct {
 
     /// Insert a key-value pair. Returns error if key already exists.
     pub fn insert(self: *HashIndex, key: []const u8, value: []const u8) !void {
-        // Fetch root page - may be uninitialized (all zeros)
-        const root_frame = try fetchOrInitRootPage(self);
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, true);
 
         const bucket_count =
@@ -77,7 +85,7 @@ pub const HashIndex = struct {
 
         // If bucket is empty, create a new overflow page
         if (bucket_page_id == 0) {
-            bucket_page_id = try self.pool.pager.allocPage();
+            bucket_page_id = try self.pool.allocPage();
             try initializeOverflowPage(self.pool, bucket_page_id);
             std.mem.writeInt(u32, root_frame.data[bucket_offset..][0..4], bucket_page_id, .little);
             root_frame.markDirty();
@@ -90,7 +98,7 @@ pub const HashIndex = struct {
     /// Retrieve value by key. Returns null if not found.
     /// Caller must free the returned slice.
     pub fn get(self: *HashIndex, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
-        const root_frame = try fetchOrInitRootPage(self);
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, false);
 
         const bucket_count =
@@ -114,7 +122,7 @@ pub const HashIndex = struct {
 
     /// Delete a key. Returns error if key does not exist.
     pub fn delete(self: *HashIndex, key: []const u8) !void {
-        const root_frame = try fetchOrInitRootPage(self);
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, false);
 
         const bucket_count =
@@ -139,25 +147,8 @@ pub const HashIndex = struct {
 
 // ── Helper Functions ────────────────────────
 
-fn fetchOrInitRootPage(self: *HashIndex) !*BufferFrame {
-    // Check if page is already in the buffer pool
-    if (self.pool.containsPage(self.root_page_id)) {
-        return try self.pool.fetchPage(self.root_page_id);
-    }
-
-    // Page not in pool yet. Initialize it on disk before fetching to avoid enum errors
-    const buf = try self.pool.pager.allocPageBuf();
-    defer self.pool.pager.freePageBuf(buf);
-    initRootPage(buf, self.pool.pager.page_size, self.root_page_id);
-
-    try self.pool.pager.writePage(self.root_page_id, buf);
-
-    // Now fetch it normally
-    return try self.pool.fetchPage(self.root_page_id);
-}
-
 /// Initialize a page buffer as the root of an empty hash index.
-pub fn initRootPage(data: []u8, page_size: u32, page_id: u32) void {
+fn initRootPage(data: []u8, page_size: u32, page_id: u32) void {
     @memset(data[0..page_size], 0); // Bucket array: all buckets empty.
     const header = PageHeader{
         .page_type = .fsm, // Reuse FSM type for hash index root
@@ -213,7 +204,7 @@ fn storeValuePages(pool: *BufferPool, value: []const u8) !u32 {
     // Allocate all pages first
     var page_ids: [100]u32 = undefined;
     for (0..pages_needed) |i| {
-        page_ids[i] = try pool.pager.allocPage();
+        page_ids[i] = try pool.allocPage();
     }
 
     // Write data to each page
@@ -261,7 +252,7 @@ fn retrieveValuePages(
 
     while (current_page_id != 0 and offset < value_len) {
         const frame = try pool.fetchPage(current_page_id);
-        defer pool.unpinPage(current_page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
 
         const max_value_per_page = frame.data.len - PAGE_HEADER_SIZE - 4;
         const bytes_to_read = @min(max_value_per_page, value_len - offset);
@@ -324,7 +315,7 @@ fn insertIntoChain(pool: *BufferPool, head_page_id: u32, key: []const u8, value:
     // Traverse chain to find insertion point
     while (true) {
         const frame = try pool.fetchPage(current_page_id);
-        defer pool.unpinPage(current_page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
 
         if (pageHasKey(frame, key)) return Error.DuplicateKey;
 
@@ -344,7 +335,7 @@ fn insertIntoChain(pool: *BufferPool, head_page_id: u32, key: []const u8, value:
                 }
             }
             // Page is full, create overflow page
-            const new_overflow_id = try pool.pager.allocPage();
+            const new_overflow_id = try pool.allocPage();
             try initializeOverflowPage(pool, new_overflow_id);
 
             // Link to new page
@@ -500,7 +491,7 @@ fn searchChain(
 
     while (current_page_id != 0) {
         const frame = try pool.fetchPage(current_page_id);
-        defer pool.unpinPage(current_page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
 
         const entry_count =
             std.mem.readInt(u16, frame.data[PAGE_HEADER_SIZE + 4 ..][0..2], .little);
@@ -555,7 +546,7 @@ fn deleteFromChain(pool: *BufferPool, head_page_id: u32, key: []const u8) !void 
     var current_page_id = head_page_id;
     while (current_page_id != 0) {
         const frame = try pool.fetchPage(current_page_id);
-        defer pool.unpinPage(current_page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
         const entry_count =
             std.mem.readInt(u16, frame.data[PAGE_HEADER_SIZE + 4 ..][0..2], .little);
         const entries_start = PAGE_HEADER_SIZE + 6;
@@ -638,11 +629,10 @@ test "hash index init creates valid structure" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     const idx = HashIndex.init(&pool, root_id);
 
     try std.testing.expectEqual(root_id, idx.root_page_id);
@@ -664,11 +654,10 @@ test "hash index insert single key-value pair" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("name", "Alice");
@@ -694,11 +683,10 @@ test "hash index get inserted value" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("color", "blue");
@@ -723,11 +711,10 @@ test "hash index get non-existent key returns null" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("existing", "value");
@@ -750,11 +737,10 @@ test "hash index insert multiple keys" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("key1", "value1");
@@ -794,11 +780,10 @@ test "hash index reject duplicate key on insert" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("key", "value1");
@@ -820,11 +805,10 @@ test "hash index delete key" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("key", "value");
@@ -850,11 +834,10 @@ test "hash index delete non-existent key fails" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Deleting a non-existent key should return KeyNotFound error
@@ -875,11 +858,10 @@ test "hash index collision handling with same hash bucket" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert keys that may hash to same bucket
@@ -931,11 +913,10 @@ test "hash index insert and retrieve large value" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Create a large value (1KB)
@@ -968,11 +949,10 @@ test "hash index insert and delete multiple keys" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert 10 keys
@@ -1023,11 +1003,10 @@ test "hash index empty get returns null" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Get from empty hash index
@@ -1049,11 +1028,10 @@ test "hash index binary key and value" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     const key = [_]u8{ 0x00, 0x01, 0xFF, 0xFE };
@@ -1081,11 +1059,10 @@ test "hash index value with embedded nulls" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     const value = [_]u8{ 'a', 0x00, 'b', 0x00, 'c' };
@@ -1111,11 +1088,10 @@ test "hash index many inserts with page overflow" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert 100 key-value pairs
@@ -1156,11 +1132,10 @@ test "hash index delete and reinsert same key" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("key", "value1");
@@ -1188,11 +1163,10 @@ test "hash index get after delete adjacent keys" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert sequence of keys
@@ -1241,11 +1215,10 @@ test "hash index empty key insert and get" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Empty key with value
@@ -1271,11 +1244,10 @@ test "hash index empty value insert and get" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Key with empty value
@@ -1301,11 +1273,10 @@ test "hash index no memory leaks on insert and get" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert and get many items (allocator will detect leaks)
@@ -1337,11 +1308,10 @@ test "hash index update value by delete and reinsert" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     try idx.insert("key", "old_value");
@@ -1369,11 +1339,10 @@ test "hash index special characters in keys and values" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     const keys = [_][]const u8{
@@ -1418,11 +1387,10 @@ test "hash index value larger than page size" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Create a value larger than a page (4096 bytes)
@@ -1455,11 +1423,10 @@ test "hash index single key with multiple colliding keys nearby" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Insert many keys that might collide
@@ -1494,11 +1461,10 @@ test "hash index ValueTooLarge error on insert exceeding 100-page limit" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Calculate value size that exceeds 100 pages
@@ -1532,11 +1498,10 @@ test "HashIndex: PageFull error when bucket page at capacity" {
     var pager = try Pager.init(std.testing.io, allocator, test_path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
-
     var pool = try BufferPool.init(allocator, &pager, 5);
     defer pool.deinit();
 
+    const root_id = try HashIndex.create(&pool);
     var idx = HashIndex.init(&pool, root_id);
 
     // Fill hash bucket with large values using limited buffer pool.
@@ -1601,4 +1566,20 @@ test "pageHasKey: finds stored keys, rejects absent and truncated pages" {
     // Corrupt the entry count so the scan runs off the page: it must stop, not trap.
     std.mem.writeInt(u16, frame.data[PAGE_HEADER_SIZE + 4 ..][0..2], 60000, .little);
     try std.testing.expect(!pageHasKey(frame, "gamma"));
+}
+
+test "hash index keeps its entries when its pages leave the buffer pool" {
+    const allocator = std.testing.allocator;
+    var fixture: buffer_pool_mod.TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+
+    const root_id = try HashIndex.create(&fixture.pool);
+    var idx = HashIndex.init(&fixture.pool, root_id);
+    try idx.insert("key", "value");
+
+    try fixture.reopen();
+    const value = try idx.get(allocator, "key") orelse return error.EntryIsGone;
+    defer allocator.free(value);
+    try std.testing.expectEqualStrings("value", value);
 }

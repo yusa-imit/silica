@@ -223,11 +223,6 @@ pub fn vacuumTable(
         tree.insert(entry.key, entry.data) catch {};
     }
 
-    // Update table root page ID if it changed due to B+Tree operations
-    if (tree.root_page_id != table_root_page_id) {
-        table_info.data_root_page_id = tree.root_page_id;
-    }
-
     // Phase 4: Update Free Space Map for modified leaf pages
     if (fsm_opt) |fsm| {
         updateFsmForTree(pool, &tree, fsm) catch {};
@@ -333,7 +328,7 @@ fn updateFsmForTree(pool: *BufferPool, tree: *BTree, fsm: *FreeSpaceMap) !void {
     // Traverse to the leftmost leaf
     while (true) {
         const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
         const header = try page_mod.PageHeader.deserialize(
             frame.data[0..page_mod.PAGE_HEADER_SIZE],
         );
@@ -355,7 +350,7 @@ fn updateFsmForTree(pool: *BufferPool, tree: *BTree, fsm: *FreeSpaceMap) !void {
     // Walk leaf pages via next_leaf pointers
     while (page_id != 0) {
         const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(page_id, false);
+        defer pool.unpinPage(frame.page_id, false);
         const header = try page_mod.PageHeader.deserialize(
             frame.data[0..page_mod.PAGE_HEADER_SIZE],
         );

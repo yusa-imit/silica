@@ -87,6 +87,16 @@ const Script = struct {
         try self.text.print(allocator, format ++ "\n", args);
     }
 
+    /// One INSERT with a row per number.
+    fn addInsert(self: *Script, first: usize, last: usize) !void {
+        try self.text.appendSlice(allocator, "INSERT INTO t VALUES ");
+        for (first..last + 1) |i| {
+            if (i > first) try self.text.appendSlice(allocator, ", ");
+            try self.text.print(allocator, "({d}, 'some text to fill the pages')", .{i});
+        }
+        try self.text.append(allocator, '\n');
+    }
+
     /// `{d}` in the format is the number.
     fn addForEach(self: *Script, comptime format: []const u8, first: usize, last: usize) !void {
         for (first..last + 1) |i| try self.add(format, .{i});
@@ -180,4 +190,125 @@ test "transaction IDs go on after a process that was killed" {
         );
     }
     try fixture.session(&.{"wal"}, "SELECT id FROM t", "rows 4;5;6");
+}
+
+// ── Pages ───────────────────────────────────────
+
+test "rows stay when the pages of deleted rows are used again" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var first: Script = .{};
+    defer first.deinit();
+    try first.add("CREATE TABLE t (id INTEGER, v TEXT)", .{});
+    try first.addForEach("INSERT INTO t VALUES ({d}, 'some text to fill the pages')", 1, 2000);
+    try first.add("DELETE FROM t WHERE id <= 1900", .{});
+    try first.add("SELECT count(*), min(id), max(id) FROM t", .{});
+    try fixture.sessionLast(&.{}, first.text.items, "rows 100|1901|2000");
+
+    var second: Script = .{};
+    defer second.deinit();
+    try second.addForEach("INSERT INTO t VALUES ({d}, 'some text to fill the pages')", 2001, 2600);
+    try second.add("SELECT count(*), min(id), max(id) FROM t", .{});
+    try fixture.sessionLast(&.{}, second.text.items, "rows 700|1901|2600");
+    try fixture.session(
+        &.{},
+        "SELECT count(*), min(id), max(id) FROM t",
+        "rows 700|1901|2600",
+    );
+}
+
+test "rows go to the right place after the ROLLBACK of a large INSERT" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var script: Script = .{};
+    defer script.deinit();
+    try script.add("CREATE TABLE t (id INTEGER, v TEXT)", .{});
+    try script.addInsert(1, 20);
+    try script.add("BEGIN", .{});
+    try script.addInsert(1001, 1100);
+    try script.add("ROLLBACK", .{});
+    try script.addInsert(21, 100);
+    const check = "SELECT count(*), count(DISTINCT id), sum(id) FROM t";
+    try script.add("{s}", .{check});
+    try fixture.sessionLast(&.{}, script.text.items, "rows 100|100|5050");
+    try fixture.session(&.{}, check, "rows 100|100|5050");
+}
+
+test "all tables of a schema with many tables are there" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var create: Script = .{};
+    defer create.deinit();
+    try create.addForEach("CREATE TABLE table{d} (id INTEGER PRIMARY KEY, v TEXT)", 1, 150);
+    try create.addForEach("INSERT INTO table{0d} VALUES ({0d}, 'row')", 1, 150);
+    try create.add("SELECT id FROM table150", .{});
+    try fixture.sessionLast(&.{}, create.text.items, "rows 150");
+
+    var read: Script = .{};
+    defer read.deinit();
+    try read.addForEach("SELECT id FROM table{d}", 1, 150);
+    var expected: Script = .{};
+    defer expected.deinit();
+    try expected.addForEach("rows {d}", 1, 150);
+    try fixture.session(
+        &.{},
+        read.text.items,
+        std.mem.trimEnd(u8, expected.text.items, "\n"),
+    );
+}
+
+test "a table that is larger than the page cache can be read and changed" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    var fill: Script = .{};
+    defer fill.deinit();
+    const text: [900]u8 = @splat('x');
+    try fill.add("CREATE TABLE t (id INTEGER, v TEXT)", .{});
+    try fill.add("BEGIN", .{});
+    for (1..1001) |i| try fill.add("INSERT INTO t VALUES ({d}, '{s}')", .{ i, &text });
+    try fill.add("COMMIT", .{});
+    try fill.add("SELECT count(*) FROM t", .{});
+    try fixture.sessionLast(&.{"cache=50"}, fill.text.items, "rows 1000");
+
+    try fixture.session(&.{"cache=50"},
+        \\SELECT count(*), min(length(v)) FROM t
+        \\UPDATE t SET id = id + 1000
+        \\DELETE FROM t WHERE id > 1900
+        \\SELECT count(*), min(id), max(id) FROM t
+    ,
+        \\rows 1000|900
+        \\ok 1000
+        \\ok 100
+        \\rows 900|1001|1900
+    );
+}
+
+test "hash and GIN indexes find the rows that another process has written" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+
+    try fixture.session(&.{},
+        \\CREATE TABLE t (id INTEGER, tags JSONB)
+        \\CREATE INDEX by_id ON t (id) USING HASH
+        \\CREATE INDEX by_tags ON t (tags) USING GIN
+        \\INSERT INTO t VALUES (1, '{"color": "red"}')
+        \\INSERT INTO t VALUES (2, '{"color": "blue"}')
+    ,
+        \\ok 0
+        \\ok 0
+        \\ok 0
+        \\ok 1
+        \\ok 1
+    );
+    try fixture.session(&.{},
+        \\SELECT id FROM t WHERE id = 1
+        \\SELECT id FROM t WHERE tags @> '{"color": "blue"}'
+    ,
+        \\rows 1
+        \\rows 2
+    );
 }

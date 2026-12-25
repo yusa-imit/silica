@@ -8,6 +8,9 @@
 //!   - A pinned page (pin_count > 0) is never evicted.
 //!   - A dirty page is flushed to disk before eviction.
 //!   - Each page appears at most once in the pool.
+//!   - Pages are allocated and freed here and not in the pager, so that a page that is still
+//!     cached cannot overwrite its freelist link, and a link that is only in the pool or in the
+//!     WAL is found.
 
 const std = @import("std");
 const zuda = @import("zuda");
@@ -17,6 +20,8 @@ const PageHeader = page_mod.PageHeader;
 const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 const wal_mod = @import("../tx/wal.zig");
 const Wal = wal_mod.Wal;
+const assert = std.debug.assert;
+const log = std.log.scoped(.buffer_pool);
 
 // ── Configuration ─────────────────────────
 
@@ -76,7 +81,14 @@ pub const BufferPool = struct {
 
     /// Set the WAL for write-ahead logging. When set, dirty page writes
     /// go through the WAL instead of directly to the Pager.
-    pub fn setWal(self: *BufferPool, w: *Wal) void {
+    pub fn setWal(self: *BufferPool, w: *Wal) !void {
+        const header_page = try self.pager.allocPageBuf();
+        defer self.pager.freePageBuf(header_page);
+        if (try w.readPage(page_mod.HEADER_PAGE_ID, header_page)) {
+            // After a crash, the file still has the header of the last checkpoint.
+            try self.pager.loadHeaderPage(header_page);
+        }
+        self.pager.is_header_in_wal = true;
         self.wal = w;
     }
 
@@ -151,9 +163,21 @@ pub const BufferPool = struct {
         return frame;
     }
 
-    /// Fetch a new page (just allocated by pager) into the pool.
+    /// Fetch a new page (just allocated) into the pool, without reading its old contents.
     /// The page buffer is zeroed. Caller MUST call `unpinPage` when done.
     pub fn fetchNewPage(self: *BufferPool, page_id: u32) !*BufferFrame {
+        if (self.page_map.get(page_id)) |frame_idx| {
+            // A reused page can still be cached. A second frame for it would be written in
+            // addition to this one, and the old contents could win.
+            const cached = &self.frames[frame_idx];
+            assert(cached.pin_count == 0);
+            _ = self.lru.remove(page_id);
+            @memset(cached.data, 0);
+            cached.pin_count = 1;
+            cached.is_dirty = true;
+            return cached;
+        }
+
         const frame = try self.getEvictableFrame(page_id);
         @memset(frame.data, 0);
         frame.page_id = page_id;
@@ -161,6 +185,60 @@ pub const BufferPool = struct {
         frame.is_dirty = true; // new page is dirty by definition
         try self.page_map.put(page_id, self.frameIndex(frame));
         return frame;
+    }
+
+    // ── Page Allocation ──────────────
+
+    /// Allocate a page: the first one of the freelist, or a new one at the end of the file.
+    /// Its contents are undefined. Use `fetchNewPage` to write to it.
+    pub fn allocPage(self: *BufferPool) !u32 {
+        const page_id = self.pager.freelist_head;
+        if (page_id == 0) return self.pager.extend();
+
+        const next = try self.readFreelistLink(page_id) orelse {
+            // Written by v1.0.x, where cached pages could overwrite their link. The pages after
+            // this one cannot be found, and a guess could hand out a page that is in use.
+            log.warn("freelist is damaged at page {d}: its pages stay unused", .{page_id});
+            try self.pager.setFreelistHead(0);
+            return self.pager.extend();
+        };
+        try self.pager.setFreelistHead(next);
+        return page_id;
+    }
+
+    /// Return a page to the freelist. Nobody may have it pinned.
+    pub fn freePage(self: *BufferPool, page_id: u32) !void {
+        try self.pager.checkFreeable(page_id);
+
+        var next = self.pager.freelist_head;
+        if (next == page_id) {
+            // v1.0.x could leave a page in use as the head of the freelist after a crash.
+            log.warn("freelist began with page {d}, which was in use: starting a new one", .{next});
+            next = 0;
+        }
+        const frame = try self.fetchNewPage(page_id);
+        page_mod.initFreePage(frame.data, page_id, next);
+        self.unpinPage(page_id, true);
+
+        try self.pager.setFreelistHead(page_id);
+    }
+
+    /// Read which page follows `page_id` on the freelist (0 = none).
+    /// Returns null if `page_id` holds something else than a link of the freelist.
+    fn readFreelistLink(self: *BufferPool, page_id: u32) !?u32 {
+        const frame = self.fetchPage(page_id) catch |err| switch (err) {
+            error.ChecksumMismatch, error.InvalidPageType, error.PageOutOfBounds => return null,
+            else => return err,
+        };
+        defer self.unpinPage(page_id, false);
+
+        const header = try frame.getHeader();
+        if (header.page_type != .free) return null;
+        if (header.page_id != page_id) return null;
+        const next = page_mod.nextFreePage(frame.data);
+        if (next == page_id) return null;
+        if (next >= self.pager.page_count) return null;
+        return next;
     }
 
     /// Unpin a page. If `dirty` is true, the page is marked dirty.
@@ -189,8 +267,17 @@ pub const BufferPool = struct {
         }
     }
 
-    /// Flush all dirty pages to disk.
+    /// Flush all dirty pages to disk, or to the WAL if there is one.
     pub fn flushAll(self: *BufferPool) !void {
+        if (self.wal) |w| {
+            if (self.pager.is_header_changed) {
+                const header_page = try self.pager.allocPageBuf();
+                defer self.pager.freePageBuf(header_page);
+                self.pager.fillHeaderPage(header_page);
+                try w.writeFrame(page_mod.HEADER_PAGE_ID, header_page);
+                self.pager.is_header_changed = false;
+            }
+        }
         for (self.frames[0..self.frame_count]) |*frame| {
             if (frame.is_dirty) {
                 try self.writePageOut(frame.page_id, frame.data);
@@ -1005,7 +1092,7 @@ test "BufferPool setWal routes dirty flushes through WAL" {
     // Attach a WAL
     var wal = try Wal.init(std.testing.io, allocator, path, pager.page_size);
     defer wal.deinit();
-    pool.setWal(&wal);
+    try pool.setWal(&wal);
 
     // Create a page, modify it, and flush (should go through WAL)
     const pid = try pager.allocPage();
@@ -1072,7 +1159,7 @@ test "BufferPool WAL fetch reads from WAL before disk" {
     // Create buffer pool with WAL
     var pool = try BufferPool.init(allocator, &pager, 10);
     defer pool.deinit();
-    pool.setWal(&wal);
+    try pool.setWal(&wal);
 
     // Fetch the page — should get WAL version, not disk version
     const frame = try pool.fetchPage(pid);
@@ -1101,7 +1188,7 @@ test "BufferPool flushAll with WAL routes all dirty pages" {
 
     var pool = try BufferPool.init(allocator, &pager, 10);
     defer pool.deinit();
-    pool.setWal(&wal);
+    try pool.setWal(&wal);
 
     // Create and dirty 3 pages
     var pids: [3]u32 = undefined;
@@ -1113,9 +1200,10 @@ test "BufferPool flushAll with WAL routes all dirty pages" {
         pool.unpinPage(pid.*, true);
     }
 
-    // flushAll should write all 3 pages to WAL
+    // flushAll should write all 3 pages to WAL, and the header page with the new page count
     try pool.flushAll();
-    try std.testing.expectEqual(@as(u32, 3), wal.total_frame_count);
+    try std.testing.expectEqual(@as(u32, 4), wal.total_frame_count);
+    try std.testing.expect(!pager.is_header_changed);
 
     // All 3 pages should be readable from WAL
     var buf: [4096]u8 = undefined;
@@ -1146,7 +1234,7 @@ test "BufferPool eviction with WAL flushes dirty to WAL" {
     // Pool with capacity 2
     var pool = try BufferPool.init(allocator, &pager, 2);
     defer pool.deinit();
-    pool.setWal(&wal);
+    try pool.setWal(&wal);
 
     // Create 3 pages
     var pids: [3]u32 = undefined;
@@ -1279,7 +1367,7 @@ test "BufferPool WAL eviction then commit preserves data" {
     // Pool with capacity 2
     var pool = try BufferPool.init(allocator, &pager, 2);
     defer pool.deinit();
-    pool.setWal(&wal);
+    try pool.setWal(&wal);
 
     // Allocate 3 pages
     const pid1 = try pager.allocPage();
@@ -1876,4 +1964,149 @@ test "BufferPool with zuda LRU: capacity full with all pinned pages" {
     const f3 = try pool.fetchPage(pids[3]);
     try std.testing.expectEqual(pids[3], f3.page_id);
     pool.unpinPage(pids[3], false);
+}
+
+// ── Page allocation ───────────────────────
+
+/// A buffer pool on a file in a temporary directory. For tests only.
+pub const TestPool = struct {
+    tmp: std.testing.TmpDir,
+    path: []const u8,
+    page_size: u32,
+    capacity: u32,
+    pager: Pager,
+    pool: BufferPool,
+
+    const testing_allocator = std.testing.allocator;
+
+    /// In place, because the pool keeps a pointer to the pager.
+    pub fn init(self: *TestPool, page_size: u32, capacity: u32) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const dir = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", testing_allocator);
+        defer testing_allocator.free(dir);
+        self.path = try std.fs.path.join(testing_allocator, &.{ dir, "test.db" });
+        errdefer testing_allocator.free(self.path);
+        self.page_size = page_size;
+        self.capacity = capacity;
+        try self.open();
+    }
+
+    fn open(self: *TestPool) !void {
+        const options: Pager.InitOptions = .{ .page_size = self.page_size };
+        self.pager = try Pager.init(std.testing.io, testing_allocator, self.path, options);
+        errdefer self.pager.deinit();
+        self.pool = try BufferPool.init(testing_allocator, &self.pager, self.capacity);
+    }
+
+    /// Write everything to the file and read it again with an empty pool.
+    pub fn reopen(self: *TestPool) !void {
+        self.pool.deinit();
+        self.pager.deinit();
+        try self.open();
+    }
+
+    pub fn deinit(self: *TestPool) void {
+        self.pool.deinit();
+        self.pager.deinit();
+        testing_allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    /// Allocate a page and fill it with rows, as a B+Tree does: in the pool only.
+    fn allocLeaf(self: *TestPool) !u32 {
+        const page_id = try self.pool.allocPage();
+        const frame = try self.pool.fetchNewPage(page_id);
+        defer self.pool.unpinPage(page_id, true);
+        @memset(frame.data, 0xEE);
+        const header: PageHeader = .{ .page_type = .leaf, .page_id = page_id };
+        header.serialize(frame.data[0..PAGE_HEADER_SIZE]);
+        return page_id;
+    }
+};
+
+test "BufferPool: old contents of a freed page do not overwrite the freelist" {
+    var fixture: TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+
+    var pages: [8]u32 = undefined;
+    for (&pages) |*page_id| page_id.* = try fixture.allocLeaf();
+    const page_count = fixture.pager.page_count;
+
+    // The pages are dirty in the pool, so they are written after they were freed.
+    for (pages) |page_id| try fixture.pool.freePage(page_id);
+    try fixture.reopen();
+
+    var is_reused: [8]bool = @splat(false);
+    for (0..pages.len) |_| {
+        const page_id = try fixture.allocLeaf();
+        const i = std.mem.indexOfScalar(u32, &pages, page_id) orelse return error.NotFromFreelist;
+        try std.testing.expect(!is_reused[i]);
+        is_reused[i] = true;
+    }
+    try std.testing.expectEqual(@as(u32, 0), fixture.pager.freelist_head);
+    try std.testing.expectEqual(page_count, fixture.pager.page_count);
+}
+
+test "BufferPool: freed pages are reused when only a few pages fit into the pool" {
+    var fixture: TestPool = undefined;
+    try fixture.init(512, 3);
+    defer fixture.deinit();
+
+    var pages: [20]u32 = undefined;
+    for (&pages) |*page_id| page_id.* = try fixture.allocLeaf();
+    const page_count = fixture.pager.page_count;
+
+    for (0..5) |_| {
+        for (pages) |page_id| try fixture.pool.freePage(page_id);
+        for (&pages) |*page_id| page_id.* = try fixture.allocLeaf();
+    }
+    try std.testing.expectEqual(page_count, fixture.pager.page_count);
+    std.mem.sort(u32, &pages, {}, std.sort.asc(u32));
+    for (pages[1..], pages[0 .. pages.len - 1]) |page_id, previous| {
+        try std.testing.expect(page_id != previous);
+    }
+}
+
+test "BufferPool: a page in use can be freed although the freelist begins with it" {
+    var fixture: TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const page_id = try fixture.allocLeaf();
+    try fixture.pager.setFreelistHead(page_id);
+
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // The damage is logged as a warning.
+    defer std.testing.log_level = log_level;
+    try fixture.pool.freePage(page_id);
+    try std.testing.expectEqual(page_id, try fixture.allocLeaf());
+    try std.testing.expect(try fixture.allocLeaf() != page_id);
+}
+
+test "BufferPool: a freelist that v1.0.x damaged hands out no page in use" {
+    var fixture: TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+
+    const freed = try fixture.allocLeaf();
+    const in_use = try fixture.allocLeaf();
+    try fixture.pool.freePage(freed);
+    try fixture.reopen();
+
+    // What v1.0.x did: write the rows of the page over the link.
+    const buffer = try fixture.pager.allocPageBuf();
+    defer fixture.pager.freePageBuf(buffer);
+    @memset(buffer, 0xEE);
+    const header: PageHeader = .{ .page_type = .leaf, .page_id = freed };
+    header.serialize(buffer[0..PAGE_HEADER_SIZE]);
+    try fixture.pager.writePage(freed, buffer);
+    try fixture.reopen();
+
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // The damage is logged as a warning.
+    defer std.testing.log_level = log_level;
+    const page_id = try fixture.allocLeaf();
+    try std.testing.expect(page_id > in_use);
+    try std.testing.expectEqual(@as(u32, 0), fixture.pager.freelist_head);
 }

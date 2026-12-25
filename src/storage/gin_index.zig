@@ -856,21 +856,13 @@ pub const GIN = struct {
         };
     }
 
-    /// Fetch root page, initializing if needed.
-    fn fetchOrInitRootPage(self: *GIN) !*BufferFrame {
-        // Try to fetch normally first
-        if (self.pool.containsPage(self.root_page_id)) {
-            return try self.pool.fetchPage(self.root_page_id);
-        }
-
-        // Page not in pool - use fetchNewPage to create it directly in the pool
-        const frame = try self.pool.fetchNewPage(self.root_page_id);
-
-        // Initialize using the public helper
-        initEntryTreeLeafPage(frame.data, self.pool.pager.page_size, self.root_page_id);
-
-        // Page is already marked dirty by fetchNewPage
-        return frame;
+    /// Allocate the root page of a new, empty index and return its page ID.
+    pub fn create(pool: *BufferPool) !u32 {
+        const root_id = try pool.allocPage();
+        const frame = try pool.fetchNewPage(root_id);
+        initEntryTreeLeafPage(frame.data, pool.pager.page_size, root_id);
+        pool.unpinPage(root_id, true);
+        return root_id;
     }
 
     /// Insert a column value (extracts keys and inserts into entry tree).
@@ -1005,7 +997,7 @@ pub const GIN = struct {
     /// Debug: Dump all entries in the entry tree (for diagnostic purposes).
     /// This walks the entry tree and prints all keys + posting info.
     pub fn debugDumpEntryTree(self: *GIN) !void {
-        const root_frame = try self.fetchOrInitRootPage();
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, false);
 
         const entry_count = readEntryCount(root_frame.data);
@@ -1016,7 +1008,7 @@ pub const GIN = struct {
 
     /// Insert a single key into the entry tree with associated tuple_id.
     fn insertKey(self: *GIN, key: []const u8, tuple_id: ItemPointer) !void {
-        const root_frame = try self.fetchOrInitRootPage();
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, true);
 
         const entry_count = readEntryCount(root_frame.data);
@@ -1042,7 +1034,7 @@ pub const GIN = struct {
 
     /// Delete a tuple_id from a key's posting list.
     fn deleteKey(self: *GIN, key: []const u8, tuple_id: ItemPointer) !void {
-        const root_frame = try self.fetchOrInitRootPage();
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, true);
 
         const entry_count = readEntryCount(root_frame.data);
@@ -1066,7 +1058,7 @@ pub const GIN = struct {
 
     /// Lookup the posting list for a given key.
     fn lookupPostingList(self: *GIN, key: []const u8) ![]ItemPointer {
-        const root_frame = try self.fetchOrInitRootPage();
+        const root_frame = try self.pool.fetchPage(self.root_page_id);
         defer self.pool.unpinPage(self.root_page_id, false);
 
         const entry_count = readEntryCount(root_frame.data);
@@ -1336,7 +1328,7 @@ pub const GIN = struct {
         const data_needed = POSTING_TREE_HEADER_SIZE + (total_count * 8);
         if (data_needed > self.pool.pager.page_size) return error.PageFull;
 
-        const tree_page_id = try self.pool.pager.allocPage();
+        const tree_page_id = try self.pool.allocPage();
         const tree_frame = try self.pool.fetchNewPage(tree_page_id);
         defer self.pool.unpinPage(tree_page_id, true);
 
@@ -1453,7 +1445,7 @@ pub const GIN = struct {
             }
 
             // This is the last page and it's full — allocate a new linked page
-            const new_page_id = try self.pool.pager.allocPage();
+            const new_page_id = try self.pool.allocPage();
             const new_frame = self.pool.fetchNewPage(new_page_id) catch |err| {
                 self.pool.unpinPage(current_page_id, false);
                 return err;
@@ -3183,14 +3175,14 @@ test "GIN posting list encode/decode round-trip" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Create a test entry with posting list
@@ -3334,14 +3326,14 @@ test "appendToPostingList enforces sortedness" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Insert first entry
@@ -3381,14 +3373,14 @@ test "appendToPostingList converts to posting tree at MAX_INLINE_TUPLES capacity
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Insert first entry
@@ -3430,14 +3422,14 @@ test "readInlinePostingList handles empty posting list" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Set up an entry with posting_info = 0 (count = 0)
@@ -3466,14 +3458,14 @@ test "readInlinePostingList rejects corrupted tuple count" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Set up an entry with unrealistic tuple count (> MAX_INLINE_TUPLES)
@@ -3501,14 +3493,14 @@ test "insertNewEntry creates valid posting list structure" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Insert entry
@@ -3557,11 +3549,11 @@ test "GIN insert single value with single key" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Array with single element: [1, 42]
@@ -3601,11 +3593,11 @@ test "GIN insert single value with multiple keys" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Array [3, 1, 2, 3]
@@ -3646,11 +3638,11 @@ test "GIN delete removes tuple from posting list" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
@@ -3677,11 +3669,11 @@ test "GIN search returns matching tuple ids" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Query: WHERE col @> ARRAY[1]
@@ -3709,11 +3701,11 @@ test "GIN insert common key in multiple rows" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Row 1: ARRAY[1, 42]
@@ -3766,11 +3758,11 @@ test "GIN posting list compaction after deletes" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
@@ -3798,11 +3790,11 @@ test "GIN search handles empty result set" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     var query: [8]u8 = undefined;
@@ -3833,11 +3825,11 @@ test "GIN handles array with many elements" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Create array with 10 elements: [0, 100, 200, ..., 900]
@@ -3879,11 +3871,11 @@ test "GIN posting tree split when exceeding inline threshold" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert the SAME key (42) with 17 different ItemPointers
@@ -3907,7 +3899,7 @@ test "GIN posting tree split when exceeding inline threshold" {
     try std.testing.expectEqual(@as(usize, 17), result.len);
 
     // Verify posting_info has high bit set (bit 31 = 1, indicating tree)
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, false);
 
     const info_offset = GIN_HEADER_SIZE + (0 * GIN_ENTRY_HEADER_SIZE) + 2;
@@ -3929,11 +3921,11 @@ test "GIN search with contains strategy checks all keys" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert two rows: [1, 2] and [2, 3]
@@ -3984,11 +3976,11 @@ test "GIN search with overlaps strategy checks any key" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert two rows: [1, 2] and [3, 4]
@@ -4041,11 +4033,11 @@ test "GIN search with overlaps strategy (OR) returns union of posting lists" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert three rows with partial overlaps:
@@ -4117,11 +4109,11 @@ test "GIN search with contains strategy (AND) returns intersection (regression g
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Same data setup:
@@ -4188,11 +4180,11 @@ test "GIN search with overlaps strategy deduplicates results" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Single row with multiple keys:
@@ -4248,11 +4240,11 @@ test "GIN readPostingList reads from posting tree" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Allocate a second page for the posting tree
@@ -4286,7 +4278,7 @@ test "GIN readPostingList reads from posting tree" {
     pool.unpinPage(tree_page_id, true);
 
     // Now set up root page with entry pointing to tree page
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     writeEntryCount(root_frame.data, 1);
@@ -4331,14 +4323,14 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Create an entry with MAX_INLINE_TUPLES (16 sorted tuples, page_id=1..16)
@@ -4392,14 +4384,14 @@ test "GIN appendToPostingList returns InvalidPostingList for empty list" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Create an entry with 0 tuples
@@ -4430,14 +4422,14 @@ test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Create an entry with 1 tuple
@@ -4485,14 +4477,14 @@ test "GIN readInlinePostingList handles corrupted tuple_count gracefully" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, true);
 
     // Create an entry with excessive tuple count (> MAX_INLINE_TUPLES)
@@ -4529,11 +4521,11 @@ test "GIN posting tree chains multiple pages for very high-cardinality keys" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert the SAME key (99) with 80 different ItemPointers
@@ -4605,11 +4597,11 @@ test "GIN delete one tuple from inline posting list with multiple tuples" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert 4 different tuples under the same key (42)
@@ -4679,11 +4671,11 @@ test "GIN delete then re-insert tuple in inline posting list maintains consisten
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert 3 tuples under the same key
@@ -4757,11 +4749,11 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert 18 tuples under the same key to force conversion to posting tree
@@ -4791,7 +4783,7 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
     try std.testing.expectEqual(@as(usize, 18), before_result.len);
 
     // Verify it's in a posting tree (high bit set in posting_info)
-    const root_frame = try gin.fetchOrInitRootPage();
+    const root_frame = try pool.fetchPage(root_id);
     defer pool.unpinPage(root_id, false);
     const posting_info = readPostingInfo(root_frame.data, 0);
     try std.testing.expect((posting_info & 0x80000000) != 0);
@@ -4837,11 +4829,11 @@ test "GIN delete non-existent tuple_id within existing key's posting list should
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert 3 tuples under a key
@@ -4934,11 +4926,11 @@ test "GIN search with zero extracted query keys edge case" {
     var pager = try Pager.init(std.testing.io, test_allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(test_allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(test_allocator, &pool, root_id, opclass);
 
     // Insert some data with key 99
@@ -5011,11 +5003,11 @@ test "GIN search with all empty posting lists for strategy 0" {
     var pager = try Pager.init(std.testing.io, allocator, path, .{});
     defer pager.deinit();
 
-    const root_id = try pager.allocPage();
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
 
     const opclass = ArrayInt32OpClass.getOpClass();
+    const root_id = try GIN.create(&pool);
     var gin = try GIN.init(allocator, &pool, root_id, opclass);
 
     // Insert data with key 1
@@ -5038,4 +5030,23 @@ test "GIN search with all empty posting lists for strategy 0" {
 
     // Should return empty because consistent() returns false (empty posting lists)
     try std.testing.expectEqual(@as(usize, 0), result.len);
+}
+
+test "GIN index keeps its entries when its pages leave the buffer pool" {
+    const allocator = std.testing.allocator;
+    var fixture: buffer_pool_mod.TestPool = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+
+    const root_id = try GIN.create(&fixture.pool);
+    var gin = try GIN.init(allocator, &fixture.pool, root_id, ArrayInt32OpClass.getOpClass());
+    const element: i32 = 7;
+    const array = std.mem.toBytes(@as(u32, 1)) ++ std.mem.toBytes(element);
+    const row: ItemPointer = .{ .page_id = 3, .tuple_offset = 4 };
+    try gin.insert(&array, row);
+
+    try fixture.reopen();
+    const rows = try gin.search(&array, 0);
+    defer allocator.free(rows);
+    try std.testing.expectEqualSlices(ItemPointer, &.{row}, rows);
 }

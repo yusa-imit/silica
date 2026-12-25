@@ -165,6 +165,12 @@ pub const Pager = struct {
     /// See `DatabaseHeader.next_xid`.
     next_xid: u32 = 0,
     allocator: std.mem.Allocator,
+    /// With a WAL, the header page takes effect together with the pages of the same transaction:
+    /// `BufferPool.flushAll` adds it to the WAL. Written in place, it could name a page as free
+    /// that is still in use after a crash.
+    is_header_in_wal: bool = false,
+    /// The header has changes that are not in the WAL yet.
+    is_header_changed: bool = false,
 
     pub const InitOptions = struct {
         page_size: u32 = DEFAULT_PAGE_SIZE,
@@ -230,6 +236,33 @@ pub const Pager = struct {
             .next_xid = db_header.next_xid,
             .allocator = allocator,
         };
+    }
+
+    /// Take over the header page of a WAL, which is newer than the one in the file.
+    pub fn loadHeaderPage(self: *Pager, page: []const u8) !void {
+        assert(page.len == self.page_size);
+        const db_header = try DatabaseHeader.deserialize(page[0..DB_HEADER_SIZE]);
+        if (db_header.page_size != self.page_size) return error.InvalidPageSize;
+
+        self.page_count = db_header.page_count;
+        self.freelist_head = db_header.freelist_head;
+        self.schema_version = db_header.schema_version;
+        self.next_xid = db_header.next_xid;
+        self.is_header_changed = false;
+    }
+
+    /// The current contents of the header page.
+    pub fn fillHeaderPage(self: *const Pager, page: []u8) void {
+        assert(page.len == self.page_size);
+        @memset(page, 0);
+        const db_header = DatabaseHeader{
+            .page_size = self.page_size,
+            .page_count = self.page_count,
+            .freelist_head = self.freelist_head,
+            .schema_version = self.schema_version,
+            .next_xid = self.next_xid,
+        };
+        db_header.serialize(page[0..DB_HEADER_SIZE]);
     }
 
     /// Initialize an in-memory database.
@@ -338,24 +371,28 @@ pub const Pager = struct {
 
     /// Allocate a new page, reusing a freelist page if available.
     /// Returns the page ID of the newly allocated page.
+    ///
+    /// Only for a pager without a `BufferPool` on top. The pool may hold newer contents of a free
+    /// page than the file: use `BufferPool.allocPage` there.
     pub fn allocPage(self: *Pager) !u32 {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        if (self.freelist_head != 0) {
-            // Reuse a page from the freelist
-            const page_id = self.freelist_head;
-            const buf = try self.allocPageBuf();
-            defer self.freePageBuf(buf);
+        if (self.freelist_head == 0) return self.extend();
 
-            try self.readPage(page_id, buf);
-            // The first 4 bytes of the content area hold the next free page pointer
-            const next_free = std.mem.readInt(u32, buf[PAGE_HEADER_SIZE..][0..4], .little);
-            self.freelist_head = next_free;
-            try self.updateHeaderPage();
-            return page_id;
-        }
+        // Reuse a page from the freelist
+        const page_id = self.freelist_head;
+        const buf = try self.allocPageBuf();
+        defer self.freePageBuf(buf);
 
-        // Extend the file with a new page
+        try self.readPage(page_id, buf);
+        try self.setFreelistHead(nextFreePage(buf));
+        return page_id;
+    }
+
+    /// Add a page to the end of the file and return its page ID.
+    pub fn extend(self: *Pager) !u32 {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
         const page_id = self.page_count;
         self.page_count += 1;
         try self.updateHeaderPage();
@@ -384,30 +421,35 @@ pub const Pager = struct {
     }
 
     /// Free a page and add it to the freelist.
+    ///
+    /// Only for a pager without a `BufferPool` on top. The pool may still hold the page and
+    /// write its old contents over the freelist link later: use `BufferPool.freePage` there.
     pub fn freePage(self: *Pager, page_id: u32) !void {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
+        try self.checkFreeable(page_id);
+
+        const buf = try self.allocPageBuf();
+        defer self.freePageBuf(buf);
+        initFreePage(buf[0..self.page_size], page_id, self.freelist_head);
+
+        try self.writePage(page_id, buf);
+        try self.setFreelistHead(page_id);
+    }
+
+    /// Return an error for a page that can never be on the freelist.
+    pub fn checkFreeable(self: *const Pager, page_id: u32) !void {
         if (page_id == HEADER_PAGE_ID or page_id == SCHEMA_ROOT_PAGE_ID) {
             return error.CannotFreeReservedPage;
         }
         if (page_id >= self.page_count) return error.PageOutOfBounds;
+    }
 
-        const buf = try self.allocPageBuf();
-        defer self.freePageBuf(buf);
-        @memset(buf, 0);
-
-        // Write free page: header + pointer to previous freelist head
-        const header = PageHeader{
-            .page_type = .free,
-            .page_id = page_id,
-        };
-        header.serialize(buf[0..PAGE_HEADER_SIZE]);
-
-        // Store the old freelist head in the content area
-        std.mem.writeInt(u32, buf[PAGE_HEADER_SIZE..][0..4], self.freelist_head, .little);
-
-        try self.writePage(page_id, buf);
-
+    /// Store which page the freelist starts with (0 = no free pages).
+    pub fn setFreelistHead(self: *Pager, page_id: u32) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        assert(page_id < self.page_count);
         self.freelist_head = page_id;
         try self.updateHeaderPage();
     }
@@ -457,16 +499,7 @@ pub const Pager = struct {
     fn writeHeaderPage(self: *Pager) !void {
         const buf = try self.allocPageBuf();
         defer self.freePageBuf(buf);
-        @memset(buf, 0);
-
-        const db_header = DatabaseHeader{
-            .page_size = self.page_size,
-            .page_count = self.page_count,
-            .freelist_head = self.freelist_head,
-            .schema_version = self.schema_version,
-            .next_xid = self.next_xid,
-        };
-        db_header.serialize(buf[0..DB_HEADER_SIZE]);
+        self.fillHeaderPage(buf);
 
         switch (self.backing) {
             .file => |f| try f.writePositionalAll(self.io, buf[0..self.page_size], 0),
@@ -482,7 +515,11 @@ pub const Pager = struct {
     }
 
     fn updateHeaderPage(self: *Pager) !void {
-        try self.writeHeaderPage();
+        if (self.is_header_in_wal) {
+            self.is_header_changed = true;
+        } else {
+            try self.writeHeaderPage();
+        }
     }
 
     fn writeEmptyPage(self: *Pager, page_id: u32, page_type: PageType) !void {
@@ -500,6 +537,24 @@ pub const Pager = struct {
         try self.writePage(page_id, buf);
     }
 };
+
+// ── Free Pages ─────────────────────────
+
+/// Initialize a page buffer as a link of the freelist. `next` is the free page after this one
+/// (0 = none).
+pub fn initFreePage(data: []u8, page_id: u32, next: u32) void {
+    assert(page_id != HEADER_PAGE_ID);
+    assert(page_id != next);
+    @memset(data, 0);
+    const header = PageHeader{ .page_type = .free, .page_id = page_id };
+    header.serialize(data[0..PAGE_HEADER_SIZE]);
+    std.mem.writeInt(u32, data[PAGE_HEADER_SIZE..][0..4], next, .little);
+}
+
+/// The free page after this one on the freelist (0 = none).
+pub fn nextFreePage(data: []const u8) u32 {
+    return std.mem.readInt(u32, data[PAGE_HEADER_SIZE..][0..4], .little);
+}
 
 // ── Utility ───────────────────────────
 

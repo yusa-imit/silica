@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
+  wherever there is a buffer pool. `BTree.create`, `HashIndex.create` and `GIN.create` make a new
+  tree or index. The root of a tree keeps its page for good. `BufferPool.setWal` can fail.
 - **Zig 0.17.1** is now required (was 0.15.x); sailor v4.0.0, zuda v3.0.0. File formats, WAL format,
   wire protocol and SQL behaviour are unchanged. `SELECT version()` reports `Zig 0.17`.
 - WAL frame checksums no longer depend on how std keeps its CRC32C state. Zig 0.17 has a second,
@@ -159,6 +162,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changed nothing, and `BEGIN; SELECT` found no rows. The file now stores the next transaction
   ID. The first open of a file from v1.0.x reads all rows once to find it. A file takes about 4.29
   billion transactions that write; there is no wraparound.
+- **Freed pages overwrote each other**: a page that was freed stayed in the page cache, and its old
+  contents could be written over the list of free pages. The next allocation then handed out a page
+  that was in use. This lost rows and tables, brought deleted rows back twice after a ROLLBACK, or
+  ended in an endless loop. A file whose list of free pages is damaged opens, and its free pages
+  stay unused. A query that meets a damaged table fails with an error instead of running forever.
+- **Crash with a WAL**: the list of free pages was written to the file before the transaction that
+  changed it was committed, so pages in use counted as free after a crash. The header page now goes
+  through the WAL like all other pages.
+- **Tables disappeared** when their definitions no longer fitted into one page (about 85
+  small tables). They come back when a file from v1.0.x is opened.
+- **Hash and GIN indexes were empty after a reopen.** `REINDEX DATABASE` fills those of a file from
+  v1.0.x again.
+- **A table larger than the page cache (8 MB by default) could not be read**: queries on all of its
+  rows failed with `StorageError`.
+- An indexed value of more than about 2,000 bytes (half a page) fails with `StorageError`. Before, it
+  damaged the index or crashed.
 - `ANALYZE`, `REINDEX DATABASE` and `VACUUM` without a table name crashed when the database had
   a view, a function, a DEFAULT, a CHECK or another object that is not a table (part of #195).
 - **REINDEX emptied the index** (#193): `REINDEX TABLE` and `REINDEX DATABASE` skipped every row
