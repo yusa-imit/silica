@@ -873,9 +873,9 @@ SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
 | Operator | Description |
 |----------|-------------|
 | `||` | Concatenation of two arrays, or of an array and an element |
-| `@>` | Contains array |
-| `<@` | Contained by array |
-| `&&` | Overlaps |
+| `@>` | Contains all elements of the other array |
+| `<@` | The other way around |
+| `=`, `<>`, `<`, `>`, `<=`, `>=` | Element by element. A NULL inside is equal to another NULL |
 
 ---
 
@@ -979,6 +979,26 @@ Templates have the patterns of PostgreSQL. The most common ones:
 | `TZH`, `TZM` | Offset of the time zone |
 | `FM` before a pattern | Without zeros and blanks that fill up |
 | `"text"` | The text itself |
+
+### Array Functions
+
+An array has one dimension. A NULL array counts as an empty one in `array_append`, `array_prepend`
+and `array_cat`.
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `cardinality(array)` | Number of elements | `cardinality(ARRAY[1,2])` → 2 |
+| `array_length(array, 1)` | The same, but NULL for an empty array | `array_length(ARRAY[1,2], 1)` → 2 |
+| `array_append(array, value)` | Add at the end | `array_append(ARRAY[1,2], 3)` → {1,2,3} |
+| `array_prepend(value, array)` | Add at the beginning | `array_prepend(0, ARRAY[1,2])` → {0,1,2} |
+| `array_cat(array, array)` | Join two arrays | `array_cat(ARRAY[1], ARRAY[2])` → {1,2} |
+| `array_position(array, value, start)` | Index of the first, or NULL | `array_position(ARRAY[5,6], 6)` → 2 |
+| `array_positions(array, value)` | All indexes | `array_positions(ARRAY[5,6,5], 5)` → {1,3} |
+| `array_remove(array, value)` | Without a value | `array_remove(ARRAY[5,6,5], 5)` → {6} |
+| `array_replace(array, from, to)` | With another value | `array_replace(ARRAY[5,6], 5, 7)` → {7,6} |
+| `array_fill(value, ARRAY[n])` | The value n times | `array_fill(0, ARRAY[3])` → {0,0,0} |
+| `array_to_string(array, sep, null)` | As a text | `array_to_string(ARRAY[1,2], '-')` → '1-2' |
+| `string_to_array(text, sep, null)` | From a text | `string_to_array('a,b', ',')` → {a,b} |
 
 ### Number Templates
 

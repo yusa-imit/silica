@@ -50,10 +50,14 @@ fn joinArrays(gpa: Allocator, left: Value, right: Value) Error!Value {
     const items = try std.mem.concat(gpa, Value, &.{ left_items, right_items });
     defer gpa.free(items); // Only the list. The values belong to the caller.
     try checkLengths(items);
-    const joined: Value = .{ .array = items };
-    const element = try commonType(null, joined) orelse return joined.dupe(gpa);
+    return withCommonType(gpa, .{ .array = items });
+}
+
+/// A copy of the array whose elements all have the same type.
+pub fn withCommonType(gpa: Allocator, array: Value) Error!Value {
+    const element = try commonType(null, array) orelse return array.dupe(gpa);
     const target: cast.Target = .{ .column_type = .array, .modifier = .{ .element = element } };
-    return cast.cast(gpa, joined, target, .assignment);
+    return cast.cast(gpa, array, target, .assignment);
 }
 
 fn depthOf(value: Value) usize {
@@ -76,7 +80,7 @@ fn checkLengths(items: []const Value) Error!void {
 }
 
 /// The type of all elements, which is the wider one for numbers. Null if there are only NULLs.
-fn commonType(found: ?ColumnType, value: Value) Error!?ColumnType {
+pub fn commonType(found: ?ColumnType, value: Value) Error!?ColumnType {
     if (value == .null_value) return found;
     if (value == .array) {
         var common = found;

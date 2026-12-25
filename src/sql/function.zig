@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const array_function = @import("array_function.zig");
 const cast = @import("cast.zig");
 const math_function = @import("math_function.zig");
 const text_function = @import("text_function.zig");
@@ -27,7 +28,10 @@ pub const Argument = enum {
     number,
     /// The same, but a text of the statement is a NUMERIC and not a REAL.
     decimal,
+    /// A text of the statement is an array like the others of the call.
     array,
+    /// What can be in the array of the call.
+    element,
     /// DATE or TIMESTAMP.
     moment,
     /// The same, or TIME or INTERVAL.
@@ -36,21 +40,24 @@ pub const Argument = enum {
     shown,
 
     /// The type that a text of the statement gets here: `round('2.5')`. Null if it stays a text.
-    pub fn typeOfText(self: Argument) ?ColumnType {
-        return switch (self) {
-            .any, .text, .text_or_bytes => null,
+    /// The arrays of the call have elements of the type `element`.
+    pub fn typeOfText(self: Argument, element: ColumnType) ?cast.Target {
+        const column_type: ColumnType = switch (self) {
+            .any, .text, .text_or_bytes => return null,
+            .element => if (element == .untyped) return null else element,
             .bytes => .blob,
             .integer => .integer,
             .number => .real,
             .decimal => .numeric,
-            .array => .array,
+            .array => return .{ .column_type = .array, .modifier = .{ .element = element } },
             .moment, .time, .shown => .timestamp,
         };
+        return .{ .column_type = column_type };
     }
 
     pub fn takes(self: Argument, value: Value) bool {
         return switch (self) {
-            .any => true,
+            .any, .element => true,
             .text => value == .text,
             .bytes => value == .blob,
             .text_or_bytes => value == .text or value == .blob,
@@ -91,7 +98,8 @@ pub const Function = struct {
 pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
-    math_function.functions ++ text_function.functions ++ time_function.functions,
+    array_function.functions ++ math_function.functions ++ text_function.functions ++
+        time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {
