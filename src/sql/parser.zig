@@ -1338,17 +1338,7 @@ pub const Parser = struct {
 
         const table = try self.expectIdentifier();
 
-        var columns: ?[]const []const u8 = null;
-        if (self.match(.left_paren)) {
-            var cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-            columns = cols.toOwnedSlice(a) catch return error.OutOfMemory;
-        }
-
+        var columns = try self.parseColumnNames();
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
         if (columns == null and self.match(.kw_default)) {
             // One row without any value of its own.
@@ -1392,19 +1382,8 @@ pub const Parser = struct {
                 _ = try self.expect(.kw_update);
                 _ = try self.expect(.kw_set);
 
-                var assign_list = std.ArrayListUnmanaged(ast.Assignment).empty;
-                while (true) {
-                    const col = try self.expectIdentifier();
-                    _ = try self.expect(.equals);
-                    const val = try self.parseNewValue();
-                    assign_list.append(
-                        a,
-                        .{ .column = col, .value = val },
-                    ) catch return error.OutOfMemory;
-                    if (!self.match(.comma)) break;
-                }
                 action = .update;
-                assignments = assign_list.toOwnedSlice(a) catch return error.OutOfMemory;
+                assignments = try self.parseAssignments();
             }
 
             const oc = try a.create(ast.OnConflictClause);
@@ -1430,6 +1409,18 @@ pub const Parser = struct {
         };
     }
 
+    /// `(a, b)`, or null if there is no parenthesis.
+    fn parseColumnNames(self: *Parser) Error!?[]const []const u8 {
+        if (!self.match(.left_paren)) return null;
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(self.alloc(), try self.expectIdentifier());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return names.items;
+    }
+
     fn parseInsertRow(self: *Parser) Error![]const *const ast.Expr {
         const a = self.alloc();
         _ = try self.expect(.left_paren);
@@ -1453,19 +1444,11 @@ pub const Parser = struct {
     // ── UPDATE ──────────────────────────
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
-        const a = self.alloc();
         _ = try self.expect(.kw_update);
         const table = try self.expectIdentifier();
         _ = try self.expect(.kw_set);
 
-        var assignments = std.ArrayListUnmanaged(ast.Assignment).empty;
-        while (true) {
-            const col = try self.expectIdentifier();
-            _ = try self.expect(.equals);
-            const val = try self.parseNewValue();
-            assignments.append(a, .{ .column = col, .value = val }) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
-        }
+        const assignments = try self.parseAssignments();
 
         var where: ?*const ast.Expr = null;
         if (self.match(.kw_where)) {
@@ -1479,10 +1462,22 @@ pub const Parser = struct {
 
         return .{
             .table = table,
-            .assignments = assignments.toOwnedSlice(a) catch return error.OutOfMemory,
+            .assignments = assignments,
             .where = where,
             .returning = returning,
         };
+    }
+
+    /// `a = 1, b = DEFAULT`, behind SET.
+    fn parseAssignments(self: *Parser) Error![]const ast.Assignment {
+        var assignments: std.ArrayList(ast.Assignment) = .empty;
+        while (true) {
+            const column = try self.expectIdentifier();
+            _ = try self.expect(.equals);
+            const value = try self.parseNewValue();
+            try assignments.append(self.alloc(), .{ .column = column, .value = value });
+            if (!self.match(.comma)) return assignments.items;
+        }
     }
 
     // ── DELETE ──────────────────────────
@@ -1508,150 +1503,94 @@ pub const Parser = struct {
     // ── MERGE ──────────────────────────
 
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
-        const a = self.alloc();
-
-        // MERGE INTO target_table [AS alias]
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
         const target = try self.expectIdentifier();
+        const has_alias = self.match(.kw_as) or self.check(.identifier);
+        const target_alias = if (has_alias) try self.expectIdentifier() else null;
 
-        var target_alias: ?[]const u8 = null;
-        if (self.match(.kw_as)) {
-            target_alias = try self.expectIdentifier();
-        } else if (self.peek().type == .identifier) {
-            const t = self.advance();
-            target_alias = self.lexeme(t);
-        }
-
-        // USING source [AS alias]
         _ = try self.expect(.kw_using);
-        const source: ast.MergeSource = blk: {
-            if (self.match(.left_paren)) {
-                // Subquery
-                const select_stmt = try self.parseSelect();
-                const sub_ptr = try self.arena.create(ast.SelectStmt, select_stmt);
-                _ = try self.expect(.right_paren);
-                var alias: []const u8 = "src";
-                if (self.match(.kw_as)) {
-                    alias = try self.expectIdentifier();
-                } else if (self.peek().type == .identifier) {
-                    const t = self.advance();
-                    alias = self.lexeme(t);
-                }
-                break :blk .{ .subquery = .{ .select = sub_ptr, .alias = alias } };
-            } else {
-                const name = try self.expectIdentifier();
-                var alias: ?[]const u8 = null;
-                if (self.match(.kw_as)) {
-                    alias = try self.expectIdentifier();
-                } else if (self.peek().type == .identifier) {
-                    const t = self.advance();
-                    alias = self.lexeme(t);
-                }
-                break :blk .{ .table = .{ .name = name, .alias = alias } };
-            }
-        };
-
-        // ON condition
+        const source = try self.parseTableRef();
         _ = try self.expect(.kw_on);
-        const on_ptr = try self.parseExpr(0);
+        const on = try self.parseExpr(0);
 
-        // WHEN clauses
-        var when_clauses = std.ArrayListUnmanaged(ast.MergeWhenClause).empty;
-        while (self.match(.kw_when)) {
-            var cond: ast.MergeMatchCondition = undefined;
-            var extra_cond: ?*const ast.Expr = null;
-
-            if (self.match(.kw_not)) {
-                // NOT MATCHED [BY TARGET] or NOT MATCHED BY SOURCE
-                _ = try self.expect(.kw_matched);
-                if (self.match(.kw_by)) {
-                    if (self.match(.kw_source)) {
-                        cond = .not_matched_source;
-                    } else {
-                        _ = try self.expect(.kw_target);
-                        cond = .not_matched;
-                    }
-                } else {
-                    cond = .not_matched;
-                }
-            } else {
-                _ = try self.expect(.kw_matched);
-                cond = .matched;
-            }
-
-            // Optional AND extra_condition
-            if (self.match(.kw_and)) {
-                extra_cond = try self.parseExpr(0);
-            }
-
-            _ = try self.expect(.kw_then);
-
-            // Action: UPDATE SET ... | DELETE | INSERT
-            const action: ast.MergeAction = if (self.match(.kw_update)) blk: {
-                _ = try self.expect(.kw_set);
-                var assignments = std.ArrayListUnmanaged(ast.Assignment).empty;
-                while (true) {
-                    const col = try self.expectIdentifier();
-                    _ = try self.expect(.equals);
-                    const upd_ptr = try self.parseExpr(0);
-                    try assignments.append(a, .{ .column = col, .value = upd_ptr });
-                    if (!self.match(.comma)) break;
-                }
-                const assigns = try self.arena.dupeSlice(ast.Assignment, assignments.items);
-                break :blk .{ .update = .{ .assignments = assigns } };
-            } else if (self.match(.kw_delete)) blk: {
-                break :blk .{ .delete = {} };
-            } else if (self.match(.kw_insert)) blk: {
-                // INSERT [(col_list)] VALUES (expr_list)
-                var columns: ?[]const []const u8 = null;
-                if (self.match(.left_paren)) {
-                    // Check if this is column list or VALUES list
-                    var cols = std.ArrayListUnmanaged([]const u8).empty;
-                    while (true) {
-                        const col = try self.expectIdentifier();
-                        try cols.append(a, col);
-                        if (!self.match(.comma)) break;
-                    }
-                    _ = try self.expect(.right_paren);
-                    columns = try self.arena.dupeSlice([]const u8, cols.items);
-                }
-                _ = try self.expect(.kw_values);
-                _ = try self.expect(.left_paren);
-                var vals = std.ArrayListUnmanaged(*const ast.Expr).empty;
-                while (true) {
-                    const ins_ptr = try self.parseExpr(0);
-                    try vals.append(a, ins_ptr);
-                    if (!self.match(.comma)) break;
-                }
-                _ = try self.expect(.right_paren);
-                const values_slice = try self.arena.dupeSlice(*const ast.Expr, vals.items);
-                break :blk .{ .insert = .{ .columns = columns, .values = values_slice } };
-            } else {
-                try self.addError(self.peek(), "expected UPDATE, DELETE, or INSERT after THEN");
+        var clauses: std.ArrayList(ast.MergeWhenClause) = .empty;
+        while (self.check(.kw_when)) {
+            const clause = try self.parseMergeWhen();
+            for (clauses.items) |before| {
+                if (before.condition != clause.condition or before.extra_cond != null) continue;
+                const text = "a WHEN clause before this one takes all of its rows";
+                try self.addError(self.peek(), text);
                 return error.ParseFailed;
-            };
-
-            try when_clauses.append(a, .{
-                .condition = cond,
-                .extra_cond = extra_cond,
-                .action = action,
-            });
+            }
+            try clauses.append(self.alloc(), clause);
         }
-
-        if (when_clauses.items.len == 0) {
+        if (clauses.items.len == 0) {
             try self.addError(self.peek(), "MERGE must have at least one WHEN clause");
             return error.ParseFailed;
         }
-
-        const clauses = try self.arena.dupeSlice(ast.MergeWhenClause, when_clauses.items);
         return .{
             .target = target,
             .target_alias = target_alias,
             .source = source,
-            .on = on_ptr,
-            .when_clauses = clauses,
+            .on = on,
+            .when_clauses = clauses.items,
         };
+    }
+
+    fn parseMergeWhen(self: *Parser) Error!ast.MergeWhenClause {
+        _ = try self.expect(.kw_when);
+        const is_matched = !self.match(.kw_not);
+        _ = try self.expect(.kw_matched);
+        var condition: ast.MergeMatchCondition = if (is_matched) .matched else .not_matched;
+        if (!is_matched and self.match(.kw_by)) {
+            if (self.match(.kw_source)) {
+                condition = .not_matched_source;
+            } else {
+                _ = try self.expect(.kw_target);
+            }
+        }
+        const extra = if (self.match(.kw_and)) try self.parseExpr(0) else null;
+        _ = try self.expect(.kw_then);
+        const action = try self.parseMergeAction();
+        const is_allowed = switch (action) {
+            .nothing => true,
+            .insert => condition == .not_matched,
+            .update, .delete => condition != .not_matched,
+        };
+        if (!is_allowed) {
+            const text = if (condition == .not_matched)
+                "WHEN NOT MATCHED takes INSERT or DO NOTHING"
+            else
+                "INSERT needs WHEN NOT MATCHED";
+            try self.addError(self.peek(), text);
+            return error.ParseFailed;
+        }
+        return .{ .condition = condition, .extra_cond = extra, .action = action };
+    }
+
+    fn parseMergeAction(self: *Parser) Error!ast.MergeAction {
+        if (self.match(.kw_delete)) return .delete;
+        if (self.match(.kw_do)) {
+            _ = try self.expect(.kw_nothing);
+            return .nothing;
+        }
+        if (self.match(.kw_update)) {
+            _ = try self.expect(.kw_set);
+            return .{ .update = .{ .assignments = try self.parseAssignments() } };
+        }
+        if (!self.match(.kw_insert)) {
+            const text = "expected UPDATE, DELETE, INSERT or DO NOTHING after THEN";
+            try self.addError(self.peek(), text);
+            return error.ParseFailed;
+        }
+        const columns = try self.parseColumnNames();
+        if (columns == null and self.match(.kw_default)) {
+            _ = try self.expect(.kw_values);
+            return .{ .insert = .{ .columns = &.{}, .values = &.{} } };
+        }
+        _ = try self.expect(.kw_values);
+        return .{ .insert = .{ .columns = columns, .values = try self.parseInsertRow() } };
     }
 
     // ── CREATE ──────────────────────────

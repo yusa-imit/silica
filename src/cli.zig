@@ -1204,9 +1204,9 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
             }
         },
         .merge => |m| {
-            const source_name = switch (m.source) {
-                .table => |t| t.name,
-                .subquery => "subquery",
+            const source_name = switch (m.source.*) {
+                .table_name => |t| t.name,
+                else => "subquery",
             };
             writer.print(
                 "Parsed: MERGE INTO {s} USING {s} ({d} WHEN clause(s))\n",

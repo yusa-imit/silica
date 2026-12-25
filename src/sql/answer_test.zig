@@ -717,18 +717,18 @@ test "an error in an expression ends UPDATE and DELETE" {
         "INSERT INTO z (d) VALUES (5), (NULL)",
     });
     defer session.deinit();
-    try session.expectError(error.ExecutionError, "UPDATE a SET x = 10 / (id - 2)");
-    try session.expectError(error.ExecutionError, "UPDATE a SET x = 1 WHERE 10 / (id - 2) > 0");
-    try session.expectError(error.ExecutionError, "DELETE FROM a WHERE 10 / (id - 2) < 0");
-    try session.expectError(error.ExecutionError, "DELETE FROM a WHERE id = 1 RETURNING 1 / 0");
+    try session.expectError(error.DivisionByZero, "UPDATE a SET x = 10 / (id - 2)");
+    try session.expectError(error.DivisionByZero, "UPDATE a SET x = 1 WHERE 10 / (id - 2) > 0");
+    try session.expectError(error.DivisionByZero, "DELETE FROM a WHERE 10 / (id - 2) < 0");
+    try session.expectError(error.DivisionByZero, "DELETE FROM a WHERE id = 1 RETURNING 1 / 0");
     try session.expect("SELECT id, x FROM a ORDER BY id", "1|10;2|20;3|30");
     try session.expectError(error.ConstraintViolation, "UPDATE q SET n = NULL");
     try session.expectError(error.CheckConstraintViolation, "UPDATE q SET n = n - 1");
-    try session.expectError(error.ExecutionError, "UPDATE q SET u = 0");
-    try session.expectError(error.ExecutionError, "INSERT INTO q VALUES (3, 3, 0)");
+    try session.expectError(error.DivisionByZero, "UPDATE q SET u = 0");
+    try session.expectError(error.DivisionByZero, "INSERT INTO q VALUES (3, 3, 0)");
     try session.expectError(error.ConstraintViolation, "INSERT INTO q VALUES (3, NULL, 1)");
     try session.expect("SELECT id, n, u FROM q ORDER BY id", "1|1|1;2|2|NULL");
-    try session.expectError(error.ExecutionError, "UPDATE z SET d = 0");
+    try session.expectError(error.DivisionByZero, "UPDATE z SET d = 0");
     try session.expectError(error.GeneratedColumnViolation, "UPDATE z SET g = 1");
     try session.expect("SELECT d, g FROM z ORDER BY d", "5|2;NULL|NULL");
 }
@@ -764,7 +764,7 @@ test "ON CONFLICT changes the row that has the named column" {
             "n = excluded.n * 2",
     );
     try session.expectError(
-        error.ExecutionError,
+        error.DivisionByZero,
         "INSERT INTO c (id, email, n) VALUES (1, 'x', 50) ON CONFLICT (id) DO UPDATE SET " ++
             "n = 1 / 0",
     );
@@ -1831,4 +1831,328 @@ test "a parameter counts wherever it stands" {
         },
     };
     for (cases) |case| try session.expectBound(case[0], case[1], case[2]);
+}
+
+test "MERGE changes, inserts and deletes rows" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER NOT NULL DEFAULT 7, name " ++
+            "TEXT, CHECK (x < 1000))",
+        "CREATE TABLE s (id INTEGER, x INTEGER, name TEXT)",
+        "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'), (4, 40, 'd')",
+        "INSERT INTO s VALUES (2, 200, 'B'), (3, 300, 'C'), (5, 500, 'E')",
+        "DELETE FROM t WHERE id = 3",
+    });
+    defer session.deinit();
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x " ++
+        "= t.x + s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x, s.name)");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10|a;2|220|b;3|300|C;4|40|d;5|500|E");
+    try session.run("MERGE INTO t AS a USING (SELECT id, max(x) AS top FROM s GROUP BY " ++
+        "id) AS b ON a.id = b.id WHEN MATCHED AND b.top > 400 THEN DELETE " ++
+        "WHEN MATCHED THEN UPDATE SET name = 'top'");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10|a;2|220|top;3|300|top;4|40|d");
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x " ++
+        "= DEFAULT, name = NULL WHEN NOT MATCHED THEN INSERT (id, name) " ++
+        "VALUES (s.id, name)");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10|a;2|7|NULL;3|7|NULL;4|40|d;5|7|E");
+    try session.run("MERGE INTO t USING (VALUES (1, 'one'), (77, 'new')) AS v (k, label) " ++
+        "ON t.id = v.k WHEN MATCHED THEN UPDATE SET name = v.label WHEN NOT " ++
+        "MATCHED THEN INSERT (name, id) VALUES (v.label, v.k)");
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "1|10|one;2|7|NULL;3|7|NULL;4|40|d;5|7|E;77|7|new",
+    );
+    try session.run("MERGE INTO t USING t AS o ON t.id = o.id + 1 WHEN MATCHED THEN " ++
+        "UPDATE SET name = o.name");
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "1|10|one;2|7|one;3|7|NULL;4|40|NULL;5|7|d;77|7|new",
+    );
+    try session.run("MERGE INTO t USING s ON t.id = (SELECT max(id) FROM t) AND s.x = " ++
+        "200 WHEN MATCHED THEN UPDATE SET x = (SELECT count(*) FROM t), name " ++
+        "= (SELECT min(name) FROM s)");
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "1|10|one;2|7|one;3|7|NULL;4|40|NULL;5|7|d;77|6|B",
+    );
+    try session.run("MERGE INTO t USING s ON false WHEN NOT MATCHED AND s.x = 200 THEN " ++
+        "INSERT (id, x) VALUES (-5, '12') WHEN NOT MATCHED THEN DO NOTHING");
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "-5|12|NULL;1|10|one;2|7|one;3|7|NULL;4|40|NULL;5|7|d;77|6|B",
+    );
+}
+
+test "MERGE changes a row once" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE s (id INTEGER, x INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO s VALUES (2, 200), (2, 201), (3, 300)",
+    });
+    defer session.deinit();
+    try session.expectError(
+        error.CardinalityViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = s.x",
+    );
+    try session.expectError(
+        error.CardinalityViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10;2|20;3|30");
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.x = 200 THEN " ++
+        "DO NOTHING WHEN MATCHED THEN UPDATE SET x = s.x");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10;2|201;3|300");
+    try session.run("MERGE INTO t USING (SELECT 1 AS k) AS s ON t.id > 1 WHEN MATCHED " ++
+        "THEN UPDATE SET x = k");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10;2|1;3|1");
+}
+
+test "MERGE keeps the rules of the table" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL CHECK (a < 1000), b " ++
+            "INTEGER GENERATED ALWAYS AS (a * 2) STORED, u INTEGER UNIQUE)",
+        "CREATE TABLE s (id INTEGER, x INTEGER)",
+        "INSERT INTO t (id, a, u) VALUES (1, 5, 1), (2, 6, 2)",
+        "INSERT INTO s VALUES (1, 1), (2, 2)",
+    });
+    defer session.deinit();
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a " ++
+        "= t.a + 100");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|105|210|1;2|106|212|2");
+    try session.expectError(
+        error.GeneratedColumnViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET b = 1",
+    );
+    try session.expectError(
+        error.CheckConstraintViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 2000",
+    );
+    try session.expectError(
+        error.ConstraintViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = NULL",
+    );
+    try session.expectError(
+        error.ConstraintViolation,
+        "MERGE INTO t USING s ON t.id = s.id + 2 WHEN NOT MATCHED THEN INSERT (id, u) " ++
+            "VALUES (s.id + 2, 9)",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET u = 2",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "MERGE INTO t USING s ON t.id = s.id + 2 WHEN NOT MATCHED THEN INSERT (id, a, u) " ++
+            "VALUES (s.id + 2, 1, s.id)",
+    );
+    try session.expectError(
+        error.UniqueConstraintViolation,
+        "MERGE INTO t USING s ON t.id = 100 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (100, 1)",
+    );
+    try session.expectError(
+        error.InvalidValue,
+        "MERGE INTO t USING s ON t.id = 100 WHEN NOT MATCHED THEN INSERT (id, a) VALUES " ++
+            "(s.id, 'abc')",
+    );
+    try session.expectError(
+        error.DivisionByZero,
+        "MERGE INTO t USING s ON 1 / (s.id - 1) > 0 WHEN MATCHED THEN DELETE",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "1|105|210|1;2|106|212|2");
+    try session.run("MERGE INTO t USING s ON t.id = s.id + 2 WHEN NOT MATCHED THEN " ++
+        "INSERT (id, a) VALUES (s.id + 2, 1)");
+    try session.expect(
+        "SELECT * FROM t ORDER BY id",
+        "1|105|210|1;2|106|212|2;3|1|2|NULL;4|1|2|NULL",
+    );
+}
+
+test "a wrong name in MERGE is an error" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE s (id INTEGER, y INTEGER)",
+    });
+    defer session.deinit();
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET typo = 1",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = 1, x = 2",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.typo WHEN MATCHED THEN DELETE",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON id = s.id WHEN MATCHED THEN DELETE",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, typo) " ++
+            "VALUES (1, 2)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, x) VALUES (1)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, id) VALUES (1, 2)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (t.id, 1)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED AND x > 1 THEN INSERT " ++
+            "VALUES (s.id, 1)",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING t ON t.id = t.id WHEN MATCHED THEN DELETE",
+    );
+    try session.expectError(error.ParseError, "MERGE INTO t USING s ON t.id = s.id");
+    try session.expectError(
+        error.ParseError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED THEN DELETE",
+    );
+    try session.expectError(
+        error.ParseError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN INSERT VALUES (1, 1)",
+    );
+    try session.expectError(
+        error.ParseError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE WHEN MATCHED AND y " ++
+            "= 1 THEN DO NOTHING",
+    );
+}
+
+test "MERGE in a transaction sees the statements before it" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE s (id INTEGER, x INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+        "INSERT INTO s VALUES (1, 100), (2, 200)",
+    });
+    defer session.deinit();
+    try session.run("BEGIN");
+    try session.run("DELETE FROM t WHERE id = 1");
+    try session.run("INSERT INTO s VALUES (3, 300)");
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x " ++
+        "= s.x WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.x + 1)");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|101;2|200;3|301");
+    try session.run("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE");
+    try session.expect("SELECT count(*) FROM t", "0");
+    try session.run("ROLLBACK");
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10;2|20");
+    try session.expect("SELECT * FROM s ORDER BY id", "1|100;2|200");
+}
+
+test "MERGE takes parameters" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+    });
+    defer session.deinit();
+    var merge = try session.db.prepare(
+        allocator,
+        "MERGE INTO t USING (SELECT $1 AS id, $2 AS x) AS s ON t.id = s.id AND $3 " ++
+            "WHEN MATCHED THEN UPDATE SET x = s.x + $1 " ++
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.id, $2)",
+    );
+    defer merge.close();
+    for ([_][2]i64{ .{ 2, 200 }, .{ 3, 300 } }) |values| {
+        try merge.bind(0, .{ .integer = values[0] });
+        try merge.bind(1, .{ .integer = values[1] });
+        try merge.bind(2, .{ .boolean = true });
+        var result = try merge.execute();
+        defer result.close(allocator);
+        try std.testing.expectEqual(@as(u64, 1), result.rows_affected);
+    }
+    try session.expect("SELECT * FROM t ORDER BY id", "1|10;2|202;3|300");
+}
+
+test "a prepared statement does what its text says" {
+    var session = try Session.init(&.{ "CREATE TABLE t (id INTEGER)", "INSERT INTO t VALUES (1)" });
+    defer session.deinit();
+    const statements = [_][]const u8{
+        "CREATE VIEW v AS SELECT id + 1 AS next FROM t",
+        "ALTER TABLE t ADD COLUMN x INTEGER DEFAULT 7",
+        "BEGIN",
+        "INSERT INTO t VALUES (2, 8)",
+        "ROLLBACK",
+    };
+    for (statements) |sql| {
+        var statement = try session.db.prepare(allocator, sql);
+        defer statement.close();
+        var result = try statement.execute();
+        result.close(allocator);
+    }
+    try session.expect("SELECT * FROM v", "2");
+    try session.expect("SELECT * FROM t", "1|7");
+    try std.testing.expectError(
+        error.InvalidSql,
+        session.db.prepare(allocator, "CREATE VIEW w AS SELECT id FROM t WHERE id = $1"),
+    );
+}
+
+// PostgreSQL has WHEN NOT MATCHED BY SOURCE since version 17. The answers follow its manual.
+test "MERGE reaches the rows without a partner in the source" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE s (id INTEGER, y INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+        "INSERT INTO s VALUES (2, 200), (5, 500)",
+    });
+    defer session.deinit();
+    try session.run(
+        "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = y " ++
+            "WHEN NOT MATCHED BY SOURCE AND x > 30 THEN DELETE " ++
+            "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET x = t.x + 1 " ++
+            "WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (id, y)",
+    );
+    try session.expect("SELECT * FROM t ORDER BY id", "1|11;2|200;3|31;5|500");
+    try session.expectError(
+        error.AnalysisError,
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN UPDATE SET x = s.y",
+    );
+    try session.run("DELETE FROM s");
+    try session.run(
+        "MERGE INTO t USING s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE",
+    );
+    try session.expect("SELECT count(*) FROM t", "0");
+}
+
+test "MERGE keeps to the policies of the table" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE s (id INTEGER, x INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO s VALUES (2, 200), (3, 300)",
+        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY see ON t FOR SELECT USING (id < 3)",
+        "CREATE POLICY put ON t FOR INSERT WITH CHECK (x < 1000)",
+        "CREATE POLICY edit ON t FOR UPDATE USING (id = 2) WITH CHECK (x < 1000)",
+        "CREATE POLICY drop_it ON t FOR DELETE USING (id = 2)",
+    });
+    defer session.deinit();
+    const merge = "MERGE INTO t USING s ON t.id = s.id ";
+    try session.run(merge ++ "WHEN MATCHED THEN UPDATE SET x = s.x");
+    // The row with the id 3 is not visible, so it has no partner.
+    try session.expect("SELECT * FROM t", "1|10;2|200");
+    const violation = error.RlsPolicyViolation;
+    try session.expectError(violation, merge ++ "WHEN MATCHED THEN UPDATE SET x = 1000");
+    try session.expectError(
+        violation,
+        merge ++ "WHEN NOT MATCHED THEN INSERT VALUES (s.id + 7, 1000)",
+    );
+    const all = "MERGE INTO t USING (SELECT 1 AS id) AS s ON t.id = s.id ";
+    try session.expectError(violation, all ++ "WHEN MATCHED THEN UPDATE SET x = 1");
+    try session.expectError(violation, all ++ "WHEN MATCHED THEN DELETE");
+    try session.run(merge ++ "WHEN MATCHED THEN DELETE");
+    try session.expect("SELECT * FROM t", "1|10");
 }

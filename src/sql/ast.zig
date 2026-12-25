@@ -695,11 +695,13 @@ pub const MergeAction = union(enum) {
     update: struct {
         assignments: []const Assignment,
     },
-    delete: void,
+    delete,
     insert: struct {
         columns: ?[]const []const u8 = null,
         values: []const *const Expr,
     },
+    /// DO NOTHING
+    nothing,
 };
 
 /// MERGE WHEN clause
@@ -709,23 +711,11 @@ pub const MergeWhenClause = struct {
     action: MergeAction,
 };
 
-/// MERGE source (table or subquery)
-pub const MergeSource = union(enum) {
-    table: struct {
-        name: []const u8,
-        alias: ?[]const u8 = null,
-    },
-    subquery: struct {
-        select: *const SelectStmt,
-        alias: []const u8,
-    },
-};
-
 /// MERGE statement
 pub const MergeStmt = struct {
     target: []const u8,
     target_alias: ?[]const u8 = null,
-    source: MergeSource,
+    source: *const TableRef,
     on: *const Expr,
     when_clauses: []const MergeWhenClause,
 };

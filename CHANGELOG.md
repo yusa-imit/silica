@@ -181,6 +181,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **MERGE goes the way of INSERT, UPDATE and DELETE.** It had a way of its own, which left much out:
+  - It took deleted rows for partners, and rows of transactions that were not committed.
+  - It wrote rows that NOT NULL, CHECK, a generated column or a policy forbids, and gave columns no
+    DEFAULT. A wrong column name in SET was passed over, and one missing value ended the process.
+  - Of two rows with the same partner, it changed one. A row that would change twice is an error now.
+  - SET could not read the target (`x = t.x + s.x`). DO NOTHING, DEFAULT, INSERT DEFAULT VALUES and
+    any table reference as the source are new.
+- **A prepared statement did nothing for some statements and gave no error**: MERGE, CREATE VIEW,
+  ALTER TABLE, BEGIN and all others that are not SELECT, INSERT, UPDATE, DELETE, CREATE TABLE or DROP
+  TABLE. MERGE takes parameters now.
+- Division by zero in INSERT, UPDATE, DELETE and MERGE is `DivisionByZero` (SQLSTATE 22012), as in
+  SELECT.
 - **Aggregates, window functions and ORDER BY gave wrong answers without an error.** The result of a
   function was looked up by its name, so `SELECT sum(id), sum(x)` gave the first sum twice. Now:
   - Each aggregate and each window function has a value of its own, also within an expression, in

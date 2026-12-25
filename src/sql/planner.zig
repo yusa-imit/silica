@@ -411,6 +411,8 @@ pub const LogicalPlan = struct {
     returning: ?[]const ast.ResultColumn = null,
     /// Row-level locking clauses (FOR UPDATE / FOR SHARE ...)
     locking_clauses: []const ast.LockingClause = &.{},
+    /// The statement of a MERGE. `root` gives the rows of its source.
+    merge: ?*const ast.MergeStmt = null,
 };
 
 // ── Output Schema (for wire protocol Describe) ───────────────
@@ -788,6 +790,7 @@ pub fn deriveOutputSchema(
             }
             // If there IS a RETURNING clause, process it via the plan tree
         },
+        .merge,
         .create_table,
         .drop_table,
         .truncate_table,
@@ -815,6 +818,7 @@ pub const PlanType = enum {
     insert,
     update,
     delete,
+    merge,
     create_table,
     drop_table,
     truncate_table,
@@ -854,7 +858,7 @@ pub const Planner = struct {
             .insert => |s| self.planInsert(s),
             .update => |s| self.planUpdate(s),
             .delete => |s| self.planDelete(s),
-            .merge => self.planTransaction(), // handled early in engine
+            .merge => |s| self.planMerge(s),
             .create_table => |s| self.planCreateTable(s),
             .drop_table => |s| self.planDropTable(s),
             .create_index => |s| self.planCreateIndex(s),
@@ -1165,6 +1169,14 @@ pub const Planner = struct {
         } });
 
         return .{ .root = node, .plan_type = .update, .returning = stmt.returning };
+    }
+
+    fn planMerge(self: *Planner, stmt: ast.MergeStmt) PlanError!LogicalPlan {
+        return .{
+            .root = try self.planTableRef(stmt.source),
+            .plan_type = .merge,
+            .merge = try self.arena.create(ast.MergeStmt, stmt),
+        };
     }
 
     // ── DELETE planning ───────────────────────
