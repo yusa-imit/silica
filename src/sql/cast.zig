@@ -1032,6 +1032,29 @@ pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {
     });
 }
 
+/// An expression that has the value, and the type of it.
+pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
+    const target: ast.DataType = switch (value) {
+        .integer => |integer| return .{ .integer_literal = integer },
+        .real => |real| return .{ .float_literal = real },
+        .tsvector, .tsquery => |text| return .{ .string_literal = text },
+        .blob => |bytes| return .{ .blob_literal = bytes },
+        .null_value => return .null_literal,
+        .boolean => |boolean| return .{ .boolean_literal = boolean },
+        .array => |elements| return .{ .string_literal = try formatArray(arena, elements) },
+        .text => .type_text,
+        .date => .type_date,
+        .time => .type_time,
+        .timestamp => .type_timestamp,
+        .interval => .type_interval,
+        .numeric => .type_numeric,
+        .uuid => .type_uuid,
+    };
+    const text = try arena.create(ast.Expr);
+    text.* = .{ .string_literal = if (value == .text) value.text else try format(arena, value) };
+    return .{ .cast = .{ .expr = text, .target_type = target } };
+}
+
 pub fn formatArray(gpa: Allocator, elements: []const Value) error{OutOfMemory}![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(gpa);
