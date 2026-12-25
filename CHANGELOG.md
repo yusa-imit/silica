@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process. `OpenOptions.exclusive = false` brings the old behaviour back.
 - A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
   was `StorageError`.
+- **A doubled quote in a string literal is one quote.** `'it''s'` was stored as `it''s`, with both
+  quotes, and is `it's` now. Text that was stored before keeps its doubled quotes, so
+  `WHERE a = 'it''s'` no longer finds it. For each TEXT column that can hold such text, run once:
+  `UPDATE t SET a = replace(a, '''''', '''') WHERE a LIKE '%''''%'`. Text that a program bound as a
+  parameter was stored right, so leave those columns out.
 - Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
 - **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
   wherever there is a buffer pool. `BTree.create`, `HashIndex.create` and `GIN.create` make a new

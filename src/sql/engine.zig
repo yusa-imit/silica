@@ -5489,7 +5489,8 @@ pub const Database = struct {
         // Try parsing as quoted string: 'text'
         if (expr.len >= 2 and expr[0] == '\'' and expr[expr.len - 1] == '\'') {
             const inner = expr[1 .. expr.len - 1];
-            const text = allocator.dupe(u8, inner) catch return .null_value;
+            const text = std.mem.replaceOwned(u8, allocator, inner, "''", "'") catch
+                return .null_value;
             return .{ .text = text };
         }
 
@@ -10202,10 +10203,9 @@ pub const Database = struct {
                                     .{default_val.integer_literal},
                                 );
                             } else if (default_val.* == .string_literal) {
-                                default_expr = try std.fmt.allocPrint(
+                                default_expr = try tokenizer_mod.quoteString(
                                     self.allocator,
-                                    "'{s}'",
-                                    .{default_val.string_literal},
+                                    default_val.string_literal,
                                 );
                             }
                         },
@@ -10737,22 +10737,10 @@ pub const Database = struct {
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {
-                // Unquote the function body: parseStringLiteral returns WITH outer quotes
-                // but executor needs raw SQL. Strip ' delimiters and unescape '' -> '.
+                // The parser keeps the quotes of the body, and the executor needs its SQL.
                 var mutable_cf = cf;
-                if (cf.body.len >= 2 and cf.body[0] == '\'' and cf.body[cf.body.len - 1] == '\'') {
-                    const inner = cf.body[1 .. cf.body.len - 1];
-                    const unquoted = std.mem.replaceOwned(
-                        u8,
-                        infra_alloc.allocator(),
-                        inner,
-                        "''",
-                        "'",
-                    ) catch {
-                        return EngineError.OutOfMemory;
-                    };
-                    mutable_cf.body = unquoted;
-                }
+                mutable_cf.body =
+                    try tokenizer_mod.unquoteString(infra_alloc.allocator(), cf.body);
                 self.catalog.createFunction(mutable_cf) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => EngineError.TableAlreadyExists,
@@ -10779,22 +10767,10 @@ pub const Database = struct {
                 return .{ .message = "DROP FUNCTION" };
             },
             .create_trigger => |ct| {
-                // Unquote the trigger body: parseStringLiteral returns WITH outer quotes
-                // but exec() needs raw SQL. Strip ' delimiters and unescape '' -> '.
+                // The parser keeps the quotes of the body, and exec() needs its SQL.
                 var mutable_ct = ct;
-                if (ct.body.len >= 2 and ct.body[0] == '\'' and ct.body[ct.body.len - 1] == '\'') {
-                    const inner = ct.body[1 .. ct.body.len - 1];
-                    const unquoted = std.mem.replaceOwned(
-                        u8,
-                        infra_alloc.allocator(),
-                        inner,
-                        "''",
-                        "'",
-                    ) catch {
-                        return EngineError.OutOfMemory;
-                    };
-                    mutable_ct.body = unquoted;
-                }
+                mutable_ct.body =
+                    try tokenizer_mod.unquoteString(infra_alloc.allocator(), ct.body);
                 self.catalog.createTrigger(mutable_ct) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => EngineError.TableAlreadyExists,

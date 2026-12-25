@@ -1,6 +1,32 @@
 //! SQL tokenizer: splits SQL source text into `Token` values for `parser.zig`.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+/// The text that a string literal stands for: `'it''s'` is `it's`.
+/// `literal` is the lexeme of a `string_literal` token. The result borrows from it if no quote
+/// is doubled in it, and is allocated from `arena` otherwise.
+pub fn unquoteString(arena: Allocator, literal: []const u8) Allocator.Error![]const u8 {
+    assert(literal.len >= 2);
+    assert(literal[0] == '\'');
+    assert(literal[literal.len - 1] == '\'');
+    const inner = literal[1 .. literal.len - 1];
+    if (std.mem.findScalar(u8, inner, '\'') == null) return inner;
+    return std.mem.replaceOwned(u8, arena, inner, "''", "'");
+}
+
+/// The string literal that stands for `text`, the reverse of `unquoteString`.
+/// The caller owns the result.
+pub fn quoteString(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const quotes = std.mem.countScalar(u8, text, '\'');
+    const literal = try gpa.alloc(u8, text.len + quotes + 2);
+    literal[0] = '\'';
+    literal[literal.len - 1] = '\'';
+    const replaced = std.mem.replace(u8, text, "'", "''", literal[1 .. literal.len - 1]);
+    assert(replaced == quotes);
+    return literal;
+}
 
 /// SQL token types
 pub const TokenType = enum {
@@ -1156,6 +1182,24 @@ test "string literals" {
     try expectSingleToken("'hello'", .string_literal, "'hello'");
     try expectSingleToken("''", .string_literal, "''");
     try expectSingleToken("'it''s'", .string_literal, "'it''s'");
+}
+
+test "a string literal and its text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_][2][]const u8{
+        .{ "''", "" },
+        .{ "'hello'", "hello" },
+        .{ "'it''s'", "it's" },
+        .{ "''''", "'" },
+        .{ "''''''", "''" },
+        .{ "'''a'''", "'a'" },
+    };
+    for (cases) |case| {
+        const literal, const text = case;
+        try std.testing.expectEqualStrings(text, try unquoteString(arena.allocator(), literal));
+        try std.testing.expectEqualStrings(literal, try quoteString(arena.allocator(), text));
+    }
 }
 
 test "unterminated string" {
