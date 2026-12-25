@@ -169,6 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   but not written to the main file yet. `.save` of a database in memory stored values such as dates
   as NULL and left out views and triggers; it is an exact copy now. Neither works in the middle of a
   transaction, nor if the `-wal` file of an earlier database with the new name is there.
+- **Server: the statements of all clients shared one transaction**: while a client was in a
+  transaction, INSERTs of the others reported success and were lost when it rolled back, or when it
+  disconnected and the server was killed later. They now wait for the transaction to end, for up to 5
+  seconds, and then fail with SQLSTATE `55P03`. The transaction of a client that disconnects is
+  rolled back, and `ReadyForQuery` reports the real status of the transaction.
 - **Commits in a WAL file were ignored without `wal_mode`**: after a process with `wal_mode` was
   killed, a process without it did not see its last commits and could damage the file. `open` now
   puts them into the main file whatever the option says.

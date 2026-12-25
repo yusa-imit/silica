@@ -11,6 +11,7 @@
 //! Reference: https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-SIMPLE-QUERY
 
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
 const silica = @import("silica");
@@ -18,6 +19,8 @@ const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
 const PreparedPlan = silica.engine.PreparedStatement;
 const Value = silica.executor.Value;
+
+const log = std.log.scoped(.connection);
 
 /// Prepared statement information
 const PreparedStatement = struct {
@@ -116,7 +119,11 @@ pub const SessionState = struct {
 pub const Connection = struct {
     allocator: Allocator,
     db: *Database,
+    /// See `endStatement`. If this is not `idle`, the open transaction of `db` is the one of this
+    /// connection.
     transaction_status: wire.TransactionStatus,
+    /// How long a statement waits for the transaction of another connection to end.
+    transaction_wait_ms: u32 = 5000,
     prepared_statements: std.StringHashMapUnmanaged(PreparedStatement),
     portals: std.StringHashMapUnmanaged(Portal),
     session: SessionState,
@@ -138,6 +145,8 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
+        self.rollBackOpenTransaction();
+
         // Clean up prepared statements (keys are owned copies made in handleParse)
         var stmt_iter = self.prepared_statements.iterator();
         while (stmt_iter.next()) |entry| {
@@ -158,6 +167,48 @@ pub const Connection = struct {
         self.session.deinit();
     }
 
+    /// Take the database for one statement. Its rows are read from the buffer pool that all
+    /// connections share, so the caller holds the database until the result is closed.
+    ///
+    /// The connections also share the only transaction that a `Database` can have. While another
+    /// one has it, a statement of this one would become a part of it: it would report success, and
+    /// go away if the other client rolls back or disconnects. So it waits.
+    fn beginStatement(self: *Connection) !Database.Exclusive {
+        const io = self.db.io;
+        const start = Io.Clock.awake.now(io);
+        while (true) {
+            const db = self.db.acquire();
+            if (self.transaction_status != .idle or self.db.current_txn == null) return db;
+            db.release();
+            const waited_ms = start.untilNow(io, .awake).toMilliseconds();
+            if (waited_ms >= self.transaction_wait_ms) return error.TransactionInProgress;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
+    /// Note whether the statement has begun or ended a transaction. Call it before the client gets
+    /// the answer, which tells it too.
+    fn endStatement(self: *Connection) void {
+        self.transaction_status = if (self.db.current_txn == null)
+            .idle
+        else if (self.db.isTransactionFailed())
+            .failed_transaction
+        else
+            .in_transaction;
+    }
+
+    /// The client is gone, so nobody can commit its transaction any more.
+    fn rollBackOpenTransaction(self: *Connection) void {
+        if (self.transaction_status == .idle) return;
+        const db = self.db.acquire();
+        defer db.release();
+        var result = db.execSQL("ROLLBACK") catch |err| {
+            log.warn("cannot roll back the transaction of a closed connection: {t}", .{err});
+            return;
+        };
+        result.close(self.allocator);
+    }
+
     /// Handle simple query protocol
     /// Reads a Query message, executes it, and writes the response
     ///
@@ -168,17 +219,13 @@ pub const Connection = struct {
         query_msg: wire.Query,
         writer: anytype,
     ) !void {
-        // Rows are read from the buffer pool that all connections share, so hold the database
-        // until the result is closed.
-        const db = self.db.acquire();
+        const db = self.beginStatement() catch |err| return self.sendError(writer, err);
         defer db.release();
 
         // Execute query
-        var result = db.execSQL(query_msg.query) catch |err| {
-            // Send error response
-            try self.sendError(writer, err);
-            return;
-        };
+        const outcome = db.execSQL(query_msg.query);
+        self.endStatement();
+        var result = outcome catch |err| return self.sendError(writer, err);
         defer result.close(self.allocator);
 
         // Determine if query returns rows
@@ -335,8 +382,7 @@ pub const Connection = struct {
             return;
         };
 
-        // Hold the database until the result is closed; see `handleSimpleQuery`.
-        const db = self.db.acquire();
+        const db = self.beginStatement() catch |err| return self.sendError(writer, err);
         defer db.release();
 
         // The plan of the statement has to outlive the result: reading rows evaluates its WHERE.
@@ -344,14 +390,9 @@ pub const Connection = struct {
         defer if (prepared_stmt) |*prepared| prepared.close();
 
         // Execute query with parameter substitution
-        var result = blk: {
+        const outcome = blk: {
             // If no parameters, use simple execSQL
-            if (portal.param_values.len == 0) {
-                break :blk db.execSQL(stmt.query) catch |err| {
-                    try self.sendError(writer, err);
-                    return;
-                };
-            }
+            if (portal.param_values.len == 0) break :blk db.execSQL(stmt.query);
 
             // Otherwise, use prepare/bind/execute for parameter substitution
             prepared_stmt = db.prepare(self.allocator, stmt.query) catch |err| {
@@ -377,11 +418,10 @@ pub const Connection = struct {
             }
 
             // Execute prepared statement
-            break :blk db.execute(&prepared_stmt.?) catch |err| {
-                try self.sendError(writer, err);
-                return;
-            };
+            break :blk db.execute(&prepared_stmt.?);
         };
+        self.endStatement();
+        var result = outcome catch |err| return self.sendError(writer, err);
         defer result.close(self.allocator);
 
         // Send results with row limit
@@ -782,6 +822,7 @@ pub const Connection = struct {
             error.TableAlreadyExists => "42P07", // duplicate_table
             error.SerializationFailure => "40001", // serialization_failure
             error.DeadlockDetected => "40P01", // deadlock_detected
+            error.TransactionInProgress => "55P03", // lock_not_available
             else => "XX000", // internal_error
         };
     }
@@ -798,6 +839,7 @@ pub const Connection = struct {
             error.StatementNotFound => "prepared statement does not exist",
             error.PortalNotFound => "portal does not exist",
             error.ParameterCountMismatch => "wrong number of parameters",
+            error.TransactionInProgress => "another connection is in a transaction",
             else => "internal error",
         };
     }
