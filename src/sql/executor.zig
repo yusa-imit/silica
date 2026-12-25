@@ -1880,7 +1880,7 @@ pub const SubqueryEvaluator = struct {
         stmt: *const ast.SelectStmt,
         row: *const Row,
         needle: Value,
-    ) EvalError!bool,
+    ) EvalError!Truth,
 
     pub fn evalScalar(
         self: *const SubqueryEvaluator,
@@ -1904,10 +1904,102 @@ pub const SubqueryEvaluator = struct {
         stmt: *const ast.SelectStmt,
         row: *const Row,
         needle: Value,
-    ) EvalError!bool {
+    ) EvalError!Truth {
         return self.eval_contains_fn(self.ptr, allocator, stmt, row, needle);
     }
 };
+
+/// A truth value of SQL: true, false, or null for unknown. A comparison with NULL is unknown,
+/// and WHERE, ON and WHEN take a row only if their condition is true.
+pub const Truth = ?bool;
+
+/// The truth value of a condition that was evaluated to `value`.
+pub fn truthOf(value: Value) Truth {
+    return if (value == .null_value) null else value.isTruthy();
+}
+
+fn truthValue(truth: Truth) Value {
+    return if (truth) |is_true| .{ .boolean = is_true } else .null_value;
+}
+
+fn truthNot(truth: Truth) Truth {
+    return if (truth) |is_true| !is_true else null;
+}
+
+/// False if one side is false, whatever the other one is.
+pub fn truthAnd(left: Truth, right: Truth) Truth {
+    if (left == false or right == false) return false;
+    if (left == null or right == null) return null;
+    return true;
+}
+
+/// True if one side is true, whatever the other one is.
+pub fn truthOr(left: Truth, right: Truth) Truth {
+    return truthNot(truthAnd(truthNot(left), truthNot(right)));
+}
+
+/// Whether `left op right` holds, for a comparison operator.
+pub fn compareTruth(
+    allocator: Allocator,
+    op: ast.BinaryOp,
+    left: Value,
+    right: Value,
+) EvalError!Truth {
+    std.debug.assert(isComparisonOp(op));
+    const result = try evalBinaryOp(allocator, op, left, right);
+    defer result.free(allocator);
+    return truthOf(result);
+}
+
+/// `expr IN (list)`. A list with one subquery stands for the rows of the subquery.
+fn evalInList(
+    io: Io,
+    allocator: Allocator,
+    expr: *const ast.Expr,
+    list: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Truth {
+    const value = try evalExpr(io, allocator, expr, row, catalog);
+    defer value.free(allocator);
+
+    if (list.len == 1 and list[0].* == .subquery) {
+        const evaluator_ptr = if (catalog) |c| c.subquery_evaluator else null;
+        const evaluator: *SubqueryEvaluator =
+            @ptrCast(@alignCast(evaluator_ptr orelse return EvalError.UnsupportedExpression));
+        return evaluator.evalContains(allocator, list[0].subquery, row, value);
+    }
+
+    var found: Truth = false;
+    for (list) |item_expr| {
+        const item = try evalExpr(io, allocator, item_expr, row, catalog);
+        defer item.free(allocator);
+        found = truthOr(found, try compareTruth(allocator, .equal, value, item));
+        if (found == true) break;
+    }
+    return found;
+}
+
+/// `expr op ANY(array)` and `expr op ALL(array)`: OR and AND over the elements.
+fn evalAnyAll(
+    allocator: Allocator,
+    quantifier: enum { any, all },
+    op: ast.BinaryOp,
+    value: Value,
+    elements: []const Value,
+) EvalError!Truth {
+    var truth: Truth = quantifier == .all;
+    for (elements) |element| {
+        const result = try evalBinaryOp(allocator, op, value, element);
+        defer result.free(allocator);
+        truth = switch (quantifier) {
+            .any => truthOr(truth, truthOf(result)),
+            .all => truthAnd(truth, truthOf(result)),
+        };
+        if (truth == (quantifier == .any)) break;
+    }
+    return truth;
+}
 
 /// Evaluates a simple (`CASE x WHEN ...`) or searched (`CASE WHEN cond ...`) CASE expression.
 fn evalCaseExpr(
@@ -1925,7 +2017,7 @@ fn evalCaseExpr(
         for (ce.when_clauses) |wc| {
             const when_val = try evalExpr(io, allocator, wc.condition, row, catalog);
             defer when_val.free(allocator);
-            if (op_val.eql(when_val)) {
+            if (try compareTruth(allocator, .equal, op_val, when_val) == true) {
                 return evalExpr(io, allocator, wc.result, row, catalog);
             }
         }
@@ -2035,47 +2127,16 @@ pub fn evalExpr(
             defer low.free(allocator);
             const high = try evalExpr(io, allocator, bt.high, row, catalog);
             defer high.free(allocator);
-            const in_range = val.compare(low) != .lt and val.compare(high) != .gt;
-            return .{ .boolean = if (bt.negated) !in_range else in_range };
+            const in_range = truthAnd(
+                try compareTruth(allocator, .greater_than_or_equal, val, low),
+                try compareTruth(allocator, .less_than_or_equal, val, high),
+            );
+            return truthValue(if (bt.negated) truthNot(in_range) else in_range);
         },
 
         .in_list => |il| {
-            const val = try evalExpr(io, allocator, il.expr, row, catalog);
-            defer val.free(allocator);
-            // Special case: IN (subquery) — single-item list containing a subquery
-            if (il.list.len == 1 and il.list[0].* == .subquery) {
-                const cat = catalog orelse return .{ .boolean = il.negated };
-                const ev_ptr = cat.subquery_evaluator orelse return .{ .boolean = il.negated };
-                const evaluator: *SubqueryEvaluator = @ptrCast(@alignCast(ev_ptr));
-                const found = evaluator.evalContains(
-                    allocator,
-                    il.list[0].subquery,
-                    row,
-                    val,
-                ) catch return .{ .boolean = il.negated };
-                return .{ .boolean = if (il.negated) !found else found };
-            }
-            var found = false;
-            var has_unknown = false;
-            for (il.list) |item| {
-                const item_val = try evalExpr(io, allocator, item, row, catalog);
-                defer item_val.free(allocator);
-                // Row constructor IN: use SQL NULL semantics (element-wise)
-                if (val == .array and item_val == .array) {
-                    const cmp = evalRowComparison(.equal, val.array, item_val.array);
-                    if (cmp == .boolean and cmp.boolean) {
-                        found = true;
-                        break;
-                    }
-                    if (cmp == .null_value) has_unknown = true;
-                } else if (val.eql(item_val)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (found) return .{ .boolean = !il.negated };
-            if (has_unknown) return .null_value;
-            return .{ .boolean = il.negated };
+            const found = try evalInList(io, allocator, il.expr, il.list, row, catalog);
+            return truthValue(if (il.negated) truthNot(found) else found);
         },
 
         .like => |lk| {
@@ -2083,6 +2144,7 @@ pub fn evalExpr(
             defer val.free(allocator);
             const pat = try evalExpr(io, allocator, lk.pattern, row, catalog);
             defer pat.free(allocator);
+            if (val == .null_value or pat == .null_value) return .null_value;
             const text_val = switch (val) {
                 .text => |t| t,
                 else => return .{ .boolean = false },
@@ -2157,13 +2219,7 @@ pub fn evalExpr(
                 else => return .null_value, // ANY on non-array returns NULL
             };
 
-            // ANY: true if comparison holds for at least one element
-            for (arr) |elem| {
-                const cmp_result = try evalBinaryOp(allocator, any_expr.op, lhs, elem);
-                defer cmp_result.free(allocator);
-                if (cmp_result.isTruthy()) return Value{ .boolean = true };
-            }
-            return Value{ .boolean = false };
+            return truthValue(try evalAnyAll(allocator, .any, any_expr.op, lhs, arr));
         },
 
         .all => |all_expr| {
@@ -2177,13 +2233,7 @@ pub fn evalExpr(
                 else => return .null_value, // ALL on non-array returns NULL
             };
 
-            // ALL: true if comparison holds for all elements
-            for (arr) |elem| {
-                const cmp_result = try evalBinaryOp(allocator, all_expr.op, lhs, elem);
-                defer cmp_result.free(allocator);
-                if (!cmp_result.isTruthy()) return Value{ .boolean = false };
-            }
-            return Value{ .boolean = true };
+            return truthValue(try evalAnyAll(allocator, .all, all_expr.op, lhs, arr));
         },
 
         .subquery => |sel| {
@@ -2320,7 +2370,7 @@ fn evalUnaryOp(op: ast.UnaryOp, operand: Value) Value {
             .real => |v| .{ .real = -v },
             else => .null_value,
         },
-        .not => .{ .boolean = !operand.isTruthy() },
+        .not => truthValue(truthNot(truthOf(operand))),
         .bitwise_not => switch (operand) {
             .integer => |v| .{ .integer = ~v },
             else => .null_value,
@@ -3447,25 +3497,20 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
         return evalRowComparison(op, left.array, right.array);
     }
 
-    // NULL propagation for most ops
-    if (left == .null_value or right == .null_value) {
-        return switch (op) {
-            .@"and" => blk: {
-                // FALSE AND NULL = FALSE
-                if (left == .boolean and !left.boolean) break :blk Value{ .boolean = false };
-                if (right == .boolean and !right.boolean) break :blk Value{ .boolean = false };
-                break :blk Value.null_value;
-            },
-            .@"or" => blk: {
-                // TRUE OR NULL = TRUE
-                if (left == .boolean and left.boolean) break :blk Value{ .boolean = true };
-                if (right == .boolean and right.boolean) break :blk Value{ .boolean = true };
-                break :blk Value.null_value;
-            },
-            else => .null_value,
-        };
-    }
+    return switch (op) {
+        .@"and" => truthValue(truthAnd(truthOf(left), truthOf(right))),
+        .@"or" => truthValue(truthOr(truthOf(left), truthOf(right))),
+        else => if (left == .null_value or right == .null_value)
+            .null_value
+        else
+            evalValueOp(allocator, op, left, right),
+    };
+}
 
+/// The operators that need two values, all except AND and OR.
+fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value) EvalError!Value {
+    std.debug.assert(left != .null_value);
+    std.debug.assert(right != .null_value);
     return switch (op) {
         // Arithmetic
         .add => evalArithmetic(left, right, .add),
@@ -3495,54 +3540,13 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
         .less_than_or_equal => .{ .boolean = left.compare(right) != .gt },
         .greater_than_or_equal => .{ .boolean = left.compare(right) != .lt },
 
-        // Logical
-        .@"and" => .{ .boolean = left.isTruthy() and right.isTruthy() },
-        .@"or" => .{ .boolean = left.isTruthy() or right.isTruthy() },
+        .@"and", .@"or" => unreachable, // `evalBinaryOp` answers these.
 
-        // String concatenation
-        .concat => blk: {
-            const l = switch (left) {
-                .text => |t| t,
-                else => break :blk Value.null_value,
-            };
-            const r = switch (right) {
-                .text => |t| t,
-                else => break :blk Value.null_value,
-            };
-            const result = allocator.alloc(u8, l.len + r.len) catch return EvalError.OutOfMemory;
-            @memcpy(result[0..l.len], l);
-            @memcpy(result[l.len..], r);
-            break :blk Value{ .text = result };
-        },
+        .concat => evalConcat(allocator, left, right),
 
-        // Bitwise
-        .bitwise_and => switch (left) {
-            .integer => |a| switch (right) {
-                .integer => |b| Value{ .integer = a & b },
-                else => .null_value,
-            },
-            else => .null_value,
-        },
-        .bitwise_or => switch (left) {
-            .integer => |a| switch (right) {
-                .integer => |b| Value{ .integer = a | b },
-                else => .null_value,
-            },
-            else => .null_value,
-        },
-        .left_shift => switch (left) {
-            .integer => |a| switch (right) {
-                .integer => |b| Value{ .integer = if (b >= 0 and b < 64) a << @intCast(b) else 0 },
-                else => .null_value,
-            },
-            else => .null_value,
-        },
-        .right_shift => switch (left) {
-            .integer => |a| switch (right) {
-                .integer => |b| Value{ .integer = if (b >= 0 and b < 64) a >> @intCast(b) else 0 },
-                else => .null_value,
-            },
-            else => .null_value,
+        .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
+            if (left != .integer or right != .integer) return .null_value;
+            return .{ .integer = evalBitwise(op, left.integer, right.integer) };
         },
 
         // JSON operators (basic implementations)
@@ -3559,6 +3563,23 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
 
         // Full-text search
         .ts_match => evalTsMatch(left, right),
+    };
+}
+
+/// `left || right` for two texts, and NULL for anything else.
+fn evalConcat(allocator: Allocator, left: Value, right: Value) EvalError!Value {
+    if (left != .text or right != .text) return .null_value;
+    return .{ .text = try std.mem.concat(allocator, u8, &.{ left.text, right.text }) };
+}
+
+fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
+    const is_shift_in_range = right >= 0 and right < 64;
+    return switch (op) {
+        .bitwise_and => left & right,
+        .bitwise_or => left | right,
+        .left_shift => if (is_shift_in_range) left << @intCast(right) else 0,
+        .right_shift => if (is_shift_in_range) left >> @intCast(right) else 0,
+        else => unreachable, // The caller has only these four.
     };
 }
 

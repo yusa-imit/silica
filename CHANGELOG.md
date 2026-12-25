@@ -197,6 +197,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forever. It says so when the last statement has no `;` and was not executed.
 - `LIMIT` after `FOR UPDATE` works, as in `... FOR UPDATE SKIP LOCKED LIMIT 1`. It was left out, and
   every row was locked. So does `OFFSET` before `LIMIT`.
+- **NULL in a condition counted as false or as a value.** `NOT`, `BETWEEN`, `IN`, `LIKE`, `ANY`,
+  `ALL` and `CASE x WHEN` answer NULL now where the SQL standard does. `DELETE FROM t WHERE NOT (k =
+  1)` deleted the rows whose `k` is NULL, and `k NOT IN (2, NULL)` took rows that it must not.
+- `x IN (SELECT ...)` with a subquery that fails is an error. It was an empty result.
+- **INSERT put values into the wrong columns.** `INSERT INTO t (b, a) VALUES (1, 2)` stored the values
+  in the order of the table instead of the order of the names, without an error, if no column of the
+  table was a PRIMARY KEY, NOT NULL, SERIAL, a DEFAULT or generated. A view on top of a table had the
+  same problem. Rows that are swapped already cannot be told from others: check the tables of that
+  kind that were filled with a column list in another order than CREATE TABLE.
+- A column that INSERT or UPDATE names twice is an error, as is a value for a generated column in an
+  INSERT without column names. The last one won, or the value was dropped.
+- A generated column that reads a SERIAL column was NULL.
 - A file could not be opened when the process that made it was killed after the first write.
 - A transaction with more than 65,535 statements, those of triggers included, did not see its own
   rows from there on: a trigger that counts missed rows. The limit is 16,777,215 now, and the
