@@ -82,6 +82,10 @@ fn computeFrameChecksum(page_id: u32, salt_1: u32, salt_2: u32, page_data: []con
 // ════════════════════════════════
 
 test "fuzz: WAL header with random magic bytes rejects invalid magic" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -135,6 +139,10 @@ test "fuzz: WAL header with random magic bytes rejects invalid magic" {
 }
 
 test "fuzz: WAL header with random version numbers rejects unsupported versions" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -190,6 +198,10 @@ test "fuzz: WAL header with random version numbers rejects unsupported versions"
 }
 
 test "fuzz: WAL header with corrupted checksum is rejected" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -240,6 +252,10 @@ test "fuzz: WAL header with corrupted checksum is rejected" {
 }
 
 test "fuzz: WAL header with mismatched page sizes is rejected" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

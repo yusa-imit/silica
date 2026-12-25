@@ -160,6 +160,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **A commit that failed was reported as a success**: with `wal_mode`, a full disk or an error of
+  the disk at COMMIT went unnoticed, and the rows were gone after a reopen. The statement or the
+  COMMIT now fails with `StorageError`, and the database goes back to its last commit and stays
+  usable. If the disk does not let it go back either, every statement fails until the database is
+  opened again, which finds the last commit in the file.
+- In a transaction, an error of the disk undoes the whole transaction. The statements after it fail
+  with `TransactionError` until ROLLBACK, and COMMIT fails.
+- CREATE, DROP and ALTER inside a transaction were committed at once with `wal_mode`, together with
+  everything that the transaction had changed. They now wait for its COMMIT. ROLLBACK still does not
+  take them back.
+- A WAL file that cannot be read because of an error of the disk was deleted at `open`, and the
+  commits in it were lost. `open` now fails. A file that is not a WAL of the database is renamed to
+  `<database>-wal.bak`.
+- The first commit after a WAL file was made could be lost in a power cut, because the entry of the
+  file in its directory was not on the disk. Commits that `open` found in a WAL file were not
+  flushed before they were written to the main file.
+- VACUUM reported success when it could not write.
+- ROLLBACK and ROLLBACK TO SAVEPOINT did not take back the rows of a table that was renamed in the
+  same transaction. Deleted rows were gone, and inserted ones stayed.
+- After a WAL file with another page size was found at `open`, the next one could not be read either,
+  and its commits were lost when the process was killed.
 - **DELETE and UPDATE did nothing after a reopen**: a new process began again with the first
   transaction ID and did not see the rows of earlier processes. DELETE and UPDATE reported success
   and changed nothing, and `BEGIN; SELECT` found no rows. The file now stores the next transaction

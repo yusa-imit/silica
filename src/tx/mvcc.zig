@@ -486,6 +486,17 @@ pub const TransactionManager = struct {
         info.current_cid = cid;
     }
 
+    /// Whether `commit` would succeed now. For a caller that has to make the changes durable
+    /// first: afterwards it is too late for a serialization failure.
+    pub fn checkCommit(self: *TransactionManager, io: Io, xid: u32) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const info = self.active_txns.getPtr(xid) orelse return error.TransactionNotFound;
+        if (info.state != .active) return error.TransactionNotActive;
+        if (info.isolation == .serializable) try self.ssi_tracker.checkCommit(xid);
+    }
+
     /// Commit a transaction.
     pub fn commit(self: *TransactionManager, io: Io, xid: u32) !void {
         self.mutex.lockUncancelable(io);

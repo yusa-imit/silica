@@ -499,14 +499,10 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
     pos += 2;
 
     const columns = try allocator.alloc(ColumnInfo, col_count);
-    errdefer {
-        for (columns[0..col_count]) |col| allocator.free(col.name);
-        allocator.free(columns);
-    }
-
     var cols_initialized: usize = 0;
     errdefer {
         for (columns[0..cols_initialized]) |col| allocator.free(col.name);
+        allocator.free(columns);
     }
 
     for (columns) |*col| {

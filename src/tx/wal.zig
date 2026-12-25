@@ -9,12 +9,15 @@
 //! trailing frames are discarded.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const checksum_mod = @import("../util/checksum.zig");
 const page_mod = @import("../storage/page.zig");
 const Pager = page_mod.Pager;
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
+const assert = std.debug.assert;
+const log = std.log.scoped(.wal);
 
 // ── Constants ──────────────────────────
 
@@ -169,6 +172,17 @@ pub const Wal = struct {
     /// Number of committed frames.
     committed_frame_count: u32,
 
+    /// The file has frames after the committed ones that are not part of a transaction any more.
+    /// They have valid checksums. Written over in place, those that are left could become part of
+    /// the next transaction after a power cut, so `cutTail` comes first.
+    has_stale_tail: bool = false,
+
+    /// The file may have been longer before, and get that length back in a power cut.
+    is_length_durable: bool = true,
+
+    /// The entry of the WAL file in its directory is on the disk.
+    is_entry_durable: bool = true,
+
     /// Optional retention callback: queries minimum LSN that must be retained for replication.
     /// Returns null if nothing to retain (e.g., no active slots), or a packed `Lsn` (as u64)
     /// if retention is needed.
@@ -221,17 +235,47 @@ pub const Wal = struct {
         };
         wal.file = file;
 
-        // Attempt recovery
         wal.recover() catch |err| {
             file.close(io);
             wal.file = null;
-            // Canceled says nothing about the WAL: deleting it would lose committed transactions.
-            if (err == error.Canceled) return error.Canceled;
-            // Recovery failed — delete corrupt WAL and start fresh
-            std.Io.Dir.cwd().deleteFile(io, wal_path) catch {};
+            switch (err) {
+                error.WalEmpty => try std.Io.Dir.cwd().deleteFile(io, wal_path),
+                error.InvalidWalMagic,
+                error.UnsupportedWalVersion,
+                error.WalHeaderCorrupt,
+                error.WalPageSizeMismatch,
+                => {
+                    log.warn("{s} is not a WAL of this database ({t})", .{ wal_path, err });
+                    try setAside(io, allocator, wal_path);
+                },
+                // An error of the disk or of the memory says nothing about the contents.
+                else => return err,
+            }
         };
 
         return wal;
+    }
+
+    /// Rename a WAL file that cannot be used. It may hold the only copy of a transaction, so it is
+    /// not deleted, and neither is one that was renamed before.
+    fn setAside(io: Io, allocator: Allocator, wal_path: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        var number: u32 = 1;
+        const new_path = while (true) : (number += 1) {
+            const path = if (number == 1)
+                try std.fmt.allocPrint(allocator, "{s}.bak", .{wal_path})
+            else
+                try std.fmt.allocPrint(allocator, "{s}.bak{d}", .{ wal_path, number });
+            errdefer allocator.free(path);
+            cwd.access(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => break path,
+                else => return err,
+            };
+            allocator.free(path);
+        };
+        defer allocator.free(new_path);
+        try cwd.rename(wal_path, cwd, new_path, io);
+        log.warn("it was renamed to {s}", .{new_path});
     }
 
     pub fn deinit(self: *Wal) void {
@@ -285,6 +329,7 @@ pub const Wal = struct {
         if (self.file == null) {
             try self.createWalFile();
         }
+        if (self.has_stale_tail) try self.cutTail();
         const file = self.file.?;
 
         // Build frame header
@@ -316,6 +361,10 @@ pub const Wal = struct {
     /// Commit the current transaction.
     /// Rewrites the last pending frame as a commit frame (with db_page_count set),
     /// fsyncs the WAL file, then promotes all pending frames to committed.
+    ///
+    /// After an error, the transaction is not committed and `rollback` has to follow. A second
+    /// `commit` is not enough: when an fsync fails, the kernel can drop the pages that it could
+    /// not write, and the next fsync succeeds without them.
     pub fn commit(self: *Wal, db_page_count: u32) !void {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -351,38 +400,77 @@ pub const Wal = struct {
         fh.serialize(&fh_buf);
         try file.writePositionalAll(self.io, &fh_buf, last_offset);
 
-        // Update WAL header frame count
+        try self.finishCommit(file);
+    }
+
+    /// Write the header, wait until the file is on the disk, and promote pending → committed.
+    fn finishCommit(self: *Wal, file: Io.File) !void {
+        // Nothing may fail once the transaction is on the disk.
+        try self.page_index.ensureUnusedCapacity(self.pending_index.count());
+
         self.header.frame_count = self.total_frame_count;
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
         self.header.serialize(&hdr_buf);
         try file.writePositionalAll(self.io, &hdr_buf, 0);
 
-        // fsync
-        try file.sync(self.io);
+        try self.syncAll(file);
 
-        // Promote pending → committed
         var it = self.pending_index.iterator();
         while (it.next()) |entry| {
-            try self.page_index.put(entry.key_ptr.*, entry.value_ptr.*);
+            self.page_index.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
         }
         self.pending_index.clearRetainingCapacity();
         self.committed_frame_count = self.total_frame_count;
     }
 
-    /// Rollback the current transaction — discard all pending frames.
-    pub fn rollback(self: *Wal) !void {
+    fn syncAll(self: *Wal, file: Io.File) !void {
+        // The entry comes first: when the file is durable, the transaction is.
+        if (!self.is_entry_durable) {
+            try syncDirectoryOf(self.io, self.wal_path);
+            self.is_entry_durable = true;
+        }
+        try file.sync(self.io);
+    }
+
+    /// Rollback the current transaction — discard all pending frames, also after a `commit` or
+    /// `writeFrame` that failed.
+    ///
+    /// Always works. If the frames cannot be cut off the file now, the next `writeFrame` has to.
+    pub fn rollback(self: *Wal) void {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        if (self.pending_index.count() == 0) return;
-
-        // Truncate WAL back to committed length
-        if (self.file) |file| {
-            const committed_end = self.frameOffset(self.committed_frame_count);
-            try file.setLength(self.io, committed_end);
-        }
 
         self.pending_index.clearRetainingCapacity();
         self.total_frame_count = self.committed_frame_count;
+        self.header.frame_count = self.committed_frame_count;
+        // Also with no pending frame: one can be in the file partly.
+        if (self.file == null) return;
+        self.has_stale_tail = true;
+        self.cutTail() catch |err| {
+            log.warn("cannot shorten {s} now: {t}", .{ self.wal_path, err });
+        };
+    }
+
+    /// Whether the current transaction has written the page to the WAL.
+    pub fn isPending(self: *const Wal, page_id: u32) bool {
+        return self.pending_index.contains(page_id);
+    }
+
+    /// Remove what follows the committed frames from the file, on the disk too.
+    fn cutTail(self: *Wal) !void {
+        assert(self.pending_index.count() == 0);
+        const file = self.file.?;
+        const committed_end = self.frameOffset(self.committed_frame_count);
+        if (try file.length(self.io) > committed_end) {
+            self.is_length_durable = false;
+            try file.setLength(self.io, committed_end);
+        }
+        // Old frames that come back later would mix with new ones: they have the same salts.
+        if (!self.is_length_durable) {
+            try file.sync(self.io);
+            self.is_length_durable = true;
+        }
+        self.has_stale_tail = false;
     }
 
     /// Append a raw, already-formed frame (header + page data) verbatim to the WAL file.
@@ -399,6 +487,7 @@ pub const Wal = struct {
         if (self.file == null) {
             try self.createWalFile();
         }
+        if (self.has_stale_tail) try self.cutTail();
         const file = self.file.?;
 
         // Deserialize just the header to get page_id and check if commit
@@ -414,24 +503,7 @@ pub const Wal = struct {
         self.total_frame_count += 1;
 
         // If commit frame, promote pending → committed (same as commit() does)
-        if (fh.isCommit()) {
-            // Update WAL header frame count
-            self.header.frame_count = self.total_frame_count;
-            var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
-            self.header.serialize(&hdr_buf);
-            try file.writePositionalAll(self.io, &hdr_buf, 0);
-
-            // fsync
-            try file.sync(self.io);
-
-            // Promote pending → committed
-            var it = self.pending_index.iterator();
-            while (it.next()) |entry| {
-                try self.page_index.put(entry.key_ptr.*, entry.value_ptr.*);
-            }
-            self.pending_index.clearRetainingCapacity();
-            self.committed_frame_count = self.total_frame_count;
-        }
+        if (fh.isCommit()) try self.finishCommit(file);
     }
 
     // ── Read Path ─────────────────────────
@@ -530,7 +602,10 @@ pub const Wal = struct {
 
     /// Copy all committed WAL pages to the main DB file, then conditionally reset the WAL.
     /// If a retention callback is registered and reports a lagging replica, the flush happens
-    /// but truncation is deferred until the replica catches up.
+    /// but truncation is deferred until the replica catches up. So it is while a transaction has
+    /// pending frames.
+    ///
+    /// After an error, the WAL still has all committed pages.
     pub fn checkpoint(self: *Wal, pager: *Pager) !void {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
@@ -599,14 +674,14 @@ pub const Wal = struct {
             // Flush the pager's header page
             try pager.flushHeader();
 
-            // fsync main DB
-            pager.sync() catch {};
+            // The WAL has the only copy until all of this is on the disk.
+            try pager.sync();
         }
 
         // RECLAIM STEP (CONDITIONAL — may be deferred if retention callback reports replica
         // behind)
         // Decide whether to truncate the WAL based on retention callback
-        var should_reclaim = true;
+        var should_reclaim = self.pending_index.count() == 0;
 
         if (self.min_retained_lsn_fn) |retention_fn| {
             // setRetentionCallback/clearRetentionCallback always set or clear both fields
@@ -639,7 +714,8 @@ pub const Wal = struct {
                 @as(u64, @bitCast(Io.Clock.real.now(self.io).toMilliseconds())),
             );
             const random = rng.random();
-            new_header.salt_1 = random.int(u32);
+            // Never the salt of the frames that are in the file now, whatever the clock says.
+            new_header.salt_1 = self.header.salt_1 +% 1;
             new_header.salt_2 = random.int(u32);
 
             var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
@@ -663,16 +739,22 @@ pub const Wal = struct {
     // ── Recovery ─────────────────────────
 
     /// Rebuild page_index from committed transactions in the WAL file.
+    ///
+    /// `error.WalEmpty` means that no transaction was ever committed to the file: each commit
+    /// writes the header and waits until it is on the disk.
     fn recover(self: *Wal) !void {
         const file = self.file orelse return;
 
         // Read WAL header
         var hdr_buf: [WAL_HEADER_SIZE]u8 = undefined;
         const hdr_read = try file.readPositionalAll(self.io, &hdr_buf, 0);
-        if (hdr_read < WAL_HEADER_SIZE) return error.WalCorrupt;
+        if (hdr_read < WAL_HEADER_SIZE) return error.WalEmpty;
+        if (std.mem.allEqual(u8, &hdr_buf, 0)) return error.WalEmpty;
 
-        self.header = try WalHeader.deserialize(&hdr_buf);
-        if (self.header.page_size != self.page_size) return error.WalPageSizeMismatch;
+        // After an error, `self.header` must stay as it is: `createWalFile` uses it.
+        const header: WalHeader = try .deserialize(&hdr_buf);
+        if (header.page_size != self.page_size) return error.WalPageSizeMismatch;
+        self.header = header;
 
         // Scan frames
         var temp_index = std.AutoHashMap(u32, u32).init(self.allocator);
@@ -726,15 +808,16 @@ pub const Wal = struct {
 
         self.total_frame_count = self.committed_frame_count;
 
-        // Truncate any uncommitted trailing frames
-        if (self.committed_frame_count < frame_idx) {
-            const committed_end = WAL_HEADER_SIZE +
-                @as(u64, self.committed_frame_count) * frame_size;
-            try file.setLength(self.io, committed_end);
-        }
-
         // Update header frame_count
         self.header.frame_count = self.committed_frame_count;
+
+        // Remove what a transaction left that was not committed
+        try self.cutTail();
+
+        // The process that wrote these frames can have ended before its fsync. From here on they
+        // count as committed, and `checkpoint` relies on them while it writes to the main file.
+        self.is_entry_durable = false;
+        if (self.committed_frame_count > 0) try self.syncAll(file);
     }
 
     // ── Internal Helpers ───────────────────────
@@ -753,6 +836,7 @@ pub const Wal = struct {
     fn createWalFile(self: *Wal) !void {
         const file = try std.Io.Dir.cwd().createFile(self.io, self.wal_path, .{ .read = true });
         self.file = file;
+        self.is_entry_durable = false;
 
         // Generate random salts
         var rng = std.Random.DefaultPrng.init(
@@ -770,6 +854,24 @@ pub const Wal = struct {
     }
 };
 
+/// Make the entry of a new file in its directory durable: an fsync of the file does not. After a
+/// power cut, the file could be missing otherwise.
+fn syncDirectoryOf(io: Io, path: []const u8) !void {
+    // Windows cannot open a directory for this, and does not need it.
+    if (builtin.os.tag == .windows) return;
+    const directory = std.Io.Dir.cwd().openFile(
+        io,
+        std.fs.path.dirname(path) orelse ".",
+        .{},
+    ) catch |err| switch (err) {
+        // A directory can allow new files and not allow to be read. SQLite goes on as well.
+        error.AccessDenied, error.PermissionDenied => return,
+        else => return err,
+    };
+    defer directory.close(io);
+    try directory.sync(io);
+}
+
 /// Compute the frame checksum: CRC32C over the first 16 bytes of frame header
 /// fields (page_id, db_page_count=0, salt_1, salt_2) plus the page data.
 fn computeFrameChecksum(page_id: u32, salt_1: u32, salt_2: u32, page_data: []const u8) u32 {
@@ -785,6 +887,7 @@ fn computeFrameChecksum(page_id: u32, salt_1: u32, salt_2: u32, page_data: []con
 // ── Tests ────────────────────────────
 
 const testing = std.testing;
+const FaultyDisk = @import("faulty_disk.zig").FaultyDisk;
 
 test "WalHeader serialize/deserialize roundtrip" {
     const header = WalHeader{
@@ -993,7 +1096,7 @@ test "Wal rollback discards pending frames" {
     try wal.writeFrame(2, &page2);
     try testing.expectEqual(@as(u32, 2), wal.total_frame_count);
 
-    try wal.rollback();
+    wal.rollback();
     try testing.expectEqual(@as(u32, 1), wal.total_frame_count);
     try testing.expectEqual(@as(u32, 0), wal.pending_index.count());
 
@@ -1425,7 +1528,7 @@ test "Wal rollback with no pending frames is no-op" {
     defer wal.deinit();
 
     // Rollback without writing — should be a no-op
-    try wal.rollback();
+    wal.rollback();
     try testing.expectEqual(@as(u32, 0), wal.total_frame_count);
 }
 
@@ -1566,7 +1669,7 @@ test "Wal pending overrides committed for same page" {
     try testing.expectEqual(@as(u8, 0x99), buf[0]);
 
     // After rollback, should revert to committed version (0x11)
-    try wal.rollback();
+    wal.rollback();
     const found2 = try wal.readPage(1, &buf);
     try testing.expect(found2);
     try testing.expectEqual(@as(u8, 0x11), buf[0]);
@@ -1588,6 +1691,10 @@ test "Wal UnsupportedWalVersion error on invalid version" {
 }
 
 test "Wal WalPageSizeMismatch detected during recovery" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -2729,4 +2836,65 @@ test "Phase 6: checkpoint with retention callback reporting nothing to retain (n
     try testing.expectEqual(@as(u32, 0), wal.page_index.count());
 
     pager.deinit();
+}
+
+test "a WAL file with another page size does not harm the one that follows it" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    defer std.testing.log_level = log_level;
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir_path, "test.db" });
+    defer testing.allocator.free(path);
+
+    const page: [1024]u8 = @splat('p');
+    // Each one finds the WAL file of the one before, and none may be deleted.
+    for ([_]u32{ 512, 1024, 512 }) |page_size| {
+        var wal = try Wal.init(io, testing.allocator, path, page_size);
+        defer wal.deinit();
+        try testing.expectEqual(0, wal.committed_frame_count);
+        try wal.writeFrame(1, page[0..page_size]);
+        try wal.commit(1);
+    }
+    try tmp.dir.access(io, "test.db-wal.bak", .{});
+    try tmp.dir.access(io, "test.db-wal.bak2", .{});
+
+    var wal = try Wal.init(io, testing.allocator, path, 512);
+    defer wal.deinit();
+    try testing.expectEqual(1, wal.committed_frame_count);
+}
+
+test "frames that were cut off cannot come back when new ones are written" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // An error of the disk is logged as a warning.
+    defer std.testing.log_level = log_level;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir_path, "test.db" });
+    defer testing.allocator.free(path);
+    var disk: FaultyDisk = .init();
+    defer disk.deinit();
+
+    var wal = try Wal.init(disk.io(), testing.allocator, path, 512);
+    defer wal.deinit();
+    const page: [512]u8 = @splat('p');
+    try wal.writeFrame(1, &page);
+    try wal.commit(1);
+    try wal.writeFrame(2, &page);
+    disk.failNext(1, 1); // `rollback` can shorten the file, but not flush that.
+    wal.rollback();
+    try testing.expect(disk.hasFailed());
+    disk.failNext(0, 1);
+    // So the next one has to, before it writes.
+    try testing.expectError(error.InputOutput, wal.writeFrame(3, &page));
+    disk.heal();
+    try wal.writeFrame(3, &page);
+    try wal.commit(3);
 }

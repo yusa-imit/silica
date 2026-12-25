@@ -929,22 +929,26 @@ pub const BTree = struct {
         _ = child_is_left;
         const page_size = self.pager.page_size;
 
+        var is_merging = false; // `mergeInternal` unpins both pages.
         const left_frame = try self.pool.fetchPage(left_id);
+        errdefer if (!is_merging) self.pool.unpinPage(left_id, false);
         const left_header = try PageHeader.deserialize(left_frame.data[0..PAGE_HEADER_SIZE]);
         const left_count = left_header.cell_count;
 
         const right_frame = try self.pool.fetchPage(right_id);
+        errdefer if (!is_merging) self.pool.unpinPage(right_id, false);
         const right_header = try PageHeader.deserialize(right_frame.data[0..PAGE_HEADER_SIZE]);
         const right_count = right_header.cell_count;
 
         // Read separator key from parent
-        const parent_frame = try self.pool.fetchPage(parent_page_id);
-        const sep_cell = readInternalCell(parent_frame.data, page_size, sep_index);
-        // We need to copy the separator key since it references parent frame data
-        const sep_key_copy = try self.pager.allocator.alloc(u8, sep_cell.key.len);
+        const sep_key_copy = copy: {
+            const parent_frame = try self.pool.fetchPage(parent_page_id);
+            defer self.pool.unpinPage(parent_page_id, false);
+            const sep_cell = readInternalCell(parent_frame.data, page_size, sep_index);
+            // We need to copy the separator key since it references parent frame data
+            break :copy try self.pager.allocator.dupe(u8, sep_cell.key);
+        };
         defer self.pager.allocator.free(sep_key_copy);
-        @memcpy(sep_key_copy, sep_cell.key);
-        self.pool.unpinPage(parent_page_id, false);
 
         // Total cells = left_count + 1 (separator) + right_count
         const total: u32 = @as(u32, left_count) + 1 + @as(u32, right_count);
@@ -966,6 +970,7 @@ pub const BTree = struct {
 
         if (total_size <= usable) {
             // Can merge
+            is_merging = true;
             try self.mergeInternal(
                 left_frame,
                 right_frame,
@@ -1004,6 +1009,11 @@ pub const BTree = struct {
         sep_key: []const u8,
     ) anyerror!void {
         const page_size = self.pager.page_size;
+        var is_pinned = true;
+        errdefer if (is_pinned) {
+            self.pool.unpinPage(left_id, false);
+            self.pool.unpinPage(right_id, false);
+        };
 
         // Save both frames' data since cells reference frame data
         const saved_left = try self.pager.allocator.alloc(u8, page_size);
@@ -1047,14 +1057,11 @@ pub const BTree = struct {
                 @intCast(i),
                 cells[i].left_child,
                 cells[i].key,
-            ) catch {
-                self.pool.unpinPage(left_id, false);
-                self.pool.unpinPage(right_id, false);
-                return BTreeError.MergeError;
-            };
+            ) catch return BTreeError.MergeError;
         }
         setRightChild(left_frame.data, new_right_child);
 
+        is_pinned = false;
         self.pool.unpinPage(left_id, true);
         self.pool.unpinPage(right_id, false);
 

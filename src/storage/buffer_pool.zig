@@ -64,12 +64,20 @@ pub const BufferPool = struct {
     frames: []BufferFrame,
     /// Map from page_id → frame index for O(1) lookup.
     page_map: std.AutoHashMap(u32, u32),
-    /// Number of frames currently in use.
+    /// Number of frames that have been in use. Some of them can be in `free_frames`.
     frame_count: u32 = 0,
+    /// Frames below `frame_count` that hold no page. Has room for all, so adding one cannot fail.
+    free_frames: std.ArrayListUnmanaged(u32),
 
     // LRU cache: manages eviction order. Maps page_id → frame_index.
     // Only unpinned frames are tracked in the LRU.
     lru: zuda.containers.cache.LRUCache(u32, u32, std.hash_map.AutoContext(u32), null),
+
+    /// How often a page could not be read or written because of the disk or the memory. If this
+    /// has grown during a change, for example in the middle of a page split, then the pages do not
+    /// fit together, whether the caller got an error or not. Pages with wrong contents, as v1.0.x
+    /// left them, do not count.
+    failure_count: u64 = 0,
 
     // Stats
     hits: u64 = 0,
@@ -89,12 +97,14 @@ pub const BufferPool = struct {
             try self.pager.loadHeaderPage(header_page);
         }
         self.pager.is_header_in_wal = true;
+        self.pager.rememberHeader();
         self.wal = w;
     }
 
     pub fn init(allocator: std.mem.Allocator, pager: *Pager, capacity: u32) !BufferPool {
         const cap = if (capacity == 0) DEFAULT_POOL_SIZE else capacity;
 
+        const free_frames = try std.ArrayListUnmanaged(u32).initCapacity(allocator, cap);
         const frames = try allocator.alloc(BufferFrame, cap);
         for (frames) |*frame| {
             frame.* = BufferFrame{
@@ -115,19 +125,24 @@ pub const BufferPool = struct {
             .allocator = allocator,
             .capacity = cap,
             .frames = frames,
+            .free_frames = free_frames,
             .page_map = std.AutoHashMap(u32, u32).init(allocator),
             .lru = lru,
         };
     }
 
     pub fn deinit(self: *BufferPool) void {
-        // Flush all dirty pages before teardown
-        self.flushAll() catch {};
+        // Flush all dirty pages before teardown. With a WAL, `commit` has done that, and what is
+        // still dirty is not committed.
+        if (self.wal == null) self.flushAll() catch |err| {
+            log.err("changes are lost, writing them failed: {t}", .{err});
+        };
 
         for (self.frames) |*frame| {
             self.allocator.free(frame.data);
         }
         self.allocator.free(self.frames);
+        self.free_frames.deinit(self.allocator);
         self.page_map.deinit();
         self.lru.deinit();
     }
@@ -135,6 +150,10 @@ pub const BufferPool = struct {
     /// Fetch a page into the buffer pool and return a pinned frame.
     /// The caller MUST call `unpinPage` when done.
     pub fn fetchPage(self: *BufferPool, page_id: u32) !*BufferFrame {
+        return self.loadPage(page_id) catch |err| self.countFailure(err);
+    }
+
+    fn loadPage(self: *BufferPool, page_id: u32) !*BufferFrame {
         // Fast path: page already in pool
         if (self.page_map.get(page_id)) |frame_idx| {
             const frame = &self.frames[frame_idx];
@@ -149,23 +168,28 @@ pub const BufferPool = struct {
 
         // Miss — need to load from disk (or WAL)
         self.misses += 1;
-        const frame = try self.getEvictableFrame(page_id);
+        const frame = try self.getEvictableFrame();
+        errdefer self.freeFrame(frame);
 
         // Check WAL first for the latest version of this page
         const from_wal = if (self.wal) |w| try w.readPage(page_id, frame.data) else false;
         if (!from_wal) {
             try self.pager.readPage(page_id, frame.data);
         }
+        try self.page_map.put(page_id, self.frameIndex(frame));
         frame.page_id = page_id;
         frame.pin_count = 1;
         frame.is_dirty = false;
-        try self.page_map.put(page_id, self.frameIndex(frame));
         return frame;
     }
 
     /// Fetch a new page (just allocated) into the pool, without reading its old contents.
     /// The page buffer is zeroed. Caller MUST call `unpinPage` when done.
     pub fn fetchNewPage(self: *BufferPool, page_id: u32) !*BufferFrame {
+        return self.addPage(page_id) catch |err| self.countFailure(err);
+    }
+
+    fn addPage(self: *BufferPool, page_id: u32) !*BufferFrame {
         if (self.page_map.get(page_id)) |frame_idx| {
             // A reused page can still be cached. A second frame for it would be written in
             // addition to this one, and the old contents could win.
@@ -178,12 +202,13 @@ pub const BufferPool = struct {
             return cached;
         }
 
-        const frame = try self.getEvictableFrame(page_id);
+        const frame = try self.getEvictableFrame();
+        errdefer self.freeFrame(frame);
+        try self.page_map.put(page_id, self.frameIndex(frame));
         @memset(frame.data, 0);
         frame.page_id = page_id;
         frame.pin_count = 1;
         frame.is_dirty = true; // new page is dirty by definition
-        try self.page_map.put(page_id, self.frameIndex(frame));
         return frame;
     }
 
@@ -192,6 +217,10 @@ pub const BufferPool = struct {
     /// Allocate a page: the first one of the freelist, or a new one at the end of the file.
     /// Its contents are undefined. Use `fetchNewPage` to write to it.
     pub fn allocPage(self: *BufferPool) !u32 {
+        return self.takeFreePage() catch |err| self.countFailure(err);
+    }
+
+    fn takeFreePage(self: *BufferPool) !u32 {
         const page_id = self.pager.freelist_head;
         if (page_id == 0) return self.pager.extend();
 
@@ -220,7 +249,7 @@ pub const BufferPool = struct {
         page_mod.initFreePage(frame.data, page_id, next);
         self.unpinPage(page_id, true);
 
-        try self.pager.setFreelistHead(page_id);
+        self.pager.setFreelistHead(page_id) catch |err| return self.countFailure(err);
     }
 
     /// Read which page follows `page_id` on the freelist (0 = none).
@@ -286,9 +315,54 @@ pub const BufferPool = struct {
         }
     }
 
+    // ── Commit ──────────────
+
+    /// Commit all changes since the last commit to the WAL. When this returns, they are durable.
+    /// After an error, none is committed and `discardChanges` has to follow.
+    pub fn commit(self: *BufferPool) !void {
+        try self.flushAll();
+        try self.wal.?.commit(self.pager.page_count);
+        self.pager.rememberHeader();
+    }
+
+    /// Go back to the pages of the last commit. Writes nothing, so it works on a full disk.
+    ///
+    /// Only pages that somebody has pinned are read again. If that fails, their frames still have
+    /// the discarded contents, and the pool must not be used any more.
+    pub fn discardChanges(self: *BufferPool) !void {
+        const w = self.wal.?;
+        for (self.frames[0..self.frame_count]) |*frame| {
+            // These were changed, written to the WAL to make room, and read back.
+            if (frame.page_id != 0 and w.isPending(frame.page_id)) frame.is_dirty = true;
+        }
+        w.rollback();
+        self.pager.restoreHeader();
+
+        for (self.frames[0..self.frame_count]) |*frame| {
+            if (!frame.is_dirty) continue;
+            if (frame.pin_count > 0) {
+                try self.reloadFrame(frame);
+                continue;
+            }
+            _ = self.lru.remove(frame.page_id);
+            _ = self.page_map.remove(frame.page_id);
+            self.freeFrame(frame);
+        }
+    }
+
+    fn reloadFrame(self: *BufferPool, frame: *BufferFrame) !void {
+        if (frame.page_id >= self.pager.page_count) {
+            // The page did not exist at the last commit.
+            @memset(frame.data, 0);
+        } else if (!try self.wal.?.readPage(frame.page_id, frame.data)) {
+            try self.pager.readPage(frame.page_id, frame.data);
+        }
+        frame.is_dirty = false;
+    }
+
     /// Return the number of pages currently cached.
     pub fn pageCount(self: *const BufferPool) u32 {
-        return self.frame_count;
+        return self.frame_count - @as(u32, @intCast(self.free_frames.items.len));
     }
 
     /// Return true if the given page is currently in the pool.
@@ -296,11 +370,31 @@ pub const BufferPool = struct {
         return self.page_map.contains(page_id);
     }
 
+    fn countFailure(self: *BufferPool, err: anytype) @TypeOf(err) {
+        switch (@as(anyerror, err)) {
+            error.ChecksumMismatch,
+            error.InvalidPageType,
+            error.PageOutOfBounds,
+            error.IncompleteRead,
+            => {},
+            else => self.failure_count += 1,
+        }
+        return err;
+    }
+
     // ── Internal: LRU management ────────────────────
 
+    /// Mark a frame that holds no page as free.
+    fn freeFrame(self: *BufferPool, frame: *BufferFrame) void {
+        frame.page_id = 0;
+        frame.is_dirty = false;
+        frame.pin_count = 0;
+        self.free_frames.appendAssumeCapacity(self.frameIndex(frame));
+    }
+
     /// Find or allocate a frame for a new page. Evicts LRU if pool is full.
-    fn getEvictableFrame(self: *BufferPool, new_page_id: u32) !*BufferFrame {
-        _ = new_page_id;
+    fn getEvictableFrame(self: *BufferPool) !*BufferFrame {
+        if (self.free_frames.pop()) |idx| return &self.frames[idx];
         if (self.frame_count < self.capacity) {
             // Free frame available — use next slot
             const idx = self.frame_count;
@@ -329,17 +423,18 @@ pub const BufferPool = struct {
         }
 
         const victim_page_id = lru_victim_page_id.?;
-        const victim_idx = self.lru.remove(victim_page_id) orelse return error.BufferPoolFull;
+        const victim_idx = self.page_map.get(victim_page_id) orelse return error.BufferPoolFull;
         const victim = &self.frames[victim_idx];
 
-        // Flush if dirty
+        // Flush if dirty. After an error, the page is still in the pool.
         if (victim.is_dirty) {
             try self.writePageOut(victim.page_id, victim.data);
             victim.is_dirty = false;
         }
 
         // Remove old mapping
-        _ = self.page_map.remove(victim.page_id);
+        _ = self.lru.remove(victim_page_id);
+        _ = self.page_map.remove(victim_page_id);
 
         return victim;
     }

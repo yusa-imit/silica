@@ -4,6 +4,13 @@
 
 Lost data in v1.0.x, fixed after v1.0.1 and not released yet:
 
+### A commit that failed is reported as a success
+
+**Affects**: v1.0.0, v1.0.1, with `wal_mode`
+
+When the disk is full or has an error, COMMIT and statements outside a transaction can report
+success although nothing was saved.
+
 ### DELETE and UPDATE do nothing after a reopen
 
 **Affects**: v1.0.0, v1.0.1

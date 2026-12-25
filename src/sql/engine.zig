@@ -788,6 +788,9 @@ pub const TransactionContext = struct {
     undo_log: std.ArrayListUnmanaged(UndoRecord) = .empty,
     /// Allocator for savepoint stack and undo log.
     allocator: ?Allocator = null,
+    /// A statement failed and could not be taken back alone. No other statement can follow, and
+    /// COMMIT ends the transaction with an error. With a WAL, all of its changes are gone already.
+    is_failed: bool = false,
 
     pub fn deinit(self: *TransactionContext) void {
         if (self.snapshot) |*snap| snap.deinit();
@@ -797,6 +800,26 @@ pub const TransactionContext = struct {
             for (self.undo_log.items) |record| record.deinit(alloc);
             self.undo_log.deinit(alloc);
         }
+    }
+
+    /// The rows that the undo log is about are in a table with another name now.
+    fn renameTable(self: *TransactionContext, old_name: []const u8, new_name: []const u8) !void {
+        const alloc = self.allocator orelse return;
+        for (self.undo_log.items) |*record| {
+            if (!std.mem.eql(u8, record.table_name, old_name)) continue;
+            const table_name = try alloc.dupe(u8, new_name);
+            alloc.free(record.table_name);
+            record.table_name = table_name;
+        }
+    }
+
+    /// The pages do not have the changes any more: there is nothing to undo.
+    fn forgetChanges(self: *TransactionContext) void {
+        const alloc = self.allocator orelse return;
+        for (self.savepoints.items) |sp| alloc.free(sp.name);
+        self.savepoints.clearRetainingCapacity();
+        for (self.undo_log.items) |record| record.deinit(alloc);
+        self.undo_log.clearRetainingCapacity();
     }
 };
 
@@ -867,6 +890,9 @@ pub const PreparedStatement = struct {
 
     /// Unlocked implementation of execute, for callers that hold exec_mutex.
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
+        if (self.db.is_unusable) return error.StorageError;
+        if (self.db.isTransactionFailed()) return error.TransactionError;
+
         // Validate all parameters are bound
         for (self.bound_flags, 0..) |bound, i| {
             if (!bound) {
@@ -1355,6 +1381,10 @@ pub const Database = struct {
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
+    /// The pages in memory are neither those of the last commit nor those of the current
+    /// transaction, after more than one error of the disk. Every statement fails until the database
+    /// is opened again.
+    is_unusable: bool = false,
 
     /// Open or create a database file.
     pub fn open(
@@ -1384,24 +1414,23 @@ pub const Database = struct {
 
         const is_new = pager.page_count <= 1;
 
+        // Initialize WAL if requested
+        const wal_ptr: ?*Wal = if (opts.wal_mode) try allocator.create(Wal) else null;
+        errdefer if (wal_ptr) |w| allocator.destroy(w);
+        if (wal_ptr) |w| w.* = try Wal.init(io, allocator, path, pager.page_size);
+        errdefer if (wal_ptr) |w| w.deinit();
+
         const pool = try allocator.create(BufferPool);
         errdefer allocator.destroy(pool);
         pool.* = try BufferPool.init(allocator, pager, opts.cache_size);
         errdefer pool.deinit();
-
-        // Initialize WAL if requested
-        var wal_ptr: ?*Wal = null;
-        if (opts.wal_mode) {
-            const w = try allocator.create(Wal);
-            errdefer allocator.destroy(w);
-            w.* = try Wal.init(io, allocator, path, pager.page_size);
-            errdefer w.deinit();
-            try pool.setWal(w);
-            wal_ptr = w;
-        }
+        if (wal_ptr) |w| try pool.setWal(w);
 
         var cat = try Catalog.init(allocator, pool, is_new);
         _ = &cat;
+        // The catalog can have repaired a file of v1.0.x. A statement that fails goes back to the
+        // last commit, so that has to include the repair.
+        if (wal_ptr != null) try pool.commit();
 
         // Acquire shared TM for this database file path
         const tm = try global_tm_registry.acquire(io, path);
@@ -1495,6 +1524,9 @@ pub const Database = struct {
     }
 
     /// Close the database, flushing all dirty pages.
+    ///
+    /// With a WAL, everything that a statement has reported as committed is on the disk before
+    /// this. If the main file cannot be written now, the WAL file keeps it for the next `open`.
     pub fn close(self: *Database) void {
         // A transaction that is still open ends here. Its changes are in the pages already.
         if (self.current_txn != null) {
@@ -1516,15 +1548,20 @@ pub const Database = struct {
 
         // Checkpoint WAL before closing — writes committed pages to main DB
         if (self.wal) |w| {
-            self.commitWal() catch {};
-            w.checkpoint(self.pager) catch {};
-            w.deinit();
-            self.allocator.destroy(w);
-            // Clear WAL pointer so BufferPool.deinit doesn't try to use it
-            self.pool.wal = null;
+            if (!self.is_unusable) self.commitWal() catch |err| {
+                // Only the reserved XIDs from above: they stay unused.
+                log.warn("cannot give back transaction IDs of {s}: {t}", .{ w.wal_path, err });
+            };
+            w.checkpoint(self.pager) catch |err| {
+                log.warn("{s} still has changes for the next open: {t}", .{ w.wal_path, err });
+            };
         }
 
         self.pool.deinit();
+        if (self.wal) |w| {
+            w.deinit();
+            self.allocator.destroy(w);
+        }
         self.pager.deinit();
         self.allocator.destroy(self.pool);
         self.allocator.destroy(self.pager);
@@ -1810,6 +1847,11 @@ pub const Database = struct {
         return @as(usize, max) + 1;
     }
 
+    /// Whether the current transaction takes nothing but its end, after an error of the disk.
+    pub fn isTransactionFailed(self: *const Database) bool {
+        return if (self.current_txn) |txn| txn.is_failed else false;
+    }
+
     /// Execute a plan with bound parameters (used by PreparedStatement).
     fn executePlanWithParams(
         self: *Database,
@@ -1840,7 +1882,11 @@ pub const Database = struct {
             .ctes = plan.ctes,
         };
         // Pass execution_arena to executor — it will be freed in executor's defer block
-        return self.executePlan(execution_arena, substituted_plan);
+        const failure_count = self.pool.failure_count;
+        return self.finishStatement(
+            self.executePlan(execution_arena, substituted_plan),
+            failure_count,
+        );
     }
 
     /// Recursively substitute bind parameters in a PlanNode tree.
@@ -2254,6 +2300,7 @@ pub const Database = struct {
     pub fn beginTransaction(self: *Database, isolation: IsolationLevel) EngineError!void {
         // Already in a transaction
         if (self.current_txn != null) return EngineError.TransactionError;
+        if (self.is_unusable) return EngineError.StorageError;
 
         const xid = self.tm.begin(self.io, isolation) catch return EngineError.TransactionError;
         self.reserveXid(xid) catch {
@@ -2286,9 +2333,25 @@ pub const Database = struct {
         try self.pager.setNextXid(@min(xid +| block_size, mvcc_mod.MAX_XID + 1));
     }
 
-    /// Commit the current transaction.
+    /// Commit the current transaction. With a WAL, its changes are durable when this returns.
+    ///
+    /// After `StorageError`, `OutOfMemory` or `SerializationFailure`, the transaction has ended and
+    /// none of its changes are left. `TransactionError` means the same if a statement of the
+    /// transaction could not be taken back before.
     pub fn commitTransaction(self: *Database) EngineError!void {
         const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
+        if (txn.is_failed or self.is_unusable) {
+            self.rollbackTransaction() catch self.finishAborted();
+            return if (txn.is_failed) EngineError.TransactionError else EngineError.StorageError;
+        }
+
+        // The changes have to be durable before another transaction can see them. After that, the
+        // commit must not fail any more.
+        self.tm.checkCommit(self.io, txn.xid) catch |err| return self.failCommit(err);
+        self.commitWal() catch |err| {
+            self.finishAborted();
+            return err;
+        };
 
         // For RR/SERIALIZABLE: tm.commit() frees the snapshot in TransactionManager,
         // so clear our copy first to prevent double-free in ctx.deinit().
@@ -2296,16 +2359,8 @@ pub const Database = struct {
             self.current_txn.?.snapshot = null;
         }
         // TransactionManager.commit() handles SSI check and finishTransaction internally
-        self.tm.commit(self.io, txn.xid) catch |err| {
-            if (err == error.SerializationFailure) {
-                // Serialization failure — abort instead of commit
-                self.rollbackTransaction() catch self.finishAborted();
-                return EngineError.SerializationFailure;
-            }
-            return EngineError.TransactionError;
-        };
+        self.tm.commit(self.io, txn.xid) catch |err| return self.failCommit(err);
         self.lock_manager.releaseAllLocks(txn.xid);
-        self.commitWal() catch {};
         // Clean up savepoints and other transaction resources
         self.current_txn.?.deinit();
         self.current_txn = null;
@@ -2315,15 +2370,33 @@ pub const Database = struct {
         self.runAutoVacuumIfNeeded();
     }
 
-    /// Rollback the current transaction. If its changes cannot be taken back, for example because
-    /// the disk is full, the transaction stays open and the call can be repeated.
+    fn failCommit(self: *Database, err: anyerror) EngineError {
+        if (err != error.SerializationFailure) return EngineError.TransactionError;
+        // Serialization failure — abort instead of commit
+        self.rollbackTransaction() catch self.finishAborted();
+        return EngineError.SerializationFailure;
+    }
+
+    /// Rollback the current transaction.
+    ///
+    /// Without a WAL, its changes can be impossible to take back, for example because the disk is
+    /// full. Then the transaction stays open and the call can be repeated.
     pub fn rollbackTransaction(self: *Database) EngineError!void {
         if (self.current_txn == null) return EngineError.NoActiveTransaction;
+        if (self.is_unusable) return self.finishAborted();
+        const failure_count = self.pool.failure_count;
         // Replay undo log to physically revert all mutations (issue #125 step 8/8)
-        try self.undoTo(0);
-        // Not `Wal.rollback`: the undone pages replace those that the pool wrote to the WAL during
-        // the transaction. Without either, the file would have older ones.
-        self.commitWal() catch {};
+        if (self.undoTo(0)) {
+            if (self.hasPoolFailed(failure_count)) self.discardChanges();
+            // Not `Wal.rollback`: a schema change stays, and it is in the same pages.
+            self.commitWal() catch |err| {
+                // Now it is gone too, but so are the changes of the transaction.
+                log.warn("a ROLLBACK went back to the last commit: {t}", .{err});
+            };
+        } else |err| {
+            if (self.wal == null) return err;
+            self.discardChanges();
+        }
         self.finishAborted();
     }
 
@@ -2345,6 +2418,7 @@ pub const Database = struct {
     pub fn createSavepoint(self: *Database, name: []const u8) EngineError!void {
         var txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const alloc = txn.allocator orelse return EngineError.TransactionError;
+        if (txn.is_failed) return EngineError.TransactionError;
 
         // Get current CID to save the transaction's command position
         const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
@@ -2419,7 +2493,34 @@ pub const Database = struct {
 
         // Physically revert mutations after the savepoint. This ensures that rolled-back rows
         // are actually removed from storage, not just hidden by visibility rules.
+        const failure_count = self.pool.failure_count;
+        errdefer self.failTransaction();
         try self.undoTo(saved_undo_len);
+        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
+        txn.is_failed = false;
+    }
+
+    /// Whether the pages do not fit together since the pool had `failure_count`. Without a WAL
+    /// there are no others to go back to, so the answer would not help.
+    fn hasPoolFailed(self: *const Database, failure_count: u64) bool {
+        return self.wal != null and self.pool.failure_count != failure_count;
+    }
+
+    /// Whether a statement that failed with `err` can have left more behind than the undo log takes
+    /// back. That is about rows, and cannot repair a tree that was left in the middle of a split.
+    fn isBeyondUndo(self: *const Database, err: anyerror, failure_count: u64) bool {
+        if (self.hasPoolFailed(failure_count)) return true;
+        // DDL reports `StorageError` also where it ran out of memory.
+        return self.wal != null and (err == error.OutOfMemory or err == error.StorageError);
+    }
+
+    /// Let the current transaction accept nothing but its end.
+    fn failTransaction(self: *Database) void {
+        const txn = &self.current_txn.?;
+        txn.is_failed = true;
+        if (self.wal == null) return;
+        self.discardChanges();
+        txn.forgetChanges();
     }
 
     /// Record an undo entry for physical rollback (issue #125 fix).
@@ -2895,49 +2996,39 @@ pub const Database = struct {
 
         // Insert all collected rows into the new table
         if (result_rows.items.len > 0) {
-            var table_info = self.catalog.getTable(
-                ctas.name,
-            ) catch return EngineError.TableNotFound;
-            defer table_info.deinit(self.allocator);
-
-            var tx_created = false;
-            if (self.current_txn == null) {
-                try self.beginTransaction(.read_committed);
-                tx_created = true;
-            }
-            defer {
-                if (tx_created) {
-                    self.commitTransaction() catch {};
-                }
-            }
-
-            try self.ssiRegisterWrite(table_info.data_root_page_id);
-
-            var tree = BTree.init(self.pool, table_info.data_root_page_id);
-            var next_key: u64 = self.findNextRowKey(&tree) catch return EngineError.StorageError;
-
-            for (result_rows.items) |row_vals| {
-                // Serialize the row
-                const row_data = serializeRow(
-                    self.allocator,
-                    row_vals,
-                ) catch return EngineError.OutOfMemory;
-                defer self.allocator.free(row_data);
-
-                // Generate key: 8-byte big-endian u64
-                var key_buf: [8]u8 = undefined;
-                std.mem.writeInt(u64, &key_buf, next_key, .big);
-                const key = self.allocator.dupe(u8, &key_buf) catch return EngineError.OutOfMemory;
-                defer self.allocator.free(key);
-
-                // Insert into the tree
-                tree.insert(key, row_data) catch return EngineError.StorageError;
-                next_key += 1;
-            }
+            const statement = try self.beginWrite();
+            self.insertNewTableRows(ctas.name, result_rows.items) catch |err| {
+                try self.undoWrite(statement, err);
+                return err;
+            };
+            try self.finishWrite(statement);
         }
 
-        self.commitWal() catch {};
         return .{ .message = "CREATE TABLE" };
+    }
+
+    /// Insert the rows of CREATE TABLE AS. Nobody else can see the table yet, so they need no
+    /// MVCC header and no undo log.
+    fn insertNewTableRows(
+        self: *Database,
+        table_name: []const u8,
+        rows: []const []Value,
+    ) EngineError!void {
+        var table_info = self.catalog.getTable(table_name) catch return EngineError.TableNotFound;
+        defer table_info.deinit(self.allocator);
+        try self.ssiRegisterWrite(table_info.data_root_page_id);
+
+        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var next_key: u64 = self.findNextRowKey(&tree) catch return EngineError.StorageError;
+        for (rows) |row| {
+            const row_data = try serializeRow(self.allocator, row);
+            defer self.allocator.free(row_data);
+            // Generate key: 8-byte big-endian u64
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key, next_key, .big);
+            tree.insert(&key, row_data) catch return EngineError.StorageError;
+            next_key += 1;
+        }
     }
 
     fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
@@ -2951,7 +3042,7 @@ pub const Database = struct {
             _ = self.advanceStatementCid() catch {};
         }
 
-        const result = switch (plan.plan_type) {
+        var result = switch (plan.plan_type) {
             .select_query => self.executeSelect(arena, plan),
             .insert => self.executeInsert(arena, plan),
             .update => self.executeUpdate(arena, plan),
@@ -2964,17 +3055,48 @@ pub const Database = struct {
                 return .{ .message = "OK" };
             },
         } catch |err| {
-            if (statement) |started| try self.undoWrite(started);
+            if (statement) |started| try self.undoWrite(started, err);
             return err;
         };
 
-        if (statement) |started| {
-            try self.finishWrite(started);
-        } else if (self.current_txn == null and result.rows == null) {
-            // Non-DML auto-commit (DDL): commit WAL immediately
-            self.commitWal() catch {};
-        }
+        if (statement) |started| self.finishWrite(started) catch |err| {
+            result.close(self.allocator);
+            return err;
+        };
+        return result;
+    }
 
+    /// End a statement: outside a transaction, commit what it changed, or take it back if it
+    /// failed. Every statement goes through here, so none can report a success that is not durable.
+    ///
+    /// Within a transaction, all changes wait for its COMMIT, those of the schema too. Written
+    /// earlier, they would take the uncommitted rows in the same pages with them.
+    ///
+    /// `failure_count` is the one of the pool before the statement.
+    fn finishStatement(
+        self: *Database,
+        outcome: EngineError!QueryResult,
+        failure_count: u64,
+    ) EngineError!QueryResult {
+        var result = outcome catch |err| {
+            const failed = self.isBeyondUndo(err, failure_count);
+            if (self.current_txn) |txn| {
+                if (failed and !txn.is_failed) self.failTransaction();
+            } else if (self.wal != null) {
+                self.discardChanges();
+            }
+            return err;
+        };
+        // A SELECT has changed nothing. An INSERT with RETURNING has committed already.
+        if (result.rows != null) return result;
+
+        errdefer result.close(self.allocator);
+        if (self.hasPoolFailed(failure_count)) {
+            // Somebody has ignored an error of the disk.
+            if (self.current_txn != null) self.failTransaction() else self.discardChanges();
+            return EngineError.StorageError;
+        }
+        if (self.current_txn == null) try self.commitWal();
         return result;
     }
 
@@ -2984,32 +3106,65 @@ pub const Database = struct {
         /// writes go through TransactionManager with proper MVCC headers.
         implicit_txn: bool,
         undo_mark: usize,
+        /// See `BufferPool.failure_count`.
+        failure_count: u64,
     };
 
     fn beginWrite(self: *Database) EngineError!WriteStatement {
+        const failure_count = self.pool.failure_count;
         const implicit_txn = self.current_txn == null;
         if (implicit_txn) try self.beginTransaction(.read_committed);
-        return .{ .implicit_txn = implicit_txn, .undo_mark = self.undoMark() };
+        return .{
+            .implicit_txn = implicit_txn,
+            .undo_mark = self.undoMark(),
+            .failure_count = failure_count,
+        };
     }
 
     fn finishWrite(self: *Database, statement: WriteStatement) EngineError!void {
+        if (self.hasPoolFailed(statement.failure_count)) {
+            try self.undoWrite(statement, EngineError.StorageError);
+            return EngineError.StorageError;
+        }
         if (statement.implicit_txn) try self.commitTransaction();
     }
 
-    fn undoWrite(self: *Database, statement: WriteStatement) EngineError!void {
+    /// Take back what a statement that failed with `err` has changed.
+    fn undoWrite(self: *Database, statement: WriteStatement, err: anyerror) EngineError!void {
         if (statement.implicit_txn) {
-            self.rollbackTransaction() catch self.finishAborted();
-        } else {
-            try self.undoTo(statement.undo_mark);
+            if (self.wal == null) return self.rollbackTransaction() catch self.finishAborted();
+            // All that is not committed belongs to this statement.
+            self.discardChanges();
+            return self.finishAborted();
         }
+
+        const txn = &self.current_txn.?;
+        if (txn.is_failed) return;
+        if (self.isBeyondUndo(err, statement.failure_count)) return self.failTransaction();
+        errdefer self.failTransaction();
+        try self.undoTo(statement.undo_mark);
+        if (self.hasPoolFailed(statement.failure_count)) return EngineError.StorageError;
     }
 
-    /// Flush dirty buffer pool pages and commit the WAL transaction.
-    fn commitWal(self: *Database) !void {
-        if (self.wal) |w| {
-            try self.pool.flushAll();
-            try w.commit(self.pager.page_count);
-        }
+    /// Commit all changes to the WAL, if there is one. If that fails, none of them is left.
+    fn commitWal(self: *Database) EngineError!void {
+        if (self.wal == null) return;
+        self.pool.commit() catch |err| {
+            log.warn("commit failed: {t}", .{err});
+            self.discardChanges();
+            return switch (err) {
+                error.OutOfMemory => EngineError.OutOfMemory,
+                else => EngineError.StorageError,
+            };
+        };
+    }
+
+    /// Go back to the pages of the last commit. Only with a WAL.
+    fn discardChanges(self: *Database) void {
+        self.pool.discardChanges() catch |err| {
+            log.warn("cannot read the last commit, open the database again: {t}", .{err});
+            self.is_unusable = true;
+        };
     }
 
     // ── SELECT execution ───────────────────────
@@ -9941,6 +10096,7 @@ pub const Database = struct {
             },
             .rename_to => |new_name| {
                 try self.catalog.renameTable(stmt.table_name, new_name);
+                if (self.current_txn) |*txn| try txn.renameTable(stmt.table_name, new_name);
             },
             .alter_column => |ac| {
                 try self.catalog.alterColumn(
@@ -10132,6 +10288,12 @@ pub const Database = struct {
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
     fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
+        if (self.is_unusable) return EngineError.StorageError;
+        const failure_count = self.pool.failure_count;
+        return self.finishStatement(self.runSQL(sql), failure_count);
+    }
+
+    fn runSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
         // Reset schema arena from previous exec call
         _ = self.schema_arena.reset(.retain_capacity);
         // Set up subquery evaluation (lazy self-referential init)
@@ -10162,6 +10324,9 @@ pub const Database = struct {
 
         const maybe_stmt = p.parseStatement() catch return EngineError.ParseError;
         const stmt = maybe_stmt orelse return EngineError.ParseError;
+        if (self.isTransactionFailed() and stmt != .transaction) {
+            return EngineError.TransactionError;
+        }
 
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
@@ -10202,7 +10367,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
@@ -10228,7 +10392,6 @@ pub const Database = struct {
                 self.auto_vacuum.removeTable(dt.name);
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
@@ -10245,7 +10408,7 @@ pub const Database = struct {
                 const statement = try self.beginWrite();
                 for (tr.names) |table_name| {
                     self.truncateTable(table_name) catch |err| {
-                        try self.undoWrite(statement);
+                        try self.undoWrite(statement, err);
                         return if (err == error.TableNotFound)
                             EngineError.TableNotFound
                         else
@@ -10256,7 +10419,6 @@ pub const Database = struct {
 
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "TRUNCATE" };
             },
             .vacuum => |v| {
@@ -10379,7 +10541,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE VIEW" };
             },
             .drop_view => |dv| {
@@ -10392,7 +10553,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP VIEW" };
             },
             .create_type => |ct| {
@@ -10406,7 +10566,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE TYPE" };
             },
             .drop_type => |dt| {
@@ -10419,7 +10578,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP TYPE" };
             },
             .create_domain => |cd| {
@@ -10436,7 +10594,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE DOMAIN" };
             },
             .drop_domain => |dd| {
@@ -10449,7 +10606,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {
@@ -10478,7 +10634,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE FUNCTION" };
             },
             .drop_function => |df| {
@@ -10493,7 +10648,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP FUNCTION" };
             },
             .create_trigger => |ct| {
@@ -10522,7 +10676,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE TRIGGER" };
             },
             .drop_trigger => |dt| {
@@ -10535,7 +10688,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP TRIGGER" };
             },
             .alter_trigger => |at| {
@@ -10548,7 +10700,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "ALTER TRIGGER" };
             },
             .create_role => |cr| {
@@ -10561,7 +10712,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE ROLE" };
             },
             .drop_role => |dr| {
@@ -10574,7 +10724,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP ROLE" };
             },
             .alter_role => |ar| {
@@ -10587,7 +10736,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "ALTER ROLE" };
             },
             .grant => |g| {
@@ -10599,7 +10747,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "GRANT" };
             },
             .revoke => |r| {
@@ -10611,7 +10758,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "REVOKE" };
             },
             .grant_role => |g| {
@@ -10625,7 +10771,6 @@ pub const Database = struct {
                 }
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "GRANT" };
             },
             .revoke_role => |r| {
@@ -10639,7 +10784,6 @@ pub const Database = struct {
                 }
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "REVOKE" };
             },
             .create_policy => |cp| {
@@ -10652,7 +10796,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "CREATE POLICY" };
             },
             .drop_policy => |dp| {
@@ -10665,7 +10808,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP POLICY" };
             },
             .alter_table_rls => |rls| {
@@ -10676,7 +10818,6 @@ pub const Database = struct {
                 }
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "ALTER TABLE" };
             },
             .alter_table => |at| {
@@ -10704,7 +10845,6 @@ pub const Database = struct {
                 };
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "ALTER TABLE" };
             },
             .create_index => |ci| {
@@ -10846,7 +10986,6 @@ pub const Database = struct {
 
                 arena.?.deinit();
                 self.allocator.destroy(arena.?);
-                self.commitWal() catch {};
                 return .{ .message = "DROP INDEX" };
             },
             .reindex => |r| {
@@ -11051,7 +11190,7 @@ pub const Database = struct {
                 // MERGE is executed directly as a special DML operation
                 const statement = try self.beginWrite();
                 const result = self.executeMerge(arena.?, &m) catch |err| {
-                    try self.undoWrite(statement);
+                    try self.undoWrite(statement, err);
                     return err;
                 };
                 try self.finishWrite(statement);
@@ -11098,18 +11237,7 @@ pub const Database = struct {
 
         if (table_name) |name| {
             // Vacuum a specific table
-            var table_info = self.catalog.getTable(name) catch return EngineError.TableNotFound;
-            defer table_info.deinit(self.allocator);
-
-            _ = vacuum_mod.vacuumTable(
-                self.io,
-                self.allocator,
-                self.pool,
-                table_info.data_root_page_id,
-                self.tm,
-                &table_info,
-                &self.fsm,
-            ) catch return EngineError.StorageError;
+            _ = try self.vacuumAndCommit(name);
         } else {
             // Vacuum all tables
             const tables = self.catalog.listTables(
@@ -11120,29 +11248,46 @@ pub const Database = struct {
                 self.allocator.free(tables);
             }
 
+            var first_error: ?EngineError = null;
             for (tables) |tbl_name| {
-                var table_info = self.catalog.getTable(tbl_name) catch continue;
-                defer table_info.deinit(self.allocator);
-
-                _ = vacuum_mod.vacuumTable(
-                    self.io,
-                    self.allocator,
-                    self.pool,
-                    table_info.data_root_page_id,
-                    self.tm,
-                    &table_info,
-                    &self.fsm,
-                ) catch continue;
+                _ = self.vacuumAndCommit(tbl_name) catch |err| {
+                    if (first_error == null) first_error = err;
+                };
             }
+            if (first_error) |err| return err;
         }
 
         // Prune completed transactions after vacuuming
         // (must be after vacuum so isAborted() can detect aborted XIDs)
         self.tm.pruneCompleted();
 
-        self.commitWal() catch {};
-
         return .{ .message = "VACUUM" };
+    }
+
+    /// Vacuum a table and commit that. If it fails, the table is as it was, so that the next one
+    /// can follow.
+    fn vacuumAndCommit(self: *Database, name: []const u8) EngineError!vacuum_mod.VacuumResult {
+        assert(self.current_txn == null);
+        errdefer if (self.wal != null) self.discardChanges();
+        const failure_count = self.pool.failure_count;
+
+        var table_info = self.catalog.getTable(name) catch return EngineError.TableNotFound;
+        defer table_info.deinit(self.allocator);
+        const result = vacuum_mod.vacuumTable(
+            self.io,
+            self.allocator,
+            self.pool,
+            table_info.data_root_page_id,
+            self.tm,
+            &table_info,
+            &self.fsm,
+        ) catch |err| {
+            log.warn("cannot vacuum {s}: {t}", .{ name, err });
+            return EngineError.StorageError;
+        };
+        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
+        try self.commitWal();
+        return result;
     }
 
     // ── ANALYZE ──────────────────────────
@@ -11347,7 +11492,6 @@ pub const Database = struct {
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
         try self.fillIndex(&table_info, index);
         try self.addIndexToTable(&table_info, index);
-        self.commitWal() catch {};
 
         return .{ .message = message };
     }
@@ -11398,7 +11542,6 @@ pub const Database = struct {
             },
             .database => try self.reindexDatabase(),
         }
-        self.commitWal() catch {};
 
         return .{ .message = "REINDEX" };
     }
@@ -11467,12 +11610,15 @@ pub const Database = struct {
     /// Rebuild a single index from scratch.
     ///
     /// The new index is built beside the old one, and the catalog switches to it only once
-    /// it is complete. If the rebuild fails, the old index stays in use unchanged.
+    /// it is complete. If the rebuild fails, the old index stays in use unchanged. Outside a
+    /// transaction, each index is committed by itself, so that it stays when the next one fails.
     fn rebuildIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         old_index: catalog_mod.IndexInfo,
     ) EngineError!void {
+        const failure_count = self.pool.failure_count;
+        errdefer if (self.current_txn == null and self.wal != null) self.discardChanges();
         var new_index = old_index;
         if (old_index.index_type == .btree) {
             // As CREATE INDEX does. An index of v1.0.x has one row per value, unique or not, and
@@ -11487,6 +11633,8 @@ pub const Database = struct {
         try self.fillIndex(table_info, new_index);
         new_index.state = .valid;
         try self.storeRebuiltIndex(table_info.name, new_index);
+        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
+        if (self.current_txn == null) try self.commitWal();
     }
 
     /// Allocate a root page for an index and initialize it as an empty index.
@@ -11928,19 +12076,14 @@ pub const Database = struct {
 
         if (tables.len == 0) return;
 
-        for (tables) |tbl_name| {
-            var table_info = self.catalog.getTable(tbl_name) catch continue;
-            defer table_info.deinit(self.allocator);
+        // `vacuumAndCommit` takes care of its errors. They must not look like ones of the statement
+        // before this.
+        const failure_count = self.pool.failure_count;
+        defer self.pool.failure_count = failure_count;
 
-            const vac_result = vacuum_mod.vacuumTable(
-                self.io,
-                self.allocator,
-                self.pool,
-                table_info.data_root_page_id,
-                self.tm,
-                &table_info,
-                &self.fsm,
-            ) catch continue;
+        for (tables) |tbl_name| {
+            // The statement before this has committed. A table that fails is tried again later.
+            const vac_result = self.vacuumAndCommit(tbl_name) catch continue;
 
             // Report completion to reset counters
             self.auto_vacuum.reportVacuumComplete(tbl_name, vac_result);
@@ -11948,7 +12091,6 @@ pub const Database = struct {
 
         // Prune completed transactions after vacuuming
         self.tm.pruneCompleted();
-        self.commitWal() catch {};
     }
 
     // ── SchemaProvider adapter ─────────────────────
@@ -32894,42 +33036,47 @@ test "REINDEX brings an index of v1.0.x to the format of today" {
 
 test "REINDEX reports duplicates and keeps the old unique index" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
+    inline for (.{ false, true }) |wal_mode| {
+        var fixture: ReindexFixture = undefined;
+        try fixture.init(.{ .wal_mode = wal_mode });
+        defer fixture.deinit();
 
-    try fixture.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE, nick TEXT)");
-    try fixture.exec("CREATE INDEX idx_nick ON users (nick)");
-    try fixture.exec("INSERT INTO users VALUES (1, 'a@x', 'ann')");
-
-    // Store a copy of the row behind the indexes' back.
-    {
-        var table_info = try fixture.db.catalog.getTable("users");
-        defer table_info.deinit(testing.allocator);
-        var tree = BTree.init(fixture.db.pool, table_info.data_root_page_id);
-        const row_key: [8]u8 = @splat(0);
-        const row = (try tree.get(testing.allocator, &row_key)).?;
-        defer testing.allocator.free(row);
-        try tree.insert(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 1 }, row);
-    }
-
-    var before = try fixture.db.catalog.getTable("users");
-    defer before.deinit(testing.allocator);
-    inline for (.{ "REINDEX TABLE users", "REINDEX DATABASE" }) |sql| {
-        try testing.expectError(
-            EngineError.UniqueConstraintViolation,
-            fixture.db.execSQL(sql),
+        try fixture.exec(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, mail TEXT UNIQUE, nick TEXT)",
         );
-    }
-    var after = try fixture.db.catalog.getTable("users");
-    defer after.deinit(testing.allocator);
+        try fixture.exec("CREATE INDEX idx_nick ON users (nick)");
+        try fixture.exec("INSERT INTO users VALUES (1, 'a@x', 'ann')");
 
-    // The indexes that allow one row per value stay as they were; the other is rebuilt.
-    for (before.indexes, after.indexes) |old, new| {
-        const is_rebuilt = std.mem.eql(u8, old.index_name, "idx_nick");
-        try testing.expectEqual(is_rebuilt, old.root_page_id != new.root_page_id);
-        const entries: u32 = if (is_rebuilt) 2 else 1;
-        try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
+        // Store a copy of the row behind the indexes' back.
+        {
+            var table_info = try fixture.db.catalog.getTable("users");
+            defer table_info.deinit(testing.allocator);
+            var tree = BTree.init(fixture.db.pool, table_info.data_root_page_id);
+            const row_key: [8]u8 = @splat(0);
+            const row = (try tree.get(testing.allocator, &row_key)).?;
+            defer testing.allocator.free(row);
+            try tree.insert(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 1 }, row);
+            try fixture.db.commitWal();
+        }
+
+        var before = try fixture.db.catalog.getTable("users");
+        defer before.deinit(testing.allocator);
+        inline for (.{ "REINDEX TABLE users", "REINDEX DATABASE" }) |sql| {
+            try testing.expectError(
+                EngineError.UniqueConstraintViolation,
+                fixture.db.execSQL(sql),
+            );
+        }
+        var after = try fixture.db.catalog.getTable("users");
+        defer after.deinit(testing.allocator);
+
+        // The indexes that allow one row per value stay as they were; the other is rebuilt.
+        for (before.indexes, after.indexes) |old, new| {
+            const is_rebuilt = std.mem.eql(u8, old.index_name, "idx_nick");
+            try testing.expectEqual(is_rebuilt, old.root_page_id != new.root_page_id);
+            const entries: u32 = if (is_rebuilt) 2 else 1;
+            try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
+        }
     }
 }
 
