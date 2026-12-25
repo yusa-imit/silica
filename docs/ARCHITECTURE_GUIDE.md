@@ -1505,7 +1505,9 @@ When a cycle is detected, abort the **youngest transaction** (highest txn_id) to
 | `src/tx/mvcc.zig` | 600 | 95 | MVCC visibility |
 | `src/tx/lock.zig` | 800 | 60 | Lock manager |
 | `src/server/wire.zig` | 1900 | 58 | PostgreSQL wire protocol |
-| `src/server/connection.zig` | 850 | 34 | Connection handling |
+| `src/server/connection.zig` | 890 | 0 | Statements, portals and transactions of a client |
+| `src/server/value.zig` | 480 | 4 | Values as text and binary, and their type OIDs |
+| `src/sql/typing.zig` | 1030 | 2 | Types of columns and parameters before a statement runs |
 | `src/util/checksum.zig` | 120 | 12 | CRC32C checksums |
 | `src/util/varint.zig` | 150 | 19 | Variable-length integers |
 | **Total** | **~40,000** | **2766** | 43 modules |

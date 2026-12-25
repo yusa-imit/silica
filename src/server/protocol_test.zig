@@ -1,0 +1,616 @@
+//! The extended and the simple protocol, message by message. The answers are those of PostgreSQL 16
+//! to the same bytes, but for its type of small integers (int4 there, int8 here), the names of
+//! columns without one, and three SQLSTATEs.
+//!
+//! In a transcript, each line is a message of the client: its type and then its fields.
+//!
+//!     Q text                    Query
+//!     P name~text~types         Parse
+//!     B portal~name~formats~values~formats of the result    Bind, #00ff stands for bytes
+//!     D S name, D P portal      Describe
+//!     E portal~rows             Execute
+//!     C S name, C P portal      Close
+//!     S                         Sync
+//!
+//! `=>` stands before the answers since the last one: `T` has the name and the type of each column,
+//! and `:b` if it is binary, `D` the values of a row, `E` a SQLSTATE, and `C` the tag of a
+//! statement. `..` goes on with the line before.
+
+const std = @import("std");
+const Writer = std.Io.Writer;
+const allocator = std.testing.allocator;
+const silica = @import("silica");
+const Database = silica.engine.Database;
+const Connection = @import("connection.zig").Connection;
+
+fn expectTranscript(transcript: []const u8) !void {
+    var db = try Database.open(std.testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    var client: Client = .{
+        .conn = try .init(allocator, &db, "user", "db"),
+        .answers = .init(allocator),
+    };
+    defer client.deinit();
+
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, transcript, '\n');
+    while (lines.next()) |first| {
+        line.clearRetainingCapacity();
+        try line.appendSlice(allocator, first);
+        while (std.mem.startsWith(u8, lines.peek() orelse "", "..")) {
+            try line.appendSlice(allocator, lines.next().?["..".len..]);
+        }
+        errdefer std.log.err("at the line: {s}", .{line.items});
+        if (std.mem.startsWith(u8, line.items, "=> ")) {
+            try client.expectAnswers(line.items["=> ".len..]);
+        } else {
+            try client.send(line.items);
+        }
+    }
+}
+
+const Client = struct {
+    conn: Connection,
+    answers: Writer.Allocating,
+    /// The formats of the columns that the last RowDescription told.
+    formats: [columns_max]i16 = @splat(0),
+
+    const columns_max = 16;
+
+    fn deinit(self: *Client) void {
+        self.answers.deinit();
+        self.conn.deinit();
+    }
+
+    fn send(self: *Client, line: []const u8) !void {
+        var payload: Writer.Allocating = .init(allocator);
+        defer payload.deinit();
+        const writer = &payload.writer;
+        const text = if (line.len > 2) line[2..] else "";
+        var fields = std.mem.splitScalar(u8, text, '~');
+        switch (line[0]) {
+            'Q' => try writeText(writer, text),
+            'P' => {
+                try writeText(writer, fields.next().?);
+                try writeText(writer, fields.next().?);
+                try writeNumbers(i32, writer, fields.next().?);
+            },
+            'B' => {
+                try writeText(writer, fields.next().?);
+                try writeText(writer, fields.next().?);
+                try writeNumbers(i16, writer, fields.next().?);
+                try writeValues(writer, fields.next().?);
+                try writeNumbers(i16, writer, fields.next().?);
+            },
+            'D', 'C' => {
+                try writer.writeByte(text[0]);
+                try writeText(writer, if (text.len > 2) text[2..] else "");
+            },
+            'E' => {
+                try writeText(writer, fields.next().?);
+                const rows = fields.next() orelse "0";
+                try writer.writeInt(i32, try std.fmt.parseInt(i32, rows, 10), .big);
+            },
+            else => {},
+        }
+        const goes_on =
+            try self.conn.handleMessage(line[0], payload.written(), &self.answers.writer);
+        try std.testing.expect(goes_on);
+    }
+
+    fn writeText(writer: *Writer, text: []const u8) !void {
+        try writer.writeAll(text);
+        try writer.writeByte(0);
+    }
+
+    fn writeNumbers(comptime Int: type, writer: *Writer, text: []const u8) !void {
+        const count = if (text.len == 0) 0 else std.mem.countScalar(u8, text, ',') + 1;
+        try writer.writeInt(u16, @intCast(count), .big);
+        if (count == 0) return;
+        var numbers = std.mem.splitScalar(u8, text, ',');
+        while (numbers.next()) |number| {
+            try writer.writeInt(Int, try std.fmt.parseInt(Int, number, 10), .big);
+        }
+    }
+
+    fn writeValues(writer: *Writer, text: []const u8) !void {
+        const count = if (text.len == 0) 0 else std.mem.countScalar(u8, text, ',') + 1;
+        try writer.writeInt(u16, @intCast(count), .big);
+        if (count == 0) return;
+        var values = std.mem.splitScalar(u8, text, ',');
+        while (values.next()) |value| {
+            if (std.mem.eql(u8, value, "NULL")) {
+                try writer.writeInt(i32, -1, .big);
+                continue;
+            }
+            var buffer: [16]u8 = undefined;
+            const is_hex = std.mem.startsWith(u8, value, "#");
+            const bytes = if (is_hex) try std.fmt.hexToBytes(&buffer, value[1..]) else value;
+            try writer.writeInt(i32, @intCast(bytes.len), .big);
+            try writer.writeAll(bytes);
+        }
+    }
+
+    /// Takes the messages of the server so far.
+    fn expectAnswers(self: *Client, expected: []const u8) !void {
+        var actual: Writer.Allocating = .init(allocator);
+        defer actual.deinit();
+        var reader: std.Io.Reader = .fixed(self.answers.written());
+        while (reader.bufferedLen() > 0) {
+            if (actual.written().len > 0) try actual.writer.writeAll(" ; ");
+            const message_type = try reader.takeByte();
+            const length = try reader.takeInt(i32, .big);
+            const payload = try reader.take(@intCast(length - 4));
+            try self.printMessage(&actual.writer, message_type, payload);
+        }
+        try std.testing.expectEqualStrings(expected, actual.written());
+        self.answers.clearRetainingCapacity();
+    }
+
+    fn printMessage(self: *Client, writer: *Writer, message_type: u8, payload: []const u8) !void {
+        try writer.writeByte(message_type);
+        var reader: std.Io.Reader = .fixed(payload);
+        switch (message_type) {
+            'Z' => try writer.print(" {s}", .{payload}),
+            'C' => try writer.print(" {s}", .{payload[0 .. payload.len - 1]}),
+            't' => for (0..try reader.takeInt(u16, .big)) |_| {
+                try writer.print(" {d}", .{try reader.takeInt(i32, .big)});
+            },
+            'T' => for (0..try reader.takeInt(u16, .big)) |i| {
+                const name = try reader.takeSentinel(0);
+                _ = try reader.take(@sizeOf(i32) + @sizeOf(i16)); // The table and its column
+                const type_oid = try reader.takeInt(i32, .big);
+                _ = try reader.take(@sizeOf(i16) + @sizeOf(i32)); // Size and modifier of the type
+                self.formats[i] = try reader.takeInt(i16, .big);
+                const mark = if (self.formats[i] == 1) ":b" else "";
+                try writer.print(" {s}:{d}{s}", .{ name, type_oid, mark });
+            },
+            'D' => for (0..try reader.takeInt(u16, .big)) |i| {
+                try writer.writeByte(if (i == 0) ' ' else '|');
+                const length = try reader.takeInt(i32, .big);
+                if (length == -1) {
+                    try writer.writeAll("NULL");
+                    continue;
+                }
+                const bytes = try reader.take(@intCast(length));
+                if (self.formats[i] == 1) {
+                    try writer.print("x{x}", .{bytes});
+                } else {
+                    try writer.writeAll(bytes);
+                }
+            },
+            'E', 'N' => while (try reader.takeByte() != 'C') {
+                _ = try reader.takeSentinel(0);
+            } else try writer.print(" {s}", .{try reader.takeSentinel(0)}),
+            else => try std.testing.expectEqual(0, payload.len),
+        }
+    }
+};
+
+test "values come as text or in binary" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, d DATE, ok BOOLEAN, n
+        \\.. NUMERIC(10,2))
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES (1, 'a', '2024-02-29', true, 1.5), (2, NULL, NULL, NULL, NULL),
+        \\.. (3, '', '1999-12-31', false, -12345.67)
+        \\=> C INSERT 0 3 ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 name:25 d:1082 ok:16 n:1700 ; D 1|a|2024-02-29|t|1.50 ; D
+        \\.. 2|NULL|NULL|NULL|NULL ; D 3||1999-12-31|f|-12345.67 ; C SELECT 3 ; Z I
+        \\P ~SELECT * FROM t ORDER BY id~
+        \\D S
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t ; T id:20 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:20 name:25 d:1082 ok:16
+        \\.. n:1700 ; D 1|a|2024-02-29|t|1.50 ; D 2|NULL|NULL|NULL|NULL ; D
+        \\.. 3||1999-12-31|f|-12345.67 ; C SELECT 3 ; Z I
+        \\P ~SELECT * FROM t WHERE id <> $1 ORDER BY id~20
+        \\D S
+        \\B ~~1~#0000000000000002~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; t 20 ; T id:20 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:20:b name:25:b d:1082:b
+        \\.. ok:16:b n:1700:b ; D x0000000000000001|x61|x00002279|x01|x000200000000000200011388 ;
+        \\.. D x0000000000000003|x|xffffffff|x00|x0003000140000002000109291a2c ; C SELECT 2 ; Z I
+        \\P ~SELECT id, d FROM t WHERE id = $1~
+        \\B ~~~1~0,1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T id:20 d:1082:b ; D 1|x00002279 ; C SELECT 1 ; Z I
+    );
+}
+
+test "a column has a type also without rows" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER, d DATE)
+        \\=> C CREATE TABLE ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 d:1082 ; C SELECT 0 ; Z I
+        \\Q SELECT id AS a, d, count(*) FROM t GROUP BY id, d
+        \\=> T a:20 d:1082 count:20 ; C SELECT 0 ; Z I
+        \\Q INSERT INTO t VALUES (NULL, NULL), (1, '2024-01-01')
+        \\=> C INSERT 0 2 ; Z I
+        \\Q SELECT d, id FROM t ORDER BY id DESC
+        \\=> T d:1082 id:20 ; D NULL|NULL ; D 2024-01-01|1 ; C SELECT 2 ; Z I
+        \\Q SELECT NULL
+        \\=> T ?column?:25 ; D NULL ; C SELECT 1 ; Z I
+        \\Q SELECT 1 WHERE false
+        \\=> T ?column?:20 ; C SELECT 0 ; Z I
+    );
+}
+
+test "the statement gives the types of its parameters" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, d DATE, r REAL, ok BOOLEAN)
+        \\=> C CREATE TABLE ; Z I
+        \\P a~INSERT INTO t VALUES ($1, $2, $3, $4, $5)~
+        \\D S a
+        \\P b~UPDATE t SET name = $1, d = $2 WHERE id = $3 OR r > $4~
+        \\D S b
+        \\P c~SELECT id FROM t WHERE id IN ($1, $2) AND d BETWEEN $3 AND $4 AND $5 ORDER BY id
+        \\.. LIMIT $6 OFFSET $7~
+        \\D S c
+        \\P d~SELECT id + $1, coalesce(name, $2), CASE WHEN ok THEN d ELSE $3 END FROM t WHERE id
+        \\.. = (SELECT max(id) FROM t WHERE name LIKE $4)~
+        \\D S d
+        \\P e~SELECT CAST($1 AS INTEGER), $2 = ANY (ARRAY[1, 2])~
+        \\P f~SELECT id FROM t WHERE id = $1 OR name = $2~21,0
+        \\D S f
+        \\P g~DELETE FROM t WHERE id = $1 RETURNING name, d~
+        \\D S g
+        \\S
+        \\=> 1 ; t 20 25 1082 701 16 ; n ; 1 ; t 25 1082 20 701 ; n ; 1 ; t 20 20 1082 1082 16 20
+        \\.. 20 ; T id:20 ; 1 ; t 20 25 1082 25 ; T ?column?:20 coalesce:25 ?column?:1082 ; 1 ; 1
+        \\.. ; t 21 25 ; T id:20 ; 1 ; t 20 ; T name:25 d:1082 ; Z I
+    );
+}
+
+test "text is not taken for a number or for NULL" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER, name TEXT)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1, $2)~
+        \\B ~~~1,007~
+        \\E
+        \\B ~~~2,null~
+        \\E
+        \\B ~~~3,NULL~
+        \\E
+        \\B ~~~4,~
+        \\E
+        \\B ~~~0005,true~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ;
+        \\.. C INSERT 0 1 ; Z I
+        \\Q SELECT id, name, name IS NULL FROM t ORDER BY id
+        \\=> T id:20 name:25 ?column?:16 ; D 1|007|f ; D 2|null|f ; D 3|NULL|t ; D 4||f ; D
+        \\.. 5|true|f ; C SELECT 5 ; Z I
+    );
+}
+
+test "nothing runs after an error until Sync" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~1~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~x~
+        \\E
+        \\P ~INSERT INTO t VALUES (5)~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; E 22P02 ; Z I
+        \\P ~SELECT * FROM nothing~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> E 42000 ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~6,7~
+        \\E
+        \\S
+        \\=> 1 ; E 07001 ; Z I
+        \\B ~unknown~~~
+        \\S
+        \\=> E 26000 ; Z I
+        \\E unknown
+        \\S
+        \\=> E 34000 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z I
+    );
+}
+
+test "statements up to Sync are one transaction" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~1~
+        \\E
+        \\B ~~~2~
+        \\E
+        \\B ~~~1~
+        \\E
+        \\B ~~~3~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; E 23505 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~1~
+        \\E
+        \\B ~~~2~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~3~
+        \\E
+        \\P ~BEGIN~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 1 ; 2 ; C BEGIN ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B ~~~4~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; Z T
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 3 ; C SELECT 1 ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 2 ; C SELECT 1 ; Z I
+    );
+}
+
+test "Execute gives as many rows as it is asked for" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES (1), (2), (3), (4), (5)
+        \\=> C INSERT 0 5 ; Z I
+        \\P s~SELECT id FROM t ORDER BY id~
+        \\B p~s~~~
+        \\E p~2
+        \\E p~2
+        \\E p~2
+        \\E p~2
+        \\S
+        \\=> 1 ; 2 ; D 1 ; D 2 ; s ; D 3 ; D 4 ; s ; D 5 ; C SELECT 1 ; C SELECT 0 ; Z I
+        \\E p
+        \\S
+        \\=> E 34000 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\B p~s~~~
+        \\E p~3
+        \\S
+        \\=> 2 ; D 1 ; D 2 ; D 3 ; s ; Z T
+        \\E p~1
+        \\S
+        \\=> D 4 ; s ; Z T
+        \\E p
+        \\S
+        \\=> D 5 ; C SELECT 1 ; Z T
+        \\Q COMMIT
+        \\=> C COMMIT ; Z I
+        \\E p
+        \\S
+        \\=> E 34000 ; Z I
+    );
+}
+
+test "tags tell how many rows a statement changed" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)
+        \\=> C INSERT 0 3 ; Z I
+        \\Q INSERT INTO t VALUES (1, 9), (4, 4) ON CONFLICT (id) DO NOTHING
+        \\=> C INSERT 0 1 ; Z I
+        \\Q UPDATE t SET x = 0 WHERE id > 2
+        \\=> C UPDATE 2 ; Z I
+        \\Q UPDATE t SET x = 0 WHERE id > 9
+        \\=> C UPDATE 0 ; Z I
+        \\Q DELETE FROM t WHERE id = 1 RETURNING id, x
+        \\=> T id:20 x:20 ; D 1|1 ; C DELETE 1 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 x:20 ; D 2|2 ; D 3|0 ; D 4|0 ; C SELECT 3 ; Z I
+        \\Q MERGE INTO t USING (VALUES (2), (9)) AS s (id) ON t.id = s.id WHEN MATCHED THEN
+        \\.. DELETE WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+        \\=> C MERGE 2 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q BEGIN
+        \\=> N 25001 ; C BEGIN ; Z T
+        \\Q SAVEPOINT a
+        \\=> C SAVEPOINT ; Z T
+        \\Q ROLLBACK TO SAVEPOINT a
+        \\=> C ROLLBACK ; Z T
+        \\Q COMMIT
+        \\=> C COMMIT ; Z I
+        \\Q COMMIT
+        \\=> N 25P01 ; C COMMIT ; Z I
+        \\Q ROLLBACK
+        \\=> N 25P01 ; C ROLLBACK ; Z I
+        \\Q SELECT 1; SELECT 'x' AS b
+        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; T b:25 ; D x ; C SELECT 1 ; Z I
+        \\Q SELECT 1; SELECT 1 / 0; SELECT 2
+        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; E 22012 ; Z I
+        \\Q
+        \\=> I ; Z I
+        \\P ~~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; n ; I ; Z I
+    );
+}
+
+test "names of statements and portals" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\P a~SELECT 1~
+        \\P a~SELECT 2~
+        \\S
+        \\=> 1 ; E 42P05 ; Z I
+        \\P b~SELECT 2~
+        \\C S b
+        \\B ~b~~~
+        \\S
+        \\=> 1 ; 3 ; E 26000 ; Z I
+        \\B p~a~~~
+        \\B p~a~~~
+        \\S
+        \\=> 2 ; E 42P03 ; Z I
+        \\C P nothing
+        \\C S nothing
+        \\S
+        \\=> 3 ; 3 ; Z I
+        \\Q DEALLOCATE a
+        \\=> C DEALLOCATE ; Z I
+        \\B ~a~~~
+        \\S
+        \\=> E 26000 ; Z I
+        \\P a~SELECT 3 AS x~
+        \\B ~a~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T x:20 ; D 3 ; C SELECT 1 ; Z I
+        \\Q DEALLOCATE nothing
+        \\=> E 26000 ; Z I
+        \\Q DEALLOCATE PREPARE ALL
+        \\=> C DEALLOCATE ; Z I
+        \\P a~SELECT 1; SELECT 2~
+        \\S
+        \\=> E 42601 ; Z I
+        \\B ~a~~~7
+        \\S
+        \\=> E 26000 ; Z I
+    );
+}
+
+test "the last format counts for all columns, and an unknown one for none" {
+    try expectTranscript(
+        \\P ~SELECT 1 = 1, 'a', $1, CAST('2024-01-01' AS DATE)~25
+        \\B ~~0~x~1
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T ?column?:16:b ?column?:25:b ?column?:25:b ?column?:1082:b ; D
+        \\.. x01|x61|x78|x0000223e ; C SELECT 1 ; Z I
+        \\B ~~~x~0,1
+        \\E
+        \\S
+        \\=> E 08P01 ; Z I
+        \\B ~~5~x~
+        \\E
+        \\S
+        \\=> E 08P01 ; Z I
+    );
+}
+
+test "a portal changes rows only once" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B p~~~1~
+        \\E p
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z I
+        \\P ~INSERT INTO t VALUES ($1)~
+        \\B p~~~2~
+        \\E p
+        \\E p
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; E 55000 ; Z I
+        \\P ~INSERT INTO t VALUES (3), (4) RETURNING id~
+        \\B p~~~~
+        \\E p~1
+        \\E p~2
+        \\E p
+        \\S
+        \\=> 1 ; 2 ; D 3 ; s ; D 4 ; C INSERT 0 1 ; C INSERT 0 0 ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 ; D 1 ; D 3 ; D 4 ; C SELECT 3 ; Z I
+        \\P ~SELECT 'a'~
+        \\B p~~~~
+        \\E p~1
+        \\E p~1
+        \\E p
+        \\D P p
+        \\S
+        \\=> 1 ; 2 ; D a ; s ; C SELECT 0 ; C SELECT 0 ; T ?column?:25 ; Z I
+    );
+}
+
+test "a transaction that the client begins outlives Sync" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER)
+        \\=> C CREATE TABLE ; Z I
+        \\P ~BEGIN~
+        \\B ~~~~
+        \\E
+        \\P ~INSERT INTO t VALUES (1)~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C BEGIN ; 1 ; 2 ; C INSERT 0 1 ; Z T
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\P ~INSERT INTO t VALUES (2)~
+        \\B ~~~~
+        \\E
+        \\P ~BEGIN~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C INSERT 0 1 ; 1 ; 2 ; C BEGIN ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\E
+        \\S
+        \\=> E 34000 ; Z I
+        \\D S
+        \\D P
+        \\S
+        \\=> E 26000 ; Z I
+    );
+}

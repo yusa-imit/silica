@@ -1,14 +1,21 @@
 //! Queries through the protocol handlers of `Connection`, from one client and from many threads
 //! that share a `Database` as in `silica server` (issue #194).
 //!
-//! The clients read the response from memory, so the tests need no socket. `Connection` comes in
-//! as a module of its own: the tests inside `connection.zig` are not part of any test run yet,
-//! because some of them do not compile.
+//! The clients read the response from memory, so the tests need no socket.
 
 const std = @import("std");
 const silica = @import("silica");
-const Connection = @import("connection").Connection;
+const Connection = @import("connection.zig").Connection;
 const Database = silica.engine.Database;
+
+test {
+    _ = @import("auth.zig");
+    _ = @import("protocol_test.zig");
+    _ = @import("server.zig");
+    _ = @import("session.zig");
+    _ = @import("value_test.zig");
+    _ = @import("wire_fuzz.zig");
+}
 
 /// Count the messages of one type in a response, by walking the length prefixes.
 fn countMessages(response: []const u8, message_type: u8) !usize {
@@ -108,6 +115,7 @@ const Client = struct {
     }
 
     fn sendPreparedQuery(conn: *Connection, writer: *std.Io.Writer) !void {
+        try conn.handleClose('S', "s", writer);
         try conn.handleParse(.{
             .statement_name = "s",
             .query = "SELECT * FROM u WHERE id < ?",
@@ -122,6 +130,7 @@ const Client = struct {
             .result_formats = &.{},
         }, writer);
         try conn.handleExecute("p", 0, writer);
+        try conn.handleSync(writer);
     }
 };
 

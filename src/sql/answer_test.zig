@@ -5,9 +5,11 @@
 //! separated by a semicolon.
 
 const std = @import("std");
+const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const engine_mod = @import("engine.zig");
 const executor_mod = @import("executor.zig");
+const typing = @import("typing.zig");
 const Database = engine_mod.Database;
 const Value = executor_mod.Value;
 const allocator = std.testing.allocator;
@@ -37,9 +39,12 @@ pub const Session = struct {
 
     pub fn expect(self: *Session, sql: []const u8, answer: []const u8) !void {
         errdefer std.log.err("{s}", .{sql});
+        var arena: ast.AstArena = .init(allocator);
+        defer arena.deinit();
+        const forecast = try self.db.describe(&arena, sql, &.{});
         var result = try self.db.exec(sql);
         defer result.close(allocator);
-        try expectRows(&result, answer);
+        try expectRows(&result, answer, forecast.columns.?);
     }
 
     /// Executes `sql` as a prepared statement, twice where it only reads: the first execution must
@@ -51,6 +56,11 @@ pub const Session = struct {
         answer: []const u8,
     ) !void {
         errdefer std.log.err("{s}", .{sql});
+        var arena: ast.AstArena = .init(allocator);
+        defer arena.deinit();
+        const types = try arena.allocator().alloc(cast.Target, parameters.len);
+        for (types, parameters) |*to, parameter| to.* = .ofValue(parameter);
+        const forecast = try self.db.describe(&arena, sql, types);
         var statement = try self.db.prepare(allocator, sql);
         defer statement.close();
         if (std.mem.startsWith(u8, sql, "SELECT")) {
@@ -61,10 +71,15 @@ pub const Session = struct {
         for (parameters, 0..) |parameter, i| try statement.bind(i, parameter);
         var result = try statement.execute();
         defer result.close(allocator);
-        try expectRows(&result, answer);
+        try expectRows(&result, answer, forecast.columns orelse &.{});
     }
 
-    fn expectRows(result: *engine_mod.QueryResult, answer: []const u8) !void {
+    /// `columns` is what the server tells a client before the statement runs.
+    fn expectRows(
+        result: *engine_mod.QueryResult,
+        answer: []const u8,
+        columns: []const typing.Column,
+    ) !void {
         var output: Writer.Allocating = .init(allocator);
         defer output.deinit();
         var rows = result.rows orelse return error.NoRows;
@@ -73,12 +88,22 @@ pub const Session = struct {
             var row = next_row;
             defer row.deinit();
             if (rows_count > 0) try output.writer.writeByte(';');
-            for (row.values, 0..) |value, i| {
+            try std.testing.expectEqual(columns.len, row.values.len);
+            for (row.values, row.columns, columns, 0..) |value, name, column, i| {
                 if (i > 0) try output.writer.writeByte('|');
                 try print(value, &output.writer);
+                try std.testing.expectEqualStrings(column.name, name);
+                try expectType(value, column.type.column_type);
             }
         }
         try std.testing.expectEqualStrings(answer, output.written());
+    }
+
+    fn expectType(value: Value, expected: @FieldType(cast.Target, "column_type")) !void {
+        errdefer std.log.err("a value of the wrong type: {t} and not {t}", .{ value, expected });
+        if (value == .null_value or cast.isOfType(value, expected)) return;
+        if (expected == .untyped and value == .text) return;
+        return error.UnexpectedType;
     }
 
     /// `answer` has one character for each row of `table`, in the order of `id`: t, f or ? for

@@ -696,38 +696,10 @@ Server mode runs Silica as a standalone PostgreSQL-compatible database server.
 
 ### Starting the Server
 
-**Create data directory:**
-```bash
-mkdir -p /var/lib/silica
-```
+The server serves one database file, and makes it if there is none:
 
-**Initialize database:**
 ```bash
-silica init --data-dir /var/lib/silica
-```
-
-**Start server:**
-```bash
-silica server --data-dir /var/lib/silica --port 5433 --max-connections 100
-```
-
-**With configuration file:**
-```bash
-# Create /etc/silica/silica.conf
-cat > /etc/silica/silica.conf <<EOF
-port = 5433
-max_connections = 200
-work_mem = 64MB
-shared_buffers = 256MB
-wal_level = replica
-EOF
-
-silica server --config /etc/silica/silica.conf
-```
-
-**Run as daemon:**
-```bash
-silica server --data-dir /var/lib/silica --daemon --log-file /var/log/silica.log
+silica server --port 5433 --max-connections 100 /var/lib/silica/mydb.db
 ```
 
 ---
@@ -740,25 +712,19 @@ psql -h localhost -p 5433 -U postgres -d mydb
 
 **Example session:**
 ```sql
-postgres=# CREATE DATABASE myapp;
-CREATE DATABASE
-
-postgres=# \c myapp
-You are now connected to database "myapp".
-
-myapp=# CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
+mydb=> CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
 CREATE TABLE
-
-myapp=# INSERT INTO users (name) VALUES ('Alice'), ('Bob');
+mydb=> INSERT INTO users (name) VALUES ('Alice'), ('Bob');
 INSERT 0 2
-
-myapp=# SELECT * FROM users;
- id │ name
-────┼───────
-  1 │ Alice
-  2 │ Bob
+mydb=> SELECT * FROM users;
+ id | name  
+----+-------
+  1 | Alice
+  2 | Bob
 (2 rows)
 ```
+
+The server has one database, whatever name the client gives.
 
 ---
 
@@ -828,6 +794,41 @@ func main() {
     }
 }
 ```
+
+---
+
+### What the Server Supports
+
+The server speaks version 3.0 of the PostgreSQL protocol, the simple and the extended one. Its SQL
+is the one of silica, so what is missing in the [SQL reference](SQL_REFERENCE.md) is missing here
+too.
+
+**Types.** A client gets each column and each parameter with a type of PostgreSQL:
+
+| silica | PostgreSQL | | silica | PostgreSQL |
+|---|---|---|---|---|
+| INTEGER | bigint | | INTERVAL | interval |
+| REAL | double precision | | NUMERIC | numeric |
+| TEXT, VARCHAR | text | | UUID | uuid |
+| BLOB | bytea | | JSON, JSONB | json, jsonb |
+| BOOLEAN | boolean | | arrays | arrays of these types |
+| DATE, TIME, TIMESTAMP | date, time, timestamp | | TSVECTOR, TSQUERY | tsvector, tsquery |
+
+Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
+always text. A parameter of the type `timestamptz` is taken in UTC.
+
+**Transactions.** INSERT, UPDATE, DELETE and MERGE between two Sync messages are one transaction, as
+are the statements of one simple query, so an error undoes all of them. CREATE, ALTER and DROP are
+saved at once in the extended protocol, and ROLLBACK does not take them back. While a client has a
+transaction open, the statements of the others wait up to five seconds and then fail with SQLSTATE
+55P03.
+
+**Not there yet:**
+- The tables of `pg_catalog` and `information_schema`. `\d` in psql and tools that look up tables do
+  not work, and asyncpg cannot send arrays.
+- `::` casts, `DECLARE CURSOR`, LISTEN and NOTIFY, and canceling a statement.
+- COPY from and to the client. `COPY t FROM 'file'` reads a file of the server.
+- TLS. The server listens on 127.0.0.1 by default, and asks for no password.
 
 ---
 

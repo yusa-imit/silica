@@ -102,7 +102,7 @@ exe.root_module.addImport("silica", silica.module("silica"));
 
 **Start server:**
 ```bash
-silica server --data-dir /var/lib/silica --port 5433
+silica server --port 5433 /var/lib/silica/mydb.db
 ```
 
 **Connect with psql:**

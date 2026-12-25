@@ -125,9 +125,35 @@ fn describeClient(err: anyerror) ?Failure {
             .message = "prepared statement does not exist",
         },
         error.PortalNotFound => .{ .sqlstate = "34000", .message = "portal does not exist" },
+        error.PortalDone => .{ .sqlstate = "55000", .message = "the portal has run already" },
         error.ParameterCountMismatch => .{
             .sqlstate = "07001",
             .message = "wrong number of parameters",
+        },
+        error.StatementExists => .{
+            .sqlstate = "42P05",
+            .message = "a prepared statement has that name already",
+        },
+        error.PortalExists => .{ .sqlstate = "42P03", .message = "a portal has that name already" },
+        error.UnsupportedBinaryType => .{
+            .sqlstate = "0A000",
+            .message = "the binary format of the type is not supported",
+        },
+        error.InvalidBinaryValue => .{
+            .sqlstate = "22P03",
+            .message = "the binary value does not fit its type",
+        },
+        error.InvalidEncoding => .{
+            .sqlstate = "22021",
+            .message = "the text is not UTF-8 or has a zero byte",
+        },
+        error.UnexpectedRows => .{
+            .sqlstate = "0A000",
+            .message = "the columns of the result have changed since the statement was prepared",
+        },
+        error.InvalidMessage, error.UnsupportedMessage => .{
+            .sqlstate = "08P01",
+            .message = "the message is not valid or not supported",
         },
         else => null,
     };
@@ -148,6 +174,7 @@ test "an error has the code of PostgreSQL" {
         .{ error.OutOfMemory, "53200" },
         .{ error.StatementNotFound, "26000" },
         .{ error.PortalNotFound, "34000" },
+        .{ error.PortalDone, "55000" },
         .{ error.ParameterCountMismatch, "07001" },
         .{ error.Unexpected, "XX000" },
     };

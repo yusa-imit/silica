@@ -231,18 +231,60 @@ pub const Server = struct {
         response.clearRetainingCapacity();
     }
 
+    /// What drivers have to know to read and write values. Without `standard_conforming_strings`,
+    /// libpq doubles each backslash in a text that it puts into a statement.
+    const parameters = [_]wire.ParameterStatus{
+        .{ .name = "server_version", .value = "14.0" },
+        .{ .name = "server_encoding", .value = "UTF8" },
+        .{ .name = "client_encoding", .value = "UTF8" },
+        .{ .name = "DateStyle", .value = "ISO, MDY" },
+        .{ .name = "IntervalStyle", .value = "postgres" },
+        .{ .name = "TimeZone", .value = "UTC" },
+        .{ .name = "integer_datetimes", .value = "on" },
+        .{ .name = "standard_conforming_strings", .value = "on" },
+    };
+
+    /// The startup message. Before it, most clients ask for an encrypted connection, and go on
+    /// without one if the answer is N. Caller owns the result.
+    fn readStartup(self: *Self, stream: net.Stream, reader: *Io.Reader) ![]u8 {
+        const attempts_max = 3; // SSL, GSSAPI, and then the startup message
+        for (0..attempts_max) |_| {
+            const payload = try wire.readStartupMessage(reader, self.allocator);
+            errdefer self.allocator.free(payload);
+            if (payload.len < 4) return error.InvalidMessage;
+            switch (std.mem.readInt(i32, payload[0..4], .big)) {
+                wire.ssl_request, wire.gssenc_request => {},
+                wire.cancel_request => return error.CancelNotSupported,
+                else => return payload,
+            }
+            self.allocator.free(payload);
+            var write_buf: Io.Writer.Allocating = .init(self.allocator);
+            defer write_buf.deinit();
+            try write_buf.writer.writeByte('N');
+            try self.flushResponse(stream, &write_buf);
+        }
+        return error.InvalidMessage;
+    }
+
     /// Perform startup handshake and authentication
     fn performStartup(
         self: *Self,
         stream: net.Stream,
         reader: *Io.Reader,
     ) !struct { user: []const u8, database: []const u8 } {
-        // Read startup message (untagged)
-        const startup_payload = try wire.readStartupMessage(reader, self.allocator);
+        const startup_payload = try self.readStartup(stream, reader);
         defer self.allocator.free(startup_payload);
 
         var startup = try wire.Startup.parse(startup_payload, self.allocator);
         defer startup.deinit(self.allocator);
+        if (startup.protocol_version != wire.version_3_0) {
+            // Clients of PostgreSQL 18 can ask for 3.2, and go on with 3.0 if they get this answer.
+            var write_buf: Io.Writer.Allocating = .init(self.allocator);
+            defer write_buf.deinit();
+            if (startup.protocol_version >> 16 != 3) return error.UnsupportedProtocol;
+            try (wire.NegotiateProtocolVersion{}).write(&write_buf.writer);
+            try self.flushResponse(stream, &write_buf);
+        }
 
         // Authenticate based on configured method
         switch (self.auth_method) {
@@ -331,35 +373,11 @@ pub const Server = struct {
             },
         }
 
-        // Send ParameterStatus messages
-        {
-            var write_buf: Io.Writer.Allocating = .init(self.allocator);
-            defer write_buf.deinit();
-            const writer = &write_buf.writer;
-
-            const params = wire.ParameterStatus{ .name = "server_version", .value = "14.0" };
-            try params.write(writer);
-            try self.flushResponse(stream, &write_buf);
-
-            write_buf.clearRetainingCapacity();
-            const encoding_params = wire.ParameterStatus{
-                .name = "client_encoding",
-                .value = "UTF8",
-            };
-            try encoding_params.write(writer);
-            try self.flushResponse(stream, &write_buf);
-        }
-
-        // Send ReadyForQuery
-        {
-            var write_buf: Io.Writer.Allocating = .init(self.allocator);
-            defer write_buf.deinit();
-            const writer = &write_buf.writer;
-
-            const ready = wire.ReadyForQuery{ .status = .idle };
-            try ready.write(writer);
-            try self.flushResponse(stream, &write_buf);
-        }
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        for (parameters) |parameter| try parameter.write(&write_buf.writer);
+        try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
+        try self.flushResponse(stream, &write_buf);
 
         // Return user and database (must dupe for caller)
         return .{
@@ -390,63 +408,21 @@ pub const Server = struct {
             };
             defer self.allocator.free(msg.payload);
 
-            // Clear write buffer for next response
-            write_buf.clearRetainingCapacity();
-            const writer = &write_buf.writer;
-
-            // Handle message based on type
-            switch (msg.msg_type) {
-                'Q' => { // Query
-                    const query_msg = try wire.Query.parse(msg.payload);
-                    try conn.handleSimpleQuery(query_msg, writer);
-                },
-                'P' => { // Parse
-                    const parse_msg = try wire.Parse.parse(msg.payload, self.allocator);
-                    defer parse_msg.deinit(self.allocator);
-                    try conn.handleParse(parse_msg, writer);
-                },
-                'B' => { // Bind
-                    const bind_msg = try wire.Bind.parse(msg.payload, self.allocator);
-                    defer bind_msg.deinit(self.allocator);
-                    try conn.handleBind(bind_msg, writer);
-                },
-                'E' => { // Execute
-                    const execute_msg = try wire.Execute.parse(msg.payload);
-                    try conn.handleExecute(execute_msg.portal_name, execute_msg.max_rows, writer);
-                },
-                'D' => { // Describe
-                    const describe_msg = try wire.Describe.parse(msg.payload);
-                    try conn.handleDescribe(describe_msg.target_type, describe_msg.name, writer);
-                },
-                'C' => { // Close
-                    const close_msg = try wire.Close.parse(msg.payload);
-                    try conn.handleClose(close_msg.close_type, close_msg.name, writer);
-                },
-                'S' => { // Sync
-                    try conn.handleSync(writer);
-                },
-                'X' => { // Terminate
-                    // Client requested termination
-                    return;
-                },
-                else => {
-                    // Unsupported message type - send error
-                    const fields = try self.allocator.alloc(wire.ErrorResponse.Field, 3);
-                    defer self.allocator.free(fields);
-                    fields[0] = .{ .code = 'S', .value = "ERROR" };
-                    fields[1] = .{ .code = 'C', .value = "08P01" }; // protocol_violation
-                    fields[2] = .{ .code = 'M', .value = "Unsupported message type" };
-                    const err_msg = wire.ErrorResponse{ .fields = fields };
-                    try err_msg.write(writer);
-                },
-            }
-
-            // Send buffered response to client
-            if (write_buf.written().len > 0) {
-                try self.flushResponse(stream, &write_buf);
-            }
+            const goes_on =
+                try conn.handleMessage(msg.msg_type, msg.payload, &write_buf.writer);
+            if (!goes_on) return;
+            // The client waits for an answer only after these. Many small packets would make it
+            // wait for the network after each one.
+            const is_waited_for = switch (msg.msg_type) {
+                'Q', 'S', 'H' => true,
+                else => write_buf.written().len >= response_size_max,
+            };
+            if (is_waited_for) try self.flushResponse(stream, &write_buf);
         }
     }
+
+    /// How much of an answer waits for the end of it.
+    const response_size_max = 64 * 1024;
 };
 
 // Tests
