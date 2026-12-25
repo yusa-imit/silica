@@ -19,6 +19,14 @@ Nothing stops two processes from opening one file. Each keeps pages in memory an
 those of the other. Let only one process use a file at a time: stop the server before you open its
 database in the shell.
 
+### Clients of a server share one transaction
+
+**Affects**: v1.0.0, v1.0.1
+
+While a client is in a transaction, the statements of the others are a part of it. They report
+success, and are gone if that client rolls back. If it disconnects without COMMIT, nothing is
+committed any more until somebody sends a COMMIT. Use BEGIN only while one client is connected.
+
 ### Copies of an open database are incomplete
 
 **Affects**: v1.0.0, v1.0.1

@@ -164,3 +164,139 @@ test "concurrent connections read and write one database" {
         try countMessages(response.written(), 'D'),
     );
 }
+
+/// A connection and the last answer to it.
+const TestClient = struct {
+    conn: Connection,
+    response: std.Io.Writer.Allocating,
+
+    fn init(db: *Database) !TestClient {
+        return .{
+            .conn = try .init(std.testing.allocator, db, "user", "db"),
+            .response = .init(std.testing.allocator),
+        };
+    }
+
+    fn deinit(self: *TestClient) void {
+        self.response.deinit();
+        self.conn.deinit();
+    }
+
+    /// Run a statement without an error, and return how many rows came back.
+    fn query(self: *TestClient, sql: []const u8) !usize {
+        self.response.clearRetainingCapacity();
+        try self.conn.handleSimpleQuery(.{ .query = sql }, &self.response.writer);
+        try std.testing.expectEqual(0, try countMessages(self.response.written(), 'E'));
+        return countMessages(self.response.written(), 'D');
+    }
+
+    /// The transaction status that ends every answer.
+    fn status(self: *TestClient) u8 {
+        const response = self.response.written();
+        return response[response.len - 1];
+    }
+};
+
+test "a transaction belongs to the connection that began it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var a: TestClient = try .init(&fixture.db);
+    defer a.deinit();
+    var b: TestClient = try .init(&fixture.db);
+    defer b.deinit();
+
+    _ = try a.query("BEGIN");
+    try std.testing.expectEqual('T', a.status());
+    _ = try a.query("INSERT INTO w VALUES (1, 'a')");
+
+    // Neither INSERT may join the transaction of `a`. It never ends here, so both give up.
+    b.conn.transaction_wait_ms = 20;
+    const insert = "INSERT INTO w VALUES (2, 'b')";
+    b.response.clearRetainingCapacity();
+    try b.conn.handleSimpleQuery(.{ .query = insert }, &b.response.writer);
+    try std.testing.expect(std.mem.find(u8, b.response.written(), "55P03") != null);
+    try std.testing.expectEqual('I', b.status());
+    b.response.clearRetainingCapacity();
+    try b.conn.handleParse(
+        .{ .statement_name = "s", .query = insert, .param_types = &.{} },
+        &b.response.writer,
+    );
+    try b.conn.handleBind(.{
+        .portal_name = "p",
+        .statement_name = "s",
+        .param_formats = &.{},
+        .param_values = &.{},
+        .result_formats = &.{},
+    }, &b.response.writer);
+    try b.conn.handleExecute("p", 0, &b.response.writer);
+    try std.testing.expect(std.mem.find(u8, b.response.written(), "55P03") != null);
+
+    _ = try a.query("ROLLBACK");
+    try std.testing.expectEqual('I', a.status());
+    _ = try b.query(insert);
+    try std.testing.expectEqual(1, try a.query("SELECT * FROM w"));
+}
+
+test "a transaction ends with its connection" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    {
+        var gone: TestClient = try .init(&fixture.db);
+        defer gone.deinit();
+        _ = try gone.query("BEGIN");
+        _ = try gone.query("INSERT INTO w VALUES (1, 'gone')");
+    }
+    var client: TestClient = try .init(&fixture.db);
+    defer client.deinit();
+    try std.testing.expectEqual(0, try client.query("SELECT * FROM w"));
+    _ = try client.query("INSERT INTO w VALUES (2, 'stays')");
+    try std.testing.expectEqual(null, fixture.db.current_txn);
+}
+
+/// Adds 1 to a number again and again, each time in a transaction that reads it first.
+const Counter = struct {
+    db: *Database,
+    failures: *std.atomic.Value(u32),
+
+    const clients = 8;
+    const rounds = 20;
+
+    fn run(self: Counter) void {
+        self.count() catch |err| {
+            std.debug.print("counter: {t}\n", .{err});
+            _ = self.failures.fetchAdd(1, .release);
+        };
+    }
+
+    fn count(self: Counter) !void {
+        var client: TestClient = try .init(self.db);
+        defer client.deinit();
+        client.conn.transaction_wait_ms = std.math.maxInt(u32);
+        for (0..rounds) |_| {
+            _ = try client.query("BEGIN");
+            _ = try client.query("UPDATE u SET id = id + 1000 WHERE id % 1000 = 7");
+            _ = try client.query("COMMIT");
+        }
+    }
+};
+
+test "transactions of concurrent connections do not mix" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    var failures = std.atomic.Value(u32).init(0);
+    var threads: [Counter.clients]std.Thread = undefined;
+    for (&threads) |*thread| {
+        const counter: Counter = .{ .db = &fixture.db, .failures = &failures };
+        thread.* = try std.Thread.spawn(.{}, Counter.run, .{counter});
+    }
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(0, failures.load(.acquire));
+
+    var client: TestClient = try .init(&fixture.db);
+    defer client.deinit();
+    try std.testing.expectEqual(1, try client.query("SELECT * FROM u WHERE id = 160007"));
+}
