@@ -27,6 +27,7 @@ const planner_mod = @import("planner.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
+const array_function = @import("array_function.zig");
 const function_mod = @import("function.zig");
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
@@ -1411,6 +1412,13 @@ pub const Operand = struct {
         return expr.* == .string_literal and operand.value == .text;
     }
 
+    /// Whether it is written as `(a, b)`.
+    fn isRow(operand: Operand) bool {
+        var expr = operand.expr orelse return false;
+        while (expr.* == .paren) expr = expr.paren;
+        return expr.* == .row_constructor;
+    }
+
     /// The value for a comparison with `other`. The caller frees it.
     fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
         if (operand.isUntyped() and other != .null_value) {
@@ -1448,13 +1456,44 @@ pub fn compareOperands(
     defer left_value.free(gpa);
     const right_value = try right.valueBeside(gpa, left_value);
     defer right_value.free(gpa);
+    if (left_value == .array and right_value == .array and !left.isRow() and !right.isRow()) {
+        return try compareArrays(op, left_value, right_value);
+    }
     return compareTruth(gpa, op, left_value, right_value);
+}
+
+/// Unlike in rows, a NULL in an array is a value that is equal to another NULL.
+fn compareArrays(op: ast.BinaryOp, left: Value, right: Value) EvalError!bool {
+    const element = try joining.commonType(null, left);
+    _ = try joining.commonType(element, right); // Refuse arrays of different types.
+    return holds(op, left.compare(right));
+}
+
+/// Whether two values that compare as `order` are in the relation that the operator asks for.
+fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
+    return switch (op) {
+        .equal => order == .eq,
+        .not_equal => order != .eq,
+        .less_than => order == .lt,
+        .greater_than => order == .gt,
+        .less_than_or_equal => order != .gt,
+        .greater_than_or_equal => order != .lt,
+        else => unreachable, // The caller has only these six.
+    };
 }
 
 /// `left op right` for an operator with two operands.
 fn evalOperands(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!Value {
     if (isComparisonOp(op)) return truthValue(try compareOperands(gpa, op, left, right));
     if (op == .concat) return joinOperands(gpa, left, right);
+    const has_array = left.value == .array or right.value == .array;
+    if (has_array and (op == .json_contains or op == .json_contained_by)) {
+        const a = try left.valueBeside(gpa, right.value);
+        defer a.free(gpa);
+        const b = try right.valueBeside(gpa, left.value);
+        defer b.free(gpa);
+        return evalBinaryOp(gpa, op, a, b);
+    }
     const operator = arithmeticOperator(op) orelse {
         return evalBinaryOp(gpa, op, left.value, right.value);
     };
@@ -2068,6 +2107,8 @@ fn evalJsonContains(left: Value, right: Value) EvalError!Value {
     // than round-tripping through JSON text, since arrays aren't JSON-serialized.
     if (left == .array or right == .array) {
         if (left != .array or right != .array) return EvalError.TypeError;
+        const element = try joining.commonType(null, left);
+        _ = try joining.commonType(element, right); // Refuse arrays of different types.
         return Value{ .boolean = valueArrayContains(left.array, right.array) };
     }
 
@@ -2121,7 +2162,7 @@ fn valueContainsElement(left: Value, right: Value) bool {
     if (left == .array and right == .array) {
         return valueArrayContains(left.array, right.array);
     }
-    return left.eql(right);
+    return left != .null_value and right != .null_value and left.eql(right);
 }
 
 /// Helper: recursively check if left JSON contains right JSON
@@ -3167,28 +3208,43 @@ fn evalNamed(
     catalog: ?*Catalog,
 ) EvalError!Value {
     if (args.len < function.required) return EvalError.TypeError;
+    const operands = try gpa.alloc(Operand, args.len);
+    defer gpa.free(operands);
+    var count: usize = 0;
+    defer for (operands[0..count]) |operand| operand.value.free(gpa);
+    for (operands, args) |*operand, arg| {
+        operand.* = .{ .value = try evalExpr(io, gpa, arg, row, catalog), .expr = arg };
+        count += 1;
+    }
+    const element = elementTypeOf(function, operands);
     const values = try gpa.alloc(Value, args.len);
     defer gpa.free(values);
-    var count: usize = 0;
-    defer for (values[0..count]) |value| value.free(gpa);
     var has_null = false;
-    for (values, args, 0..) |*value, arg, i| {
+    for (values, operands, 0..) |*value, *operand, i| {
         const argument = function.argument(i) orelse return EvalError.TypeError;
-        value.* = try evalExpr(io, gpa, arg, row, catalog);
-        count += 1;
-        if (value.* == .null_value) {
+        if (operand.value == .null_value) {
             has_null = true;
-            continue;
+        } else {
+            if (operand.isUntyped()) if (argument.typeOfText(element)) |target| {
+                const typed = try cast.cast(gpa, operand.value, target, .assignment);
+                operand.value.free(gpa);
+                operand.value = typed;
+            };
+            if (!argument.takes(operand.value)) return EvalError.TypeError;
         }
-        const operand: Operand = .{ .value = value.*, .expr = arg };
-        if (operand.isUntyped()) if (argument.typeOfText()) |column_type| {
-            value.* = try cast.cast(gpa, value.*, .{ .column_type = column_type }, .assignment);
-            operand.value.free(gpa);
-        };
-        if (!argument.takes(value.*)) return EvalError.TypeError;
+        value.* = operand.value;
     }
     if (has_null and !function.takes_null) return .null_value;
     return function.call(gpa, values);
+}
+
+/// The type of the elements of the arrays that a function gets.
+fn elementTypeOf(function: Function, operands: []const Operand) cast.ColumnType {
+    for (operands, 0..) |operand, i| {
+        if (function.argument(i) != .array or operand.isUntyped()) continue;
+        return array_function.elementType(operand.value) orelse continue;
+    }
+    return .untyped;
 }
 
 /// The time of the clock when the transaction began, so that all rows get the same.
@@ -3469,49 +3525,6 @@ fn evalBuiltin(
     // UUID generation
     if (std.ascii.eqlIgnoreCase(fc.name, "gen_random_uuid")) {
         return Value{ .uuid = generateUuidV4(io) };
-    }
-
-    // Array functions
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_length")) {
-        if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .array => |a| Value{ .integer = @intCast(a.len) },
-            .null_value => .null_value,
-            else => .null_value,
-        };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_upper")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .array => |a| if (a.len == 0) .null_value else Value{ .integer = @intCast(a.len) },
-            else => .null_value,
-        };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_lower")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .array => |a| if (a.len == 0) .null_value else Value{ .integer = 1 },
-            else => .null_value,
-        };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "cardinality")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return switch (arg) {
-            .array => |a| Value{ .integer = @intCast(a.len) },
-            .null_value => .null_value,
-            else => .null_value,
-        };
     }
 
     // Full-text search functions
@@ -4244,296 +4257,6 @@ fn evalBuiltin(
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
         return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };
-    }
-
-    // array_append(anyarray, anyelement) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_append")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer elem.free(allocator);
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        for (arr) |v| {
-            try result.append(allocator, try v.dupe(allocator));
-        }
-        try result.append(allocator, try elem.dupe(allocator));
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_prepend(anyelement, anyarray) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_prepend")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const elem = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer elem.free(allocator);
-
-        const arr_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        try result.append(allocator, try elem.dupe(allocator));
-        for (arr) |v| {
-            try result.append(allocator, try v.dupe(allocator));
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_cat(anyarray, anyarray) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_cat")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val1 = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val1.free(allocator);
-        if (arr_val1 == .null_value) return Value.null_value;
-        const arr1 = switch (arr_val1) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const arr_val2 = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer arr_val2.free(allocator);
-        if (arr_val2 == .null_value) return Value.null_value;
-        const arr2 = switch (arr_val2) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        for (arr1) |v| {
-            try result.append(allocator, try v.dupe(allocator));
-        }
-        for (arr2) |v| {
-            try result.append(allocator, try v.dupe(allocator));
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_position(anyarray, anyelement [, start_int]) → integer | null_value
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_position")) {
-        if (fc.args.len < 2 or fc.args.len > 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer elem.free(allocator);
-
-        var start: usize = 0;
-        if (fc.args.len == 3) {
-            const start_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-            defer start_val.free(allocator);
-            if (start_val == .null_value) return Value.null_value;
-            const start_i = switch (start_val) {
-                .integer => |i| i,
-                else => return Value.null_value,
-            };
-            if (start_i <= 0) return Value.null_value;
-            start = @intCast(start_i - 1);
-        }
-
-        for (arr[start..], start..) |arr_elem, idx| {
-            if (elem.eql(arr_elem)) {
-                return Value{ .integer = @intCast(idx + 1) };
-            }
-        }
-        return Value.null_value;
-    }
-
-    // array_remove(anyarray, anyelement) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_remove")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const elem = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer elem.free(allocator);
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        for (arr) |v| {
-            if (!elem.eql(v)) {
-                try result.append(allocator, try v.dupe(allocator));
-            }
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_dims(anyarray) → text
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_dims")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        if (arr.len == 0) return Value.null_value;
-        const s = try std.fmt.allocPrint(allocator, "[1:{d}]", .{arr.len});
-        return Value{ .text = s };
-    }
-
-    // array_ndims(anyarray) → integer
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_ndims")) {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        if (arr.len == 0) return Value.null_value;
-        return Value{ .integer = 1 };
-    }
-
-    // array_fill(value, dimensions_array) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_fill")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const fill_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer fill_val.free(allocator);
-        const dims_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer dims_val.free(allocator);
-
-        if (dims_val == .null_value) return Value.null_value;
-
-        const dims_arr = switch (dims_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        if (dims_arr.len == 0) return Value.null_value;
-
-        const len_val = dims_arr[0];
-        const len: i64 = switch (len_val) {
-            .integer => |i| i,
-            .real => |r| @intFromFloat(r),
-            else => return Value.null_value,
-        };
-
-        if (len <= 0) {
-            return Value{ .array = &.{} };
-        }
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        const count: usize = @intCast(len);
-        for (0..count) |_| {
-            try result.append(allocator, try fill_val.dupe(allocator));
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_positions(anyarray, anyelement) → integer[]
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_positions")) {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const search_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer search_val.free(allocator);
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        for (arr, 0..) |v, i| {
-            if (search_val.eql(v)) {
-                try result.append(allocator, Value{ .integer = @intCast(i + 1) });
-            }
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
-    }
-
-    // array_replace(anyarray, search, replacement) → array
-    if (std.ascii.eqlIgnoreCase(fc.name, "array_replace")) {
-        if (fc.args.len != 3) return EvalError.TypeError;
-        const arr_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arr_val.free(allocator);
-        if (arr_val == .null_value) return Value.null_value;
-        const arr = switch (arr_val) {
-            .array => |a| a,
-            else => return Value.null_value,
-        };
-
-        const search_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer search_val.free(allocator);
-        const replace_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer replace_val.free(allocator);
-
-        var result = std.ArrayListUnmanaged(Value).empty;
-        errdefer {
-            for (result.items) |v| v.free(allocator);
-            result.deinit(allocator);
-        }
-
-        for (arr) |v| {
-            if (search_val.eql(v)) {
-                try result.append(allocator, try replace_val.dupe(allocator));
-            } else {
-                try result.append(allocator, try v.dupe(allocator));
-            }
-        }
-
-        return Value{ .array = try result.toOwnedSlice(allocator) };
     }
 
     // ─ regexp_like ─
@@ -12865,21 +12588,6 @@ test "evalJsonContains Value.array — nested array containment fails when not m
     try std.testing.expect(result.boolean == false);
 }
 
-test "evalJsonContains Value.array — nested arrays with null elements" {
-    // left: [1, null_value], right: [null_value] => true
-    // The null value in right matches the null element in left
-    var left_items = [_]Value{ .{ .integer = 1 }, Value.null_value };
-    const left_val = Value{ .array = &left_items };
-
-    var right_items = [_]Value{Value.null_value};
-    const right_val = Value{ .array = &right_items };
-
-    const result = try evalJsonContains(left_val, right_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
 test "JSON key exists ? operator" {
     const json_text = "{\"name\":\"John\",\"age\":30}";
     const json_val = Value{ .text = json_text };
@@ -20275,21 +19983,6 @@ test "array_append with text array" {
     try std.testing.expectEqualStrings("c", result.array[2].text);
 }
 
-test "array_append with NULL array returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // array_append(NULL, 1) → NULL
-    const array_expr = ast.Expr{ .null_literal = {} };
-    const elem_expr = ast.Expr{ .integer_literal = 1 };
-    const args = [_]*const ast.Expr{ &array_expr, &elem_expr };
-    const fc = .{ .name = "array_append", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
 test "array_append with NULL element appends NULL" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -20387,21 +20080,6 @@ test "array_prepend with NULL element" {
     try std.testing.expectEqual(@as(i64, 2), result.array[2].integer);
 }
 
-test "array_prepend with NULL array returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // array_prepend(1, NULL) → NULL
-    const elem_expr = ast.Expr{ .integer_literal = 1 };
-    const array_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{ &elem_expr, &array_expr };
-    const fc = .{ .name = "array_prepend", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
 test "array_cat concatenates two integer arrays" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -20478,60 +20156,6 @@ test "array_cat concatenates two text arrays" {
     try std.testing.expectEqualStrings("a", result.array[0].text);
     try std.testing.expectEqualStrings("b", result.array[1].text);
     try std.testing.expectEqualStrings("c", result.array[2].text);
-}
-
-test "array_cat with NULL first array returns NULL" {
-    const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // array_cat(NULL, ARRAY[1,2]) → NULL
-    const elem2a = try aa.create(ast.Expr);
-    elem2a.* = ast.Expr{ .integer_literal = 1 };
-    const elem2b = try aa.create(ast.Expr);
-    elem2b.* = ast.Expr{ .integer_literal = 2 };
-    const elements2 = try aa.alloc(*const ast.Expr, 2);
-    elements2[0] = elem2a;
-    elements2[1] = elem2b;
-
-    const array_expr1 = ast.Expr{ .null_literal = {} };
-    const array_expr2 = try aa.create(ast.Expr);
-    array_expr2.* = ast.Expr{ .array_constructor = elements2 };
-    const args = [_]*const ast.Expr{ &array_expr1, array_expr2 };
-    const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "array_cat with NULL second array returns NULL" {
-    const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // array_cat(ARRAY[1,2], NULL) → NULL
-    const elem1a = try aa.create(ast.Expr);
-    elem1a.* = ast.Expr{ .integer_literal = 1 };
-    const elem1b = try aa.create(ast.Expr);
-    elem1b.* = ast.Expr{ .integer_literal = 2 };
-    const elements1 = try aa.alloc(*const ast.Expr, 2);
-    elements1[0] = elem1a;
-    elements1[1] = elem1b;
-
-    const array_expr1 = try aa.create(ast.Expr);
-    array_expr1.* = ast.Expr{ .array_constructor = elements1 };
-    const array_expr2 = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{ array_expr1, &array_expr2 };
-    const fc = .{ .name = "array_cat", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
 }
 
 test "array_position finds element in array" {
@@ -21517,22 +21141,6 @@ test "array_fill with zero length creates empty array" {
     defer result.free(allocator);
     try std.testing.expect(result == .array);
     try std.testing.expectEqual(@as(usize, 0), result.array.len);
-}
-
-test "array_fill with NULL dimensions returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // array_fill(NULL, NULL) → NULL
-    const value_expr = ast.Expr{ .null_literal = {} };
-    const dim_expr = ast.Expr{ .null_literal = {} };
-
-    const args = [_]*const ast.Expr{ &value_expr, &dim_expr };
-    const fc = .{ .name = "array_fill", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
 }
 
 test "array_positions finds all positions of element" {

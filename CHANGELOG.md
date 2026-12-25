@@ -191,6 +191,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Comparisons of arrays are true or false.** For arrays of different lengths, or with a NULL inside,
+  they were NULL: `WHERE tags <> ARRAY['a']` left out the rows with two tags, and `tags = ARRAY[...]`
+  did not find an array with a NULL. Statements that select, change or delete rows by such a
+  condition took too few of them.
+  - An array is smaller than a longer one that begins with it, and a NULL in it is equal to another
+    NULL. In `@>` and `<@`, NULL is equal to nothing. Arrays of different types are an error.
+  - `array_append`, `array_prepend` and `array_cat` take a NULL array for an empty one. The result was
+    NULL, so `SET tags = array_append(tags, 'x')` changed nothing where `tags` was NULL.
+  - A text in the statement gets the type of the elements: `array_remove(numbers, '1')` removed
+    nothing. An element of another type is an error, and was put into the array.
+  - `array_length`, `array_upper` and `array_lower` give NULL for a dimension that is not there.
+  - `array_position` with a start behind the end is NULL. It ended the process.
 - **Functions for dates and times give the answers of PostgreSQL, or an error.** They gave wrong
   numbers, or NULL for what they did not know. If you have stored what they gave, look at weeks,
   ages, fractions of seconds and texts made by `to_char`.
