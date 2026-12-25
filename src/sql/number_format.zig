@@ -272,16 +272,20 @@ fn numericOfReal(real: f64, scale: u8) Error!Numeric {
     assert(scale <= 15);
     if (@abs(real) >= 1e38) return error.ValueOutOfRange;
     const parts = std.math.frexp(real); // The number is a part of 1 times a power of 2.
-    const mantissa: i256 = @intFromFloat(parts.significand * (1 << 53));
+    const mantissa: i128 = @intFromFloat(parts.significand * (1 << 53));
     const exponent = parts.exponent - 53;
-    const scaled = mantissa * std.math.pow(i256, 10, scale);
-    if (exponent >= 0) return .{ .value = @intCast(scaled << @intCast(exponent)), .scale = scale };
-    if (exponent < -200) return .{ .value = 0, .scale = scale };
-    const divisor = @as(i256, 1) << @intCast(-exponent);
+    // Less than 2^103. A wider type cannot be converted from a REAL on every machine.
+    const scaled = mantissa * std.math.pow(i128, 10, scale);
+    if (exponent >= 0) {
+        assert(scale == 0); // The number has more than 15 digits before the point.
+        return .{ .value = scaled << @intCast(exponent), .scale = scale };
+    }
+    if (exponent < -110) return .{ .value = 0, .scale = scale };
+    const divisor = @as(i128, 1) << @intCast(-exponent);
     const quotient = @divFloor(scaled, divisor);
     const twice = (scaled - quotient * divisor) * 2;
     const is_up = twice > divisor or (twice == divisor and @mod(quotient, 2) == 1);
-    return .{ .value = @intCast(quotient + @intFromBool(is_up)), .scale = scale };
+    return .{ .value = quotient + @intFromBool(is_up), .scale = scale };
 }
 
 /// `1.23e+04`
