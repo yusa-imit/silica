@@ -20,12 +20,15 @@
 const std = @import("std");
 const page_mod = @import("page.zig");
 const buffer_pool_mod = @import("buffer_pool.zig");
+const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 const overflow_mod = @import("overflow.zig");
 
 const Pager = page_mod.Pager;
 const BufferPool = buffer_pool_mod.BufferPool;
-const BufferFrame = buffer_pool_mod.BufferFrame;
+const PageEdit = pages_mod.PageEdit;
+const Pages = pages_mod.Pages;
+const PageView = pages_mod.PageView;
 const PageHeader = page_mod.PageHeader;
 const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 const PageType = page_mod.PageType;
@@ -117,7 +120,7 @@ fn isOverflowValue(encoded: []const u8) bool {
 /// the full reassembled value. Caller must free the returned slice.
 fn decodeValue(
     allocator: std.mem.Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     page_size: u32,
     encoded: []const u8,
 ) ![]u8 {
@@ -146,7 +149,7 @@ fn decodeValue(
 
         return overflow_mod.readOverflowValue(
             allocator,
-            pool,
+            pages,
             page_size,
             overflow_page_id,
             inline_prefix,
@@ -186,28 +189,22 @@ const InsertError = anyerror;
 // ── B+Tree ───────────────────────────
 
 pub const BTree = struct {
-    pool: *BufferPool,
-    pager: *Pager,
+    pages: *Pages,
     root_page_id: u32,
 
-    pub fn init(pool: *BufferPool, root_page_id: u32) BTree {
-        return .{
-            .pool = pool,
-            .pager = pool.pager,
-            .root_page_id = root_page_id,
-        };
+    pub fn init(pages: *Pages, root_page_id: u32) BTree {
+        return .{ .pages = pages, .root_page_id = root_page_id };
+    }
+
+    /// Add the root page of a new, empty tree and return its page ID.
+    pub fn create(pages: *Pages) !u32 {
+        const root = try pages.create();
+        defer pages.releaseEdit(root);
+        initLeafPage(root.data, pages.page_size, root.id);
+        return root.id;
     }
 
     // ── Point Lookup ────────────────────────
-
-    /// Allocate the root page of a new, empty tree and return its page ID.
-    pub fn create(pool: *BufferPool) !u32 {
-        const root_id = try pool.allocPage();
-        const frame = try pool.fetchNewPage(root_id);
-        initLeafPage(frame.data, pool.pager.page_size, root_id);
-        pool.unpinPage(root_id, true);
-        return root_id;
-    }
 
     /// Look up a key and return its value. Caller must free the returned slice.
     /// Transparently handles overflow values by reading overflow page chains.
@@ -215,16 +212,16 @@ pub const BTree = struct {
         var page_id = self.root_page_id;
 
         for (0..DEPTH_MAX) |_| {
-            const frame = try self.pool.fetchPage(page_id);
-            defer self.pool.unpinPage(frame.page_id, false);
+            const page = try self.pages.view(page_id);
+            defer self.pages.release(page);
 
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const header = try page.header();
 
             switch (header.page_type) {
                 .internal => {
                     page_id = findChildInInternal(
-                        frame.data,
-                        self.pager.page_size,
+                        page.data,
+                        self.pages.page_size,
                         header.cell_count,
                         key,
                     );
@@ -232,9 +229,9 @@ pub const BTree = struct {
                 .leaf => {
                     return findInLeafDecoded(
                         allocator,
-                        self.pool,
-                        frame.data,
-                        self.pager.page_size,
+                        self.pages,
+                        page.data,
+                        self.pages.page_size,
                         header.cell_count,
                         key,
                     );
@@ -252,15 +249,15 @@ pub const BTree = struct {
     /// Transparently handles overflow: large values are split into inline prefix
     /// + overflow page chain.
     pub fn insert(self: *BTree, key: []const u8, value: []const u8) InsertError!void {
-        if (key.len > maxKeySize(self.pager.page_size)) return BTreeError.KeyTooLarge;
+        if (key.len > maxKeySize(self.pages.page_size)) return BTreeError.KeyTooLarge;
 
         // Encode the value with overflow support
         const encoded_value = try self.encodeValueForInsert(key, value);
-        defer self.pager.allocator.free(encoded_value);
+        defer self.pages.allocator.free(encoded_value);
 
         const result = try self.insertIntoNode(self.root_page_id, 0, key, encoded_value);
         if (result.split) |split| {
-            defer self.pager.allocator.free(split.promoted_key);
+            defer self.pages.allocator.free(split.promoted_key);
             try self.growRoot(split);
         }
     }
@@ -268,24 +265,24 @@ pub const BTree = struct {
     /// Add a level to the tree after its root page was split. The left half moves to a new
     /// page, and the root page becomes the parent of both halves.
     fn growRoot(self: *BTree, split: SplitInfo) !void {
-        const root_id = self.root_page_id;
-        const left_id = try self.pool.allocPage();
-        const left_frame = try self.pool.fetchNewPage(left_id);
-        defer self.pool.unpinPage(left_id, true);
-        const right_frame = try self.pool.fetchPage(split.new_page_id);
-        defer self.pool.unpinPage(split.new_page_id, true);
-        const root_frame = try self.pool.fetchPage(root_id);
-        defer self.pool.unpinPage(root_id, true);
+        const page_size = self.pages.page_size;
+        const root = try self.pages.edit(self.root_page_id);
+        defer self.pages.releaseEdit(root);
+        const left = try self.pages.create();
+        defer self.pages.releaseEdit(left);
 
-        copyNode(left_frame.data, left_id, root_frame.data);
-        const header = try PageHeader.deserialize(left_frame.data[0..PAGE_HEADER_SIZE]);
-        if (header.page_type == .leaf) setPrevLeaf(right_frame.data, left_id);
+        copyNode(left.data, left.id, root.data);
+        const header = try left.header();
+        if (header.page_type == .leaf) {
+            const right = try self.pages.edit(split.new_page_id);
+            defer self.pages.releaseEdit(right);
+            setPrevLeaf(right.data, left.id);
+        }
 
-        initInternalPage(root_frame.data, self.pager.page_size, root_id);
-        setRightChild(root_frame.data, split.new_page_id);
-        const page_size = self.pager.page_size;
+        initInternalPage(root.data, page_size, root.id);
+        setRightChild(root.data, split.new_page_id);
         // SAFETY: the page is empty, and `maxKeySize` keeps a cell under half a page.
-        insertInternalCell(root_frame.data, page_size, 0, 0, left_id, split.promoted_key) catch
+        insertInternalCell(root.data, page_size, 0, 0, left.id, split.promoted_key) catch
             unreachable;
     }
 
@@ -293,11 +290,11 @@ pub const BTree = struct {
     /// it's stored inline with a 0x00 flag prefix. If it's too large, an overflow
     /// chain is written and the encoded value contains the inline prefix + overflow pointer.
     fn encodeValueForInsert(self: *BTree, key: []const u8, value: []const u8) ![]u8 {
-        const page_size = self.pager.page_size;
+        const page_size = self.pages.page_size;
 
         if (!overflow_mod.needsOverflow(page_size, key, value)) {
             // Inline: [0x00][value_data]
-            return encodeInlineValue(self.pager.allocator, value);
+            return encodeInlineValue(self.pages.allocator, value);
         }
 
         // Overflow: compute inline prefix size
@@ -305,14 +302,13 @@ pub const BTree = struct {
 
         // Write overflow chain for the portion that doesn't fit inline
         const overflow_page_id = try overflow_mod.writeOverflowChain(
-            self.pool,
-            self.pager,
+            self.pages,
             value[inline_prefix_len..],
         );
 
         // Encode: [0x01][total_len u32][inline_prefix][overflow_page_id u32]
         return encodeOverflowValue(
-            self.pager.allocator,
+            self.pages.allocator,
             value,
             inline_prefix_len,
             overflow_page_id,
@@ -328,135 +324,81 @@ pub const BTree = struct {
         value: []const u8,
     ) InsertError!InsertResult {
         if (depth >= DEPTH_MAX) return BTreeError.PageCorrupt;
-        const frame = try self.pool.fetchPage(page_id);
-        const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+        const node = try self.pages.view(page_id);
+        const page_type = pageTypeOf(node) catch |err| {
+            self.pages.release(node);
+            return err;
+        };
+        if (page_type == .leaf) return self.insertIntoLeaf(node, key, value);
 
-        switch (header.page_type) {
-            .leaf => {
-                return self.insertIntoLeaf(frame, page_id, key, value);
-            },
-            .internal => {
-                return self.insertIntoInternal(frame, page_id, depth, key, value);
-            },
-            else => {
-                self.pool.unpinPage(page_id, false);
-                return BTreeError.InvalidNodeType;
-            },
-        }
+        const child_page_id = child: {
+            defer self.pages.release(node);
+            if (page_type != .internal) return BTreeError.InvalidNodeType;
+            const header = try node.header();
+            const page_size = self.pages.page_size;
+            break :child findChildInInternal(node.data, page_size, header.cell_count, key);
+        };
+        const below = try self.insertIntoNode(child_page_id, depth + 1, key, value);
+        const split = below.split orelse return .{ .split = null };
+        defer self.pages.allocator.free(split.promoted_key);
+        return .{ .split = try self.insertIntoInternal(page_id, child_page_id, split) };
     }
 
+    /// Gives `node` back.
     fn insertIntoLeaf(
         self: *BTree,
-        frame: *BufferFrame,
-        page_id: u32,
+        node: PageView,
         key: []const u8,
         value: []const u8,
     ) InsertError!InsertResult {
-        const page_size = self.pager.page_size;
-        const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
-        const cell_count = header.cell_count;
+        const page_size = self.pages.page_size;
+        const cell_count, const index = place: {
+            errdefer self.pages.release(node);
+            const header = try node.header();
+            const pos = leafSearchPosition(node.data, page_size, header.cell_count, key);
+            if (pos.found) return BTreeError.DuplicateKey;
+            break :place .{ header.cell_count, pos.index };
+        };
+        const leaf = try self.pages.editView(node);
+        defer self.pages.releaseEdit(leaf);
 
-        // Find insertion position via binary search
-        const pos = leafSearchPosition(frame.data, page_size, cell_count, key);
-
-        // Check for duplicate key
-        if (pos.found) {
-            self.pool.unpinPage(page_id, false);
-            return BTreeError.DuplicateKey;
-        }
-
-        // Try to insert into this leaf
-        const cell_size = leafCellSize(key, value);
-        const free_space = leafFreeSpace(frame.data, page_size, cell_count);
-
-        if (free_space >= cell_size + CELL_PTR_SIZE) {
-            // Fits — insert directly
-            insertLeafCell(frame.data, page_size, cell_count, pos.index, key, value) catch {
-                self.pool.unpinPage(page_id, false);
+        const cell_size = leafCellSize(key, value) + CELL_PTR_SIZE;
+        if (leafFreeSpace(leaf.data, page_size, cell_count) >= cell_size) {
+            insertLeafCell(leaf.data, page_size, cell_count, index, key, value) catch
                 return BTreeError.PageCorrupt;
-            };
-            self.pool.unpinPage(page_id, true);
             return .{ .split = null };
         }
-
         // The space of deleted cells may be enough, or the page has to be split
-        return .{ .split = try self.splitLeaf(frame, page_id, pos.index, key, value) };
+        return .{ .split = try self.splitLeaf(leaf, index, key, value) };
     }
 
+    /// Insert the key between the halves of a child that was split. Returns the split of this node
+    /// if it has no room for the key.
     fn insertIntoInternal(
         self: *BTree,
-        frame: *BufferFrame,
         page_id: u32,
-        depth: u32,
-        key: []const u8,
-        value: []const u8,
-    ) InsertError!InsertResult {
-        const page_size = self.pager.page_size;
-        const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+        child_page_id: u32,
+        split: SplitInfo,
+    ) InsertError!?SplitInfo {
+        const page_size = self.pages.page_size;
+        const node = try self.pages.edit(page_id);
+        defer self.pages.releaseEdit(node);
+
+        const header = try node.header();
         const cell_count = header.cell_count;
+        const key = split.promoted_key;
+        const index = internalSearchPosition(node.data, page_size, cell_count, key);
+        const free_space = internalFreeSpace(node.data, page_size, cell_count);
 
-        // Find which child to descend into
-        const child_page_id = findChildInInternal(frame.data, page_size, cell_count, key);
-        self.pool.unpinPage(page_id, false);
-
-        // Recurse
-        const child_result = try self.insertIntoNode(child_page_id, depth + 1, key, value);
-
-        if (child_result.split) |split| {
-            defer self.pager.allocator.free(split.promoted_key);
-            // Child was split — insert promoted key into this internal node
-            const re_frame = try self.pool.fetchPage(page_id);
-            const re_header = try PageHeader.deserialize(re_frame.data[0..PAGE_HEADER_SIZE]);
-            const re_count = re_header.cell_count;
-
-            const insert_pos = internalSearchPosition(
-                re_frame.data,
-                page_size,
-                re_count,
-                split.promoted_key,
-            );
-
-            const cell_size = internalCellSize(split.promoted_key);
-            const free = internalFreeSpace(re_frame.data, page_size, re_count);
-
-            if (free >= cell_size + CELL_PTR_SIZE) {
-                updateChildPointer(
-                    re_frame.data,
-                    page_size,
-                    re_count,
-                    insert_pos,
-                    split.new_page_id,
-                );
-                insertInternalCell(
-                    re_frame.data,
-                    page_size,
-                    re_count,
-                    insert_pos,
-                    child_page_id,
-                    split.promoted_key,
-                ) catch {
-                    self.pool.unpinPage(page_id, false);
-                    return BTreeError.PageCorrupt;
-                };
-                self.pool.unpinPage(page_id, true);
-                return .{ .split = null };
-            }
-
-            // Need to split internal node. splitInternal reads cells from a
-            // snapshot of the page, so the child pointer at insert_pos must be
-            // repointed to the new right-hand child before snapshotting —
-            // otherwise the new page ends up unreferenced and its keys are lost.
-            updateChildPointer(re_frame.data, page_size, re_count, insert_pos, split.new_page_id);
-            return .{ .split = try self.splitInternal(
-                re_frame,
-                page_id,
-                insert_pos,
-                child_page_id,
-                split.promoted_key,
-            ) };
+        // `splitInternal` reads the cells as they are now, so the pointer to the new right-hand
+        // child has to be in place before: otherwise nothing leads to the new page.
+        updateChildPointer(node.data, page_size, cell_count, index, split.new_page_id);
+        if (free_space < internalCellSize(key) + CELL_PTR_SIZE) {
+            return self.splitInternal(node, index, child_page_id, key);
         }
-
-        return .{ .split = null };
+        insertInternalCell(node.data, page_size, cell_count, index, child_page_id, key) catch
+            return BTreeError.PageCorrupt;
+        return null;
     }
 
     // ── Delete ──────────────────────────
@@ -471,25 +413,24 @@ pub const BTree = struct {
     /// Remove a level from the tree when its root has a single child: the contents of the child
     /// move into the root page. Returns whether there was a level to remove.
     fn shrinkRoot(self: *BTree) !bool {
-        const root_id = self.root_page_id;
-        const child_id = blk: {
-            const root_frame = try self.pool.fetchPage(root_id);
-            defer self.pool.unpinPage(root_id, false);
-            const header = try PageHeader.deserialize(root_frame.data[0..PAGE_HEADER_SIZE]);
+        const child_id = child: {
+            const root = try self.pages.view(self.root_page_id);
+            defer self.pages.release(root);
+            const header = try root.header();
             if (header.page_type != .internal) return false;
             if (header.cell_count > 0) return false;
-            break :blk getRightChild(root_frame.data);
+            break :child getRightChild(root.data);
         };
         if (child_id == 0) return false;
 
         {
-            const child_frame = try self.pool.fetchPage(child_id);
-            defer self.pool.unpinPage(child_id, false);
-            const root_frame = try self.pool.fetchPage(root_id);
-            defer self.pool.unpinPage(root_id, true);
-            copyNode(root_frame.data, root_id, child_frame.data);
+            const child = try self.pages.view(child_id);
+            defer self.pages.release(child);
+            const root = try self.pages.edit(self.root_page_id);
+            defer self.pages.releaseEdit(root);
+            copyNode(root.data, root.id, child.data);
         }
-        try self.pool.freePage(child_id);
+        try self.pages.free(child_id);
         return true;
     }
 
@@ -504,100 +445,51 @@ pub const BTree = struct {
         key: []const u8,
     ) anyerror!DeleteResult {
         if (depth >= DEPTH_MAX) return BTreeError.PageCorrupt;
-        const frame = try self.pool.fetchPage(page_id);
-        const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+        const page_size = self.pages.page_size;
+        const node = try self.pages.view(page_id);
+        const page_type = pageTypeOf(node) catch |err| {
+            self.pages.release(node);
+            return err;
+        };
+        if (page_type == .leaf) return self.deleteFromLeaf(node, key);
 
-        switch (header.page_type) {
-            .leaf => {
-                const pos = leafSearchPosition(
-                    frame.data,
-                    self.pager.page_size,
-                    header.cell_count,
-                    key,
-                );
-                if (!pos.found) {
-                    self.pool.unpinPage(page_id, false);
-                    return BTreeError.KeyNotFound;
-                }
-                // Free overflow chain if the cell has one
-                const cell = readLeafCell(frame.data, self.pager.page_size, pos.index);
-                const overflow_page = getOverflowPageId(cell.value);
-                if (overflow_page != 0) {
-                    // Must unpin before freeing overflow pages to avoid deadlock
-                    self.pool.unpinPage(page_id, false);
-                    try overflow_mod.freeOverflowChain(self.pool, overflow_page);
-                    // Re-fetch page after overflow free
-                    const re_frame = try self.pool.fetchPage(page_id);
-                    const re_header = try PageHeader.deserialize(
-                        re_frame.data[0..PAGE_HEADER_SIZE],
-                    );
-                    deleteLeafCell(
-                        re_frame.data,
-                        self.pager.page_size,
-                        re_header.cell_count,
-                        pos.index,
-                    );
-                    const new_count = re_header.cell_count - 1;
-                    const underflow = isLeafUnderflow(
-                        re_frame.data,
-                        self.pager.page_size,
-                        new_count,
-                    );
-                    self.pool.unpinPage(page_id, true);
-                    return .{ .underflow = underflow };
-                }
-                deleteLeafCell(frame.data, self.pager.page_size, header.cell_count, pos.index);
-                const new_count = header.cell_count - 1;
-                const underflow = isLeafUnderflow(frame.data, self.pager.page_size, new_count);
-                self.pool.unpinPage(page_id, true);
-                return .{ .underflow = underflow };
-            },
-            .internal => {
-                return self.deleteFromInternal(frame, page_id, depth, key);
-            },
-            else => {
-                self.pool.unpinPage(page_id, false);
-                return BTreeError.InvalidNodeType;
-            },
-        }
+        const child = child: {
+            defer self.pages.release(node);
+            if (page_type != .internal) return BTreeError.InvalidNodeType;
+            const header = try node.header();
+            break :child findChildWithIndex(node.data, page_size, header.cell_count, key);
+        };
+        const below = try self.deleteFromNode(child.child_page_id, depth + 1, key);
+        if (!below.underflow) return .{ .underflow = false };
+        try self.handleChildUnderflow(page_id, child.child_page_id, child.child_index);
+
+        // This node itself may have lost a cell
+        const node_after = try self.pages.view(page_id);
+        defer self.pages.release(node_after);
+        const header = try node_after.header();
+        const underflow = isInternalUnderflow(node_after.data, page_size, header.cell_count);
+        return .{ .underflow = underflow };
     }
 
-    fn deleteFromInternal(
-        self: *BTree,
-        frame: *BufferFrame,
-        page_id: u32,
-        depth: u32,
-        key: []const u8,
-    ) anyerror!DeleteResult {
-        const page_size = self.pager.page_size;
-        const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
-        const cell_count = header.cell_count;
-
-        // Find which child to descend into and remember the child index
-        const child_info = findChildWithIndex(frame.data, page_size, cell_count, key);
-        self.pool.unpinPage(page_id, false);
-
-        // Recurse into child
-        const child_result = try self.deleteFromNode(child_info.child_page_id, depth + 1, key);
-
-        if (!child_result.underflow) {
-            return .{ .underflow = false };
-        }
-
-        // Child is underflowing — try to fix it
-        try self.handleChildUnderflow(page_id, child_info.child_page_id, child_info.child_index);
-
-        // Re-check if this internal node itself is underflowing
-        const re_frame = try self.pool.fetchPage(page_id);
-        const re_header = try PageHeader.deserialize(re_frame.data[0..PAGE_HEADER_SIZE]);
-        const internal_underflow = isInternalUnderflow(
-            re_frame.data,
-            page_size,
-            re_header.cell_count,
-        );
-        self.pool.unpinPage(page_id, false);
-
-        return .{ .underflow = internal_underflow };
+    /// Gives `node` back.
+    fn deleteFromLeaf(self: *BTree, node: PageView, key: []const u8) anyerror!DeleteResult {
+        const page_size = self.pages.page_size;
+        const cell_count, const index, const overflow_page = place: {
+            errdefer self.pages.release(node);
+            const header = try node.header();
+            const pos = leafSearchPosition(node.data, page_size, header.cell_count, key);
+            if (!pos.found) return BTreeError.KeyNotFound;
+            const cell = readLeafCell(node.data, page_size, pos.index);
+            break :place .{ header.cell_count, pos.index, getOverflowPageId(cell.value) };
+        };
+        const underflow = delete: {
+            const leaf = try self.pages.editView(node);
+            defer self.pages.releaseEdit(leaf);
+            deleteLeafCell(leaf.data, page_size, cell_count, index);
+            break :delete isLeafUnderflow(leaf.data, page_size, cell_count - 1);
+        };
+        if (overflow_page != 0) try overflow_mod.freeOverflowChain(self.pages, overflow_page);
+        return .{ .underflow = underflow };
     }
 
     /// Information about which child was found during internal node traversal.
@@ -636,130 +528,50 @@ pub const BTree = struct {
         child_page_id: u32,
         child_index: u16,
     ) anyerror!void {
-        const page_size = self.pager.page_size;
-
-        // Re-fetch parent to get current state
-        const parent_frame = try self.pool.fetchPage(parent_page_id);
-        const parent_header = try PageHeader.deserialize(parent_frame.data[0..PAGE_HEADER_SIZE]);
-        const parent_count = parent_header.cell_count;
-
-        if (parent_count == 0) {
-            // Only right_child remains — nothing to merge/redistribute
-            self.pool.unpinPage(parent_page_id, false);
-            return;
+        const page_size = self.pages.page_size;
+        // The children next to it, 0 where there is none
+        var left_sibling: u32 = 0;
+        var right_sibling: u32 = 0;
+        {
+            const parent = try self.pages.view(parent_page_id);
+            defer self.pages.release(parent);
+            const header = try parent.header();
+            const count = header.cell_count;
+            assert(child_index <= count);
+            if (child_index > 0) {
+                left_sibling = getChildAtIndex(parent.data, page_size, count, child_index - 1);
+            }
+            if (child_index < count) {
+                right_sibling = getChildAtIndex(parent.data, page_size, count, child_index + 1);
+            }
         }
+        const child_type = child: {
+            const child = try self.pages.view(child_page_id);
+            defer self.pages.release(child);
+            break :child try pageTypeOf(child);
+        };
 
-        // Determine the child's page type
-        const child_frame = try self.pool.fetchPage(child_page_id);
-        const child_header = try PageHeader.deserialize(child_frame.data[0..PAGE_HEADER_SIZE]);
-        const child_type = child_header.page_type;
-        self.pool.unpinPage(child_page_id, false);
-
-        // Find left and right siblings
-        var left_sibling_id: u32 = 0;
-        var right_sibling_id: u32 = 0;
-        var separator_index: u16 = 0; // index of the separator key in parent
-
-        if (child_index > 0) {
-            // There is a left sibling
-            separator_index = child_index - 1;
-            if (child_index - 1 == 0 and child_index > 1) {
-                const cell_data = readInternalCell(parent_frame.data, page_size, child_index - 2);
-                _ = cell_data;
-            }
-            // Get left sibling page ID
-            if (child_index == 1) {
-                const cell0 = readInternalCell(parent_frame.data, page_size, 0);
-                left_sibling_id = cell0.left_child;
-            } else {
-                // child_index-1 is the separator, child at child_index-1's left_child is the left
-                // sibling
-                // Actually: in our internal node layout, cell[i].left_child is the child to the
-                // left of key[i].
-                // If child_index == i, the child is cell[i].left_child.
-                // The left sibling would be at child_index-1.
-                // For child_index == parent_count (right_child), left sibling is
-                // cell[parent_count-1].left_child... no.
-
-                // Let me think about this more carefully:
-                // Internal node children: cell[0].left_child, cell[1].left_child, ...,
-                // cell[n-1].left_child, right_child
-                // These are n+1 children for n keys.
-                // child_index 0 → cell[0].left_child
-                // child_index 1 → cell[1].left_child
-                // child_index i → cell[i].left_child (for i < n)
-                // child_index n → right_child
-                //
-                // Left sibling of child_index i:
-                //   i == 0 → no left sibling
-                //   i == 1 → cell[0].left_child
-                //   i > 1  → child at index i-1 → cell[i-1].left_child
-                //   i == n → child at index n-1 → cell[n-1].left_child... wait, wrong.
-                //
-                // Let me reconsider. The child at position `child_index` is:
-                //   getChildAtIndex(data, page_size, cell_count, child_index)
-                // The separator between child i and child i+1 is key[i].
-
-                left_sibling_id = getChildAtIndex(
-                    parent_frame.data,
-                    page_size,
-                    parent_count,
-                    child_index - 1,
-                );
-            }
-            separator_index = child_index - 1;
-        }
-        if (child_index < parent_count) {
-            // There is a right sibling
-            right_sibling_id = getChildAtIndex(
-                parent_frame.data,
-                page_size,
-                parent_count,
-                child_index + 1,
-            );
-        }
-
-        self.pool.unpinPage(parent_page_id, false);
-
-        if (child_type == .leaf) {
-            // Try right sibling first, then left
-            if (right_sibling_id != 0) {
-                // child is left, sibling is right: the separator is at child_index
-                return self.mergeOrRedistributeLeaves(
-                    parent_page_id,
-                    child_page_id,
-                    right_sibling_id,
-                    child_index,
-                );
-            }
-            if (left_sibling_id != 0) {
-                return self.mergeOrRedistributeLeaves(
-                    parent_page_id,
-                    left_sibling_id,
-                    child_page_id,
-                    separator_index,
-                );
-            }
-        } else if (child_type == .internal) {
-            if (right_sibling_id != 0) {
-                const merged = try self.tryMergeOrRedistributeInternal(
-                    parent_page_id,
-                    child_page_id,
-                    right_sibling_id,
-                    child_index,
-                    true,
-                );
-                if (merged) return;
-            }
-            if (left_sibling_id != 0) {
-                _ = try self.tryMergeOrRedistributeInternal(
-                    parent_page_id,
-                    left_sibling_id,
-                    child_page_id,
-                    separator_index,
-                    false,
-                );
-            }
+        // The separator of two children has the index of the left one.
+        switch (child_type) {
+            .leaf => if (right_sibling != 0) {
+                try self.balanceLeaves(parent_page_id, child_page_id, right_sibling, child_index);
+            } else if (left_sibling != 0) {
+                const index = child_index - 1;
+                try self.balanceLeaves(parent_page_id, left_sibling, child_page_id, index);
+            },
+            .internal => {
+                if (right_sibling != 0) {
+                    const right = right_sibling;
+                    if (try self.mergeInternal(parent_page_id, child_page_id, right, child_index)) {
+                        return;
+                    }
+                }
+                if (left_sibling != 0) {
+                    const index = child_index - 1;
+                    _ = try self.mergeInternal(parent_page_id, left_sibling, child_page_id, index);
+                }
+            },
+            else => {},
         }
     }
 
@@ -775,15 +587,15 @@ pub const BTree = struct {
 
     /// Merge two adjacent leaf pages, or divide their cells evenly if one page cannot hold them.
     /// `sep_index` is the index of the separator key between them in the parent.
-    fn mergeOrRedistributeLeaves(
+    fn balanceLeaves(
         self: *BTree,
         parent_page_id: u32,
         left_id: u32,
         right_id: u32,
         sep_index: u16,
     ) anyerror!void {
-        const page_size = self.pager.page_size;
-        const allocator = self.pager.allocator;
+        const page_size = self.pages.page_size;
+        const allocator = self.pages.allocator;
 
         // The cells are written back to the pages they come from, so read them from copies.
         const saved = try allocator.alloc(u8, 2 * page_size);
@@ -818,9 +630,9 @@ pub const BTree = struct {
 
     /// Copy a page into `buf` and return its cell count.
     fn savePage(self: *BTree, page_id: u32, buf: []u8) !u16 {
-        const frame = try self.pool.fetchPage(page_id);
-        defer self.pool.unpinPage(page_id, false);
-        @memcpy(buf, frame.data[0..self.pager.page_size]);
+        const page = try self.pages.view(page_id);
+        defer self.pages.release(page);
+        @memcpy(buf, page.data[0..self.pages.page_size]);
         const header = try PageHeader.deserialize(buf[0..PAGE_HEADER_SIZE]);
         return header.cell_count;
     }
@@ -836,29 +648,32 @@ pub const BTree = struct {
         cells: []const CellRef,
         siblings: LeafSiblings,
     ) anyerror!void {
-        const page_size = self.pager.page_size;
         {
-            const left_frame = try self.pool.fetchPage(left_id);
-            defer self.pool.unpinPage(left_id, true);
-            writeLeafPage(left_frame.data, page_size, left_id, cells, siblings);
+            const left = try self.pages.edit(left_id);
+            defer self.pages.releaseEdit(left);
+            writeLeafPage(left.data, self.pages.page_size, left_id, cells, siblings);
         }
-
         if (siblings.next != 0) {
-            const next_frame = try self.pool.fetchPage(siblings.next);
-            defer self.pool.unpinPage(siblings.next, true);
-            setPrevLeaf(next_frame.data, left_id);
+            const next = try self.pages.edit(siblings.next);
+            defer self.pages.releaseEdit(next);
+            setPrevLeaf(next.data, left_id);
         }
+        try self.pages.free(right_id);
+        try self.removeSeparator(parent_page_id, sep_index, left_id);
+    }
 
-        try self.pool.freePage(right_id);
+    /// Remove the key at `sep_index` of an internal node after its two children were merged into
+    /// `child_id`, which takes over the position of the right one.
+    fn removeSeparator(self: *BTree, page_id: u32, sep_index: u16, child_id: u32) !void {
+        const page_size = self.pages.page_size;
+        const node = try self.pages.edit(page_id);
+        defer self.pages.releaseEdit(node);
+        const header = try node.header();
+        assert(sep_index < header.cell_count);
 
-        const parent_frame = try self.pool.fetchPage(parent_page_id);
-        defer self.pool.unpinPage(parent_page_id, true);
-        const parent_header = try PageHeader.deserialize(parent_frame.data[0..PAGE_HEADER_SIZE]);
-
-        // The child to the right of the separator is gone: left_id takes over its position.
-        deleteInternalCell(parent_frame.data, page_size, parent_header.cell_count, sep_index);
-        const new_count = parent_header.cell_count - 1;
-        updateChildPointer(parent_frame.data, page_size, new_count, sep_index, left_id);
+        deleteInternalCell(node.data, page_size, header.cell_count, sep_index);
+        const new_count = header.cell_count - 1;
+        updateChildPointer(node.data, page_size, new_count, sep_index, child_id);
     }
 
     /// Divide `cells`, the ones of both leaves, evenly between the two and update the separator
@@ -873,21 +688,21 @@ pub const BTree = struct {
         cells: []const CellRef,
         siblings: LeafSiblings,
     ) anyerror!void {
-        const page_size = self.pager.page_size;
+        const page_size = self.pages.page_size;
         const split_point = leafSplitPoint(cells);
 
-        const left_frame = try self.pool.fetchPage(left_id);
-        defer self.pool.unpinPage(left_id, true);
-        const right_frame = try self.pool.fetchPage(right_id);
-        defer self.pool.unpinPage(right_id, true);
         const separator = cells[split_point].key;
         if (!try self.replaceSeparator(parent_page_id, sep_index, separator)) return;
 
-        writeLeafPage(left_frame.data, page_size, left_id, cells[0..split_point], .{
+        const left = try self.pages.edit(left_id);
+        defer self.pages.releaseEdit(left);
+        const right = try self.pages.edit(right_id);
+        defer self.pages.releaseEdit(right);
+        writeLeafPage(left.data, page_size, left_id, cells[0..split_point], .{
             .prev = siblings.prev,
             .next = right_id,
         });
-        writeLeafPage(right_frame.data, page_size, right_id, cells[split_point..], .{
+        writeLeafPage(right.data, page_size, right_id, cells[split_point..], .{
             .prev = left_id,
             .next = siblings.next,
         });
@@ -897,8 +712,8 @@ pub const BTree = struct {
     /// and deleted cells leave holes, so the page is written anew.
     /// Returns false, without a change, if the key does not fit.
     fn replaceSeparator(self: *BTree, page_id: u32, index: u16, key: []const u8) !bool {
-        const page_size = self.pager.page_size;
-        const allocator = self.pager.allocator;
+        const page_size = self.pages.page_size;
+        const allocator = self.pages.allocator;
 
         const saved = try allocator.alloc(u8, page_size);
         defer allocator.free(saved);
@@ -911,203 +726,77 @@ pub const BTree = struct {
         cells[index].key = key;
         if (internalCellsSize(cells) > page_size - internalContentStart()) return false;
 
-        const frame = try self.pool.fetchPage(page_id);
-        defer self.pool.unpinPage(page_id, true);
-        writeInternalPage(frame.data, page_size, page_id, cells, getRightChild(saved));
+        const node = try self.pages.edit(page_id);
+        defer self.pages.releaseEdit(node);
+        writeInternalPage(node.data, page_size, page_id, cells, getRightChild(saved));
         return true;
     }
 
-    /// Try to merge or redistribute two adjacent internal nodes.
-    fn tryMergeOrRedistributeInternal(
-        self: *BTree,
-        parent_page_id: u32,
-        left_id: u32,
-        right_id: u32,
-        sep_index: u16,
-        child_is_left: bool,
-    ) anyerror!bool {
-        _ = child_is_left;
-        const page_size = self.pager.page_size;
-
-        var is_merging = false; // `mergeInternal` unpins both pages.
-        const left_frame = try self.pool.fetchPage(left_id);
-        errdefer if (!is_merging) self.pool.unpinPage(left_id, false);
-        const left_header = try PageHeader.deserialize(left_frame.data[0..PAGE_HEADER_SIZE]);
-        const left_count = left_header.cell_count;
-
-        const right_frame = try self.pool.fetchPage(right_id);
-        errdefer if (!is_merging) self.pool.unpinPage(right_id, false);
-        const right_header = try PageHeader.deserialize(right_frame.data[0..PAGE_HEADER_SIZE]);
-        const right_count = right_header.cell_count;
-
-        // Read separator key from parent
-        const sep_key_copy = copy: {
-            const parent_frame = try self.pool.fetchPage(parent_page_id);
-            defer self.pool.unpinPage(parent_page_id, false);
-            const sep_cell = readInternalCell(parent_frame.data, page_size, sep_index);
-            // We need to copy the separator key since it references parent frame data
-            break :copy try self.pager.allocator.dupe(u8, sep_cell.key);
-        };
-        defer self.pager.allocator.free(sep_key_copy);
-
-        // Total cells = left_count + 1 (separator) + right_count
-        const total: u32 = @as(u32, left_count) + 1 + @as(u32, right_count);
-
-        // Check if they fit in one page
-        // We need to calculate total space needed
-        var total_size: u32 = 0;
-        for (0..left_count) |i| {
-            const cell = readInternalCell(left_frame.data, page_size, @intCast(i));
-            total_size += internalCellSize(cell.key) + CELL_PTR_SIZE;
-        }
-        total_size += internalCellSize(sep_key_copy) + CELL_PTR_SIZE;
-        for (0..right_count) |i| {
-            const cell = readInternalCell(right_frame.data, page_size, @intCast(i));
-            total_size += internalCellSize(cell.key) + CELL_PTR_SIZE;
-        }
-
-        const usable = page_size - PAGE_HEADER_SIZE - INTERNAL_HEADER_SIZE;
-
-        if (total_size <= usable) {
-            // Can merge
-            is_merging = true;
-            try self.mergeInternal(
-                left_frame,
-                right_frame,
-                left_id,
-                right_id,
-                left_count,
-                right_count,
-                parent_page_id,
-                sep_index,
-                sep_key_copy,
-            );
-            return true;
-        }
-
-        // Cannot merge — redistribute
-        self.pool.unpinPage(left_id, false);
-        self.pool.unpinPage(right_id, false);
-
-        // For simplicity, skip redistribution of internal nodes in this first implementation.
-        // Internal node underflow from redistribution is rare in practice.
-        _ = total;
-        return false;
-    }
-
-    /// Merge right internal node into left internal node with separator from parent.
+    /// Merge two adjacent internal nodes and the separator between them into the left one. Returns
+    /// false, without a change, if one page cannot hold them. They stay unbalanced then, which is
+    /// rare and costs only space.
     fn mergeInternal(
         self: *BTree,
-        left_frame: *BufferFrame,
-        right_frame: *BufferFrame,
+        parent_page_id: u32,
         left_id: u32,
         right_id: u32,
-        left_count: u16,
-        right_count: u16,
-        parent_page_id: u32,
         sep_index: u16,
-        sep_key: []const u8,
-    ) anyerror!void {
-        const page_size = self.pager.page_size;
-        var is_pinned = true;
-        errdefer if (is_pinned) {
-            self.pool.unpinPage(left_id, false);
-            self.pool.unpinPage(right_id, false);
+    ) anyerror!bool {
+        const page_size = self.pages.page_size;
+        const allocator = self.pages.allocator;
+
+        // The cells are written to one of the pages they come from, so read them from copies.
+        const saved = try allocator.alloc(u8, 3 * page_size);
+        defer allocator.free(saved);
+        const saved_left = saved[0..page_size];
+        const saved_right = saved[page_size..][0..page_size];
+        const saved_parent = saved[2 * page_size ..];
+        const left_count: u32 = try self.savePage(left_id, saved_left);
+        const right_count: u32 = try self.savePage(right_id, saved_right);
+        const parent_count = try self.savePage(parent_page_id, saved_parent);
+        assert(sep_index < parent_count);
+
+        const cells = try allocator.alloc(InternalCellRef, left_count + 1 + right_count);
+        defer allocator.free(cells);
+        readInternalCells(saved_left, page_size, cells[0..left_count]);
+        // The separator moves down, between the last child of the left node and the first one of
+        // the right node.
+        cells[left_count] = .{
+            .left_child = getRightChild(saved_left),
+            .key = readInternalCell(saved_parent, page_size, sep_index).key,
         };
+        readInternalCells(saved_right, page_size, cells[left_count + 1 ..]);
+        if (internalCellsSize(cells) > page_size - internalContentStart()) return false;
 
-        // Save both frames' data since cells reference frame data
-        const saved_left = try self.pager.allocator.alloc(u8, page_size);
-        defer self.pager.allocator.free(saved_left);
-        @memcpy(saved_left, left_frame.data[0..page_size]);
-
-        const saved_right = try self.pager.allocator.alloc(u8, page_size);
-        defer self.pager.allocator.free(saved_right);
-        @memcpy(saved_right, right_frame.data[0..page_size]);
-
-        // Collect all cells: left cells + separator (with left's right_child as left_child) + right
-        // cells
-        const total: u32 = @as(u32, left_count) + 1 + @as(u32, right_count);
-        var cells = try self.pager.allocator.alloc(InternalCellRef, total);
-        defer self.pager.allocator.free(cells);
-
-        for (0..left_count) |i| {
-            const cell = readInternalCell(saved_left, page_size, @intCast(i));
-            cells[i] = .{ .left_child = cell.left_child, .key = cell.key };
+        {
+            const left = try self.pages.edit(left_id);
+            defer self.pages.releaseEdit(left);
+            const right_child = getRightChild(saved_right);
+            writeInternalPage(left.data, page_size, left_id, cells, right_child);
         }
-
-        // Separator key: its left_child is the old left node's right_child
-        const left_right_child = getRightChild(saved_left);
-        cells[left_count] = .{ .left_child = left_right_child, .key = sep_key };
-
-        for (0..right_count) |i| {
-            const cell = readInternalCell(saved_right, page_size, @intCast(i));
-            cells[left_count + 1 + i] = .{ .left_child = cell.left_child, .key = cell.key };
-        }
-
-        // The merged node's right_child is the right node's right_child
-        const new_right_child = getRightChild(saved_right);
-
-        // Reinitialize left page and write all cells
-        initInternalPage(left_frame.data, page_size, left_id);
-        for (0..total) |i| {
-            insertInternalCell(
-                left_frame.data,
-                page_size,
-                @intCast(i),
-                @intCast(i),
-                cells[i].left_child,
-                cells[i].key,
-            ) catch return BTreeError.MergeError;
-        }
-        setRightChild(left_frame.data, new_right_child);
-
-        is_pinned = false;
-        self.pool.unpinPage(left_id, true);
-        self.pool.unpinPage(right_id, false);
-
-        // Free the right page
-        try self.pool.freePage(right_id);
-
-        // Remove separator from parent
-        const parent_frame = try self.pool.fetchPage(parent_page_id);
-        const parent_header = try PageHeader.deserialize(parent_frame.data[0..PAGE_HEADER_SIZE]);
-
-        deleteInternalCell(parent_frame.data, page_size, parent_header.cell_count, sep_index);
-
-        // Update child pointer: after removing separator, left_id should be in the right place
-        const new_parent_count = parent_header.cell_count - 1;
-        if (sep_index < new_parent_count) {
-            const ptr_off = internalCellPtrOffset(sep_index);
-            const cell_off = readCellPtr(parent_frame.data, ptr_off);
-            std.mem.writeInt(u32, parent_frame.data[cell_off..][0..4], left_id, .little);
-        } else {
-            setRightChild(parent_frame.data, left_id);
-        }
-
-        self.pool.unpinPage(parent_page_id, true);
+        try self.pages.free(right_id);
+        try self.removeSeparator(parent_page_id, sep_index, left_id);
+        return true;
     }
 
     // ── Split Operations ───────────────────────
 
     /// Insert a cell into a leaf that has no room for it behind its other cells. Returns the new
     /// right-hand page, or null if the cell fits after all, into the space of deleted cells.
-    /// Unpins `frame`.
     fn splitLeaf(
         self: *BTree,
-        frame: *BufferFrame,
-        page_id: u32,
+        page: PageEdit,
         insert_pos: u16,
         key: []const u8,
         value: []const u8,
     ) InsertError!?SplitInfo {
-        defer self.pool.unpinPage(page_id, true);
-        const page_size = self.pager.page_size;
-        const allocator = self.pager.allocator;
+        const page_size = self.pages.page_size;
+        const allocator = self.pages.allocator;
 
         // The cells are written back to the page they come from, so read them from a copy.
         const saved = try allocator.alloc(u8, page_size);
         defer allocator.free(saved);
-        const old_count = try self.savePage(page_id, saved);
+        const old_count = try self.savePage(page.id, saved);
         assert(insert_pos <= old_count);
 
         const cells = try allocator.alloc(CellRef, @as(u32, old_count) + 1);
@@ -1118,7 +807,7 @@ pub const BTree = struct {
 
         const siblings: LeafSiblings = .{ .prev = getPrevLeaf(saved), .next = getNextLeaf(saved) };
         if (leafCellsSize(cells) <= page_size - leafContentStart()) {
-            writeLeafPage(frame.data, page_size, page_id, cells, siblings);
+            writeLeafPage(page.data, page_size, page.id, cells, siblings);
             return null;
         }
 
@@ -1127,48 +816,45 @@ pub const BTree = struct {
         const promoted_key = try allocator.dupe(u8, cells[split_point].key);
         errdefer allocator.free(promoted_key);
 
-        const new_page_id = try self.pool.allocPage();
-        const new_frame = try self.pool.fetchNewPage(new_page_id);
-        defer self.pool.unpinPage(new_page_id, true);
+        const new_page = try self.pages.create();
+        defer self.pages.releaseEdit(new_page);
 
         // If there was a next leaf, update its prev pointer
         if (siblings.next != 0) {
-            const next_frame = try self.pool.fetchPage(siblings.next);
-            defer self.pool.unpinPage(siblings.next, true);
-            setPrevLeaf(next_frame.data, new_page_id);
+            const next = try self.pages.edit(siblings.next);
+            defer self.pages.releaseEdit(next);
+            setPrevLeaf(next.data, new_page.id);
         }
 
         // prev <-> old page <-> new page <-> next
-        writeLeafPage(frame.data, page_size, page_id, cells[0..split_point], .{
+        writeLeafPage(page.data, page_size, page.id, cells[0..split_point], .{
             .prev = siblings.prev,
-            .next = new_page_id,
+            .next = new_page.id,
         });
-        writeLeafPage(new_frame.data, page_size, new_page_id, cells[split_point..], .{
-            .prev = page_id,
+        writeLeafPage(new_page.data, page_size, new_page.id, cells[split_point..], .{
+            .prev = page.id,
             .next = siblings.next,
         });
-        return .{ .promoted_key = promoted_key, .new_page_id = new_page_id };
+        return .{ .promoted_key = promoted_key, .new_page_id = new_page.id };
     }
 
     /// Insert a cell into an internal node that has no room for it behind its other cells.
     /// The child to the right of `key` is already in place. Returns the new right-hand page, or
-    /// null if the cell fits after all, into the space of deleted cells. Unpins `frame`.
+    /// null if the cell fits after all, into the space of deleted cells.
     fn splitInternal(
         self: *BTree,
-        frame: *BufferFrame,
-        page_id: u32,
+        page: PageEdit,
         insert_pos: u16,
         left_child: u32,
         key: []const u8,
     ) InsertError!?SplitInfo {
-        defer self.pool.unpinPage(page_id, true);
-        const page_size = self.pager.page_size;
-        const allocator = self.pager.allocator;
+        const page_size = self.pages.page_size;
+        const allocator = self.pages.allocator;
 
         // The cells are written back to the page they come from, so read them from a copy.
         const saved = try allocator.alloc(u8, page_size);
         defer allocator.free(saved);
-        const old_count = try self.savePage(page_id, saved);
+        const old_count = try self.savePage(page.id, saved);
         assert(insert_pos <= old_count);
 
         const cells = try allocator.alloc(InternalCellRef, @as(u32, old_count) + 1);
@@ -1179,7 +865,7 @@ pub const BTree = struct {
 
         const right_child = getRightChild(saved);
         if (internalCellsSize(cells) <= page_size - internalContentStart()) {
-            writeInternalPage(frame.data, page_size, page_id, cells, right_child);
+            writeInternalPage(page.data, page_size, page.id, cells, right_child);
             return null;
         }
 
@@ -1189,15 +875,14 @@ pub const BTree = struct {
         const promoted_key = try allocator.dupe(u8, middle.key);
         errdefer allocator.free(promoted_key);
 
-        const new_page_id = try self.pool.allocPage();
-        const new_frame = try self.pool.fetchNewPage(new_page_id);
-        defer self.pool.unpinPage(new_page_id, true);
+        const new_page = try self.pages.create();
+        defer self.pages.releaseEdit(new_page);
 
         const left_cells = cells[0..split_point];
         const right_cells = cells[split_point + 1 ..];
-        writeInternalPage(frame.data, page_size, page_id, left_cells, middle.left_child);
-        writeInternalPage(new_frame.data, page_size, new_page_id, right_cells, right_child);
-        return .{ .promoted_key = promoted_key, .new_page_id = new_page_id };
+        writeInternalPage(page.data, page_size, page.id, left_cells, middle.left_child);
+        writeInternalPage(new_page.data, page_size, new_page.id, right_cells, right_child);
+        return .{ .promoted_key = promoted_key, .new_page_id = new_page.id };
     }
 };
 
@@ -1252,19 +937,19 @@ pub const Cursor = struct {
 
         self.leaf_offset = 0;
         for (0..DEPTH_MAX) |_| {
-            const frame = try self.tree.pool.fetchPage(page_id);
-            defer self.tree.pool.unpinPage(frame.page_id, false);
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const page = try self.tree.pages.view(page_id);
+            defer self.tree.pages.release(page);
+            const header = try page.header();
 
             if (header.page_type == .leaf) {
                 return self.moveForward(page_id, 0);
             } else if (header.page_type == .internal) {
                 if (header.cell_count == 0) {
                     // Only right_child
-                    page_id = getRightChild(frame.data);
+                    page_id = getRightChild(page.data);
                 } else {
                     // Go to leftmost child
-                    const cell = readInternalCell(frame.data, self.tree.pager.page_size, 0);
+                    const cell = readInternalCell(page.data, self.tree.pages.page_size, 0);
                     page_id = cell.left_child;
                 }
             } else {
@@ -1280,15 +965,15 @@ pub const Cursor = struct {
 
         self.leaf_offset = 0;
         for (0..DEPTH_MAX) |_| {
-            const frame = try self.tree.pool.fetchPage(page_id);
-            defer self.tree.pool.unpinPage(frame.page_id, false);
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const page = try self.tree.pages.view(page_id);
+            defer self.tree.pages.release(page);
+            const header = try page.header();
 
             if (header.page_type == .leaf) {
                 return self.moveBackward(page_id);
             } else if (header.page_type == .internal) {
                 // Always go to rightmost child
-                page_id = getRightChild(frame.data);
+                page_id = getRightChild(page.data);
             } else {
                 return BTreeError.InvalidNodeType;
             }
@@ -1300,19 +985,19 @@ pub const Cursor = struct {
     /// If no such key exists, the cursor is invalidated.
     pub fn seek(self: *Cursor, key: []const u8) !void {
         var page_id = self.tree.root_page_id;
-        const page_size = self.tree.pager.page_size;
+        const page_size = self.tree.pages.page_size;
 
         self.leaf_offset = 0;
         for (0..DEPTH_MAX) |_| {
-            const frame = try self.tree.pool.fetchPage(page_id);
-            defer self.tree.pool.unpinPage(frame.page_id, false);
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const page = try self.tree.pages.view(page_id);
+            defer self.tree.pages.release(page);
+            const header = try page.header();
 
             if (header.page_type == .leaf) {
-                const pos = leafSearchPosition(frame.data, page_size, header.cell_count, key);
+                const pos = leafSearchPosition(page.data, page_size, header.cell_count, key);
                 return self.moveForward(page_id, pos.index);
             } else if (header.page_type == .internal) {
-                page_id = findChildInInternal(frame.data, page_size, header.cell_count, key);
+                page_id = findChildInInternal(page.data, page_size, header.cell_count, key);
             } else {
                 return BTreeError.InvalidNodeType;
             }
@@ -1326,19 +1011,19 @@ pub const Cursor = struct {
     pub fn next(self: *Cursor) !?Entry {
         if (!self.valid) return null;
 
-        const page_size = self.tree.pager.page_size;
+        const page_size = self.tree.pages.page_size;
 
         // Read current entry
-        const frame = try self.tree.pool.fetchPage(self.page_id);
-        defer self.tree.pool.unpinPage(frame.page_id, false);
+        const page = try self.tree.pages.view(self.page_id);
+        defer self.tree.pages.release(page);
 
-        const entry = try self.copyEntry(frame, page_size);
+        const entry = try self.copyEntry(page, page_size);
         errdefer self.freeEntry(entry);
 
         self.cell_index += 1;
         if (self.cell_index >= self.cell_count) {
             try self.countLeaf(1);
-            try self.moveForward(getNextLeaf(frame.data), 0);
+            try self.moveForward(getNextLeaf(page.data), 0);
         }
         return entry;
     }
@@ -1349,20 +1034,20 @@ pub const Cursor = struct {
     pub fn prev(self: *Cursor) !?Entry {
         if (!self.valid) return null;
 
-        const page_size = self.tree.pager.page_size;
+        const page_size = self.tree.pages.page_size;
 
         // Read current entry
-        const frame = try self.tree.pool.fetchPage(self.page_id);
-        defer self.tree.pool.unpinPage(frame.page_id, false);
+        const page = try self.tree.pages.view(self.page_id);
+        defer self.tree.pages.release(page);
 
-        const entry = try self.copyEntry(frame, page_size);
+        const entry = try self.copyEntry(page, page_size);
         errdefer self.freeEntry(entry);
 
         if (self.cell_index > 0) {
             self.cell_index -= 1;
         } else {
             try self.countLeaf(-1);
-            try self.moveBackward(getPrevLeaf(frame.data));
+            try self.moveBackward(getPrevLeaf(page.data));
         }
         return entry;
     }
@@ -1373,19 +1058,19 @@ pub const Cursor = struct {
     pub fn current(self: *Cursor) !?Entry {
         if (!self.valid) return null;
 
-        const page_size = self.tree.pager.page_size;
+        const page_size = self.tree.pages.page_size;
 
-        const frame = try self.tree.pool.fetchPage(self.page_id);
-        defer self.tree.pool.unpinPage(frame.page_id, false);
-        return try self.copyEntry(frame, page_size);
+        const page = try self.tree.pages.view(self.page_id);
+        defer self.tree.pages.release(page);
+        return try self.copyEntry(page, page_size);
     }
 
     /// Copy the entry under the cursor out of its page. Handles overflow values transparently.
-    fn copyEntry(self: *Cursor, frame: *const BufferFrame, page_size: u32) !Entry {
-        const cell = readLeafCell(frame.data, page_size, self.cell_index);
+    fn copyEntry(self: *Cursor, page: PageView, page_size: u32) !Entry {
+        const cell = readLeafCell(page.data, page_size, self.cell_index);
         const key = try self.allocator.dupe(u8, cell.key);
         errdefer self.allocator.free(key);
-        const value = try decodeValue(self.allocator, self.tree.pool, page_size, cell.value);
+        const value = try decodeValue(self.allocator, self.tree.pages, page_size, cell.value);
         return .{ .key = key, .value = value };
     }
 
@@ -1400,9 +1085,9 @@ pub const Cursor = struct {
         var page_id = first_page;
         var cell_index = first_index;
         while (page_id != 0) {
-            const frame = try self.tree.pool.fetchPage(page_id);
-            defer self.tree.pool.unpinPage(frame.page_id, false);
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const page = try self.tree.pages.view(page_id);
+            defer self.tree.pages.release(page);
+            const header = try page.header();
             if (header.page_type != .leaf) return BTreeError.InvalidNodeType;
 
             if (cell_index < header.cell_count) {
@@ -1412,7 +1097,7 @@ pub const Cursor = struct {
                 self.valid = true;
                 return;
             }
-            page_id = getNextLeaf(frame.data);
+            page_id = getNextLeaf(page.data);
             cell_index = 0;
             try self.countLeaf(1);
         }
@@ -1423,9 +1108,9 @@ pub const Cursor = struct {
     fn moveBackward(self: *Cursor, last_page: u32) !void {
         var page_id = last_page;
         while (page_id != 0) {
-            const frame = try self.tree.pool.fetchPage(page_id);
-            defer self.tree.pool.unpinPage(frame.page_id, false);
-            const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+            const page = try self.tree.pages.view(page_id);
+            defer self.tree.pages.release(page);
+            const header = try page.header();
             if (header.page_type != .leaf) return BTreeError.InvalidNodeType;
 
             if (header.cell_count > 0) {
@@ -1435,7 +1120,7 @@ pub const Cursor = struct {
                 self.valid = true;
                 return;
             }
-            page_id = getPrevLeaf(frame.data);
+            page_id = getPrevLeaf(page.data);
             try self.countLeaf(-1);
         }
         self.valid = false;
@@ -1443,7 +1128,7 @@ pub const Cursor = struct {
 
     fn countLeaf(self: *Cursor, step: i2) !void {
         self.leaf_offset += step;
-        if (@abs(self.leaf_offset) <= self.tree.pager.page_count) return;
+        if (@abs(self.leaf_offset) <= self.tree.pages.pageCount()) return;
         self.valid = false;
         return BTreeError.PageCorrupt;
     }
@@ -1482,6 +1167,11 @@ const SearchResult = struct {
 };
 
 // ── Page Initialization ───────────────────────
+
+fn pageTypeOf(page: PageView) !PageType {
+    const header = try page.header();
+    return header.page_type;
+}
 
 /// Initialize a page buffer as an empty leaf node.
 pub fn initLeafPage(data: []u8, page_size: u32, page_id: u32) void {
@@ -1751,7 +1441,7 @@ fn findInLeaf(
 /// Like findInLeaf but decodes overflow values. Returns the actual user value.
 fn findInLeafDecoded(
     allocator: std.mem.Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     data: []const u8,
     page_size: u32,
     cell_count: u16,
@@ -1761,7 +1451,7 @@ fn findInLeafDecoded(
     if (!pos.found) return null;
 
     const cell = readLeafCell(data, page_size, pos.index);
-    const decoded = try decodeValue(allocator, pool, page_size, cell.value);
+    const decoded = try decodeValue(allocator, pages, page_size, cell.value);
     return decoded;
 }
 
@@ -2283,8 +1973,9 @@ test "BTree insert and get single key" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("hello", "world");
     const val = try tree.get(allocator, "hello");
@@ -2321,8 +2012,9 @@ test "BTree insert multiple keys and get" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert several keys
     try tree.insert("banana", "yellow");
@@ -2372,8 +2064,9 @@ test "BTree duplicate key rejected" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("key1", "val1");
     const result = tree.insert("key1", "val2");
@@ -2404,8 +2097,9 @@ test "BTree delete key" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("a", "1");
     try tree.insert("b", "2");
@@ -2454,8 +2148,9 @@ test "BTree delete non-existent key" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("exists", "yes");
     const result = tree.delete("missing");
@@ -2487,8 +2182,9 @@ test "BTree leaf split creates valid tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert enough keys to force a leaf split
     // With 512 byte pages: content = 512 - 16 - 8 = 488 bytes
@@ -2539,8 +2235,9 @@ test "BTree many inserts with splits then deletes" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2607,8 +2304,9 @@ test "BTree internal node split with many keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 300);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [16]u8 = undefined;
     var val_buf: [16]u8 = undefined;
@@ -2657,8 +2355,9 @@ test "BTree leaf sibling chain after splits" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2676,8 +2375,8 @@ test "BTree leaf sibling chain after splits" {
     // First, find the leftmost leaf by descending from root
     var page_id = root_id;
     while (true) {
-        const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(page_id, false);
+        const frame = try pages.view(page_id);
+        defer pages.release(frame);
 
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
         if (header.page_type == .leaf) {
@@ -2707,8 +2406,8 @@ test "BTree leaf sibling chain after splits" {
 
     var current_page_id = page_id;
     while (current_page_id != 0) {
-        const frame = try pool.fetchPage(current_page_id);
-        defer pool.unpinPage(current_page_id, false);
+        const frame = try pages.view(current_page_id);
+        defer pages.release(frame);
 
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
         try std.testing.expect(header.page_type == .leaf);
@@ -2757,8 +2456,9 @@ test "BTree insert and delete all keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2810,8 +2510,9 @@ test "BTree reverse order inserts" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2862,8 +2563,9 @@ test "BTree empty key and value" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert empty key and empty value
     try tree.insert("", "");
@@ -2907,8 +2609,9 @@ test "BTree single byte keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert all 26 lowercase letters
     var i: u8 = 0;
@@ -2954,8 +2657,9 @@ test "BTree delete first and last keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert keys a through z
     var i: u8 = 0;
@@ -3011,8 +2715,9 @@ test "BTree insert after deletes reuses correct positions" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert a, b, c, d
     try tree.insert("a", "value_a");
@@ -3083,8 +2788,9 @@ test "BTree leaf merge on heavy deletion with small pages" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3143,8 +2849,9 @@ test "BTree delete all keys from split tree triggers full merge" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3209,8 +2916,9 @@ test "BTree interleaved insert and delete" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [12]u8 = undefined;
     var val_buf: [12]u8 = undefined;
@@ -3279,8 +2987,9 @@ test "BTree delete reverse order with merges" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3334,8 +3043,9 @@ test "BTree leaf sibling chain intact after merges" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3361,8 +3071,8 @@ test "BTree leaf sibling chain intact after merges" {
     // Find leftmost leaf
     var page_id = tree.root_page_id;
     while (true) {
-        const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(page_id, false);
+        const frame = try pages.view(page_id);
+        defer pages.release(frame);
 
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
         if (header.page_type == .leaf) break;
@@ -3385,8 +3095,8 @@ test "BTree leaf sibling chain intact after merges" {
 
     var current_id = page_id;
     while (current_id != 0) {
-        const frame = try pool.fetchPage(current_id);
-        defer pool.unpinPage(current_id, false);
+        const frame = try pages.view(current_id);
+        defer pages.release(frame);
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
 
         for (0..header.cell_count) |j| {
@@ -3433,8 +3143,9 @@ test "BTree insert-delete-reinsert cycle" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3497,8 +3208,9 @@ test "BTree delete from middle of leaf chain" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3556,8 +3268,9 @@ test "Cursor forward scan all keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3618,8 +3331,9 @@ test "Cursor backward scan all keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3680,8 +3394,9 @@ test "Cursor seek to specific key" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert even numbers only: k000000, k000002, k000004, ...
     var key_buf: [10]u8 = undefined;
@@ -3763,8 +3478,9 @@ test "Cursor range scan with seek" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3818,8 +3534,9 @@ test "Cursor on empty tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Forward scan on empty tree
     var cursor = Cursor.init(allocator, &tree);
@@ -3858,8 +3575,9 @@ test "Cursor current without advancing" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("alpha", "1");
     try tree.insert("beta", "2");
@@ -3922,8 +3640,9 @@ test "Cursor single key tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     try tree.insert("only", "one");
 
@@ -3980,8 +3699,9 @@ test "BTree insert and get large value (overflow)" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Create a value larger than max inline size (1018 for 4096 pages)
     const large_value = try allocator.alloc(u8, 2000);
@@ -4024,8 +3744,9 @@ test "BTree insert and get very large value (multi-page overflow)" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // 20KB value → multiple overflow pages
     const large_value = try allocator.alloc(u8, 20000);
@@ -4066,8 +3787,9 @@ test "BTree mix of small and large values" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert small values
     try tree.insert("small1", "hello");
@@ -4140,8 +3862,9 @@ test "BTree delete large value frees overflow pages" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert a large value
     const large_value = &@as([5000]u8, @splat('X'));
@@ -4197,8 +3920,9 @@ test "BTree cursor with overflow values" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert mix of small and large values in sorted order
     try tree.insert("aaa", "small_a");
@@ -4273,8 +3997,9 @@ test "BTree multiple large values with splits" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // With 512-byte pages, max_inline is ~122 bytes
     // Insert 10 values of 200 bytes each (all overflow)
@@ -4333,8 +4058,9 @@ test "BTree empty value with overflow encoding" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Empty value should work fine (stored inline with 0x00 flag)
     try tree.insert("empty", "");
@@ -4375,8 +4101,9 @@ test "BTree delete single key from root leaf" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Insert single key
     try tree.insert("solo", "value");
@@ -4427,8 +4154,9 @@ test "BTree cursor forward scan after partial deletion" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4508,7 +4236,8 @@ test "BTree persistence across reopen with splits" {
         const pool = try allocator.create(BufferPool);
         pool.* = try BufferPool.init(allocator, pager, 200);
 
-        var tree = BTree.init(pool, init_root);
+        var pages: Pages = .ofPool(pool);
+        var tree = BTree.init(&pages, init_root);
 
         for (0..N) |i| {
             const k = std.fmt.bufPrint(&key_buf, "k{d:0>6}", .{i}) catch unreachable;
@@ -4542,7 +4271,8 @@ test "BTree persistence across reopen with splits" {
             allocator.destroy(pool);
         }
 
-        var tree = BTree.init(pool, final_root_id);
+        var pages: Pages = .ofPool(pool);
+        var tree = BTree.init(&pages, final_root_id);
 
         for (0..N) |i| {
             const k = std.fmt.bufPrint(&key_buf, "k{d:0>6}", .{i}) catch unreachable;
@@ -4583,8 +4313,9 @@ test "BTree delete all then reinsert larger dataset" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [12]u8 = undefined;
     var val_buf: [12]u8 = undefined;
@@ -4655,8 +4386,9 @@ test "BTree cursor backward scan after heavy deletion" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4724,8 +4456,9 @@ test "BTree alternating insert-delete stress" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4787,8 +4520,9 @@ test "BTree get on non-existent key in multi-level tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4853,8 +4587,9 @@ test "BTree InvalidNodeType error on get from non-leaf/internal page" {
 
     var pool = try BufferPool.init(allocator, &pager, 10);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     // Attempting to get from invalid page type should fail
     const result = tree.get(allocator, "key1");
@@ -4894,8 +4629,9 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
 
     var pool = try BufferPool.init(allocator, &pager, 300);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, root_id);
+    var tree = BTree.init(&pages, root_id);
 
     var key_buf: [16]u8 = undefined;
     var val_buf: [16]u8 = undefined;
@@ -4909,7 +4645,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.insert(k, v);
     }
 
-    try expectAllLeavesSameDepth(&pool, root_id);
+    try expectAllLeavesSameDepth(&pages, root_id);
 
     // All keys must survive the bulk insert, including through any internal
     // node splits (multi-level tree growth) that occur along the way.
@@ -4928,7 +4664,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.delete(k);
     }
 
-    try expectAllLeavesSameDepth(&pool, root_id);
+    try expectAllLeavesSameDepth(&pages, root_id);
 
     // Reinsert half the deleted keys plus new keys beyond the original range,
     // forcing more splits on top of the post-merge tree shape.
@@ -4944,7 +4680,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.insert(k, v);
     }
 
-    try expectAllLeavesSameDepth(&pool, root_id);
+    try expectAllLeavesSameDepth(&pages, root_id);
 
     // Delete almost everything to force cascading merges back toward the root.
     for (0..N + 100) |j| {
@@ -4952,13 +4688,13 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         tree.delete(k) catch {};
     }
 
-    try expectAllLeavesSameDepth(&pool, root_id);
+    try expectAllLeavesSameDepth(&pages, root_id);
 }
 
 // Walks every root-to-leaf path in the tree and asserts they all end at the
 // same depth (root = depth 0). Internal nodes reference children via both
 // numbered cells (left_child) and the trailing right_child pointer.
-fn expectAllLeavesSameDepth(pool: *BufferPool, root_id: u32) !void {
+fn expectAllLeavesSameDepth(pages: *Pages, root_id: u32) !void {
     const WorkItem = struct { page_id: u32, depth: u32 };
 
     var stack = std.ArrayList(WorkItem).empty;
@@ -4968,8 +4704,8 @@ fn expectAllLeavesSameDepth(pool: *BufferPool, root_id: u32) !void {
     var leaf_depth: ?u32 = null;
 
     while (stack.pop()) |item| {
-        const frame = try pool.fetchPage(item.page_id);
-        defer pool.unpinPage(item.page_id, false);
+        const frame = try pages.view(item.page_id);
+        defer pages.release(frame);
 
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
 
@@ -4983,7 +4719,7 @@ fn expectAllLeavesSameDepth(pool: *BufferPool, root_id: u32) !void {
             },
             .internal => {
                 for (0..header.cell_count) |idx| {
-                    const cell = readInternalCell(frame.data, pool.pager.page_size, @intCast(idx));
+                    const cell = readInternalCell(frame.data, pages.page_size, @intCast(idx));
                     try stack.append(
                         std.testing.allocator,
                         .{ .page_id = cell.left_child, .depth = item.depth + 1 },
@@ -5002,7 +4738,7 @@ fn expectAllLeavesSameDepth(pool: *BufferPool, root_id: u32) !void {
 
 // ── Rows of any size ───────────────────────
 
-const TestPool = buffer_pool_mod.TestPool;
+const TestPages = pages_mod.TestPages;
 
 /// A tree and what it has to contain.
 const TreeModel = struct {
@@ -5103,15 +4839,15 @@ test "BTree: random rows of any size, compared with a model" {
     for ([_]u32{ 512, 4096 }) |page_size| {
         for (0..4) |seed| {
             errdefer std.debug.print("page size {d}, seed {d}\n", .{ page_size, seed });
-            var fixture: TestPool = undefined;
+            var fixture: TestPages = undefined;
             // Fewer pages than the tree has, so that pages are evicted and read again.
             try fixture.init(page_size, 24);
             defer fixture.deinit();
 
             var prng: std.Random.DefaultPrng = .init(seed);
-            const root_id = try BTree.create(&fixture.pool);
+            const root_id = try BTree.create(&fixture.pages);
             var model: TreeModel = .{
-                .tree = .init(&fixture.pool, root_id),
+                .tree = .init(&fixture.pages, root_id),
                 .random = prng.random(),
                 .value_length_max = @intCast(page_size * 2),
             };
@@ -5126,19 +4862,19 @@ test "BTree: random rows of any size, compared with a model" {
             // All pages but the root are free now, and the next rows get them.
             try model.deleteAll();
             try model.check();
-            const page_count = fixture.pager.page_count;
+            const page_count = fixture.pages.pageCount();
             for (0..200) |_| try model.change();
             try model.check();
-            try std.testing.expectEqual(page_count, fixture.pager.page_count);
+            try std.testing.expectEqual(page_count, fixture.pages.pageCount());
         }
     }
 }
 
 test "BTree: a key that is too long for a page is rejected" {
-    var fixture: TestPool = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(4096, 24);
     defer fixture.deinit();
-    var tree = BTree.init(&fixture.pool, try BTree.create(&fixture.pool));
+    var tree = BTree.init(&fixture.pages, try BTree.create(&fixture.pages));
 
     const key_max = maxKeySize(4096);
     var key: [4096]u8 = @splat('k');
@@ -5160,32 +4896,32 @@ test "BTree: a key that is too long for a page is rejected" {
 test "BTree: a node with a key that only v1.0.x accepted can be split" {
     const allocator = std.testing.allocator;
     const page_size = 4096;
-    var fixture: TestPool = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(page_size, 24);
     defer fixture.deinit();
-    const pool = &fixture.pool;
+    const pages = &fixture.pages;
 
     // Two empty leaves under a root with a key of 3000 bytes.
-    const left_id = try BTree.create(pool);
-    const right_id = try BTree.create(pool);
-    const root_id = try BTree.create(pool);
+    const left_id = try BTree.create(pages);
+    const right_id = try BTree.create(pages);
+    const root_id = try BTree.create(pages);
     {
-        const left = try pool.fetchPage(left_id);
-        defer pool.unpinPage(left_id, true);
+        const left = try pages.edit(left_id);
+        defer pages.releaseEdit(left);
         setNextLeaf(left.data, right_id);
-        const right = try pool.fetchPage(right_id);
-        defer pool.unpinPage(right_id, true);
+        const right = try pages.edit(right_id);
+        defer pages.releaseEdit(right);
         setPrevLeaf(right.data, left_id);
 
-        const root = try pool.fetchPage(root_id);
-        defer pool.unpinPage(root_id, true);
+        const root = try pages.edit(root_id);
+        defer pages.releaseEdit(root);
         const old_key: [3000]u8 = @splat('m');
         initInternalPage(root.data, page_size, root_id);
         setRightChild(root.data, right_id);
         try insertInternalCell(root.data, page_size, 0, 0, left_id, &old_key);
     }
 
-    var tree = BTree.init(pool, root_id);
+    var tree = BTree.init(pages, root_id);
     var key: [maxKeySize(page_size)]u8 = @splat('k');
     for ("abcdnopq") |first| {
         key[0] = first;
@@ -5206,11 +4942,11 @@ test "BTree: a node with a key that only v1.0.x accepted can be split" {
 
 test "BTree: a damaged tree that leads back to itself ends in an error" {
     const allocator = std.testing.allocator;
-    var fixture: TestPool = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(512, 24);
     defer fixture.deinit();
-    const pool = &fixture.pool;
-    var tree = BTree.init(pool, try BTree.create(pool));
+    const pages = &fixture.pages;
+    var tree = BTree.init(pages, try BTree.create(pages));
     for (0..100) |i| {
         var key: [8]u8 = undefined;
         std.mem.writeInt(u64, &key, i, .big);
@@ -5224,8 +4960,8 @@ test "BTree: a damaged tree that leads back to itself ends in an error" {
     const last_id = cursor.page_id;
     try cursor.seekFirst();
     {
-        const last = try pool.fetchPage(last_id);
-        defer pool.unpinPage(last_id, true);
+        const last = try pages.edit(last_id);
+        defer pages.releaseEdit(last);
         setNextLeaf(last.data, cursor.page_id);
     }
     const result = while (true) {
@@ -5237,8 +4973,8 @@ test "BTree: a damaged tree that leads back to itself ends in an error" {
 
     // The root is its own child.
     {
-        const root = try pool.fetchPage(tree.root_page_id);
-        defer pool.unpinPage(tree.root_page_id, true);
+        const root = try pages.edit(tree.root_page_id);
+        defer pages.releaseEdit(root);
         setRightChild(root.data, tree.root_page_id);
     }
     const key: [8]u8 = @splat(0xFF);
@@ -5251,10 +4987,10 @@ test "BTree: a damaged tree that leads back to itself ends in an error" {
 
 test "BTree cursor passes over leaves without rows" {
     const allocator = std.testing.allocator;
-    var fixture: TestPool = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(512, 100);
     defer fixture.deinit();
-    var tree = BTree.init(&fixture.pool, try BTree.create(&fixture.pool));
+    var tree = BTree.init(&fixture.pages, try BTree.create(&fixture.pages));
     for (0..60) |i| {
         var key_buffer: [64]u8 = undefined;
         try tree.insert(TreeModel.rowKey(i, &key_buffer), "value");
@@ -5265,17 +5001,17 @@ test "BTree cursor passes over leaves without rows" {
         var cursor = Cursor.init(allocator, &tree);
         defer cursor.deinit();
         try cursor.seekFirst();
-        const frame = try fixture.pool.fetchPage(cursor.page_id);
-        defer fixture.pool.unpinPage(cursor.page_id, false);
+        const frame = try fixture.pages.view(cursor.page_id);
+        defer fixture.pages.release(frame);
         break :blk getNextLeaf(frame.data);
     };
     const rows_removed = blk: {
-        const frame = try fixture.pool.fetchPage(second_leaf);
-        defer fixture.pool.unpinPage(second_leaf, true);
-        var header = try frame.getHeader();
+        const frame = try fixture.pages.edit(second_leaf);
+        defer fixture.pages.releaseEdit(frame);
+        var header = try frame.header();
         const cell_count = header.cell_count;
         header.cell_count = 0;
-        header.serialize(frame.data[0..PAGE_HEADER_SIZE]);
+        frame.setHeader(header);
         break :blk cell_count;
     };
     try std.testing.expect(rows_removed > 0);

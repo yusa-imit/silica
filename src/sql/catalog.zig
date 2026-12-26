@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const btree_mod = @import("../storage/btree.zig");
 const buffer_pool_mod = @import("../storage/buffer_pool.zig");
+const pages_mod = @import("../storage/pages.zig");
 const page_mod = @import("../storage/page.zig");
 const ast = @import("ast.zig");
 const stats_mod = @import("stats.zig");
@@ -17,6 +18,8 @@ const mvcc_mod = @import("../tx/mvcc.zig");
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
 const BufferPool = buffer_pool_mod.BufferPool;
+const Pages = pages_mod.Pages;
+const assert = std.debug.assert;
 const Pager = page_mod.Pager;
 const SCHEMA_ROOT_PAGE_ID = page_mod.SCHEMA_ROOT_PAGE_ID;
 const log = std.log.scoped(.catalog);
@@ -538,7 +541,7 @@ pub const CatalogError = error{
 pub const Catalog = struct {
     allocator: Allocator,
     tree: BTree,
-    pool: *BufferPool,
+    pages: *Pages,
     /// Opaque pointer to SubqueryEvaluator vtable (set by Database after construction).
     subquery_evaluator: ?*anyopaque = null,
     /// How many functions of the database are running, each called by the one before.
@@ -550,23 +553,19 @@ pub const Catalog = struct {
 
     /// Initialize the schema catalog. If `is_new_db` is true, the schema
     /// root page will be initialized as an empty B+Tree leaf.
-    pub fn init(allocator: Allocator, pool: *BufferPool, is_new_db: bool) !Catalog {
+    pub fn init(allocator: Allocator, pages: *Pages, is_new_db: bool) !Catalog {
         if (is_new_db) {
-            // Allocate page 1 if it doesn't exist yet, and initialize as leaf
-            const pager = pool.pager;
-            // Ensure we have at least 2 pages (page 0 = header, page 1 = schema root)
-            while (pager.page_count < 2) {
-                _ = try pager.allocPage();
-            }
-            const frame = try pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
-            btree_mod.initLeafPage(frame.data, pager.page_size, SCHEMA_ROOT_PAGE_ID);
-            pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
+            const is_there = pages.pageCount() > SCHEMA_ROOT_PAGE_ID;
+            const root = try if (is_there) pages.edit(SCHEMA_ROOT_PAGE_ID) else pages.create();
+            defer pages.releaseEdit(root);
+            assert(root.id == SCHEMA_ROOT_PAGE_ID); // The first page that is added.
+            btree_mod.initLeafPage(root.data, pages.page_size, root.id);
         }
 
         var self: Catalog = .{
             .allocator = allocator,
-            .tree = BTree.init(pool, SCHEMA_ROOT_PAGE_ID),
-            .pool = pool,
+            .tree = BTree.init(pages, SCHEMA_ROOT_PAGE_ID),
+            .pages = pages,
         };
         if (!is_new_db) try self.rejoinSchemaPages();
         return self;
@@ -578,15 +577,15 @@ pub const Catalog = struct {
     /// took page 1 for the root again and saw only the objects on it. The rest is still linked
     /// from it, as the next leaves. This builds one tree of all of them, with its root on page 1.
     fn rejoinSchemaPages(self: *Catalog) !void {
-        const saved_page = try self.allocator.alloc(u8, self.pool.pager.page_size);
+        const saved_page = try self.allocator.alloc(u8, self.pages.page_size);
         defer self.allocator.free(saved_page);
         {
-            const frame = try self.pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
-            defer self.pool.unpinPage(SCHEMA_ROOT_PAGE_ID, false);
-            const header = try frame.getHeader();
+            const root = try self.pages.view(SCHEMA_ROOT_PAGE_ID);
+            defer self.pages.release(root);
+            const header = try root.header();
             if (header.page_type != .leaf) return;
-            if (btree_mod.getNextLeaf(frame.data) == 0) return;
-            @memcpy(saved_page, frame.data);
+            if (btree_mod.getNextLeaf(root.data) == 0) return;
+            @memcpy(saved_page, root.data);
         }
 
         var entries = std.ArrayListUnmanaged(Cursor.Entry).empty;
@@ -606,9 +605,9 @@ pub const Catalog = struct {
         };
 
         errdefer self.writeSchemaRoot(saved_page) catch {};
-        const empty_page = try self.allocator.alloc(u8, self.pool.pager.page_size);
+        const empty_page = try self.allocator.alloc(u8, self.pages.page_size);
         defer self.allocator.free(empty_page);
-        btree_mod.initLeafPage(empty_page, self.pool.pager.page_size, SCHEMA_ROOT_PAGE_ID);
+        btree_mod.initLeafPage(empty_page, self.pages.page_size, SCHEMA_ROOT_PAGE_ID);
         try self.writeSchemaRoot(empty_page);
 
         for (entries.items) |entry| {
@@ -634,9 +633,9 @@ pub const Catalog = struct {
     }
 
     fn writeSchemaRoot(self: *Catalog, contents: []const u8) !void {
-        const frame = try self.pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
-        defer self.pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
-        @memcpy(frame.data, contents);
+        const root = try self.pages.edit(SCHEMA_ROOT_PAGE_ID);
+        defer self.pages.releaseEdit(root);
+        @memcpy(root.data, contents);
     }
 
     /// Create a new table in the catalog.
@@ -672,8 +671,8 @@ pub const Catalog = struct {
         const planned = try tableFromAst(arena_state.allocator(), stmt);
         const indexes = try arena_state.allocator().dupe(IndexInfo, planned.indexes);
         var table = planned;
-        table.data_root_page_id = try BTree.create(self.pool);
-        for (indexes) |*index| index.root_page_id = try BTree.create(self.pool);
+        table.data_root_page_id = try BTree.create(self.pages);
+        for (indexes) |*index| index.root_page_id = try BTree.create(self.pages);
         table.indexes = indexes;
         try self.addTable(&table);
     }
@@ -4074,49 +4073,28 @@ test "edge case: empty index name" {
 
 // Helper: create a test Catalog backed by a temp file.
 const TestCatalog = struct {
-    tmp: std.testing.TmpDir,
-    pager: *Pager,
-    pool: *BufferPool,
+    file: *pages_mod.TestPages,
+    pages: *Pages,
     catalog: Catalog,
 
-    fn setup(allocator: Allocator, name: []const u8) !TestCatalog {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-
-        const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-        defer allocator.free(dir_path);
-
-        var path_buf: [512]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, name });
-
-        const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(std.testing.io, allocator, path, .{});
-
-        const pool = try allocator.create(BufferPool);
-        pool.* = try BufferPool.init(allocator, pager, 64);
-
-        const catalog = try Catalog.init(allocator, pool, true);
-
-        return .{
-            .tmp = tmp,
-            .pager = pager,
-            .pool = pool,
-            .catalog = catalog,
-        };
+    fn setup(allocator: Allocator) !TestCatalog {
+        const file = try allocator.create(pages_mod.TestPages);
+        errdefer allocator.destroy(file);
+        try file.init(4096, 64);
+        errdefer file.deinit();
+        const catalog = try Catalog.init(allocator, &file.pages, true);
+        return .{ .file = file, .pages = &file.pages, .catalog = catalog };
     }
 
     fn teardown(self: *TestCatalog, allocator: Allocator) void {
-        self.pool.deinit();
-        self.pager.deinit();
-        allocator.destroy(self.pool);
-        allocator.destroy(self.pager);
-        self.tmp.cleanup();
+        self.file.deinit();
+        allocator.destroy(self.file);
     }
 };
 
 test "Catalog create and get table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_create.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const columns = [_]ColumnInfo{
@@ -4142,7 +4120,7 @@ test "Catalog create and get table" {
 
 test "Catalog tableExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.tableExists("users"));
@@ -4157,7 +4135,7 @@ test "Catalog tableExists" {
 
 test "Catalog duplicate table error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_dup.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t1", &.{
@@ -4171,7 +4149,7 @@ test "Catalog duplicate table error" {
 
 test "Catalog drop table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t1", &.{
@@ -4187,7 +4165,7 @@ test "Catalog drop table" {
 
 test "Catalog drop nonexistent table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_drop_ne.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Without IF EXISTS — should error
@@ -4199,7 +4177,7 @@ test "Catalog drop nonexistent table" {
 
 test "Catalog listTables returns nothing but tables" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_list_only_tables.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t", &.{
@@ -4225,7 +4203,7 @@ test "Catalog listTables returns nothing but tables" {
 
 test "Catalog listTables" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Empty catalog
@@ -4259,7 +4237,7 @@ test "Catalog listTables" {
 
 test "Catalog createTableFromAst" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_ast.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const create_stmt = ast.CreateTableStmt{
@@ -4310,7 +4288,7 @@ test "Catalog createTableFromAst" {
 
 test "Catalog createTableFromAst with IF NOT EXISTS" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_ast_ine.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const create_stmt = ast.CreateTableStmt{
@@ -4330,7 +4308,7 @@ test "Catalog createTableFromAst with IF NOT EXISTS" {
 
 test "Catalog findColumn" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_findcol.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("users", &.{
@@ -4363,7 +4341,7 @@ test "Catalog findColumn" {
 
 test "Catalog multiple tables with constraints" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_multi.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Table with composite primary key
@@ -4417,7 +4395,7 @@ test "Catalog multiple tables with constraints" {
 
 test "Catalog drop and recreate table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_recreate.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create, drop, recreate with different schema
@@ -4446,7 +4424,7 @@ test "Catalog drop and recreate table" {
 
 test "Catalog createView and getView" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_create.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT * FROM t1", false, false, &.{ "a", "b" }, 0);
@@ -4463,7 +4441,7 @@ test "Catalog createView and getView" {
 
 test "Catalog createView with no column names" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_nocols.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
@@ -4477,7 +4455,7 @@ test "Catalog createView with no column names" {
 
 test "Catalog createView duplicate error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_dup.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
@@ -4489,7 +4467,7 @@ test "Catalog createView duplicate error" {
 
 test "Catalog createView OR REPLACE overwrites" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_replace.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
@@ -4502,7 +4480,7 @@ test "Catalog createView OR REPLACE overwrites" {
 
 test "Catalog createView IF NOT EXISTS skips existing" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_ifne.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
@@ -4515,7 +4493,7 @@ test "Catalog createView IF NOT EXISTS skips existing" {
 
 test "Catalog createView name collision with table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_collision.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t1", &.{
@@ -4530,7 +4508,7 @@ test "Catalog createView name collision with table" {
 
 test "Catalog dropView" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createView("v1", "SELECT 1", false, false, &.{}, 0);
@@ -4542,7 +4520,7 @@ test "Catalog dropView" {
 
 test "Catalog dropView nonexistent error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_drop_ne.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.ViewNotFound, tc.catalog.dropView("ghost", false));
@@ -4551,7 +4529,7 @@ test "Catalog dropView nonexistent error" {
 
 test "Catalog viewExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.viewExists("v1"));
@@ -4561,7 +4539,7 @@ test "Catalog viewExists" {
 
 test "Catalog getView not found" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_get_nf.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.ViewNotFound, tc.catalog.getView("ghost"));
@@ -4569,7 +4547,7 @@ test "Catalog getView not found" {
 
 test "Catalog listViews" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // No views initially
@@ -4592,7 +4570,7 @@ test "Catalog listViews" {
 
 test "Catalog listViews does not include tables" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_list_notbl.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t1", &.{
@@ -4622,7 +4600,7 @@ test "Catalog listViews does not include tables" {
 
 test "Catalog view serialization roundtrip with many columns" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_view_serial.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const col_names = [_][]const u8{ "col_a", "col_b", "col_c", "col_d", "col_e" };
@@ -4643,7 +4621,7 @@ test "Catalog view serialization roundtrip with many columns" {
 
 test "Catalog createEnumType and getEnumType" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_create.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{ "'happy'", "'sad'", "'neutral'" };
@@ -4661,7 +4639,7 @@ test "Catalog createEnumType and getEnumType" {
 
 test "Catalog createEnumType duplicate error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_dup.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{"'active'"};
@@ -4674,7 +4652,7 @@ test "Catalog createEnumType duplicate error" {
 
 test "Catalog dropEnumType" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{"'active'"};
@@ -4687,7 +4665,7 @@ test "Catalog dropEnumType" {
 
 test "Catalog dropEnumType nonexistent error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_drop_ne.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.dropEnumType("ghost", false));
@@ -4696,7 +4674,7 @@ test "Catalog dropEnumType nonexistent error" {
 
 test "Catalog enumTypeExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.enumTypeExists("mood"));
@@ -4708,7 +4686,7 @@ test "Catalog enumTypeExists" {
 
 test "Catalog listEnumTypes" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // No types initially
@@ -4733,7 +4711,7 @@ test "Catalog listEnumTypes" {
 
 test "Catalog createEnumType name collision with table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_collision.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createTable("t1", &.{
@@ -4749,7 +4727,7 @@ test "Catalog createEnumType name collision with table" {
 
 test "Catalog createEnumType with empty values array" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_empty.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const empty_values: []const []const u8 = &.{};
@@ -4763,7 +4741,7 @@ test "Catalog createEnumType with empty values array" {
 
 test "Catalog createEnumType with single value" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_single.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{"only"};
@@ -4778,7 +4756,7 @@ test "Catalog createEnumType with single value" {
 
 test "Catalog createEnumType with many values" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_many.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create 100 enum values
@@ -4807,7 +4785,7 @@ test "Catalog createEnumType with many values" {
 
 test "Catalog createEnumType with long value names" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_long.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create a value that's 1000 characters long
@@ -4828,7 +4806,7 @@ test "Catalog createEnumType with long value names" {
 
 test "Catalog createEnumType with duplicate values" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_dup_vals.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Duplicate values should be allowed (validation is semantic, not at storage level)
@@ -4846,7 +4824,7 @@ test "Catalog createEnumType with duplicate values" {
 
 test "Catalog createEnumType with empty string value" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_empty_str.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{ "", "active", "" };
@@ -4863,7 +4841,7 @@ test "Catalog createEnumType with empty string value" {
 
 test "Catalog createEnumType with special characters" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_special.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{
@@ -4888,7 +4866,7 @@ test "Catalog createEnumType with special characters" {
 
 test "Catalog getEnumType with corrupted data - truncated count" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_corrupt1.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Manually insert corrupted data with only 1 byte (should be at least 2)
@@ -4903,7 +4881,7 @@ test "Catalog getEnumType with corrupted data - truncated count" {
 
 test "Catalog getEnumType with corrupted data - truncated value length" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_corrupt2.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create data with value_count=1 but no value length field
@@ -4918,7 +4896,7 @@ test "Catalog getEnumType with corrupted data - truncated value length" {
 
 test "Catalog getEnumType with corrupted data - truncated value data" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_corrupt3.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create data with value_count=1, length=10, but only 5 bytes of data
@@ -4934,7 +4912,7 @@ test "Catalog getEnumType with corrupted data - truncated value data" {
 
 test "Catalog listEnumTypes excludes tables and views" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_enum_list_filter.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table and view
@@ -4970,7 +4948,7 @@ test "Catalog listEnumTypes excludes tables and views" {
 
 test "Catalog createDomain basic" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createDomain("pos_int", .type_integer, "VALUE > 0");
@@ -4986,7 +4964,7 @@ test "Catalog createDomain basic" {
 
 test "Catalog createDomain without constraint" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_no_constraint.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createDomain("email", .type_text, null);
@@ -5001,7 +4979,7 @@ test "Catalog createDomain without constraint" {
 
 test "Catalog createDomain duplicate error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_duplicate.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createDomain("my_domain", .type_integer, null);
@@ -5013,7 +4991,7 @@ test "Catalog createDomain duplicate error" {
 
 test "Catalog createDomain conflicts with table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_table_conflict.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const cols = [_]ColumnInfo{.{ .name = "id", .column_type = .integer, .flags = .{} }};
@@ -5027,7 +5005,7 @@ test "Catalog createDomain conflicts with table" {
 
 test "Catalog createDomain conflicts with enum" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_enum_conflict.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const values = [_][]const u8{ "a", "b" };
@@ -5041,7 +5019,7 @@ test "Catalog createDomain conflicts with enum" {
 
 test "Catalog dropDomain basic" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try tc.catalog.createDomain("temp_domain", .type_integer, null);
@@ -5053,7 +5031,7 @@ test "Catalog dropDomain basic" {
 
 test "Catalog dropDomain if_exists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_drop_if_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should not error when if_exists=true and domain doesn't exist
@@ -5068,7 +5046,7 @@ test "Catalog dropDomain if_exists" {
 
 test "Catalog domainExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.domainExists("my_domain"));
@@ -5082,7 +5060,7 @@ test "Catalog domainExists" {
 
 test "Catalog getDomain not found" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_not_found.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getDomain("nonexistent"));
@@ -5090,7 +5068,7 @@ test "Catalog getDomain not found" {
 
 test "Catalog getDomain with corrupted data" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_corrupt.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Manually insert corrupted data with only 3 bytes (should be at least 4)
@@ -5105,7 +5083,7 @@ test "Catalog getDomain with corrupted data" {
 
 test "Catalog getDomain with constraint length overflow" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_domain_corrupt_len.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const key = try tc.catalog.makeDomainKey("corrupt_len");
@@ -5125,7 +5103,7 @@ test "Catalog getDomain with constraint length overflow" {
 
 test "Catalog createFunction and getFunction — scalar return" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_scalar.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateFunctionStmt{
@@ -5161,7 +5139,7 @@ test "Catalog createFunction and getFunction — scalar return" {
 
 test "Catalog createFunction — RETURNS TABLE" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_table.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const cols = [_]ast.ColumnDef{
@@ -5202,7 +5180,7 @@ test "Catalog createFunction — RETURNS TABLE" {
 
 test "Catalog createFunction — RETURNS SETOF" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_setof.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateFunctionStmt{
@@ -5234,7 +5212,7 @@ test "Catalog createFunction — RETURNS SETOF" {
 
 test "Catalog createFunction — OR REPLACE" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_replace.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt1 = ast.CreateFunctionStmt{
@@ -5274,7 +5252,7 @@ test "Catalog createFunction — OR REPLACE" {
 
 test "Catalog dropFunction basic" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateFunctionStmt{
@@ -5296,7 +5274,7 @@ test "Catalog dropFunction basic" {
 
 test "Catalog dropFunction — not exists error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_drop_notfound.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(
@@ -5307,7 +5285,7 @@ test "Catalog dropFunction — not exists error" {
 
 test "Catalog dropFunction IF EXISTS" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_drop_ifexists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should not error when IF EXISTS is true
@@ -5316,7 +5294,7 @@ test "Catalog dropFunction IF EXISTS" {
 
 test "Catalog functionExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.functionExists("my_func"));
@@ -5337,7 +5315,7 @@ test "Catalog functionExists" {
 
 test "Catalog listFunctions" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt1 = ast.CreateFunctionStmt{
@@ -5383,7 +5361,7 @@ test "Catalog listFunctions" {
 
 test "Catalog createFunction — multiple parameters" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_multi_param.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const params = [_]ast.FunctionParam{
@@ -5418,7 +5396,7 @@ test "Catalog createFunction — multiple parameters" {
 
 test "Catalog createFunction — empty parameter list" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_no_param.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateFunctionStmt{
@@ -5442,7 +5420,7 @@ test "Catalog createFunction — empty parameter list" {
 
 test "Catalog getFunction — not found" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_notfound.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getFunction("nonexistent"));
@@ -5450,7 +5428,7 @@ test "Catalog getFunction — not found" {
 
 test "Catalog createFunction — large body text" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_large_body.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     var body_buf: [1000]u8 = undefined;
@@ -5478,7 +5456,7 @@ test "Catalog createFunction — large body text" {
 
 test "Catalog createFunction — all volatility types" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_func_volatility.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt_immutable = ast.CreateFunctionStmt{
@@ -5530,7 +5508,7 @@ test "Catalog createFunction — all volatility types" {
 
 test "Catalog createTrigger — basic AFTER INSERT trigger" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateTriggerStmt{
@@ -5563,7 +5541,7 @@ test "Catalog createTrigger — basic AFTER INSERT trigger" {
 
 test "Catalog createTrigger — with UPDATE OF columns" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_update_of.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateTriggerStmt{
@@ -5593,7 +5571,7 @@ test "Catalog createTrigger — with UPDATE OF columns" {
 
 test "Catalog triggerExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expect(!try tc.catalog.triggerExists("nonexistent"));
@@ -5616,7 +5594,7 @@ test "Catalog triggerExists" {
 
 test "Catalog dropTrigger" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateTriggerStmt{
@@ -5640,7 +5618,7 @@ test "Catalog dropTrigger" {
 
 test "Catalog dropTrigger IF EXISTS" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_drop_if_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should not error when trigger doesn't exist
@@ -5655,7 +5633,7 @@ test "Catalog dropTrigger IF EXISTS" {
 
 test "Catalog alterTrigger — ENABLE" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_alter_enable.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateTriggerStmt{
@@ -5698,7 +5676,7 @@ test "Catalog alterTrigger — ENABLE" {
 
 test "Catalog listTriggers" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt1 = ast.CreateTriggerStmt{
@@ -5740,7 +5718,7 @@ test "Catalog listTriggers" {
 
 test "Catalog createTrigger — with WHEN condition" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_when.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create a simple literal expression for WHEN condition
@@ -5773,7 +5751,7 @@ test "Catalog createTrigger — with WHEN condition" {
 
 test "Catalog createTrigger — empty body edge case" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_empty_body.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateTriggerStmt{
@@ -5798,7 +5776,7 @@ test "Catalog createTrigger — empty body edge case" {
 
 test "Catalog createTrigger — large body stress test" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_large_body.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create a large SQL body (4KB of text)
@@ -5829,7 +5807,7 @@ test "Catalog createTrigger — large body stress test" {
 
 test "Catalog createTrigger — multiple triggers on same table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_multiple_same_table.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt1 = ast.CreateTriggerStmt{
@@ -5888,7 +5866,7 @@ test "Catalog createTrigger — multiple triggers on same table" {
 
 test "Catalog getTrigger — nonexistent trigger" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_get_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getTrigger("does_not_exist"));
@@ -5896,7 +5874,7 @@ test "Catalog getTrigger — nonexistent trigger" {
 
 test "Catalog listTriggersForTable gives the triggers of one table by name" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_trig_list_for_table.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create multiple triggers
@@ -5957,7 +5935,7 @@ test "Catalog listTriggersForTable gives the triggers of one table by name" {
 
 test "Catalog createPolicy — basic SELECT policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -5984,7 +5962,7 @@ test "Catalog createPolicy — basic SELECT policy" {
 
 test "Catalog createPolicy — restrictive INSERT policy with WITH CHECK" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_restrictive.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const with_check_expr = ast.Expr{
@@ -6016,7 +5994,7 @@ test "Catalog createPolicy — restrictive INSERT policy with WITH CHECK" {
 
 test "Catalog createPolicy — UPDATE policy with USING and WITH CHECK" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_update.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const using_expr = ast.Expr{
@@ -6052,7 +6030,7 @@ test "Catalog createPolicy — UPDATE policy with USING and WITH CHECK" {
 
 test "Catalog createPolicy — all commands policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_all.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -6074,7 +6052,7 @@ test "Catalog createPolicy — all commands policy" {
 
 test "Catalog dropPolicy — existing policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -6100,7 +6078,7 @@ test "Catalog dropPolicy — existing policy" {
 
 test "Catalog dropPolicy — IF EXISTS with nonexistent policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_drop_if_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should not error with IF EXISTS
@@ -6109,7 +6087,7 @@ test "Catalog dropPolicy — IF EXISTS with nonexistent policy" {
 
 test "Catalog dropPolicy — nonexistent without IF EXISTS" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_drop_error.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should error without IF EXISTS
@@ -6121,7 +6099,7 @@ test "Catalog dropPolicy — nonexistent without IF EXISTS" {
 
 test "Catalog policyExists — existing and nonexistent" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -6142,7 +6120,7 @@ test "Catalog policyExists — existing and nonexistent" {
 
 test "Catalog listPoliciesForTable — multiple policies" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt1 = ast.CreatePolicyStmt{
@@ -6194,7 +6172,7 @@ test "Catalog listPoliciesForTable — multiple policies" {
 
 test "Catalog listPoliciesForTable — no policies" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_list_empty.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const policies = try tc.catalog.listPoliciesForTable(allocator, "nonexistent_table");
@@ -6208,7 +6186,7 @@ test "Catalog listPoliciesForTable — no policies" {
 
 test "Catalog createPolicy — duplicate policy error" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_duplicate.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -6228,7 +6206,7 @@ test "Catalog createPolicy — duplicate policy error" {
 
 test "Catalog getPolicy — nonexistent policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_get_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(
@@ -6239,7 +6217,7 @@ test "Catalog getPolicy — nonexistent policy" {
 
 test "Catalog createPolicy — DELETE policy" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_delete.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreatePolicyStmt{
@@ -6261,7 +6239,7 @@ test "Catalog createPolicy — DELETE policy" {
 
 test "Catalog createPolicy — USING expression is stored and retrieved" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_using_expr.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create a policy with a USING expression SQL string
@@ -6299,7 +6277,7 @@ test "Catalog createPolicy — USING expression is stored and retrieved" {
 
 test "Catalog createPolicy — WITH CHECK expression is stored and retrieved" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_with_check_expr.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const with_check_expr = ast.Expr{
@@ -6335,7 +6313,7 @@ test "Catalog createPolicy — WITH CHECK expression is stored and retrieved" {
 
 test "Catalog createPolicy — both USING and WITH CHECK expressions stored" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_policy_both_expr.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const using_expr = ast.Expr{ .boolean_literal = true };
@@ -6373,7 +6351,7 @@ test "Catalog createPolicy — both USING and WITH CHECK expressions stored" {
 
 test "Catalog createRole — basic role with defaults" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6399,7 +6377,7 @@ test "Catalog createRole — basic role with defaults" {
 
 test "Catalog createRole — all options" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_all_options.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6435,7 +6413,7 @@ test "Catalog createRole — all options" {
 
 test "Catalog createRole — NOLOGIN role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_nologin.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6457,7 +6435,7 @@ test "Catalog createRole — NOLOGIN role" {
 
 test "Catalog createRole — OR REPLACE existing role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_or_replace.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create initial role
@@ -6484,7 +6462,7 @@ test "Catalog createRole — OR REPLACE existing role" {
 
 test "Catalog createRole — duplicate role without OR REPLACE" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_duplicate.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6500,7 +6478,7 @@ test "Catalog createRole — duplicate role without OR REPLACE" {
 
 test "Catalog dropRole — existing role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_drop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6518,7 +6496,7 @@ test "Catalog dropRole — existing role" {
 
 test "Catalog dropRole — IF EXISTS on nonexistent role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_drop_if_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Should succeed with IF EXISTS
@@ -6533,7 +6511,7 @@ test "Catalog dropRole — IF EXISTS on nonexistent role" {
 
 test "Catalog roleExists" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_exists.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stmt = ast.CreateRoleStmt{
@@ -6549,7 +6527,7 @@ test "Catalog roleExists" {
 
 test "Catalog alterRole — change options" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_alter.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create initial role
@@ -6583,7 +6561,7 @@ test "Catalog alterRole — change options" {
 
 test "Catalog alterRole — partial update" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_alter_partial.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create initial role with all options
@@ -6617,7 +6595,7 @@ test "Catalog alterRole — partial update" {
 
 test "Catalog alterRole — nonexistent role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_alter_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const alter_opts = ast.RoleOptions{ .superuser = true };
@@ -6629,7 +6607,7 @@ test "Catalog alterRole — nonexistent role" {
 
 test "Catalog listRoles" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_list.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create multiple roles
@@ -6666,7 +6644,7 @@ test "Catalog listRoles" {
 
 test "Catalog getRole — nonexistent role" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_get_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getRole("does_not_exist"));
@@ -6674,7 +6652,7 @@ test "Catalog getRole — nonexistent role" {
 
 test "Catalog grantRole — basic membership" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_role_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create two roles
@@ -6702,7 +6680,7 @@ test "Catalog grantRole — basic membership" {
 
 test "Catalog grantRole — with admin option" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_role_admin_option.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const role1_stmt = ast.CreateRoleStmt{
@@ -6728,7 +6706,7 @@ test "Catalog grantRole — with admin option" {
 
 test "Catalog grantRole — role does not exist" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_role_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const user_stmt = ast.CreateRoleStmt{
@@ -6753,7 +6731,7 @@ test "Catalog grantRole — role does not exist" {
 
 test "Catalog revokeRole — existing membership" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_revoke_role_existing.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const admin_stmt = ast.CreateRoleStmt{
@@ -6781,7 +6759,7 @@ test "Catalog revokeRole — existing membership" {
 
 test "Catalog revokeRole — nonexistent membership (no error)" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_revoke_role_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const role1_stmt = ast.CreateRoleStmt{
@@ -6804,7 +6782,7 @@ test "Catalog revokeRole — nonexistent membership (no error)" {
 
 test "Catalog getRoleMembers — multiple members" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_get_role_members.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const admin_stmt = ast.CreateRoleStmt{ .name = "admin", .or_replace = false, .options = .{} };
@@ -6847,7 +6825,7 @@ test "Catalog getRoleMembers — multiple members" {
 
 test "Catalog getRoleMembers — no members" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_get_role_members_empty.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const role_stmt = ast.CreateRoleStmt{ .name = "lonely", .or_replace = false, .options = .{} };
@@ -6861,7 +6839,7 @@ test "Catalog getRoleMembers — no members" {
 
 test "Catalog getMemberRoles — multiple roles" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_get_member_roles.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const admin_stmt = ast.CreateRoleStmt{ .name = "admin", .or_replace = false, .options = .{} };
@@ -6904,7 +6882,7 @@ test "Catalog getMemberRoles — multiple roles" {
 
 test "Catalog getMemberRoles — no roles" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_get_member_roles_empty.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const user_stmt = ast.CreateRoleStmt{ .name = "bob", .or_replace = false, .options = .{} };
@@ -6918,7 +6896,7 @@ test "Catalog getMemberRoles — no roles" {
 
 test "Catalog role membership — grant overwrite" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_role_membership_overwrite.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const role1_stmt = ast.CreateRoleStmt{ .name = "role1", .or_replace = false, .options = .{} };
@@ -6940,7 +6918,7 @@ test "Catalog role membership — grant overwrite" {
 
 test "Catalog grantPermission — basic grant" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_basic.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const privileges = [_]ast.Privilege{.select};
@@ -6965,7 +6943,7 @@ test "Catalog grantPermission — basic grant" {
 
 test "Catalog grantPermission — multiple privileges" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_multiple.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const privileges = [_]ast.Privilege{ .select, .insert, .update };
@@ -6987,7 +6965,7 @@ test "Catalog grantPermission — multiple privileges" {
 
 test "Catalog revokePermission — removes permission" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_revoke.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // First, grant permission
@@ -7020,7 +6998,7 @@ test "Catalog revokePermission — removes permission" {
 
 test "Catalog hasPermission — nonexistent permission" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_has_perm_nonexistent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const has_perm = try tc.catalog.hasPermission(.table, "nonexistent", "nobody", .select);
@@ -7029,7 +7007,7 @@ test "Catalog hasPermission — nonexistent permission" {
 
 test "Catalog grantPermission — ALL privilege" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_all.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const privileges = [_]ast.Privilege{.all};
@@ -7052,7 +7030,7 @@ test "Catalog grantPermission — ALL privilege" {
 
 test "Catalog grantPermission — with_grant_option true" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_option.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const privileges = [_]ast.Privilege{.select};
@@ -7084,7 +7062,7 @@ test "Catalog grantPermission — with_grant_option true" {
 
 test "Catalog grantPermission — overwrites existing grant" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_grant_overwrite.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // First grant: SELECT only
@@ -7119,7 +7097,7 @@ test "Catalog grantPermission — overwrites existing grant" {
 
 test "Catalog revokePermission — nonexistent permission no-op" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_revoke_noop.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Revoke permission that was never granted (should not error)
@@ -7140,7 +7118,7 @@ test "Catalog revokePermission — nonexistent permission no-op" {
 
 test "Catalog hasPermission — different grantees isolated" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_perm_isolation.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Grant to alice
@@ -7177,7 +7155,7 @@ test "Catalog hasPermission — different grantees isolated" {
 
 test "Catalog createTableStats and getTableStats" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_table_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table stats
@@ -7197,7 +7175,7 @@ test "Catalog createTableStats and getTableStats" {
 
 test "Catalog createColumnStats and getColumnStats" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_column_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create column stats
@@ -7228,7 +7206,7 @@ test "Catalog createColumnStats and getColumnStats" {
 
 test "Catalog dropTableStats" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_drop_table_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stats = TableStats.init(std.testing.io, 1000);
@@ -7251,7 +7229,7 @@ test "Catalog dropTableStats" {
 
 test "Catalog dropColumnStats" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_drop_column_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stats = ColumnStats{
@@ -7282,7 +7260,7 @@ test "Catalog dropColumnStats" {
 
 test "Catalog tableStatsExist" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_table_stats_exist.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Initially no stats
@@ -7298,7 +7276,7 @@ test "Catalog tableStatsExist" {
 
 test "Catalog column stats with MCVs and histogram" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_full_column_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create MCVs (serialization will copy the data, so these are temporary)
@@ -7343,7 +7321,7 @@ test "Catalog update existing table stats" {
     // if (true) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_update_table_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create initial stats
@@ -7365,7 +7343,7 @@ test "Catalog update existing column stats" {
     // if (true) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_update_column_stats.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create initial stats
@@ -7401,7 +7379,7 @@ test "Catalog update existing column stats" {
 
 test "Catalog stats with empty table name" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_empty_table_name.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Empty table name should work (edge case for temporary tables)
@@ -7415,7 +7393,7 @@ test "Catalog stats with empty table name" {
 
 test "Catalog stats with very long table and column names" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_long_names.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // 255-character names (common database limit)
@@ -7442,7 +7420,7 @@ test "Catalog stats with very long table and column names" {
 
 test "Catalog column stats for multiple columns on same table" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_multiple_columns.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const stats1 = ColumnStats{
@@ -7496,7 +7474,7 @@ test "Catalog column stats for multiple columns on same table" {
 
 test "Catalog drop column stats preserves table stats" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_drop_column_preserves_table.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table and column stats
@@ -7528,7 +7506,7 @@ test "Catalog drop column stats preserves table stats" {
 
 test "Catalog zero distinct count edge case" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_zero_distinct.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Column with all NULLs has zero distinct values
@@ -7571,7 +7549,7 @@ test "IndexInfo with included columns" {
 
 test "Catalog serialize and deserialize index with INCLUDE columns" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_index_include.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table with some columns
@@ -7641,7 +7619,7 @@ test "IndexInfo can be created with invalid state" {
 
 test "Create index concurrently on empty table succeeds" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_create_index_concurrent_empty.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7674,7 +7652,7 @@ test "Create index concurrently on empty table succeeds" {
 
 test "Create unique index concurrently detects duplicates on transition to valid" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_create_unique_index_concurrent.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table with data
@@ -7709,7 +7687,7 @@ test "Create unique index concurrently detects duplicates on transition to valid
 
 test "Index state transitions from building to valid" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_index_state_transition.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7745,7 +7723,7 @@ test "Index state transitions from building to valid" {
 
 test "Index state transitions from building to invalid on failure" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_index_state_invalid.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7782,7 +7760,7 @@ test "Index state transitions from building to invalid on failure" {
 
 test "Query planner ignores building state indexes" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_planner_ignores_building.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7815,7 +7793,7 @@ test "Query planner ignores building state indexes" {
 
 test "Query planner ignores invalid state indexes" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_planner_ignores_invalid.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7848,7 +7826,7 @@ test "Query planner ignores invalid state indexes" {
 
 test "Drop index on invalid index succeeds" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_drop_invalid_index.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7881,7 +7859,7 @@ test "Drop index on invalid index succeeds" {
 
 test "Index build failure leaves index in invalid state" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_index_build_failure.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7918,7 +7896,7 @@ test "Index build failure leaves index in invalid state" {
 
 test "Concurrent writes allowed while index is building" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_concurrent_writes_during_build.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -7951,7 +7929,7 @@ test "Concurrent writes allowed while index is building" {
 
 test "Second CREATE INDEX CONCURRENTLY on same name fails" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_duplicate_concurrent_index.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     // Create table
@@ -8436,16 +8414,16 @@ test "backward compatibility: an index record without composite_key" {
 
 /// Rearrange the schema pages as v1.0.x left them after a split: page 1 is the first leaf, and
 /// the root is on a page that nothing refers to.
-fn moveSchemaRootLikeV1(pool: *BufferPool) !void {
-    const root = try pool.fetchPage(SCHEMA_ROOT_PAGE_ID);
-    defer pool.unpinPage(SCHEMA_ROOT_PAGE_ID, true);
-    const root_header = try root.getHeader();
+fn moveSchemaRootLikeV1(pages: *Pages) !void {
+    const root = try pages.edit(SCHEMA_ROOT_PAGE_ID);
+    defer pages.releaseEdit(root);
+    const root_header = try root.header();
     try std.testing.expectEqual(page_mod.PageType.internal, root_header.page_type);
 
-    const leaf_id = btree_mod.readInternalCell(root.data, pool.pager.page_size, 0).left_child;
-    const leaf = try pool.fetchPage(leaf_id);
-    defer pool.unpinPage(leaf_id, false);
-    var leaf_header = try leaf.getHeader();
+    const leaf_id = btree_mod.readInternalCell(root.data, pages.page_size, 0).left_child;
+    const leaf = try pages.view(leaf_id);
+    defer pages.release(leaf);
+    var leaf_header = try leaf.header();
     try std.testing.expectEqual(page_mod.PageType.leaf, leaf_header.page_type);
 
     @memcpy(root.data, leaf.data);
@@ -8455,7 +8433,7 @@ fn moveSchemaRootLikeV1(pool: *BufferPool) !void {
 
 test "Catalog: tables beyond the first schema page are found after a reopen" {
     const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator, "test_catalog_many_tables.db");
+    var tc = try TestCatalog.setup(allocator);
     defer tc.teardown(allocator);
 
     const columns = [_]ColumnInfo{
@@ -8469,12 +8447,12 @@ test "Catalog: tables beyond the first schema page are found after a reopen" {
         try tc.catalog.createTable(name, &columns, &.{}, @intCast(1000 + i));
     }
 
-    var reopened = try Catalog.init(allocator, tc.pool, false);
+    var reopened = try Catalog.init(allocator, tc.pages, false);
     try expectTables(&reopened, table_count, table_count);
 
     // A file of v1.0.x, where the user has created the last table once more.
-    try moveSchemaRootLikeV1(tc.pool);
-    var schema_page = BTree.init(tc.pool, SCHEMA_ROOT_PAGE_ID);
+    try moveSchemaRootLikeV1(tc.pages);
+    var schema_page = BTree.init(tc.pages, SCHEMA_ROOT_PAGE_ID);
     const value = try table_record.write(allocator, &.{
         .name = "",
         .columns = &columns,
@@ -8485,7 +8463,7 @@ test "Catalog: tables beyond the first schema page are found after a reopen" {
     try schema_page.insert("table0199", value);
 
     for (0..2) |_| {
-        reopened = try Catalog.init(allocator, tc.pool, false);
+        reopened = try Catalog.init(allocator, tc.pages, false);
         try expectTables(&reopened, table_count, table_count - 1);
         const last = try reopened.getTable("table0199");
         defer last.deinit(allocator);

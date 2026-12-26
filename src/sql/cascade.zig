@@ -321,13 +321,18 @@ const Cascade = struct {
         const scratch = self.scratch.allocator();
         const values = try scratch.alloc(Value, found.parent_places.len);
         for (values, found.parent_places) |*value, place| value.* = old[place];
-        const pool = self.db.pool;
+        const pages = self.db.pages;
         const column_count = found.index.columnCount();
-        const child_key = table_index.keyOf(scratch, pool, values, column_count) catch |err|
+        const child_key = table_index.keyOf(scratch, pages, values, column_count) catch |err|
             return Database.rowWriteError(err);
         const root = found.index.root_page_id;
-        const row_keys = table_index.findRows(scratch, pool, root, child_key, count_max) catch |err|
-            return Database.rowWriteError(err);
+        const row_keys = table_index.findRows(
+            scratch,
+            pages,
+            root,
+            child_key,
+            count_max,
+        ) catch |err| return Database.rowWriteError(err);
         for (row_keys) |row_key| {
             const row = try scan.find(row_key) orelse continue;
             try rows.append(gpa, try row.dupe(gpa));

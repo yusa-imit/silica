@@ -263,7 +263,7 @@ pub const Reference = struct {
             value.* = cast.cast(gpa, value.*, target, .assignment) catch |err|
                 return engine.evalError(err);
         }
-        return table_index.keyOf(gpa, db.pool, values, values.len) catch |err|
+        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
             return Database.rowWriteError(err);
     }
 
@@ -279,13 +279,13 @@ pub const Reference = struct {
             value.* = row[self.index.columnAt(i)];
             if (value.* == .null_value) return null;
         }
-        return table_index.keyOf(gpa, db.pool, values, values.len) catch |err|
+        return table_index.keyOf(gpa, db.pages, values, values.len) catch |err|
             return Database.rowWriteError(err);
     }
 
     pub fn hasParent(self: *const Reference, db: *Database, key: []const u8) EngineError!bool {
         const root = self.index.root_page_id;
-        const found = table_index.findRow(db.allocator, db.pool, root, key) catch |err|
+        const found = table_index.findRow(db.allocator, db.pages, root, key) catch |err|
             return Database.rowWriteError(err);
         db.allocator.free(found orelse return false);
         return true;

@@ -34,14 +34,18 @@ const std = @import("std");
 const json = @import("../sql/json.zig");
 const page_mod = @import("page.zig");
 const buffer_pool_mod = @import("buffer_pool.zig");
+const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 
 const Pager = page_mod.Pager;
 const BufferPool = buffer_pool_mod.BufferPool;
-const BufferFrame = buffer_pool_mod.BufferFrame;
+const Pages = pages_mod.Pages;
+const PageEdit = pages_mod.PageEdit;
+const PageView = pages_mod.PageView;
 const PageHeader = page_mod.PageHeader;
 const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
 const PageType = page_mod.PageType;
+const assert = std.debug.assert;
 
 // ── Constants ──────────────────────────
 
@@ -798,7 +802,7 @@ pub fn initEntryTreeLeafPage(data: []u8, page_size: u32, page_id: u32) void {
 
 pub const GIN = struct {
     allocator: std.mem.Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     root_page_id: u32,
     opclass: OpClass,
     max_entries_per_page: u32,
@@ -807,26 +811,25 @@ pub const GIN = struct {
     /// The root page is initialized lazily on first access.
     pub fn init(
         allocator: std.mem.Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         root_page_id: u32,
         opclass: OpClass,
     ) !GIN {
         return .{
             .allocator = allocator,
-            .pool = pool,
+            .pages = pages,
             .root_page_id = root_page_id,
             .opclass = opclass,
-            .max_entries_per_page = calculateMaxEntries(pool.pager.page_size),
+            .max_entries_per_page = calculateMaxEntries(pages.page_size),
         };
     }
 
     /// Allocate the root page of a new, empty index and return its page ID.
-    pub fn create(pool: *BufferPool) !u32 {
-        const root_id = try pool.allocPage();
-        const frame = try pool.fetchNewPage(root_id);
-        initEntryTreeLeafPage(frame.data, pool.pager.page_size, root_id);
-        pool.unpinPage(root_id, true);
-        return root_id;
+    pub fn create(pages: *Pages) !u32 {
+        const root = try pages.create();
+        defer pages.releaseEdit(root);
+        initEntryTreeLeafPage(root.data, pages.page_size, root.id);
+        return root.id;
     }
 
     /// Insert a column value (extracts keys and inserts into entry tree).
@@ -966,8 +969,8 @@ pub const GIN = struct {
     /// Debug: Dump all entries in the entry tree (for diagnostic purposes).
     /// This walks the entry tree and prints all keys + posting info.
     pub fn debugDumpEntryTree(self: *GIN) !void {
-        const root_frame = try self.pool.fetchPage(self.root_page_id);
-        defer self.pool.unpinPage(self.root_page_id, false);
+        const root_frame = try self.pages.view(self.root_page_id);
+        defer self.pages.release(root_frame);
 
         const entry_count = readEntryCount(root_frame.data);
         _ = entry_count;
@@ -977,81 +980,78 @@ pub const GIN = struct {
 
     /// Insert a single key into the entry tree with associated tuple_id.
     fn insertKey(self: *GIN, key: []const u8, tuple_id: ItemPointer) !void {
-        const root_frame = try self.pool.fetchPage(self.root_page_id);
-        defer self.pool.unpinPage(self.root_page_id, true);
-
-        const entry_count = readEntryCount(root_frame.data);
-
-        // Search for existing entry
-        for (0..entry_count) |i| {
-            const entry_key = try self.readEntryKey(root_frame.data, i);
-            defer self.allocator.free(entry_key);
-
-            const cmp = try self.opclass.compare(self.allocator, entry_key, key);
-            if (cmp == 0) {
-                // Key exists — append to posting list
-                try self.appendToPostingList(root_frame.data, i, tuple_id);
-                root_frame.markDirty();
-                return;
-            }
+        const root, const place = try self.holdRoot(key);
+        switch (place) {
+            .tree => |page_id| return self.appendToPostingTree(page_id, tuple_id),
+            .entry, .none => {},
         }
+        const root_edit = try self.pages.editView(root.?);
+        defer self.pages.releaseEdit(root_edit);
+        switch (place) {
+            .tree => unreachable, // Returned above.
+            .entry => |index| try self.appendToPostingList(root_edit.data, index, tuple_id),
+            .none => try self.insertNewEntry(root_edit.data, key, tuple_id),
+        }
+    }
 
-        // Key doesn't exist — insert new entry
-        try self.insertNewEntry(root_frame.data, key, tuple_id);
-        root_frame.markDirty();
+    /// Where the posting list of a key is.
+    const Place = union(enum) {
+        /// In the entry with this index of the root page.
+        entry: usize,
+        /// In a chain of pages that begins with this one. The root page need not change.
+        tree: u32,
+        none,
+    };
+
+    /// Find `key`. The root page is held for reading, unless the posting list is elsewhere.
+    fn holdRoot(self: *GIN, key: []const u8) !struct { ?PageView, Place } {
+        const root = try self.pages.view(self.root_page_id);
+        errdefer self.pages.release(root);
+        const index = try self.findEntry(root.data, key) orelse return .{ root, .none };
+        const posting_info = readPostingInfo(root.data, index);
+        if (isInlinePostingList(posting_info)) return .{ root, .{ .entry = index } };
+        self.pages.release(root);
+        return .{ null, .{ .tree = posting_info & 0x7FFFFFFF } };
+    }
+
+    /// The index of the entry of `key`, or null.
+    fn findEntry(self: *GIN, page: []const u8, key: []const u8) !?usize {
+        for (0..readEntryCount(page)) |i| {
+            const entry_key = try self.readEntryKey(page, i);
+            defer self.allocator.free(entry_key);
+            if (try self.opclass.compare(self.allocator, entry_key, key) == 0) return i;
+        }
+        return null;
     }
 
     /// Delete a tuple_id from a key's posting list.
     fn deleteKey(self: *GIN, key: []const u8, tuple_id: ItemPointer) !void {
-        const root_frame = try self.pool.fetchPage(self.root_page_id);
-        defer self.pool.unpinPage(self.root_page_id, true);
-
-        const entry_count = readEntryCount(root_frame.data);
-
-        // Search for entry
-        for (0..entry_count) |i| {
-            const entry_key = try self.readEntryKey(root_frame.data, i);
-            defer self.allocator.free(entry_key);
-
-            const cmp = try self.opclass.compare(self.allocator, entry_key, key);
-            if (cmp == 0) {
-                // Key found — remove from posting list
-                try self.removeFromPostingList(root_frame.data, i, tuple_id);
-                root_frame.markDirty();
-                return;
-            }
+        const root, const place = try self.holdRoot(key);
+        switch (place) {
+            .tree => |page_id| return self.removeFromPostingTree(page_id, tuple_id),
+            .none => {
+                self.pages.release(root.?);
+                return error.EntryNotFound;
+            },
+            .entry => |index| {
+                const root_edit = try self.pages.editView(root.?);
+                defer self.pages.releaseEdit(root_edit);
+                try self.removeFromInlinePostingList(root_edit.data, index, tuple_id);
+            },
         }
-
-        return error.EntryNotFound;
     }
 
     /// Lookup the posting list for a given key.
     fn lookupPostingList(self: *GIN, key: []const u8) ![]ItemPointer {
-        const root_frame = try self.pool.fetchPage(self.root_page_id);
-        defer self.pool.unpinPage(self.root_page_id, false);
-
-        const entry_count = readEntryCount(root_frame.data);
-
-        // Search for entry
-        for (0..entry_count) |i| {
-            const entry_key = try self.readEntryKey(root_frame.data, i);
-            defer self.allocator.free(entry_key);
-
-            const cmp = try self.opclass.compare(self.allocator, entry_key, key);
-
-            if (cmp == 0) {
-                // Key found — return posting list
-                const posting_list = try self.readPostingList(root_frame.data, i);
-                return posting_list;
-            }
-        }
-
-        // Key not found — return empty list
-        return try self.allocator.alloc(ItemPointer, 0);
+        const root = try self.pages.view(self.root_page_id);
+        defer self.pages.release(root);
+        const index = try self.findEntry(root.data, key) orelse
+            return self.allocator.alloc(ItemPointer, 0);
+        return self.readPostingList(root.data, index);
     }
 
     /// Read entry key at given index.
-    fn readEntryKey(self: *GIN, page: []u8, idx: usize) ![]u8 {
+    fn readEntryKey(self: *GIN, page: []const u8, idx: usize) ![]u8 {
         const key_size = readKeySize(page, idx);
         if (key_size == 0) return error.InvalidKey;
 
@@ -1072,7 +1072,7 @@ pub const GIN = struct {
 
     /// Calculate offset where keys start.
     /// Layout: [GIN_HEADER][entry_headers...][offset_ptrs...][keys...][posting_data←]
-    fn calculateKeysBaseOffset(self: *GIN, page: []u8) usize {
+    fn calculateKeysBaseOffset(self: *GIN, page: []const u8) usize {
         _ = self;
         const entry_count = readEntryCount(page);
         // Keys start AFTER headers AND offset pointers
@@ -1080,7 +1080,7 @@ pub const GIN = struct {
     }
 
     /// Read posting list for entry at given index.
-    fn readPostingList(self: *GIN, page: []u8, idx: usize) ![]ItemPointer {
+    fn readPostingList(self: *GIN, page: []const u8, idx: usize) ![]ItemPointer {
         const posting_info = readPostingInfo(page, idx);
 
         if (isInlinePostingList(posting_info)) {
@@ -1092,7 +1092,7 @@ pub const GIN = struct {
     }
 
     /// Read inline posting list.
-    fn readInlinePostingList(self: *GIN, page: []u8, idx: usize) ![]ItemPointer {
+    fn readInlinePostingList(self: *GIN, page: []const u8, idx: usize) ![]ItemPointer {
         const posting_info = readPostingInfo(page, idx);
         const tuple_count = posting_info & 0x7FFFFFFF; // Lower 31 bits
 
@@ -1152,14 +1152,7 @@ pub const GIN = struct {
     /// For inline lists, uses insertion-sort to maintain sorted order.
     fn appendToPostingList(self: *GIN, page: []u8, idx: usize, tuple_id: ItemPointer) !void {
         const posting_info = readPostingInfo(page, idx);
-
-        // Dispatch to posting tree if already converted
-        if (!isInlinePostingList(posting_info)) {
-            const tree_page_id = posting_info & 0x7FFFFFFF;
-            try self.appendToPostingTree(tree_page_id, tuple_id);
-            return;
-        }
-
+        assert(isInlinePostingList(posting_info));
         const current_count = posting_info & 0x7FFFFFFF;
 
         // Sanity check: prevent infinite loops on corrupted data
@@ -1243,30 +1236,17 @@ pub const GIN = struct {
         errdefer all_tuples.deinit(self.allocator);
 
         var current_page_id = tree_page_id;
-        const max_chain_pages = self.pool.pager.page_count + 1;
         var pages_visited: u32 = 0;
         while (current_page_id != 0) {
             pages_visited += 1;
-            if (pages_visited > max_chain_pages) return error.InvalidKey; // cycle or corruption
-            const tree_frame = try self.pool.fetchPage(current_page_id);
-            const count = std.mem.readInt(u32, tree_frame.data[PAGE_HEADER_SIZE..][0..4], .little);
-            const next_page = std.mem.readInt(
-                u32,
-                tree_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4],
-                .little,
-            );
-            const max_count: u32 = @intCast((tree_frame.data.len - POSTING_TREE_HEADER_SIZE) / 8);
-            if (count > max_count) {
-                self.pool.unpinPage(current_page_id, false);
-                return error.InvalidKey;
-            }
-            for (0..count) |i| {
-                const tid_offset = POSTING_TREE_HEADER_SIZE + (i * 8);
-                const tid = std.mem.readInt(u64, tree_frame.data[tid_offset..][0..8], .little);
-                try all_tuples.append(self.allocator, ItemPointer.fromU64(tid));
-            }
-            self.pool.unpinPage(current_page_id, false);
-            current_page_id = next_page;
+            if (pages_visited > self.pages.pageCount()) return error.InvalidKey; // A ring.
+            const page = try self.pages.view(current_page_id);
+            defer self.pages.release(page);
+
+            const count = try postingCount(page.data);
+            try all_tuples.ensureUnusedCapacity(self.allocator, count);
+            for (0..count) |i| all_tuples.appendAssumeCapacity(.fromU64(readPosting(page.data, i)));
+            current_page_id = nextPostingPage(page.data);
         }
 
         const result = try all_tuples.toOwnedSlice(self.allocator);
@@ -1291,180 +1271,80 @@ pub const GIN = struct {
 
         const total_count = inline_tuples.len + 1;
         const data_needed = POSTING_TREE_HEADER_SIZE + (total_count * 8);
-        if (data_needed > self.pool.pager.page_size) return error.PageFull;
+        if (data_needed > self.pages.page_size) return error.PageFull;
 
-        const tree_page_id = try self.pool.allocPage();
-        const tree_frame = try self.pool.fetchNewPage(tree_page_id);
-        defer self.pool.unpinPage(tree_page_id, true);
-
-        // Initialize posting tree page header
-        const header = PageHeader{
-            .page_type = .leaf,
-            .page_id = tree_page_id,
-            .cell_count = 0,
-            .free_offset = @intCast(self.pool.pager.page_size),
-            .checksum_value = 0,
-        };
-        header.serialize(tree_frame.data[0..PAGE_HEADER_SIZE]);
-        std.mem.writeInt(u32, tree_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4], 0, .little);
+        const tree = try self.pages.create();
+        defer self.pages.releaseEdit(tree);
+        initPostingPage(tree, self.pages.page_size);
 
         // Merge inline tuples and new tuple into sorted order
         const new_tid = new_tuple_id.toU64();
-        var pos: u32 = POSTING_TREE_HEADER_SIZE;
+        var count: u32 = 0;
         var new_inserted = false;
-
         for (inline_tuples) |item| {
-            const tid_val = item.toU64();
-            if (!new_inserted and new_tid < tid_val) {
-                std.mem.writeInt(u64, tree_frame.data[pos..][0..8], new_tid, .little);
-                pos += 8;
+            if (!new_inserted and new_tid < item.toU64()) {
+                writePosting(tree.data, count, new_tid);
+                count += 1;
                 new_inserted = true;
             }
-            std.mem.writeInt(u64, tree_frame.data[pos..][0..8], tid_val, .little);
-            pos += 8;
+            writePosting(tree.data, count, item.toU64());
+            count += 1;
         }
         if (!new_inserted) {
-            std.mem.writeInt(u64, tree_frame.data[pos..][0..8], new_tid, .little);
+            writePosting(tree.data, count, new_tid);
+            count += 1;
         }
-
-        std.mem.writeInt(
-            u32,
-            tree_frame.data[PAGE_HEADER_SIZE..][0..4],
-            @intCast(total_count),
-            .little,
-        );
+        assert(count == total_count);
+        writePostingCount(tree.data, count);
 
         // Update entry's posting_info: set high bit, lower 31 bits = tree_page_id
-        const new_posting_info: u32 = 0x80000000 | @as(u32, @intCast(tree_page_id));
+        const new_posting_info: u32 = 0x80000000 | tree.id;
         const info_offset = GIN_HEADER_SIZE + (idx * GIN_ENTRY_HEADER_SIZE) + 2;
         std.mem.writeInt(u32, entry_page[info_offset..][0..4], new_posting_info, .little);
     }
 
-    /// Append a new tuple_id to a posting tree chain in sorted order.
-    /// When the current page is full, follows next_page_id links or allocates a new page.
+    /// Append a new tuple_id to a posting tree chain, in sorted order within a page.
+    /// When a page is full, follows next_page_id links or adds a new page.
     fn appendToPostingTree(self: *GIN, root_tree_page_id: u32, new_tuple_id: ItemPointer) !void {
+        const new_tid = new_tuple_id.toU64();
         var current_page_id = root_tree_page_id;
-
+        var pages_visited: u32 = 0;
         while (true) {
-            const tree_frame = try self.pool.fetchPage(current_page_id);
-            const current_count = std.mem.readInt(
-                u32,
-                tree_frame.data[PAGE_HEADER_SIZE..][0..4],
-                .little,
-            );
-            const next_page_id = std.mem.readInt(
-                u32,
-                tree_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4],
-                .little,
-            );
-            const max_count: u32 = @intCast((tree_frame.data.len - POSTING_TREE_HEADER_SIZE) / 8);
-
-            if (current_count < max_count) {
-                // Space available: insert in sorted order within this page
-                const new_tid = new_tuple_id.toU64();
-                var insert_pos: usize = current_count;
-                for (0..current_count) |i| {
-                    const tid_offset = POSTING_TREE_HEADER_SIZE + (i * 8);
-                    const tid = std.mem.readInt(u64, tree_frame.data[tid_offset..][0..8], .little);
-                    if (new_tid == tid) {
-                        self.pool.unpinPage(current_page_id, false);
-                        return; // Duplicate — already indexed
-                    }
-                    if (new_tid < tid) {
-                        insert_pos = i;
-                        break;
-                    }
+            pages_visited += 1;
+            if (pages_visited > self.pages.pageCount()) return error.InvalidKey; // A ring.
+            const place: enum { duplicate, here, next, new } = place: {
+                const page = try self.pages.view(current_page_id);
+                defer self.pages.release(page);
+                const count = try postingCount(page.data);
+                const next_page_id = nextPostingPage(page.data);
+                if (count == postingCountMax(page.data.len)) {
+                    if (next_page_id == 0) break :place .new;
+                    current_page_id = next_page_id;
+                    break :place .next;
                 }
-                // Shift elements right to make room
-                var i: usize = current_count;
-                while (i > insert_pos) {
-                    i -= 1;
-                    const src_offset = POSTING_TREE_HEADER_SIZE + (i * 8);
-                    const dst_offset = src_offset + 8;
-                    const val = std.mem.readInt(u64, tree_frame.data[src_offset..][0..8], .little);
-                    std.mem.writeInt(u64, tree_frame.data[dst_offset..][0..8], val, .little);
-                }
-                const insert_offset = POSTING_TREE_HEADER_SIZE + (insert_pos * 8);
-                std.mem.writeInt(
-                    u64,
-                    tree_frame.data[insert_offset..][0..8],
-                    new_tuple_id.toU64(),
-                    .little,
-                );
-                std.mem.writeInt(
-                    u32,
-                    tree_frame.data[PAGE_HEADER_SIZE..][0..4],
-                    @intCast(current_count + 1),
-                    .little,
-                );
-                tree_frame.markDirty();
-                self.pool.unpinPage(current_page_id, true);
-                return;
-            }
-
-            if (next_page_id != 0) {
-                // This page is full — follow the chain
-                self.pool.unpinPage(current_page_id, false);
-                current_page_id = next_page_id;
-                continue;
-            }
-
-            // This is the last page and it's full — allocate a new linked page
-            const new_page_id = try self.pool.allocPage();
-            const new_frame = self.pool.fetchNewPage(new_page_id) catch |err| {
-                self.pool.unpinPage(current_page_id, false);
-                return err;
+                const index = findPosting(page.data, count, new_tid);
+                const is_there = index < count and readPosting(page.data, index) == new_tid;
+                break :place if (is_there) .duplicate else .here;
             };
-            const new_header = PageHeader{
-                .page_type = .leaf,
-                .page_id = new_page_id,
-                .cell_count = 0,
-                .free_offset = @intCast(self.pool.pager.page_size),
-                .checksum_value = 0,
-            };
-            new_header.serialize(new_frame.data[0..PAGE_HEADER_SIZE]);
-            // count = 1
-            std.mem.writeInt(u32, new_frame.data[PAGE_HEADER_SIZE..][0..4], 1, .little);
-            // no next
-            std.mem.writeInt(
-                u32,
-                new_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4],
-                0,
-                .little,
-            );
-            std.mem.writeInt(
-                u64,
-                new_frame.data[POSTING_TREE_HEADER_SIZE..][0..8],
-                new_tuple_id.toU64(),
-                .little,
-            );
-            new_frame.markDirty();
-            self.pool.unpinPage(new_page_id, true);
-
-            // Link current page to new page
-            std.mem.writeInt(
-                u32,
-                tree_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4],
-                @intCast(new_page_id),
-                .little,
-            );
-            tree_frame.markDirty();
-            self.pool.unpinPage(current_page_id, true);
-            return;
-        }
-    }
-
-    /// Remove tuple_id from posting list at given entry index.
-    fn removeFromPostingList(self: *GIN, page: []u8, idx: usize, tuple_id: ItemPointer) !void {
-        const posting_info = readPostingInfo(page, idx);
-
-        if (isInlinePostingList(posting_info)) {
-            // Inline case: find tuple_id and shift remaining entries left
-            try self.removeFromInlinePostingList(page, idx, tuple_id);
-        } else {
-            // Tree case: walk page chain and remove from posting tree
-            const tree_page_id = posting_info & 0x7FFFFFFF;
-            try self.removeFromPostingTree(tree_page_id, tuple_id);
+            switch (place) {
+                .duplicate => return, // Already indexed
+                .next => {},
+                .here => {
+                    const page = try self.pages.edit(current_page_id);
+                    defer self.pages.releaseEdit(page);
+                    return insertPosting(page.data, new_tid);
+                },
+                .new => {
+                    const last = try self.pages.edit(current_page_id);
+                    defer self.pages.releaseEdit(last);
+                    const page = try self.pages.create();
+                    defer self.pages.releaseEdit(page);
+                    initPostingPage(page, self.pages.page_size);
+                    insertPosting(page.data, new_tid);
+                    writeNextPostingPage(last.data, page.id);
+                    return;
+                },
+            }
         }
     }
 
@@ -1537,80 +1417,33 @@ pub const GIN = struct {
     /// Remove tuple_id from a posting tree chain.
     /// Walks the page chain, finds and removes the tuple on its page, decrements page count.
     fn removeFromPostingTree(self: *GIN, root_tree_page_id: u32, tuple_id: ItemPointer) !void {
-        const target_u64 = tuple_id.toU64();
+        const target = tuple_id.toU64();
         var current_page_id = root_tree_page_id;
-
-        const max_chain_pages = self.pool.pager.page_count + 1;
         var pages_visited: u32 = 0;
-
         while (current_page_id != 0) {
             pages_visited += 1;
-            if (pages_visited > max_chain_pages) return error.InvalidKey; // cycle or corruption
-
-            const tree_frame = try self.pool.fetchPage(current_page_id);
-            var found_idx: ?usize = null;
-
-            const current_count = std.mem.readInt(
-                u32,
-                tree_frame.data[PAGE_HEADER_SIZE..][0..4],
-                .little,
-            );
-            const next_page_id = std.mem.readInt(
-                u32,
-                tree_frame.data[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4],
-                .little,
-            );
-
-            // Search for tuple_id on this page
-            for (0..current_count) |i| {
-                const tid_offset = POSTING_TREE_HEADER_SIZE + (i * 8);
-                if (tid_offset + 8 > tree_frame.data.len) {
-                    self.pool.unpinPage(current_page_id, false);
-                    return error.InvalidKey;
+            if (pages_visited > self.pages.pageCount()) return error.InvalidKey; // A ring.
+            const index, const count = found: {
+                const page = try self.pages.view(current_page_id);
+                defer self.pages.release(page);
+                const count = try postingCount(page.data);
+                const index = findPosting(page.data, count, target);
+                if (index < count and readPosting(page.data, index) == target) {
+                    break :found .{ index, count };
                 }
-                const tid = std.mem.readInt(u64, tree_frame.data[tid_offset..][0..8], .little);
-                if (tid == target_u64) {
-                    found_idx = i;
-                    break;
-                }
+                current_page_id = nextPostingPage(page.data);
+                continue;
+            };
+            const page = try self.pages.edit(current_page_id);
+            defer self.pages.releaseEdit(page);
+            // Close the gap
+            for (index + 1..count) |i| {
+                writePosting(page.data, i - 1, readPosting(page.data, i));
             }
-
-            if (found_idx != null) {
-                // Found it on this page — remove it
-                const remove_idx = found_idx.?;
-
-                // Shift remaining entries left to close the gap
-                for (remove_idx..current_count - 1) |i| {
-                    const src_offset = POSTING_TREE_HEADER_SIZE + ((i + 1) * 8);
-                    const dst_offset = POSTING_TREE_HEADER_SIZE + (i * 8);
-                    if (src_offset + 8 > tree_frame.data.len) {
-                        self.pool.unpinPage(current_page_id, false);
-                        return error.InvalidKey;
-                    }
-                    const val = std.mem.readInt(u64, tree_frame.data[src_offset..][0..8], .little);
-                    std.mem.writeInt(u64, tree_frame.data[dst_offset..][0..8], val, .little);
-                }
-
-                // Decrement count
-                const new_count = current_count - 1;
-                std.mem.writeInt(
-                    u32,
-                    tree_frame.data[PAGE_HEADER_SIZE..][0..4],
-                    @intCast(new_count),
-                    .little,
-                );
-                tree_frame.markDirty();
-                self.pool.unpinPage(current_page_id, true);
-                return;
-            }
-
-            // Not found on this page — continue to next
-            self.pool.unpinPage(current_page_id, false);
-            current_page_id = next_page_id;
+            writePostingCount(page.data, count - 1);
+            return;
         }
-
-        // Tuple not found in the entire posting tree
-        return error.EntryNotFound;
+        return error.EntryNotFound; // In no page of the chain
     }
 
     /// Insert a new entry into the page.
@@ -1714,7 +1547,65 @@ fn calculateMaxEntries(page_size: u32) u32 {
     return available / (GIN_ENTRY_HEADER_SIZE + 16);
 }
 
-fn readEntryCount(page: []u8) u16 {
+/// Set up a page of a posting tree without tuple IDs and without a page after it.
+fn initPostingPage(page: PageEdit, page_size: u32) void {
+    page.setHeader(.{
+        .page_type = .leaf,
+        .page_id = page.id,
+        .free_offset = @intCast(page_size),
+    });
+    writePostingCount(page.data, 0);
+    writeNextPostingPage(page.data, 0);
+}
+
+fn postingCountMax(page_len: usize) u32 {
+    return @intCast((page_len - POSTING_TREE_HEADER_SIZE) / 8);
+}
+
+fn postingCount(page: []const u8) !u32 {
+    const count = std.mem.readInt(u32, page[PAGE_HEADER_SIZE..][0..4], .little);
+    if (count > postingCountMax(page.len)) return error.InvalidKey;
+    return count;
+}
+
+fn writePostingCount(page: []u8, count: u32) void {
+    std.mem.writeInt(u32, page[PAGE_HEADER_SIZE..][0..4], count, .little);
+}
+
+fn nextPostingPage(page: []const u8) u32 {
+    return std.mem.readInt(u32, page[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4], .little);
+}
+
+fn writeNextPostingPage(page: []u8, id: u32) void {
+    std.mem.writeInt(u32, page[POSTING_TREE_NEXT_PAGE_OFFSET..][0..4], id, .little);
+}
+
+fn readPosting(page: []const u8, index: usize) u64 {
+    return std.mem.readInt(u64, page[POSTING_TREE_HEADER_SIZE + index * 8 ..][0..8], .little);
+}
+
+fn writePosting(page: []u8, index: usize, tid: u64) void {
+    std.mem.writeInt(u64, page[POSTING_TREE_HEADER_SIZE + index * 8 ..][0..8], tid, .little);
+}
+
+/// The index of the first tuple ID that is not less than `tid`.
+fn findPosting(page: []const u8, count: u32, tid: u64) usize {
+    for (0..count) |i| if (readPosting(page, i) >= tid) return i;
+    return count;
+}
+
+/// Put `tid` into its place. The page has room for it.
+fn insertPosting(page: []u8, tid: u64) void {
+    const count = postingCount(page) catch unreachable; // SAFETY: the caller has read it.
+    assert(count < postingCountMax(page.len));
+    const index = findPosting(page, count, tid);
+    var i: usize = count;
+    while (i > index) : (i -= 1) writePosting(page, i, readPosting(page, i - 1));
+    writePosting(page, index, tid);
+    writePostingCount(page, count + 1);
+}
+
+fn readEntryCount(page: []const u8) u16 {
     if (page.len < GIN_HEADER_SIZE) return 0;
     return std.mem.readInt(u16, page[PAGE_HEADER_SIZE..][0..2], .little);
 }
@@ -1725,13 +1616,13 @@ fn writeEntryCount(page: []u8, count: u16) void {
     }
 }
 
-fn readKeySize(page: []u8, idx: usize) u16 {
+fn readKeySize(page: []const u8, idx: usize) u16 {
     const offset = GIN_HEADER_SIZE + (idx * GIN_ENTRY_HEADER_SIZE);
     if (offset + 2 > page.len) return 0;
     return std.mem.readInt(u16, page[offset..][0..2], .little);
 }
 
-fn readPostingInfo(page: []u8, idx: usize) u32 {
+fn readPostingInfo(page: []const u8, idx: usize) u32 {
     const offset = GIN_HEADER_SIZE + (idx * GIN_ENTRY_HEADER_SIZE) + 2;
     if (offset + 4 > page.len) return 0;
     return std.mem.readInt(u32, page[offset..][0..4], .little);
@@ -3106,9 +2997,10 @@ test "GIN init creates valid tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    var gin = try GIN.init(allocator, &pool, 10, opclass);
+    var gin = try GIN.init(allocator, &pages, 10, opclass);
     _ = &gin;
 
     try std.testing.expectEqual(@as(u32, 10), gin.root_page_id);
@@ -3142,13 +3034,14 @@ test "GIN posting list encode/decode round-trip" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Create a test entry with posting list
     writeEntryCount(root_frame.data, 0);
@@ -3293,13 +3186,14 @@ test "appendToPostingList enforces sortedness" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Insert first entry
     const key = "test";
@@ -3340,13 +3234,14 @@ test "appendToPostingList converts to posting tree at MAX_INLINE_TUPLES capacity
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Insert first entry
     const key = "test";
@@ -3389,13 +3284,14 @@ test "readInlinePostingList handles empty posting list" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Set up an entry with posting_info = 0 (count = 0)
     writeEntryCount(root_frame.data, 1);
@@ -3425,13 +3321,14 @@ test "readInlinePostingList rejects corrupted tuple count" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Set up an entry with unrealistic tuple count (> MAX_INLINE_TUPLES)
     writeEntryCount(root_frame.data, 1);
@@ -3460,13 +3357,14 @@ test "insertNewEntry creates valid posting list structure" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Insert entry
     const key = "testkey";
@@ -3516,10 +3414,11 @@ test "GIN insert single value with single key" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Array with single element: [1, 42]
     var col_value: [8]u8 = undefined;
@@ -3560,10 +3459,11 @@ test "GIN insert single value with multiple keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Array [3, 1, 2, 3]
     var col_value: [16]u8 = undefined;
@@ -3605,10 +3505,11 @@ test "GIN delete removes tuple from posting list" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
     std.mem.writeInt(u32, col_value[0..4], 1, .little);
@@ -3636,10 +3537,11 @@ test "GIN search returns matching tuple ids" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Query: WHERE col @> ARRAY[1]
     var query: [8]u8 = undefined;
@@ -3668,10 +3570,11 @@ test "GIN insert common key in multiple rows" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Row 1: ARRAY[1, 42]
     var col_value1: [12]u8 = undefined;
@@ -3725,10 +3628,11 @@ test "GIN posting list compaction after deletes" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
     std.mem.writeInt(u32, col_value[0..4], 1, .little);
@@ -3757,10 +3661,11 @@ test "GIN search handles empty result set" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     var query: [8]u8 = undefined;
     std.mem.writeInt(u32, query[0..4], 1, .little);
@@ -3792,10 +3697,11 @@ test "GIN handles array with many elements" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Create array with 10 elements: [0, 100, 200, ..., 900]
     var col_value: [44]u8 = undefined;
@@ -3838,10 +3744,11 @@ test "GIN posting tree split when exceeding inline threshold" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert the SAME key (42) with 17 different ItemPointers
     // First 16 insertions go to inline list
@@ -3864,8 +3771,8 @@ test "GIN posting tree split when exceeding inline threshold" {
     try std.testing.expectEqual(@as(usize, 17), result.len);
 
     // Verify posting_info has high bit set (bit 31 = 1, indicating tree)
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, false);
+    const root_frame = try pages.view(root_id);
+    defer pages.release(root_frame);
 
     const info_offset = GIN_HEADER_SIZE + (0 * GIN_ENTRY_HEADER_SIZE) + 2;
     const posting_info = std.mem.readInt(u32, root_frame.data[info_offset..][0..4], .little);
@@ -3888,10 +3795,11 @@ test "GIN search with contains strategy checks all keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert two rows: [1, 2] and [2, 3]
     var row1: [12]u8 = undefined;
@@ -3943,10 +3851,11 @@ test "GIN search with overlaps strategy checks any key" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert two rows: [1, 2] and [3, 4]
     var row1: [12]u8 = undefined;
@@ -4000,10 +3909,11 @@ test "GIN search with overlaps strategy (OR) returns union of posting lists" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert three rows with partial overlaps:
     // Row A: [1, 2]
@@ -4076,10 +3986,11 @@ test "GIN search with contains strategy (AND) returns intersection (regression g
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Same data setup:
     // Row A: [1, 2]
@@ -4147,10 +4058,11 @@ test "GIN search with overlaps strategy deduplicates results" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Single row with multiple keys:
     // Row A: [1, 2, 3]
@@ -4207,10 +4119,11 @@ test "GIN readPostingList reads from posting tree" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Allocate a second page for the posting tree
     const tree_page_id = try pager.allocPage();
@@ -4239,12 +4152,11 @@ test "GIN readPostingList reads from posting tree" {
         .little,
     );
 
-    tree_frame.markDirty();
     pool.unpinPage(tree_page_id, true);
 
     // Now set up root page with entry pointing to tree page
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     writeEntryCount(root_frame.data, 1);
 
@@ -4260,8 +4172,6 @@ test "GIN readPostingList reads from posting tree" {
     // Write a key at the end
     const key_offset = gin.calculateKeysBaseOffset(root_frame.data);
     std.mem.writeInt(u32, root_frame.data[key_offset..][0..4], 42, .little);
-
-    root_frame.markDirty();
 
     // Try to read this posting list - should successfully return tuples from tree
     const result = try gin.readPostingList(root_frame.data, 0);
@@ -4290,13 +4200,14 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Create an entry with MAX_INLINE_TUPLES (16 sorted tuples, page_id=1..16)
     writeEntryCount(root_frame.data, 1);
@@ -4351,13 +4262,14 @@ test "GIN appendToPostingList returns InvalidOffset for an entry without a block
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Create an entry with 0 tuples that points to no block of the page
     writeEntryCount(root_frame.data, 1);
@@ -4389,13 +4301,14 @@ test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Create an entry with 1 tuple
     writeEntryCount(root_frame.data, 1);
@@ -4444,13 +4357,14 @@ test "GIN readInlinePostingList handles corrupted tuple_count gracefully" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, true);
+    const root_frame = try pages.edit(root_id);
+    defer pages.releaseEdit(root_frame);
 
     // Create an entry with excessive tuple count (> MAX_INLINE_TUPLES)
     writeEntryCount(root_frame.data, 1);
@@ -4488,10 +4402,11 @@ test "GIN posting tree chains multiple pages for very high-cardinality keys" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert the SAME key (99) with 80 different ItemPointers
     // This should exceed the single posting tree page capacity
@@ -4564,10 +4479,11 @@ test "GIN delete one tuple from inline posting list with multiple tuples" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert 4 different tuples under the same key (42)
     const key_value: u32 = 42;
@@ -4638,10 +4554,11 @@ test "GIN delete then re-insert tuple in inline posting list maintains consisten
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert 3 tuples under the same key
     const key_value: u32 = 999;
@@ -4716,10 +4633,11 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert 18 tuples under the same key to force conversion to posting tree
     const key_value: u32 = 777;
@@ -4748,8 +4666,8 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
     try std.testing.expectEqual(@as(usize, 18), before_result.len);
 
     // Verify it's in a posting tree (high bit set in posting_info)
-    const root_frame = try pool.fetchPage(root_id);
-    defer pool.unpinPage(root_id, false);
+    const root_frame = try pages.view(root_id);
+    defer pages.release(root_frame);
     const posting_info = readPostingInfo(root_frame.data, 0);
     try std.testing.expect((posting_info & 0x80000000) != 0);
 
@@ -4796,10 +4714,11 @@ test "GIN delete non-existent tuple_id within existing key's posting list should
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert 3 tuples under a key
     const key_value: u32 = 555;
@@ -4893,10 +4812,11 @@ test "GIN search with zero extracted query keys edge case" {
 
     var pool = try BufferPool.init(test_allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(test_allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(test_allocator, &pages, root_id, opclass);
 
     // Insert some data with key 99
     var row: [8]u8 = undefined;
@@ -4970,10 +4890,11 @@ test "GIN search with all empty posting lists for strategy 0" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pool);
-    var gin = try GIN.init(allocator, &pool, root_id, opclass);
+    const root_id = try GIN.create(&pages);
+    var gin = try GIN.init(allocator, &pages, root_id, opclass);
 
     // Insert data with key 1
     var row1: [8]u8 = undefined;
@@ -4999,12 +4920,12 @@ test "GIN search with all empty posting lists for strategy 0" {
 
 test "GIN index keeps its entries when its pages leave the buffer pool" {
     const allocator = std.testing.allocator;
-    var fixture: buffer_pool_mod.TestPool = undefined;
+    var fixture: pages_mod.TestPages = undefined;
     try fixture.init(4096, 100);
     defer fixture.deinit();
 
-    const root_id = try GIN.create(&fixture.pool);
-    var gin = try GIN.init(allocator, &fixture.pool, root_id, ArrayInt32OpClass.getOpClass());
+    const root_id = try GIN.create(&fixture.pages);
+    var gin = try GIN.init(allocator, &fixture.pages, root_id, ArrayInt32OpClass.getOpClass());
     const element: i32 = 7;
     const array = std.mem.toBytes(@as(u32, 1)) ++ std.mem.toBytes(element);
     const row: ItemPointer = .{ .page_id = 3, .tuple_offset = 4 };
@@ -5018,12 +4939,12 @@ test "GIN index keeps its entries when its pages leave the buffer pool" {
 
 test "GIN index lists a row under a key whose rows were all deleted" {
     const allocator = std.testing.allocator;
-    var fixture: buffer_pool_mod.TestPool = undefined;
+    var fixture: pages_mod.TestPages = undefined;
     try fixture.init(4096, 100);
     defer fixture.deinit();
 
-    const root_id = try GIN.create(&fixture.pool);
-    var gin = try GIN.init(allocator, &fixture.pool, root_id, ArrayInt32OpClass.getOpClass());
+    const root_id = try GIN.create(&fixture.pages);
+    var gin = try GIN.init(allocator, &fixture.pages, root_id, ArrayInt32OpClass.getOpClass());
     const array = std.mem.toBytes(@as(u32, 1)) ++ std.mem.toBytes(@as(i32, 7));
     const old_row: ItemPointer = .{ .page_id = 3, .tuple_offset = 4 };
     const new_row: ItemPointer = .{ .page_id = 5, .tuple_offset = 6 };

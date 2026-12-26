@@ -22,10 +22,10 @@ const TransactionManager = mvcc_mod.TransactionManager;
 const btree_mod = @import("../storage/btree.zig");
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
-const buffer_pool_mod = @import("../storage/buffer_pool.zig");
-const BufferPool = buffer_pool_mod.BufferPool;
+const pages_mod = @import("../storage/pages.zig");
+const Pages = pages_mod.Pages;
+const TestPages = pages_mod.TestPages;
 const page_mod = @import("../storage/page.zig");
-const Pager = page_mod.Pager;
 const catalog_mod = @import("../sql/catalog.zig");
 const Catalog = catalog_mod.Catalog;
 const executor_mod = @import("../sql/executor.zig");
@@ -112,7 +112,7 @@ pub fn canFreezeTuple(
 pub fn vacuumTable(
     io: Io,
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     table_root_page_id: u32,
     tm: *TransactionManager,
     table_info: *catalog_mod.TableInfo,
@@ -120,7 +120,7 @@ pub fn vacuumTable(
 ) !VacuumResult {
     var result = VacuumResult{};
     const vacuum_horizon = tm.getVacuumHorizon(io);
-    var tree = BTree.init(pool, table_root_page_id);
+    var tree = BTree.init(pages, table_root_page_id);
 
     // Phase 1: Scan and collect dead tuple keys
     var dead_keys = std.ArrayListUnmanaged([]u8).empty;
@@ -211,7 +211,7 @@ pub fn vacuumTable(
     for (dead_keys.items, 0..) |key, idx| {
         // Remove index entries for this dead row
         if (idx < dead_values.items.len) {
-            try deleteIndexEntries(allocator, pool, table_info, dead_values.items[idx]);
+            try deleteIndexEntries(allocator, pages, table_info, dead_values.items[idx]);
         }
 
         tree.delete(key) catch |err| if (err != error.KeyNotFound) return err;
@@ -226,7 +226,7 @@ pub fn vacuumTable(
 
     // Phase 4: Update Free Space Map for modified leaf pages
     if (fsm_opt) |fsm| {
-        updateFsmForTree(pool, &tree, fsm) catch {};
+        updateFsmForTree(pages, &tree, fsm) catch {};
     }
 
     return result;
@@ -235,7 +235,7 @@ pub fn vacuumTable(
 /// Remove index entries for a deleted row's values.
 fn deleteIndexEntries(
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     table_info: *catalog_mod.TableInfo,
     values: []const Value,
 ) !void {
@@ -246,7 +246,7 @@ fn deleteIndexEntries(
         const idx_key = try valueToIndexKey(allocator, values[idx.column_index]);
         defer allocator.free(idx_key);
 
-        var idx_tree = BTree.init(pool, idx.root_page_id);
+        var idx_tree = BTree.init(pages, idx.root_page_id);
         idx_tree.delete(idx_key) catch |err| if (err != error.KeyNotFound) return err;
     }
 }
@@ -323,25 +323,23 @@ fn valueToIndexKey(allocator: Allocator, val: Value) ![]u8 {
 }
 
 /// Walk a B+Tree's leaf pages and update FSM entries with current free space.
-fn updateFsmForTree(pool: *BufferPool, tree: *BTree, fsm: *FreeSpaceMap) !void {
-    const page_size = pool.pager.page_size;
+fn updateFsmForTree(pages: *Pages, tree: *BTree, fsm: *FreeSpaceMap) !void {
+    const page_size = pages.page_size;
     var page_id = tree.root_page_id;
 
     // Traverse to the leftmost leaf
     while (true) {
-        const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(frame.page_id, false);
-        const header = try page_mod.PageHeader.deserialize(
-            frame.data[0..page_mod.PAGE_HEADER_SIZE],
-        );
+        const page = try pages.view(page_id);
+        defer pages.release(page);
+        const header = try page.header();
 
         if (header.page_type == .leaf) {
             break;
         } else if (header.page_type == .internal) {
             if (header.cell_count == 0) {
-                page_id = btree_mod.getRightChild(frame.data);
+                page_id = btree_mod.getRightChild(page.data);
             } else {
-                const cell = btree_mod.readInternalCell(frame.data, page_size, 0);
+                const cell = btree_mod.readInternalCell(page.data, page_size, 0);
                 page_id = cell.left_child;
             }
         } else {
@@ -351,19 +349,17 @@ fn updateFsmForTree(pool: *BufferPool, tree: *BTree, fsm: *FreeSpaceMap) !void {
 
     // Walk leaf pages via next_leaf pointers
     while (page_id != 0) {
-        const frame = try pool.fetchPage(page_id);
-        defer pool.unpinPage(frame.page_id, false);
-        const header = try page_mod.PageHeader.deserialize(
-            frame.data[0..page_mod.PAGE_HEADER_SIZE],
-        );
+        const page = try pages.view(page_id);
+        defer pages.release(page);
+        const header = try page.header();
 
         if (header.page_type != .leaf) break;
 
-        const free_space = btree_mod.leafFreeSpace(frame.data, page_size, header.cell_count);
+        const free_space = btree_mod.leafFreeSpace(page.data, page_size, header.cell_count);
         try fsm.update(page_id, free_space);
 
         // Get next leaf
-        const next_leaf = btree_mod.getNextLeaf(frame.data);
+        const next_leaf = btree_mod.getNextLeaf(page.data);
         page_id = next_leaf;
     }
 }
@@ -757,45 +753,16 @@ test "canFreezeTuple — aborted xmin" {
     try std.testing.expect(!canFreezeTuple(std.testing.io, header, &tm, 10));
 }
 
-/// Helper: allocate and initialize a root leaf page for a fresh B+Tree.
-fn initTestTree(pager: *Pager, pool: *BufferPool) !BTree {
-    const root_id = try pager.allocPage();
-    const raw = try pager.allocPageBuf();
-    defer pager.freePageBuf(raw);
-    btree_mod.initLeafPage(raw, pager.page_size, root_id);
-    try pager.writePage(root_id, raw);
-    return BTree.init(pool, root_id);
-}
-
 test "vacuumTable — removes dead tuples from aborted transactions" {
     const allocator = std.testing.allocator;
 
-    // Set up storage: pager + buffer pool
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_vacuum_dead_aborted.db",
-        .{dir_path},
-    );
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Create a simple table in the B+Tree
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -852,7 +819,7 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -868,30 +835,12 @@ test "vacuumTable — removes dead tuples from aborted transactions" {
 test "vacuumTable — removes committed deletes below horizon" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_vacuum_dead_deleted.db",
-        .{dir_path},
-    );
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -929,7 +878,7 @@ test "vacuumTable — removes committed deletes below horizon" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -944,26 +893,12 @@ test "vacuumTable — removes committed deletes below horizon" {
 test "vacuumTable — freezes old committed tuples" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_freeze.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -995,7 +930,7 @@ test "vacuumTable — freezes old committed tuples" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1026,26 +961,12 @@ test "vacuumTable — freezes old committed tuples" {
 test "vacuumTable — skips legacy (non-MVCC) rows" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_legacy.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -1070,7 +991,7 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1086,26 +1007,12 @@ test "vacuumTable — skips legacy (non-MVCC) rows" {
 test "vacuumTable — empty table" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_empty.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    const tree = try initTestTree(pager, pool);
+    const tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -1120,7 +1027,7 @@ test "vacuumTable — empty table" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1308,26 +1215,12 @@ test "isDeadTuple — xmax aborted means not dead" {
 test "vacuumTable — all tuples dead" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_all_dead.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -1364,7 +1257,7 @@ test "vacuumTable — all tuples dead" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1379,26 +1272,12 @@ test "vacuumTable — all tuples dead" {
 test "vacuumTable — all tuples live and freezable" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_all_live.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -1431,7 +1310,7 @@ test "vacuumTable — all tuples live and freezable" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1461,31 +1340,17 @@ test "vacuumTable — all tuples live and freezable" {
 test "vacuum updates FSM after dead tuple removal" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_fsm.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    var fsm = FreeSpaceMap.init(allocator, pager.page_size);
+    var fsm = FreeSpaceMap.init(allocator, pages.page_size);
     defer fsm.deinit();
 
     // Insert rows: 3 committed + 3 from aborted transaction
@@ -1529,7 +1394,7 @@ test "vacuum updates FSM after dead tuple removal" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1550,31 +1415,17 @@ test "vacuum updates FSM after dead tuple removal" {
 test "vacuum FSM reflects free space correctly" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_fsm2.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
 
-    var fsm = FreeSpaceMap.init(allocator, pager.page_size);
+    var fsm = FreeSpaceMap.init(allocator, pages.page_size);
     defer fsm.deinit();
 
     // All rows committed — vacuum should freeze but not remove
@@ -1601,7 +1452,7 @@ test "vacuum FSM reflects free space correctly" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -1963,26 +1814,12 @@ test "AutoVacuumDaemon — getTablesNeedingVacuum handles OutOfMemory" {
 test "vacuumTable — handles B+Tree errors gracefully" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_vacuum_btree_err.db", .{dir_path});
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
-
-    var tree = try initTestTree(pager, pool);
+    var tree = BTree.init(pages, try BTree.create(pages));
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -2016,7 +1853,7 @@ test "vacuumTable — handles B+Tree errors gracefully" {
     const result = try vacuumTable(
         std.testing.io,
         allocator,
-        pool,
+        pages,
         tree.root_page_id,
         &tm,
         &table_info,
@@ -2030,28 +1867,10 @@ test "vacuumTable — handles B+Tree errors gracefully" {
 test "vacuumTable — handles invalid root page" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_vacuum_invalid_root.db",
-        .{dir_path},
-    );
-
-    const pager = try allocator.create(Pager);
-    defer allocator.destroy(pager);
-    pager.* = try Pager.init(std.testing.io, allocator, test_path, .{});
-    defer pager.deinit();
-
-    const pool = try allocator.create(BufferPool);
-    defer allocator.destroy(pool);
-    pool.* = try BufferPool.init(allocator, pager, 100);
-    defer pool.deinit();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     var tm = TransactionManager.init(allocator);
     defer tm.deinit();
@@ -2064,7 +1883,7 @@ test "vacuumTable — handles invalid root page" {
     };
 
     // Should handle invalid root gracefully
-    const result = vacuumTable(std.testing.io, allocator, pool, 999999, &tm, &table_info, null);
+    const result = vacuumTable(std.testing.io, allocator, pages, 999999, &tm, &table_info, null);
 
     // Either succeeds with empty result or returns error
     if (result) |r| {

@@ -17,10 +17,13 @@
 const std = @import("std");
 const page_mod = @import("page.zig");
 const buffer_pool_mod = @import("buffer_pool.zig");
+const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 
 const Pager = page_mod.Pager;
 const BufferPool = buffer_pool_mod.BufferPool;
+const PageEdit = pages_mod.PageEdit;
+const Pages = pages_mod.Pages;
 const PageHeader = page_mod.PageHeader;
 const PageType = page_mod.PageType;
 const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
@@ -91,65 +94,32 @@ pub fn overflowPageCapacity(page_size: u32) u32 {
 /// Write a value's overflow portion to a chain of overflow pages.
 /// `overflow_data` is the portion of the value that doesn't fit inline.
 /// Returns the page ID of the first overflow page in the chain.
-pub fn writeOverflowChain(
-    pool: *BufferPool,
-    pager: *Pager,
-    overflow_data: []const u8,
-) !u32 {
+pub fn writeOverflowChain(pages: *Pages, overflow_data: []const u8) !u32 {
     if (overflow_data.len == 0) return 0;
+    const capacity = overflowPageCapacity(pages.page_size);
 
-    const page_size = pager.page_size;
-    const capacity = overflowPageCapacity(page_size);
-
-    // Calculate how many pages we need
-    const num_pages = (overflow_data.len + capacity - 1) / capacity;
-
-    // Allocate all pages first, then link them
-    var page_ids = try pager.allocator.alloc(u32, num_pages);
-    defer pager.allocator.free(page_ids);
-
-    for (0..num_pages) |i| {
-        page_ids[i] = try pool.allocPage();
-    }
-
-    // Write data into pages (forward order, linking each to the next)
-    var data_offset: usize = 0;
-    for (0..num_pages) |i| {
-        const frame = try pool.fetchNewPage(page_ids[i]);
-
-        // Initialize overflow page header
-        const hdr = PageHeader{
+    var first_page_id: u32 = 0;
+    var before: ?PageEdit = null; // Held until it has the ID of the page after it.
+    defer if (before) |page| pages.releaseEdit(page);
+    var rest = overflow_data;
+    while (rest.len > 0) {
+        const payload = rest[0..@min(rest.len, capacity)];
+        const page = try pages.create();
+        // `cell_count` is how many bytes of the page are in use.
+        page.setHeader(.{
             .page_type = .overflow,
-            .flags = 0,
-            .cell_count = 0,
-            .page_id = page_ids[i],
-            .free_offset = 0,
-            .checksum_value = 0,
-        };
-        hdr.serialize(frame.data[0..PAGE_HEADER_SIZE]);
-
-        // Write next-page pointer
-        const next_page: u32 = if (i + 1 < num_pages) page_ids[i + 1] else 0;
-        std.mem.writeInt(u32, frame.data[PAGE_HEADER_SIZE..][0..4], next_page, .little);
-
-        // Write payload
-        const chunk_start = data_offset;
-        const chunk_end = @min(data_offset + capacity, overflow_data.len);
-        const chunk_len = chunk_end - chunk_start;
-        @memcpy(
-            frame.data[OVERFLOW_HEADER_SIZE..][0..chunk_len],
-            overflow_data[chunk_start..chunk_end],
-        );
-
-        // Store actual payload size in cell_count field (reused for overflow pages)
-        // This helps us know exactly how much data is on this page.
-        std.mem.writeInt(u16, frame.data[2..4], @intCast(chunk_len), .little);
-
-        pool.unpinPage(page_ids[i], true);
-        data_offset = chunk_end;
+            .cell_count = @intCast(payload.len),
+            .page_id = page.id,
+        });
+        @memcpy(page.data[OVERFLOW_HEADER_SIZE..][0..payload.len], payload);
+        if (before) |last| {
+            std.mem.writeInt(u32, last.data[PAGE_HEADER_SIZE..][0..4], page.id, .little);
+            pages.releaseEdit(last);
+        } else first_page_id = page.id;
+        before = page;
+        rest = rest[payload.len..];
     }
-
-    return page_ids[0];
+    return first_page_id;
 }
 
 /// Read the full overflow value by following the chain starting at `first_page_id`.
@@ -158,7 +128,7 @@ pub fn writeOverflowChain(
 /// Caller owns the returned slice and must free it with `allocator`.
 pub fn readOverflowValue(
     allocator: std.mem.Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     page_size: u32,
     first_overflow_page: u32,
     inline_prefix: []const u8,
@@ -175,11 +145,11 @@ pub fn readOverflowValue(
     const capacity = overflowPageCapacity(page_size);
 
     while (current_page != 0 and offset < total_value_len) {
-        const frame = try pool.fetchPage(current_page);
-        defer pool.unpinPage(frame.page_id, false);
+        const page = try pages.view(current_page);
+        defer pages.release(page);
 
         // Verify page type
-        const hdr = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
+        const hdr = try page.header();
         if (hdr.page_type != .overflow) {
             return OverflowError.CorruptOverflowChain;
         }
@@ -193,11 +163,11 @@ pub fn readOverflowValue(
             return OverflowError.CorruptOverflowChain;
         }
 
-        @memcpy(result[offset..][0..actual_len], frame.data[OVERFLOW_HEADER_SIZE..][0..actual_len]);
+        @memcpy(result[offset..][0..actual_len], page.data[OVERFLOW_HEADER_SIZE..][0..actual_len]);
         offset += actual_len;
 
         // Read next page pointer
-        current_page = std.mem.readInt(u32, frame.data[PAGE_HEADER_SIZE..][0..4], .little);
+        current_page = std.mem.readInt(u32, page.data[PAGE_HEADER_SIZE..][0..4], .little);
     }
 
     if (offset != total_value_len) {
@@ -209,23 +179,17 @@ pub fn readOverflowValue(
 
 /// Free all pages in an overflow chain starting at `first_page_id`.
 /// Follows the next-page pointers and frees each page back to the freelist.
-pub fn freeOverflowChain(pool: *BufferPool, first_page_id: u32) !void {
+pub fn freeOverflowChain(pages: *Pages, first_page_id: u32) !void {
     var current_page = first_page_id;
-
     while (current_page != 0) {
-        const frame = try pool.fetchPage(current_page);
-        const hdr = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
-
-        if (hdr.page_type != .overflow) {
-            pool.unpinPage(current_page, false);
-            return OverflowError.CorruptOverflowChain;
-        }
-
-        // Read next pointer before freeing
-        const next_page = std.mem.readInt(u32, frame.data[PAGE_HEADER_SIZE..][0..4], .little);
-        pool.unpinPage(current_page, false);
-
-        try pool.freePage(current_page);
+        const next_page = next: {
+            const page = try pages.view(current_page);
+            defer pages.release(page);
+            const header = try page.header();
+            if (header.page_type != .overflow) return OverflowError.CorruptOverflowChain;
+            break :next std.mem.readInt(u32, page.data[PAGE_HEADER_SIZE..][0..4], .little);
+        };
+        try pages.free(current_page);
         current_page = next_page;
     }
 }
@@ -325,16 +289,17 @@ test "write and read overflow chain - single page" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write 100 bytes of overflow data
     const overflow_data = &@as([100]u8, @splat('X'));
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
     try std.testing.expect(first_page != 0);
 
     // Read it back with empty inline prefix
     const result = try readOverflowValue(
         allocator,
-        &pool,
+        &pages,
         page_size,
         first_page,
         "",
@@ -362,6 +327,7 @@ test "write and read overflow chain - multiple pages" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write data that spans 3 overflow pages
     const capacity = overflowPageCapacity(page_size); // 4076
@@ -374,14 +340,14 @@ test "write and read overflow chain - multiple pages" {
         overflow_data[i] = @intCast(i % 251); // prime modulus for variety
     }
 
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
     try std.testing.expect(first_page != 0);
 
     // Verify page count
     try std.testing.expectEqual(@as(u32, 3), overflowPageCount(page_size, total_len));
 
     // Read it back
-    const result = try readOverflowValue(allocator, &pool, page_size, first_page, "", total_len);
+    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", total_len);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -404,18 +370,19 @@ test "write and read overflow chain - with inline prefix" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Simulate a value where 200 bytes are inline and 500 bytes overflow
     const inline_prefix = &@as([200]u8, @splat('I'));
     const overflow_data = &@as([500]u8, @splat('O'));
     const total_len = 700;
 
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
 
     // Read complete value
     const result = try readOverflowValue(
         allocator,
-        &pool,
+        &pages,
         page_size,
         first_page,
         inline_prefix,
@@ -446,16 +413,17 @@ test "free overflow chain" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write a chain
     const overflow_data = &@as([5000]u8, @splat('Z'));
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
 
     // Record page count before freeing
     const pages_before = pager.page_count;
 
     // Free the chain
-    try freeOverflowChain(&pool, first_page);
+    try freeOverflowChain(&pages, first_page);
 
     // Allocating new pages should reuse freed ones
     const new_page1 = try pool.allocPage();
@@ -485,9 +453,10 @@ test "overflow chain - empty data returns zero" {
 
     var pool = try BufferPool.init(allocator, &pager, 10);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Empty overflow data should return 0 (no pages allocated)
-    const first_page = try writeOverflowChain(&pool, &pager, "");
+    const first_page = try writeOverflowChain(&pages, "");
     try std.testing.expectEqual(@as(u32, 0), first_page);
 }
 
@@ -508,6 +477,7 @@ test "overflow chain - exact page boundary" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Data exactly fills one overflow page
     const capacity = overflowPageCapacity(page_size);
@@ -515,10 +485,10 @@ test "overflow chain - exact page boundary" {
     defer allocator.free(overflow_data);
     @memset(overflow_data, 0xAB);
 
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
     try std.testing.expectEqual(@as(u32, 1), overflowPageCount(page_size, capacity));
 
-    const result = try readOverflowValue(allocator, &pool, page_size, first_page, "", capacity);
+    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", capacity);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -541,6 +511,7 @@ test "overflow chain - large multi-page chain" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write 50KB of data → ~13 overflow pages
     const total_len: usize = 50000;
@@ -551,9 +522,9 @@ test "overflow chain - large multi-page chain" {
         overflow_data[i] = @intCast((i * 7 + 13) % 256);
     }
 
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
 
-    const result = try readOverflowValue(allocator, &pool, page_size, first_page, "", total_len);
+    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", total_len);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -576,15 +547,16 @@ test "overflow chain - minimum page size stress" {
 
     var pool = try BufferPool.init(allocator, &pager, 200);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // With 512-byte pages, overflow capacity = 512-16-4 = 492 bytes per page
     // 2000 bytes → 5 pages
     const overflow_data = &@as([2000]u8, @splat('M'));
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
 
     try std.testing.expectEqual(@as(u32, 5), overflowPageCount(page_size, 2000));
 
-    const result = try readOverflowValue(allocator, &pool, page_size, first_page, "", 2000);
+    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", 2000);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -607,20 +579,21 @@ test "free and rewrite overflow chain" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write first chain
     const data1 = &@as([5000]u8, @splat('A'));
-    const first1 = try writeOverflowChain(&pool, &pager, data1);
+    const first1 = try writeOverflowChain(&pages, data1);
 
     // Free it
-    try freeOverflowChain(&pool, first1);
+    try freeOverflowChain(&pages, first1);
 
     // Write a different chain — should reuse pages
     const data2 = &@as([3000]u8, @splat('B'));
-    const first2 = try writeOverflowChain(&pool, &pager, data2);
+    const first2 = try writeOverflowChain(&pages, data2);
 
     // Read back and verify
-    const result = try readOverflowValue(allocator, &pool, page_size, first2, "", 3000);
+    const result = try readOverflowValue(allocator, &pages, page_size, first2, "", 3000);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, data2, result);
@@ -645,6 +618,7 @@ test "Overflow: CorruptOverflowChain error when page type is not overflow" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Allocate a page and mark it as a different type (not overflow)
     const bad_page_id = try pager.allocPage();
@@ -663,7 +637,7 @@ test "Overflow: CorruptOverflowChain error when page type is not overflow" {
     pool.unpinPage(bad_page_id, true);
 
     // Try to read from this "overflow" page — should return CorruptOverflowChain
-    const result = readOverflowValue(allocator, &pool, page_size, bad_page_id, "", 100);
+    const result = readOverflowValue(allocator, &pages, page_size, bad_page_id, "", 100);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
 
@@ -686,14 +660,15 @@ test "Overflow: CorruptOverflowChain when chain is incomplete" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Write 2000 bytes across 1 page (should fit in one 4096-byte page)
     const overflow_data = &@as([2000]u8, @splat('X'));
-    const first_page = try writeOverflowChain(&pool, &pager, overflow_data);
+    const first_page = try writeOverflowChain(&pages, overflow_data);
 
     // Now try to read MORE data than what was written (3000 bytes vs 2000 bytes)
     // The chain will end prematurely, causing a CorruptOverflowChain error
-    const result = readOverflowValue(allocator, &pool, page_size, first_page, "", 3000);
+    const result = readOverflowValue(allocator, &pages, page_size, first_page, "", 3000);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
 
@@ -716,6 +691,7 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Create a manually crafted overflow page with bad next_page pointer
     const bad_page_id = try pager.allocPage();
@@ -741,7 +717,7 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
 
     // Try to read from this chain — will fail when trying to fetch invalid next page
     // Or will fail validation when chunk_len exceeds capacity
-    const result = readOverflowValue(allocator, &pool, page_size, bad_page_id, "", 100);
+    const result = readOverflowValue(allocator, &pages, page_size, bad_page_id, "", 100);
     // This may fail during the fetchPage call on 999999, or during validation
     // Either way, it should error (corrupt chain)
     _ = result catch {
@@ -770,6 +746,7 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
     // Create a non-overflow page
     const bad_page_id = try pager.allocPage();
@@ -787,6 +764,6 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
     pool.unpinPage(bad_page_id, true);
 
     // Try to free this page as an overflow chain head — should return CorruptOverflowChain
-    const result = freeOverflowChain(&pool, bad_page_id);
+    const result = freeOverflowChain(&pages, bad_page_id);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
