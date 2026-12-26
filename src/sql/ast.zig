@@ -215,6 +215,15 @@ pub const TableRef = union(enum) {
         /// Optional alias for the match result (e.g., AS mr)
         alias: ?[]const u8 = null,
     },
+    /// Tables that are joined before the rest of FROM: `(a JOIN b ON ...)`, or `a JOIN b ON ...`
+    /// between commas.
+    joined: JoinedTables,
+};
+
+/// `first JOIN ... JOIN ...`
+pub const JoinedTables = struct {
+    first: *const TableRef,
+    joins: []const JoinClause = &.{},
 };
 
 /// SELECT result column.

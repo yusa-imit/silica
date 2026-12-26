@@ -1132,6 +1132,7 @@ pub const Planner = struct {
                     .alias = mr.alias,
                 } });
             },
+            .joined => |joined| return select_plan.planJoins(self, joined),
         };
     }
 

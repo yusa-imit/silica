@@ -8794,6 +8794,7 @@ pub const Database = struct {
             .values_table => return null, // VALUES tables not supported in updatable views
             // MATCH_RECOGNIZE not supported in updatable views (Phase 1 doesn't support this)
             .match_recognize => return null,
+            .joined => return null,
         };
 
         // Verify the base table actually exists (not another view — for simplicity)

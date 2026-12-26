@@ -430,13 +430,13 @@ const Typing = struct {
         defer self.ctes.shrinkRetainingCapacity(cte_count);
         for (stmt.ctes) |*cte| try self.addCte(cte, stmt.recursive, outer);
 
-        var scope: Scope = .{ .outer = outer };
-        if (stmt.from) |from| scope.columns = try self.fromColumns(from, outer);
-        for (stmt.joins) |join| {
-            const joined = try self.fromColumns(join.table, &scope);
-            scope.columns = try std.mem.concat(arena, Column, &.{ scope.columns, joined });
-            if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
-        }
+        const scope: Scope = .{
+            .columns = if (stmt.from) |from|
+                try self.joinedColumns(.{ .first = from, .joins = stmt.joins }, outer)
+            else
+                &.{},
+            .outer = outer,
+        };
 
         const columns = try self.outputs(stmt.columns, &scope);
         for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
@@ -559,6 +559,25 @@ const Typing = struct {
 
     // ── Tables ──
 
+    /// The columns of tables that are joined. `outer` has the tables before them.
+    fn joinedColumns(
+        self: *Typing,
+        joined: ast.JoinedTables,
+        outer: *const Scope,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        var scope: Scope = .{
+            .columns = try self.fromColumns(joined.first, outer),
+            .outer = outer,
+        };
+        for (joined.joins) |join| {
+            const columns = try self.fromColumns(join.table, &scope);
+            scope.columns = try std.mem.concat(arena, Column, &.{ scope.columns, columns });
+            if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
+        }
+        return scope.columns;
+    }
+
     /// `scope` has the tables before this one, which a LATERAL query and a function can read.
     fn fromColumns(
         self: *Typing,
@@ -600,6 +619,7 @@ const Typing = struct {
                 const source: Scope = .{ .columns = try self.fromColumns(match.source, scope) };
                 return self.plannedColumns(ref, &source);
             },
+            .joined => |joined| return self.joinedColumns(joined, scope),
         }
     }
 

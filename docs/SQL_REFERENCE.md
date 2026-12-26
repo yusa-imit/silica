@@ -375,7 +375,15 @@ LEFT JOIN comments ON posts.id = comments.post_id;
 SELECT e.name AS employee, m.name AS manager
 FROM employees e
 LEFT JOIN employees m ON e.manager_id = m.id;
+
+-- Joins in parentheses come first: posts without a comment are left out, users are not
+SELECT u.username, p.title, c.content
+FROM users u
+LEFT JOIN (posts p INNER JOIN comments c ON p.id = c.post_id) ON u.id = p.user_id;
 ```
+
+A comma is a `CROSS JOIN` that comes after all others: `FROM a, b RIGHT JOIN c ON ...` joins `b` and
+`c`, and then `a`. The condition of that JOIN cannot read `a`.
 
 ### GROUP BY and Aggregates
 

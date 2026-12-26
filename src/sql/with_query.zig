@@ -69,12 +69,15 @@ fn mistakeOfStep(cte: *const ast.CteDefinition, step: *const ast.SelectStmt) ?[]
     const has_groups = step.group_by.len > 0 or step.group_by_spec != null or step.distinct;
     if (cte.cycle != null and has_groups) return no_groups_in_cycle;
 
-    var is_found = false;
-    if (step.from) |from| if (isIn(cte, from)) {
-        is_found = true;
-        if (mistakeOfPlace(cte, from)) |text| return text;
-    };
-    for (step.joins) |join| {
+    const from = step.from orelse return outside_from;
+    return mistakeOfTables(cte, .{ .first = from, .joins = step.joins });
+}
+
+/// As `mistakeOfStep`, for its FROM or a part of it.
+fn mistakeOfTables(cte: *const ast.CteDefinition, tables: ast.JoinedTables) ?[]const u8 {
+    var is_found = isIn(cte, tables.first);
+    if (is_found) if (mistakeOfPlace(cte, tables.first)) |text| return text;
+    for (tables.joins) |join| {
         const is_here = isIn(cte, join.table);
         if (is_here) if (mistakeOfPlace(cte, join.table)) |text| return text;
         switch (join.join_type) {
@@ -85,9 +88,10 @@ fn mistakeOfStep(cte: *const ast.CteDefinition, step: *const ast.SelectStmt) ?[]
         }
         is_found = is_found or is_here;
     }
-    return if (is_found) null else "a query cannot read itself inside an expression";
+    return if (is_found) null else outside_from;
 }
 
+const outside_from = "a query cannot read itself inside an expression";
 const no_aggregates = "a query that reads itself cannot have an aggregate over its own rows";
 const no_outer_join = "a query cannot read itself on the side of an outer join that can be NULL";
 const no_groups_in_cycle = "CYCLE does not go with DISTINCT, GROUP BY and window functions";
@@ -102,6 +106,7 @@ fn mistakeOfPlace(cte: *const ast.CteDefinition, table: *const ast.TableRef) ?[]
             mistakeOfStep(cte, query.select)
         else
             needs_union,
+        .joined => |tables| mistakeOfTables(cte, tables),
         else => null,
     };
 }

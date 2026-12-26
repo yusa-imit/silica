@@ -218,6 +218,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A port belongs to one server.** `silica server` started without an error on a port that another
   server already had. The system then gave each client to one of the two, so that what a client wrote
   went to one database or the other. Now the second one says so and ends.
+- **A JOIN binds tighter than a comma.** `FROM a, b RIGHT JOIN c ON ...` joined `c` to all of `a, b`, so
+  that a row of `c` without a partner came once, and not with each row of `a`. The same went for
+  `FULL JOIN`. As in PostgreSQL, the condition of a JOIN behind a comma cannot read the tables before
+  the comma: write `CROSS JOIN` in the place of the comma, or put the condition into `WHERE`.
+  `FROM a JOIN b ON ..., c`, joins in parentheses and `count(ALL x)` are there now.
 - **Constraints are kept.** v1.0.x took these and then did nothing:
   - `UNIQUE` after a column, `UNIQUE (a, b)` and `PRIMARY KEY (a, b)`, also with one column,
   - `CHECK` after the columns, and the second `CHECK` of a column,
