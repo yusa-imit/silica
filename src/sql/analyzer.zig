@@ -611,17 +611,7 @@ pub const Analyzer = struct {
     /// Analyze the body of a SELECT (FROM, JOINs, columns, WHERE, GROUP BY, HAVING).
     fn analyzeSelectBody(self: *Analyzer, stmt: *const ast.SelectStmt) void {
         // Resolve FROM clause first (builds scope)
-        if (stmt.from) |from| {
-            self.resolveTableRef(from);
-        }
-
-        // Resolve JOINs
-        for (stmt.joins) |join| {
-            self.resolveTableRef(join.table);
-            if (join.on_condition) |cond| {
-                self.analyzeCondition(cond);
-            }
-        }
+        if (stmt.from) |from| self.analyzeJoins(from, stmt.joins);
 
         // Resolve SELECT columns
         for (stmt.columns) |col| {
@@ -713,6 +703,18 @@ pub const Analyzer = struct {
                     else => {},
                 }
             }
+        }
+    }
+
+    fn analyzeJoins(
+        self: *Analyzer,
+        first: *const ast.TableRef,
+        joins: []const ast.JoinClause,
+    ) void {
+        self.resolveTableRef(first);
+        for (joins) |join| {
+            self.resolveTableRef(join.table);
+            if (join.on_condition) |condition| self.analyzeCondition(condition);
         }
     }
 
@@ -1589,6 +1591,24 @@ pub const Analyzer = struct {
                     self.scope_tables.items[scope_idx].columns = combined;
                 }
             },
+            .joined => |joined| self.analyzeJoinedTables(joined),
+        }
+    }
+
+    /// The conditions in here do not see the tables of FROM before them. A LATERAL table does.
+    fn analyzeJoinedTables(self: *Analyzer, joined: ast.JoinedTables) void {
+        const start = self.scope_tables.items.len;
+        self.resolveTableRef(joined.first);
+        for (joined.joins) |join| {
+            self.resolveTableRef(join.table);
+            const condition = join.on_condition orelse continue;
+            const around = &self.scopes[self.scopes_len - 1];
+            if (!self.openScope()) return;
+            defer self.scopes_len -= 1; // The tables stay.
+            self.scopes[self.scopes_len - 1].start = start;
+            around.is_hidden = true;
+            defer around.is_hidden = false;
+            self.analyzeCondition(condition);
         }
     }
 

@@ -1,0 +1,117 @@
+//! The tables of FROM: commas, JOIN and parentheses. The answers are those of PostgreSQL 16.
+
+const Session = @import("answer_test.zig").Session;
+
+const tables = [_][]const u8{
+    "CREATE TABLE a (x INTEGER)",
+    "CREATE TABLE b (x INTEGER)",
+    "CREATE TABLE c (x INTEGER)",
+    "CREATE TABLE d (x INTEGER, list INTEGER[])",
+    "INSERT INTO a VALUES (1), (2)",
+    "INSERT INTO b VALUES (1)",
+    "INSERT INTO c VALUES (1), (9)",
+    "INSERT INTO d VALUES (1, '{1,2}'), (9, '{9}')",
+};
+
+test "a JOIN binds tighter than a comma" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    // The row of `c` without a partner in `b` comes with each row of `a`.
+    try session.expect(
+        "SELECT a.x, b.x, c.x FROM a, b RIGHT JOIN c ON b.x = c.x ORDER BY 1, 3",
+        "1|1|1;1|NULL|9;2|1|1;2|NULL|9",
+    );
+    try session.expect(
+        "SELECT a.x, b.x, c.x FROM a, b FULL JOIN c ON b.x = c.x ORDER BY 1, 3",
+        "1|1|1;1|NULL|9;2|1|1;2|NULL|9",
+    );
+    try session.expect(
+        "SELECT a.x, b.x, c.x FROM a, b LEFT JOIN c ON b.x = c.x ORDER BY 1, 3",
+        "1|1|1;2|1|1",
+    );
+    try session.expect(
+        "SELECT * FROM a JOIN b ON a.x = b.x, c RIGHT JOIN d ON c.x = d.x ORDER BY 3",
+        "1|1|1|1|{1,2};1|1|9|9|{9}",
+    );
+    try session.expect("SELECT count(*) FROM a, d JOIN c ON d.x = c.x, b", "4");
+    try session.expect("SELECT * FROM a, b, c WHERE a.x = b.x AND c.x = a.x", "1|1|1");
+}
+
+test "a condition of JOIN reads the tables that it joins" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    const err = error.AnalysisError;
+    try session.expectError(err, "SELECT * FROM a, b JOIN c ON a.x = c.x");
+    try session.expectError(err, "SELECT * FROM a, b RIGHT JOIN c ON a.x = c.x");
+    try session.expectError(err, "SELECT * FROM a JOIN (b JOIN c ON a.x = c.x) ON true");
+    try session.expect("SELECT * FROM a CROSS JOIN b JOIN c ON a.x = c.x", "1|1|1");
+    // The names are those of one FROM all the same.
+    try session.expectError(err, "SELECT * FROM a, (b JOIN a ON true)");
+    try session.expectError(err, "SELECT x FROM a, (b CROSS JOIN c)");
+}
+
+test "tables in parentheses are joined first" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM a LEFT JOIN (b JOIN c ON b.x = c.x) ON a.x = b.x ORDER BY 1",
+        "1|1|1;2|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT * FROM a LEFT JOIN (b JOIN c ON b.x = c.x + 100) ON a.x = b.x ORDER BY 1",
+        "1|NULL|NULL;2|NULL|NULL",
+    );
+    try session.expect(
+        "SELECT * FROM a FULL JOIN (b FULL JOIN c ON b.x = c.x) ON a.x = c.x ORDER BY 1, 3",
+        "1|1|1;2|NULL|NULL;NULL|NULL|9",
+    );
+    try session.expect(
+        "SELECT * FROM (a LEFT JOIN b ON a.x = b.x) JOIN c ON coalesce(b.x, 9) = c.x ORDER BY 1",
+        "1|1|1;2|NULL|9",
+    );
+    try session.expect(
+        "SELECT * FROM ((a CROSS JOIN b) CROSS JOIN c) ORDER BY 1, 3",
+        "1|1|1;1|1|9;2|1|1;2|1|9",
+    );
+    try session.expect("SELECT count(*) FROM a, (b CROSS JOIN c)", "4");
+    try session.expectError(error.ParseError, "SELECT * FROM (a)");
+    try session.expectError(error.ParseError, "SELECT * FROM ()");
+    try session.expectError(error.ParseError, "SELECT * FROM (a JOIN b ON true");
+}
+
+test "a table that reads the row before it stays on the right of it" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    try session.expect(
+        "SELECT d.x, u.unnest, c.x FROM d, LATERAL unnest(d.list) AS u JOIN c ON true " ++
+            "ORDER BY 1, 2, 3",
+        "1|1|1;1|1|9;1|2|1;1|2|9;9|9|1;9|9|9",
+    );
+}
+
+test "a view with joins in parentheses, and a query that reads itself in one" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    try session.run(
+        "CREATE VIEW v AS SELECT a.x AS p, c.x AS q FROM a, b RIGHT JOIN c ON b.x = c.x",
+    );
+    try session.expect("SELECT * FROM v ORDER BY 1, 2", "1|1;1|9;2|1;2|9");
+    try session.expectError(error.TableNotFound, "DELETE FROM v");
+    try session.expect(
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL " ++
+            "SELECT r.n + 1 FROM (r CROSS JOIN b) WHERE r.n < 3) SELECT n FROM r ORDER BY n",
+        "1;2;3",
+    );
+    try session.expectError(
+        error.AnalysisError,
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL " ++
+            "SELECT 2 FROM a LEFT JOIN (r CROSS JOIN b) ON a.x = r.n) SELECT n FROM r",
+    );
+}
+
+test "ALL in an aggregate is what it does anyway" {
+    var session = try Session.init(&tables);
+    defer session.deinit();
+    try session.run("INSERT INTO a VALUES (2), (NULL)");
+    try session.expect("SELECT count(ALL x), count(DISTINCT x), sum(ALL (x)) FROM a", "3|2|5");
+}

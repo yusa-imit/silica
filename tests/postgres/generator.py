@@ -759,32 +759,46 @@ class Generator:
 
     def from_clause(self, depth):
         """A node with the tables, and their columns."""
-        table, alias, scope = self.source()
-        node = Node("from", f"{table.name} {alias}")
-        for _ in range(self.random.choice([0, 0, 1, 1, 2])):
-            table, alias, columns = self.source()
-            name = table.name
+        node, scope = self.joined_tables(depth, self.random.choice([0, 0, 1, 1, 2]))
+        if self.random.random() < 0.1:
+            right, columns = self.joined_tables(depth, self.random.choice([0, 1, 1]))
+            node, scope = Node("from", "{0}, {1}", [node, right]), scope + columns
+        return node, scope
+
+    def joined_tables(self, depth, joins):
+        """A table, and as many others that are joined to it."""
+        node, scope = self.table()
+        for _ in range(joins):
+            if self.random.random() < 0.1:
+                right, columns = self.joined_tables(depth, 1)
+                right = Node("from", "({0})", [right])
+            else:
+                right, columns = self.table()
             join = self.random.choice(
                 ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "LEFT JOIN"]
             )
             if join == "CROSS JOIN":
-                node = Node("from", "{0} CROSS JOIN " + f"{name} {alias}", [node])
+                node = Node("from", "{0} CROSS JOIN {1}", [node, right])
             else:
-                kind = self.random.choice(["integer", "integer", "text"])
-                ours = [column for column in scope if column.type == kind] or scope[:1]
-                theirs = [column for column in columns if column.type == ours[0].type] or columns[
-                    :1
-                ]
-                if ours[0].type != theirs[0].type:
-                    ours, theirs = scope[:1], columns[:1]
-                on = Node(
-                    "on", "({0} = {1})", [self.random.choice(ours), self.random.choice(theirs)]
-                )
-                if join != "FULL JOIN" and self.random.random() < 0.3:
-                    on = self.expression("boolean", depth, scope + columns)
-                node = Node("from", "{0} " + join + f" {name} {alias} ON {{1}}", [node, on])
+                on = self.join_condition(depth, join, scope, columns)
+                node = Node("from", "{0} " + join + " {1} ON {2}", [node, right, on])
             scope = scope + columns
         return node, scope
+
+    def table(self):
+        table, alias, columns = self.source()
+        return Node("from", f"{table.name} {alias}"), columns
+
+    def join_condition(self, depth, join, left, right):
+        # PostgreSQL has no FULL JOIN with other conditions.
+        if join != "FULL JOIN" and self.random.random() < 0.3:
+            return self.expression("boolean", depth, left + right)
+        kind = self.random.choice(["integer", "integer", "text"])
+        ours = [column for column in left if column.type == kind]
+        theirs = [column for column in right if column.type == kind]
+        if not ours or not theirs:
+            ours, theirs = left[:1], right[:1]
+        return Node("on", "({0} = {1})", [self.random.choice(ours), self.random.choice(theirs)])
 
     def select(self, depth, kinds=None):
         """A SELECT and the types of its columns."""

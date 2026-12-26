@@ -189,6 +189,42 @@ fn placeOfNumber(number: i64, columns_len: usize) PlanError!usize {
     return @intCast(number - 1);
 }
 
+/// The tables of FROM, or of a part of it.
+pub fn planJoins(planner: *Planner, tables: ast.JoinedTables) PlanError!*const PlanNode {
+    var node = try planner.planTableRef(tables.first);
+    for (tables.joins) |join| node = try planJoin(planner, node, join);
+    return node;
+}
+
+fn planJoin(
+    planner: *Planner,
+    left: *const PlanNode,
+    join: ast.JoinClause,
+) PlanError!*const PlanNode {
+    if (join.on_condition) |condition| try refuseCalls(condition);
+    const is_product = join.join_type == .cross and join.on_condition == null;
+    if (is_product and join.table.* == .joined and !keepsRight(join.table.joined.joins)) {
+        // `a, b JOIN c` has the rows of `a, b` joined to `c`. That way, each table has all tables
+        // before it on its left, where a LATERAL one reads them.
+        const inner = join.table.joined;
+        var node = try planJoin(planner, left, .{ .join_type = .cross, .table = inner.first });
+        for (inner.joins) |next| node = try planJoin(planner, node, next);
+        return node;
+    }
+    return planner.createNode(.{ .join = .{
+        .left = left,
+        .right = try planner.planTableRef(join.table),
+        .join_type = join.join_type,
+        .on_condition = join.on_condition,
+    } });
+}
+
+/// Whether a join gives rows of its right side that have no partner on the left.
+fn keepsRight(joins: []const ast.JoinClause) bool {
+    for (joins) |join| if (join.join_type == .right or join.join_type == .full) return true;
+    return false;
+}
+
 const SelectPlan = struct {
     planner: *Planner,
     arena: Allocator,
@@ -221,7 +257,6 @@ const SelectPlan = struct {
         };
         if (is_whole and stmt.with_ties and stmt.order_by.len == 0) return error.InvalidPlan;
         if (stmt.where) |condition| try refuseCalls(condition);
-        for (stmt.joins) |join| if (join.on_condition) |condition| try refuseCalls(condition);
 
         self.outputs = try self.expandOutputs();
         self.is_grouped = self.hasGroups();
@@ -232,18 +267,10 @@ const SelectPlan = struct {
 
     /// FROM, JOIN and WHERE.
     fn planFrom(planner: *Planner, stmt: *const ast.SelectStmt) PlanError!*const PlanNode {
-        var node = if (stmt.from) |from|
-            try planner.planTableRef(from)
+        const node = if (stmt.from) |from|
+            try planJoins(planner, .{ .first = from, .joins = stmt.joins })
         else
             try planner.createNode(.{ .empty = .{ .description = "dual" } });
-        for (stmt.joins) |join| {
-            node = try planner.createNode(.{ .join = .{
-                .left = node,
-                .right = try planner.planTableRef(join.table),
-                .join_type = join.join_type,
-                .on_condition = join.on_condition,
-            } });
-        }
         const condition = stmt.where orelse return node;
         return planner.createNode(.{ .filter = .{ .input = node, .predicate = condition } });
     }

@@ -462,27 +462,9 @@ pub const Parser = struct {
         stmt.columns = try self.parseResultColumns();
 
         if (self.match(.kw_from)) {
-            stmt.from = try self.parseTableRef();
-
-            var joins = std.ArrayListUnmanaged(ast.JoinClause).empty;
-
-            // Handle comma-separated table references (implicit CROSS JOIN)
-            while (self.match(.comma)) {
-                const right_table = try self.parseTableRef();
-                joins.append(a, .{
-                    .join_type = .cross,
-                    .table = right_table,
-                    .on_condition = null,
-                }) catch return error.OutOfMemory;
-            }
-
-            // Handle explicit JOINs
-            while (self.peekIsJoinKeyword()) {
-                joins.append(a, try self.parseJoin()) catch return error.OutOfMemory;
-            }
-            if (joins.items.len > 0) {
-                stmt.joins = joins.toOwnedSlice(a) catch return error.OutOfMemory;
-            }
+            const from = try self.parseTables();
+            stmt.from = from.first;
+            stmt.joins = from.joins;
         }
 
         if (self.match(.kw_where)) {
@@ -739,6 +721,30 @@ pub const Parser = struct {
         return .{ .expr = .{ .value = expr, .alias = alias } };
     }
 
+    /// The tables of FROM. A JOIN binds tighter than a comma.
+    fn parseTables(self: *Parser) Error!ast.JoinedTables {
+        const first = try self.parseJoinedTables();
+        if (!self.check(.comma)) return first;
+        var joins: std.ArrayList(ast.JoinClause) = .fromOwnedSlice(@constCast(first.joins));
+        while (self.match(.comma)) {
+            const next = try self.parseJoinedTables();
+            const table = if (next.joins.len == 0)
+                next.first
+            else
+                try self.arena.create(ast.TableRef, .{ .joined = next });
+            try joins.append(self.alloc(), .{ .join_type = .cross, .table = table });
+        }
+        return .{ .first = first.first, .joins = joins.items };
+    }
+
+    /// A table and what is joined to it.
+    fn parseJoinedTables(self: *Parser) Error!ast.JoinedTables {
+        const first = try self.parseTableRef();
+        var joins: std.ArrayList(ast.JoinClause) = .empty;
+        while (self.peekIsJoinKeyword()) try joins.append(self.alloc(), try self.parseJoin());
+        return .{ .first = first, .joins = joins.items };
+    }
+
     fn parseTableRef(self: *Parser) Error!*const ast.TableRef {
         // Check for LATERAL keyword
         const is_lateral = self.match(.kw_lateral);
@@ -825,8 +831,14 @@ pub const Parser = struct {
 
                 return subquery_ref;
             }
-            try self.addError(self.peek(), "expected SELECT or VALUES in subquery");
-            return error.ParseFailed;
+            const start = self.peek();
+            const joined = try self.parseJoinedTables();
+            if (joined.joins.len == 0 and joined.first.* != .joined) {
+                try self.addError(start, "expected SELECT, VALUES or a JOIN in the parentheses");
+                return error.ParseFailed;
+            }
+            _ = try self.expect(.right_paren);
+            return self.arena.create(ast.TableRef, .{ .joined = joined });
         }
 
         const name = try self.expectIdentifier();
@@ -4078,6 +4090,8 @@ pub const Parser = struct {
             }
             if (self.match(.kw_distinct)) {
                 distinct = true;
+            } else {
+                _ = self.match(.kw_all); // What an aggregate does anyway.
             }
             while (true) {
                 args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
