@@ -1,712 +1,217 @@
-# Getting Started with Silica
+# Getting Started
 
-Complete tutorial for using Silica in embedded and server modes.
+Silica is experimental: see [what works and what does not](../README.md#what-works) before you build on
+it. CI runs the code on this page.
 
----
+- [Install](#install)
+- [The shell](#the-shell)
+- [SQL](#sql)
+- [In a program](#in-a-program)
+- [The server](#the-server)
+- [Copies of a database](#copies-of-a-database)
+- [When something fails](#when-something-fails)
 
-## Table of Contents
+## Install
 
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Part 1: Embedded Mode](#part-1-embedded-mode)
-  - [Hello World](#hello-world)
-  - [Creating Tables](#creating-tables)
-  - [Inserting Data](#inserting-data)
-  - [Querying Data](#querying-data)
-  - [Updating and Deleting](#updating-and-deleting)
-  - [Transactions](#transactions)
-  - [Prepared Statements](#prepared-statements)
-- [Part 2: Advanced Features](#part-2-advanced-features)
-  - [Indexes](#indexes)
-  - [JSON/JSONB](#jsonjsonb)
-  - [Full-Text Search](#full-text-search)
-  - [Views and CTEs](#views-and-ctes)
-  - [Window Functions](#window-functions)
-  - [Triggers](#triggers)
-- [Part 3: Server Mode](#part-3-server-mode)
-  - [Starting the Server](#starting-the-server)
-  - [Connecting with psql](#connecting-with-psql)
-  - [Client Libraries](#client-libraries)
-  - [Replication](#replication)
-- [Part 4: Operations](#part-4-operations)
-  - [Backup and Restore](#backup-and-restore)
-  - [Performance Tuning](#performance-tuning)
-  - [Monitoring](#monitoring)
-- [Troubleshooting](#troubleshooting)
-
----
-
-## Prerequisites
-
-- **Zig 0.17.1** or later 0.17.x ([download here](https://ziglang.org/download/))
-- Basic knowledge of SQL
-- Terminal/command line familiarity
-
-**Verify Zig installation:**
-```bash
-zig version
-# Expected: 0.17.1 or later 0.17.x
-```
-
----
-
-## Installation
-
-### Option 1: From Source
+Silica needs Zig 0.17.1 or a later 0.17.x from [ziglang.org](https://ziglang.org/download/).
 
 ```bash
 git clone https://github.com/yusa-imit/silica.git
 cd silica
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 sudo cp zig-out/bin/silica /usr/local/bin/
-```
-
-**Verify:**
-```bash
 silica --version
-# Expected: silica 0.3.0
 ```
 
-### Option 2: Zig Package Manager
+## The Shell
 
-Add to your project's `build.zig.zon`:
-```zig
-.dependencies = .{
-    .silica = .{
-        .url = "https://github.com/yusa-imit/silica/archive/v0.3.0.tar.gz",
-        .hash = "1220...",  // Run `zig fetch` to get hash
-    },
-},
-```
+`silica mydb.db` opens a database, and makes it if there is none. Statements end with `;`. Commands of
+the shell start with a point, and `.help` lists them:
 
-Then in `build.zig`:
-```zig
-const silica = b.dependency("silica", .{});
-exe.root_module.addImport("silica", silica.module("silica"));
-```
+- `.tables` and `.schema users` show what is there.
+- `.mode csv` changes how rows are written: table, csv, json, jsonl or plain.
+- `.read file.sql` runs a file, and `.bail on` stops it at the first error.
+- `.import people.csv users` reads rows from a CSV file into a table.
+- `.quit` closes the database.
 
----
+`silica --tui mydb.db` shows the tables in a browser for the terminal.
 
-## Part 1: Embedded Mode
+## SQL
 
-Embedded mode runs Silica in-process — no separate server needed. Perfect for desktop apps, CLI tools, and embedded systems.
+The SQL is the one of PostgreSQL as far as it goes. The [SQL Reference](SQL_REFERENCE.md) has all of it.
 
-### Hello World
+A table has a type and constraints for each column. They hold for every row, whoever writes it:
 
-Create `hello.zig`:
-
-```zig
-const std = @import("std");
-const silica = @import("silica");
-
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-
-    // Open in-memory database
-    var db = try silica.Database.open(init.io, allocator, ":memory:", .{});
-    defer db.close();
-
-    // Create table
-    _ = try db.exec("CREATE TABLE greetings (message TEXT)", .{});
-
-    // Insert data
-    _ = try db.exec("INSERT INTO greetings VALUES (?)", .{"Hello, Silica!"});
-
-    // Query
-    var result = try db.exec("SELECT message FROM greetings", .{});
-    defer result.deinit();
-
-    if (result.rows) |*rows| {
-        while (try rows.next()) |row| {
-            defer row.deinit();
-            std.debug.print("{s}\n", .{row.values[0].text});
-        }
-    }
-}
-```
-
-**Build and run:**
-```bash
-zig build-exe hello.zig --dep silica -Mroot=/path/to/silica/src/main.zig
-./hello
-# Output: Hello, Silica!
-```
-
----
-
-### Creating Tables
-
-Tables are defined with `CREATE TABLE`:
-
-```zig
-const schema =
-    \\CREATE TABLE users (
-    \\    id INTEGER PRIMARY KEY,
-    \\    username TEXT NOT NULL UNIQUE,
-    \\    email TEXT,
-    \\    created_at INTEGER DEFAULT (unixepoch())
-    \\);
-
-_ = try db.exec(schema, .{});
-```
-
-**Supported types:**
-- `INTEGER` — 64-bit signed integer
-- `REAL` — 64-bit float
-- `TEXT` — UTF-8 string
-- `BLOB` — Binary data
-- `DATE`, `TIME`, `TIMESTAMP` — Date/time types
-- `NUMERIC(p, s)` — Fixed-point decimal
-- `UUID` — UUID v4
-- `JSON`, `JSONB` — JSON data
-- `ARRAY` — Arrays of any type
-
-**Constraints:**
-- `PRIMARY KEY` — Unique identifier, creates index
-- `NOT NULL` — Disallow null values
-- `UNIQUE` — Unique constraint, creates index
-- `CHECK` — Custom validation expression
-- `DEFAULT` — Default value
-- `FOREIGN KEY`, `REFERENCES` — The value has to be in a row of another table
-
-**Example with constraints:**
-```zig
-const posts_schema =
-    \\CREATE TABLE posts (
-    \\    id INTEGER PRIMARY KEY,
-    \\    user_id INTEGER NOT NULL,
-    \\    title TEXT NOT NULL CHECK (length(title) > 0),
-    \\    content TEXT,
-    \\    status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'published')),
-    \\    views INTEGER DEFAULT 0 CHECK (views >= 0),
-    \\    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    \\);
-
-_ = try db.exec(posts_schema, .{});
-```
-
----
-
-### Inserting Data
-
-**Single insert:**
-```zig
-_ = try db.exec("INSERT INTO users (id, username, email) VALUES (?, ?, ?)", .{
-    1,
-    "alice",
-    "alice@example.com",
-});
-```
-
-**Batch insert (with transaction):**
-```zig
-try db.begin(null);
-defer db.rollback() catch {};  // Ensure cleanup on error
-
-for (0..1000) |i| {
-    _ = try db.exec("INSERT INTO users (id, username) VALUES (?, ?)", .{
-        i,
-        try std.fmt.allocPrint(allocator, "user{}", .{i}),
-    });
-}
-
-try db.commit();
-```
-
-**Insert with RETURNING:**
-```zig
-var result = try db.exec(
-    "INSERT INTO users (username, email) VALUES (?, ?) RETURNING id",
-    .{ "bob", "bob@example.com" }
+```sql
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    created_at TIMESTAMP DEFAULT current_timestamp
 );
-defer result.deinit();
 
-if (result.rows) |*rows| {
-    if (try rows.next()) |row| {
+CREATE TABLE posts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL CHECK (length(title) > 0),
+    views INTEGER DEFAULT 0,
+    tags JSONB
+);
+```
+
+RETURNING gives the rows back that a statement has written, with their numbers:
+
+```sql
+INSERT INTO users (name) VALUES ('Alice'), ('Bob') RETURNING id, name;
+
+INSERT INTO posts (user_id, title, views, tags) VALUES
+    (1, 'Why Zig', 120, '["zig"]'),
+    (1, 'Pages and trees', 80, '["zig", "database"]'),
+    (2, 'Hello', 3, '[]');
+
+UPDATE posts SET views = views + 1 WHERE title = 'Hello' RETURNING views;
+```
+
+Queries can join tables, group rows and look at the rows around each one:
+
+```sql
+SELECT users.name, count(*) AS posts, sum(posts.views) AS views
+FROM users JOIN posts ON posts.user_id = users.id
+GROUP BY users.name
+ORDER BY views DESC;
+
+SELECT title, views, rank() OVER (ORDER BY views DESC) AS place FROM posts;
+
+WITH popular AS (SELECT * FROM posts WHERE views > 50)
+SELECT title FROM popular WHERE tags @> '["database"]';
+```
+
+Statements between BEGIN and COMMIT are saved together. A savepoint takes back only what came after it:
+
+```sql
+BEGIN;
+INSERT INTO users (name) VALUES ('Carol');
+SAVEPOINT before_dave;
+INSERT INTO users (name) VALUES ('Dave');
+ROLLBACK TO before_dave;
+COMMIT;
+```
+
+A statement that fails changes nothing, but the transaction goes on, unlike in PostgreSQL. Send ROLLBACK
+if the rest makes no sense without it.
+
+Dates and times are written as a text, and converted where the type is not clear:
+
+```sql
+SELECT name FROM users WHERE created_at > current_timestamp - CAST('1 day' AS INTERVAL);
+SELECT CAST('2026-01-31' AS DATE) + 1;
+```
+
+An index makes `column = value` fast. PRIMARY KEY and UNIQUE have one already:
+
+```sql
+CREATE INDEX posts_user ON posts (user_id);
+DELETE FROM posts WHERE user_id = 2;
+```
+
+## In a Program
+
+[The README](../README.md#a-database-in-your-program) shows how to add Silica to a project, and a whole
+program. The functions here are from [`examples/guide.zig`](../examples/guide.zig).
+
+`Database.exec` runs one statement. For values from outside, prepare the statement with `$1`, `$2` and
+bind them, counted from 0. Whoever gets a result closes it, also when there are no rows:
+
+```zig
+/// Runs a statement whose rows do not matter, with a value for each of its parameters.
+fn execute(db: *silica.Database, sql: []const u8, parameters: []const silica.Value) !void {
+    var statement = try db.prepare(db.allocator, sql);
+    defer statement.close();
+    for (parameters, 0..) |parameter, i| try statement.bind(i, parameter);
+    var result = try statement.execute();
+    result.close(db.allocator);
+}
+```
+
+A transaction is made of the same statements:
+
+```zig
+/// Moves an amount from one account to another: both updates are saved, or neither is.
+fn transfer(db: *silica.Database, from: i64, to: i64, amount: i64) !void {
+    try execute(db, "BEGIN", &.{});
+    errdefer execute(db, "ROLLBACK", &.{}) catch {};
+    const move = "UPDATE accounts SET balance = balance + $1 WHERE id = $2";
+    try execute(db, move, &.{ .{ .integer = -amount }, .{ .integer = from } });
+    try execute(db, move, &.{ .{ .integer = amount }, .{ .integer = to } });
+    try execute(db, "COMMIT", &.{});
+}
+```
+
+`errdefer` brings the first update back when the second one fails, for example with
+`error.CheckConstraintViolation`. The errors are in `EngineError` of
+[`src/sql/engine.zig`](../src/sql/engine.zig).
+
+Rows are read from the file one after the other. `acquire` keeps other threads out until all are read:
+
+```zig
+/// The names of the accounts with at least `balance`. The caller frees each and the slice.
+fn namesFrom(gpa: std.mem.Allocator, db: *silica.Database, balance: i64) ![]const []const u8 {
+    // Other threads cannot use the database until all rows are read
+    const held = db.acquire();
+    defer held.release();
+    var statement = try held.prepare(gpa, "SELECT name FROM accounts WHERE balance >= $1 ORDER BY id");
+    defer statement.close();
+    try statement.bind(0, .{ .integer = balance });
+    var result = try held.execute(&statement);
+    defer result.close(gpa);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    while (try result.rows.?.next()) |next| {
+        var row = next;
         defer row.deinit();
-        const new_id = row.values[0].integer;
-        std.debug.print("Inserted user with id={}\n", .{new_id});
+        // The values of a row are gone after `deinit`
+        const name = try gpa.dupe(u8, row.values[0].text);
+        errdefer gpa.free(name);
+        try names.append(gpa, name);
     }
+    return names.toOwnedSlice(gpa);
 }
 ```
 
----
+The fields of `silica.Value` say what a value is: `.integer`, `.real`, `.text`, `.boolean`,
+`.null_value` and so on. A `.date` counts days and a `.timestamp` microseconds since 1970-01-01.
 
-### Querying Data
+`Database.open` takes `OpenOptions`. The most useful ones:
 
-**Simple SELECT:**
-```zig
-var result = try db.exec("SELECT id, username FROM users", .{});
-defer result.deinit();
+| Option | Default | Meaning |
+|---|---|---|
+| `cache_size` | 2000 | Pages to keep in memory, of 4096 bytes each |
+| `wal_mode` | `true` | With `false`, commits are faster and a crash can damage the file |
+| `exclusive` | `true` | Fail with `error.FileLocked` if the file is open already |
 
-if (result.rows) |*rows| {
-    while (try rows.next()) |row| {
-        defer row.deinit();
-        const id = row.values[0].integer;
-        const username = row.values[1].text;
-        std.debug.print("User {}: {s}\n", .{ id, username });
-    }
-}
-```
+The path `:memory:` makes a database that ends with `close`.
 
-**With WHERE clause:**
-```zig
-var result = try db.exec(
-    "SELECT * FROM users WHERE username LIKE ?",
-    .{"%alice%"}
-);
-defer result.deinit();
-```
-
-**JOIN query:**
-```zig
-const join_query =
-    \\SELECT users.username, posts.title
-    \\FROM users
-    \\INNER JOIN posts ON users.id = posts.user_id
-    \\WHERE posts.status = 'published'
-    \\ORDER BY posts.created_at DESC
-    \\LIMIT 10;
-
-var result = try db.exec(join_query, .{});
-defer result.deinit();
-```
-
-**Aggregates:**
-```zig
-var result = try db.exec(
-    \\SELECT user_id, COUNT(*) as post_count, AVG(views) as avg_views
-    \\FROM posts
-    \\GROUP BY user_id
-    \\HAVING COUNT(*) > 5
-    \\ORDER BY post_count DESC
-, .{});
-defer result.deinit();
-```
-
----
-
-### Updating and Deleting
-
-**UPDATE:**
-```zig
-var result = try db.exec(
-    "UPDATE users SET email = ? WHERE id = ?",
-    .{ "newemail@example.com", 1 }
-);
-defer result.deinit();
-
-std.debug.print("Updated {} rows\n", .{result.rows_affected});
-```
-
-**DELETE:**
-```zig
-var result = try db.exec("DELETE FROM posts WHERE views < ?", .{10});
-defer result.deinit();
-
-std.debug.print("Deleted {} posts\n", .{result.rows_affected});
-```
-
----
-
-### Transactions
-
-Transactions ensure ACID properties (Atomicity, Consistency, Isolation, Durability).
-
-**Basic transaction:**
-```zig
-try db.begin(null);
-defer db.rollback() catch {};  // Rollback on error
-
-_ = try db.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 1", .{});
-_ = try db.exec("UPDATE accounts SET balance = balance + 100 WHERE id = 2", .{});
-
-try db.commit();  // Both updates or neither
-```
-
-**Isolation levels:**
-```zig
-// READ COMMITTED (default)
-try db.begin(.read_committed);
-
-// REPEATABLE READ (prevents non-repeatable reads)
-try db.begin(.repeatable_read);
-
-// SERIALIZABLE (prevents all anomalies)
-try db.begin(.serializable);
-```
-
-**Retry logic for serialization failures:**
-```zig
-const max_retries = 3;
-var attempt: u32 = 0;
-
-while (attempt < max_retries) : (attempt += 1) {
-    try db.begin(.serializable);
-
-    db.exec("UPDATE accounts SET balance = balance - 100 WHERE id = 1", .{}) catch |err| {
-        try db.rollback();
-        if (err == error.SerializationFailure and attempt < max_retries - 1) {
-            std.time.sleep(100 * std.time.ns_per_ms);
-            continue;
-        }
-        return err;
-    };
-
-    try db.commit();
-    break;
-}
-```
-
-**Savepoints:**
-```zig
-try db.begin(null);
-
-_ = try db.exec("INSERT INTO users VALUES (1, 'alice')", .{});
-
-try db.savepoint("sp1");
-_ = try db.exec("INSERT INTO users VALUES (2, 'bob')", .{});
-
-// Decide to rollback bob only
-try db.rollbackToSavepoint("sp1");
-
-try db.commit();  // Only alice committed
-```
-
----
-
-### Prepared Statements
-
-Prepared statements are **46x-52x faster** than `exec()` for repeated queries.
-
-**Example:**
-```zig
-var stmt = try db.prepare("INSERT INTO logs (timestamp, level, message) VALUES (?, ?, ?)");
-defer stmt.close();
-
-const log_entries = [_]struct { i64, []const u8, []const u8 }{
-    .{ 1700000000, "INFO", "Server started" },
-    .{ 1700000001, "WARN", "High memory usage" },
-    .{ 1700000002, "ERROR", "Connection failed" },
-};
-
-for (log_entries) |entry| {
-    try stmt.bind(0, .{ .integer = entry[0] });
-    try stmt.bind(1, .{ .text = entry[1] });
-    try stmt.bind(2, .{ .text = entry[2] });
-    _ = try stmt.execute();
-}
-```
-
-**SELECT with prepared statement:**
-```zig
-var stmt = try db.prepare("SELECT * FROM users WHERE age > ? AND city = ?");
-defer stmt.close();
-
-try stmt.bind(0, .{ .integer = 25 });
-try stmt.bind(1, .{ .text = "New York" });
-
-var result = try stmt.execute();
-defer result.deinit();
-
-if (result.rows) |*rows| {
-    while (try rows.next()) |row| {
-        defer row.deinit();
-        // ... process row
-    }
-}
-```
-
----
-
-## Part 2: Advanced Features
-
-### Indexes
-
-Indexes speed up queries on specific columns.
-
-**Create B+Tree index:**
-```zig
-_ = try db.exec("CREATE INDEX idx_users_email ON users(email)", .{});
-```
-
-**Unique index:**
-```zig
-_ = try db.exec("CREATE UNIQUE INDEX idx_users_username ON users(username)", .{});
-```
-
-**Multi-column index:**
-```zig
-_ = try db.exec("CREATE INDEX idx_posts_user_status ON posts(user_id, status)", .{});
-```
-
-**Concurrent index creation (no table locks):**
-```zig
-_ = try db.exec("CREATE INDEX CONCURRENTLY idx_large_table ON large_table(column)", .{});
-```
-
-**Drop index:**
-```zig
-_ = try db.exec("DROP INDEX idx_users_email", .{});
-```
-
----
-
-### JSON/JSONB
-
-Silica has JSON, which keeps the text, and JSONB, which compares by value and can have an index.
-
-**Store JSON:**
-```zig
-const json_data =
-    \\{"name": "Alice", "age": 30, "tags": ["developer", "zig"]}
-;
-
-_ = try db.exec(
-    "INSERT INTO users (id, profile) VALUES (?, ?)",
-    .{ 1, json_data }
-);
-```
-
-**Query JSON fields:**
-```zig
-// Extract text value
-var result = try db.exec("SELECT profile->>'name' FROM users WHERE id = ?", .{1});
-defer result.deinit();
-
-// Extract nested value
-var result2 = try db.exec("SELECT profile->'tags'->0 FROM users WHERE id = ?", .{1});
-defer result2.deinit();
-```
-
-**JSON operators:**
-- `->` — Extract JSON object/array (returns JSON)
-- `->>` — Extract JSON object/array as text
-- `@>` — Contains (JSONB only)
-- `?` — Key exists (JSONB only)
-- `?|` — Any key exists
-- `?&` — All keys exist
-
-**Example queries:**
-```zig
-// Find users with tag "developer"
-var result = try db.exec(
-    "SELECT * FROM users WHERE profile->'tags' @> '[\"developer\"]'",
-    .{}
-);
-defer result.deinit();
-
-// Check if key exists
-var result2 = try db.exec("SELECT * FROM users WHERE profile ? 'email'", .{});
-defer result2.deinit();
-```
-
-**GIN index for fast JSON queries:**
-```zig
-_ = try db.exec("CREATE INDEX idx_users_profile ON users USING GIN (profile)", .{});
-```
-
----
-
-### Full-Text Search
-
-Silica supports PostgreSQL-style full-text search with TSVECTOR/TSQUERY.
-
-**Create FTS index:**
-```zig
-_ = try db.exec(
-    \\ALTER TABLE posts ADD COLUMN search_vector TSVECTOR
-    \\  GENERATED ALWAYS AS (to_tsvector('english', title || ' ' || content)) STORED
-, .{});
-
-_ = try db.exec("CREATE INDEX idx_posts_search ON posts USING GIN (search_vector)", .{});
-```
-
-**Search:**
-```zig
-var result = try db.exec(
-    "SELECT title FROM posts WHERE search_vector @@ to_tsquery('english', ?)",
-    .{"zig & database"}
-);
-defer result.deinit();
-```
-
-**Ranking:**
-```zig
-var result = try db.exec(
-    \\SELECT title, ts_rank(search_vector, query) AS rank
-    \\FROM posts, to_tsquery('english', 'zig & performance') query
-    \\WHERE search_vector @@ query
-    \\ORDER BY rank DESC
-    \\LIMIT 10
-, .{});
-defer result.deinit();
-```
-
----
-
-### Views and CTEs
-
-**Regular view:**
-```zig
-_ = try db.exec(
-    \\CREATE VIEW active_users AS
-    \\SELECT id, username, email
-    \\FROM users
-    \\WHERE last_login > unixepoch() - 86400
-, .{});
-
-// Query view
-var result = try db.exec("SELECT * FROM active_users", .{});
-defer result.deinit();
-```
-
-**Materialized view (cached results):**
-```zig
-_ = try db.exec(
-    \\CREATE MATERIALIZED VIEW user_stats AS
-    \\SELECT user_id, COUNT(*) as post_count, SUM(views) as total_views
-    \\FROM posts
-    \\GROUP BY user_id
-, .{});
-
-// Refresh when data changes
-_ = try db.exec("REFRESH MATERIALIZED VIEW user_stats", .{});
-```
-
-**CTEs (WITH clause):**
-```zig
-var result = try db.exec(
-    \\WITH top_authors AS (
-    \\    SELECT user_id, COUNT(*) as count
-    \\    FROM posts
-    \\    GROUP BY user_id
-    \\    ORDER BY count DESC
-    \\    LIMIT 10
-    \\)
-    \\SELECT users.username, top_authors.count
-    \\FROM top_authors
-    \\JOIN users ON users.id = top_authors.user_id
-, .{});
-defer result.deinit();
-```
-
-**Recursive CTE:**
-```zig
-var result = try db.exec(
-    \\WITH RECURSIVE subordinates AS (
-    \\    SELECT id, name, manager_id FROM employees WHERE id = ?
-    \\    UNION ALL
-    \\    SELECT e.id, e.name, e.manager_id
-    \\    FROM employees e
-    \\    INNER JOIN subordinates s ON e.manager_id = s.id
-    \\)
-    \\SELECT * FROM subordinates
-, .{1});  // Find all subordinates of employee 1
-defer result.deinit();
-```
-
----
-
-### Window Functions
-
-Window functions perform calculations across rows related to the current row.
-
-**ROW_NUMBER:**
-```zig
-var result = try db.exec(
-    \\SELECT username, score,
-    \\       ROW_NUMBER() OVER (ORDER BY score DESC) as rank
-    \\FROM leaderboard
-, .{});
-defer result.deinit();
-```
-
-**RANK and DENSE_RANK:**
-```zig
-var result = try db.exec(
-    \\SELECT category, product, sales,
-    \\       RANK() OVER (PARTITION BY category ORDER BY sales DESC) as rank
-    \\FROM products
-, .{});
-defer result.deinit();
-```
-
-**LAG and LEAD (access previous/next row):**
-```zig
-var result = try db.exec(
-    \\SELECT date, price,
-    \\       price - LAG(price) OVER (ORDER BY date) as change
-    \\FROM stock_prices
-, .{});
-defer result.deinit();
-```
-
-**Frame specs:**
-```zig
-var result = try db.exec(
-    \\SELECT date, value,
-    \\       AVG(value) OVER (ORDER BY date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) as moving_avg
-    \\FROM metrics
-, .{});
-defer result.deinit();
-```
-
----
-
-### Triggers
-
-Triggers automatically execute code in response to DML events.
-
-**Create trigger:**
-```zig
-_ = try db.exec(
-    \\CREATE TRIGGER update_timestamp
-    \\BEFORE UPDATE ON posts
-    \\FOR EACH ROW
-    \\BEGIN
-    \\    NEW.updated_at = unixepoch();
-    \\END
-, .{});
-```
-
-**AFTER trigger:**
-```zig
-_ = try db.exec(
-    \\CREATE TRIGGER audit_log
-    \\AFTER DELETE ON users
-    \\FOR EACH ROW
-    \\BEGIN
-    \\    INSERT INTO audit_log (action, user_id, timestamp)
-    \\    VALUES ('DELETE', OLD.id, unixepoch());
-    \\END
-, .{});
-```
-
----
-
-## Part 3: Server Mode
-
-Server mode runs Silica as a standalone PostgreSQL-compatible database server.
-
-### Starting the Server
+## The Server
 
 The server serves one database file, and makes it if there is none:
 
 ```bash
-silica server --port 5433 --max-connections 100 /var/lib/silica/mydb.db
+silica server --port 5433 --max-connections 100 mydb.db
 ```
 
----
+It asks nobody for a password and does not encrypt. It listens on 127.0.0.1 unless `--host` says
+otherwise, and then everyone who reaches the port can read and change everything.
 
-### Connecting with psql
+### psql
 
 ```bash
-psql -h localhost -p 5433 -U postgres -d mydb
+psql -h localhost -p 5433 -U me -d mydb
 ```
 
-**Example session:**
-```sql
+```text
 mydb=> CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
 CREATE TABLE
 mydb=> INSERT INTO users (name) VALUES ('Alice'), ('Bob');
@@ -721,76 +226,21 @@ mydb=> SELECT * FROM users;
 
 The server has one database, whatever name the client gives.
 
----
+### Drivers
 
-### Client Libraries
+Drivers of PostgreSQL can use the server, and need no password. Those that have been tried are psycopg 2
+and 3, asyncpg and pg8000 for Python.
 
-Silica is compatible with PostgreSQL client libraries.
-
-**Python (psycopg2):**
 ```python
 import psycopg2
 
-conn = psycopg2.connect(
-    host="localhost",
-    port=5433,
-    user="postgres",
-    password="secret",
-    database="mydb"
-)
-
+conn = psycopg2.connect(host="localhost", port=5433, user="me", dbname="mydb")
 cur = conn.cursor()
-cur.execute("SELECT * FROM users")
+cur.execute("SELECT id, name FROM users WHERE id = %s", (1,))
 for row in cur.fetchall():
     print(row)
-
 conn.close()
 ```
-
-**Node.js (pg):**
-```javascript
-const { Client } = require('pg');
-
-const client = new Client({
-  host: 'localhost',
-  port: 5433,
-  user: 'postgres',
-  database: 'mydb',
-});
-
-await client.connect();
-const res = await client.query('SELECT * FROM users');
-console.log(res.rows);
-await client.end();
-```
-
-**Go (pgx):**
-```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "github.com/jackc/pgx/v5"
-)
-
-func main() {
-    conn, _ := pgx.Connect(context.Background(), "postgres://localhost:5433/mydb")
-    defer conn.Close(context.Background())
-
-    rows, _ := conn.Query(context.Background(), "SELECT id, name FROM users")
-    defer rows.Close()
-
-    for rows.Next() {
-        var id int
-        var name string
-        rows.Scan(&id, &name)
-        fmt.Printf("User: %d, %s\n", id, name)
-    }
-}
-```
-
----
 
 ### What the Server Supports
 
@@ -825,221 +275,25 @@ transaction open, the statements of the others wait up to five seconds and then 
 - COPY from and to the client. `COPY t FROM 'file'` reads a file of the server.
 - TLS. The server listens on 127.0.0.1 by default, and asks for no password.
 
----
+## Copies of a Database
 
-### Replication
+While a database is open, its last commits are in a second file, `mydb.db-wal`. So copy it with Silica
+and not with `cp`:
 
-Set up streaming replication for high availability.
+- `.backup copy.db` in the shell, or `Database.backup` in a program, writes a whole new file.
+- `.dump` writes the statements that make the database again. Newer versions of Silica can read them,
+  also when they cannot read the file. `.output backup.sql` before it writes them to a file.
 
-**Primary server:**
-```bash
-# /etc/silica/primary.conf
-wal_level = replica
-max_wal_senders = 5
-wal_keep_size = 1GB
+The server has no command for it, and a process that is stopped leaves the second file there. Stop the
+server, open the database in the shell and use `.backup`.
 
-silica server --config /etc/silica/primary.conf
-```
+## When Something Fails
 
-**Replica server:**
-```bash
-# Take base backup
-silica-basebackup -h primary-host -p 5433 -D /var/lib/silica-replica
-
-# /var/lib/silica-replica/recovery.conf
-primary_conninfo = 'host=primary-host port=5433 user=replicator'
-standby_mode = on
-
-silica server --data-dir /var/lib/silica-replica --port 5434
-```
-
-**Monitor replication:**
-```sql
--- On primary
-SELECT * FROM pg_stat_replication;
-
--- On replica
-SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn();
-```
-
----
-
-## Part 4: Operations
-
-### Backup and Restore
-
-**Logical backup (SQL dump):**
-```bash
-# Backup
-silica-dump -h localhost -p 5433 mydb > backup.sql
-
-# Restore
-psql -h localhost -p 5433 mydb < backup.sql
-```
-
-**Physical backup (copy files):**
-```bash
-# Stop server first
-systemctl stop silica
-
-# Copy data directory
-cp -r /var/lib/silica /backup/silica-$(date +%Y%m%d)
-
-# Restart server
-systemctl start silica
-```
-
-**Point-in-time recovery:**
-```bash
-# Restore base backup
-cp -r /backup/silica-base /var/lib/silica
-
-# Replay WAL to specific time
-silica-recovery --target-time "2024-03-25 14:30:00"
-```
-
----
-
-### Performance Tuning
-
-**Key parameters:**
-```ini
-# /etc/silica/silica.conf
-
-# Memory
-shared_buffers = 256MB      # 25% of RAM
-work_mem = 64MB             # Per-sort operation
-maintenance_work_mem = 128MB
-
-# WAL
-wal_buffers = 16MB
-checkpoint_timeout = 5min
-max_wal_size = 1GB
-
-# Query planning
-random_page_cost = 1.1      # SSD (4.0 for HDD)
-effective_cache_size = 2GB  # OS cache estimate
-```
-
-**EXPLAIN ANALYZE:**
-```sql
-EXPLAIN ANALYZE SELECT * FROM users WHERE age > 25;
-```
-
-**Create appropriate indexes:**
-```sql
--- Identify slow queries
-SELECT query, mean_exec_time FROM pg_stat_statements
-ORDER BY mean_exec_time DESC LIMIT 10;
-
--- Add indexes
-CREATE INDEX idx_users_age ON users(age);
-```
-
-**VACUUM regularly:**
-```sql
-VACUUM ANALYZE users;  -- Reclaim space and update stats
-```
-
----
-
-### Monitoring
-
-**pg_stat_activity:**
-```sql
-SELECT pid, usename, state, query
-FROM pg_stat_activity
-WHERE state = 'active';
-```
-
-**pg_locks:**
-```sql
-SELECT locktype, relation::regclass, mode, granted
-FROM pg_locks
-WHERE NOT granted;  -- Find blocked queries
-```
-
-**Configuration:**
-```sql
-SHOW ALL;  -- View all parameters
-SHOW work_mem;
-SET work_mem = '128MB';
-```
-
----
-
-## Troubleshooting
-
-### Database file locked
-
-**Symptom:** `error.FileLocked` when opening database
-
-**Cause:** Another process has the database open, or the same process has opened it before. A file can
-be open once at a time. To share a database between programs, run the server and connect to it.
-
-**Solution:**
-```bash
-# Find process
-lsof mydb.db
-
-# Kill if needed
-kill <pid>
-```
-
----
-
-### Out of memory
-
-**Symptom:** `error.OutOfMemory` during large queries
-
-**Cause:** Insufficient `work_mem`
-
-**Solution:**
-```sql
-SET work_mem = '256MB';  -- Increase for this session
-```
-
----
-
-### Slow queries
-
-**Symptom:** Queries taking >1 second
-
-**Solution:**
-1. Run `EXPLAIN ANALYZE` to see query plan
-2. Check if indexes are used (`Index Scan` vs `Seq Scan`)
-3. Create indexes on WHERE/JOIN columns
-4. Update statistics: `ANALYZE table_name`
-
----
-
-### Serialization failures
-
-**Symptom:** `error.SerializationFailure` in SERIALIZABLE mode
-
-**Cause:** Transaction conflict detected by SSI
-
-**Solution:** Retry transaction with exponential backoff (see [Transactions](#transactions))
-
----
-
-### Known Issues
-
-See [docs/KNOWN_ISSUES.md](KNOWN_ISSUES.md) for current limitations:
-- Issue #16: MVCC visibility bugs (NoRows errors, lost updates)
-- Issue #15: SSI not fully implemented
-
----
-
-## Next Steps
-
-- **[SQL Reference](SQL_REFERENCE.md)** — Complete SQL syntax guide
-- **[Operations Guide](OPERATIONS_GUIDE.md)** — Production deployment, monitoring, tuning
-- **[Architecture Guide](ARCHITECTURE.md)** — Internal design, storage format
-- **[API Reference](API_REFERENCE.md)** — Detailed API documentation
-
----
-
-**Questions? Issues?**
-- [GitHub Issues](https://github.com/yusa-imit/silica/issues)
-- [Discussions](https://github.com/yusa-imit/silica/discussions)
+- **`error.FileLocked`**, or "Another process has the database open": a file can be open once at a time.
+  To use a database from several programs, run the server and connect to it.
+- **A statement waits and then fails with 55P03**: another client of the server has a transaction open.
+  Try again, and keep transactions short.
+- **`UnsupportedVersion`**: a newer version of Silica has written the file.
+- **An answer is wrong**: that is a bug. Please [report it](https://github.com/yusa-imit/silica/issues)
+  with the statements that show it. [Known Issues](KNOWN_ISSUES.md) has the ones of the released
+  versions.

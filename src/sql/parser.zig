@@ -3945,6 +3945,7 @@ pub const Parser = struct {
                 } }) catch return error.OutOfMemory;
             },
             .kw_exists => {
+                if (!self.checkAhead(.left_paren, 1)) return self.parseColumnRef();
                 _ = self.advance(); // consume EXISTS
                 _ = try self.expect(.left_paren);
                 const sel = try self.parseSelect();
@@ -3996,6 +3997,7 @@ pub const Parser = struct {
                 ) catch return error.OutOfMemory;
             },
             .kw_row => {
+                if (!self.checkAhead(.left_paren, 1)) return self.parseColumnRef();
                 _ = self.advance();
                 _ = try self.expect(.left_paren);
                 const a = self.alloc();
@@ -4016,20 +4018,6 @@ pub const Parser = struct {
             .kw_array => return self.parseArrayConstructor(),
             .kw_case => return self.parseCaseExpr(),
             .kw_cast => return self.parseCastExpr(),
-            .kw_count, .kw_sum, .kw_avg, .kw_min, .kw_max => return self.parseFunctionCall(),
-            // Window function keywords — always followed by ()
-            .kw_row_number,
-            .kw_rank,
-            .kw_dense_rank,
-            .kw_ntile,
-            .kw_lag,
-            .kw_lead,
-            .kw_first_value,
-            .kw_last_value,
-            .kw_nth_value,
-            .kw_percent_rank,
-            .kw_cume_dist,
-            => return self.parseFunctionCall(),
             .identifier, .quoted_identifier => {
                 if (self.pos + 1 < self.tokens.len and
                     self.tokens[self.pos + 1].type == .left_paren)

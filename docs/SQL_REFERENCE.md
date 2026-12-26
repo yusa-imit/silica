@@ -1,6 +1,7 @@
 # Silica SQL Reference
 
-Complete reference for SQL statements, data types, functions, and operators supported by Silica.
+The statements, types, functions and operators of Silica. What is not here is an error. The SQL
+follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what is missing most.
 
 ---
 
@@ -26,7 +27,7 @@ Complete reference for SQL statements, data types, functions, and operators supp
 
 ### CREATE TABLE
 
-```sql
+```text
 CREATE TABLE table_name (
     column_name data_type [constraints],
     ...
@@ -102,7 +103,7 @@ CREATE TABLE posts (
 
 ### ALTER TABLE
 
-```sql
+```text
 ALTER TABLE table_name
     ADD COLUMN column_name data_type [constraints];
 
@@ -140,7 +141,7 @@ ALTER TABLE users RENAME COLUMN username TO login;
 
 ### DROP TABLE
 
-```sql
+```text
 DROP TABLE [IF EXISTS] table_name;
 ```
 
@@ -163,7 +164,7 @@ See [Indexes](#indexes) section.
 
 ### INSERT
 
-```sql
+```text
 INSERT INTO table_name [(column1, column2, ...)]
 VALUES (value1, value2, ...),
        (value1, value2, ...);
@@ -192,7 +193,7 @@ INSERT INTO users (id, username, email) VALUES
 
 -- From SELECT
 INSERT INTO archived_users
-SELECT * FROM users WHERE last_login < current_timestamp - interval '1 year';
+SELECT * FROM users WHERE last_login < current_timestamp - CAST('1 year' AS INTERVAL);
 
 -- With RETURNING
 INSERT INTO users (username, email)
@@ -202,7 +203,7 @@ RETURNING id;  -- Returns the auto-generated id
 
 ### UPDATE
 
-```sql
+```text
 UPDATE table_name
 SET column1 = value1, column2 = value2, ...
 [WHERE condition]
@@ -233,7 +234,7 @@ UPDATE users SET email = 'new@example.com' WHERE id = 1 RETURNING username;
 
 ### DELETE
 
-```sql
+```text
 DELETE FROM table_name
 [WHERE condition]
 [RETURNING columns];
@@ -242,7 +243,7 @@ DELETE FROM table_name
 **Examples:**
 ```sql
 DELETE FROM users WHERE id = 1;
-DELETE FROM posts WHERE created_at < current_timestamp - interval '1 year';
+DELETE FROM posts WHERE created_at < current_timestamp - CAST('1 year' AS INTERVAL);
 DELETE FROM users WHERE id IN (SELECT user_id FROM banned_users);
 
 -- With RETURNING
@@ -253,7 +254,7 @@ DELETE FROM users WHERE id = 1 RETURNING username, email;
 
 Compares the rows of a table with the rows of a source, and changes, deletes or inserts rows.
 
-```sql
+```text
 MERGE INTO target [[AS] alias]
 USING { table | (SELECT ...) | (VALUES ...) } [[AS] alias]
 ON condition
@@ -285,7 +286,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (delivery.product, delivery.pieces);
 Reads the rows of a CSV file into a table, or writes them to one.
 
 **Syntax:**
-```sql
+```text
 COPY table_name [(column1, column2, ...)] { FROM | TO } 'path' [[WITH] (option, ...)];
 COPY (SELECT ...) TO 'path' [[WITH] (option, ...)];
 ```
@@ -310,7 +311,7 @@ COPY users (id, name) FROM '/tmp/names.csv' WITH (DELIMITER ';');
 
 ### SELECT
 
-```sql
+```text
 SELECT [DISTINCT] [DISTINCT ON (expression)] select_list
 FROM table_name
 [JOIN ...]
@@ -390,7 +391,7 @@ A comma is a `CROSS JOIN` that comes after all others: `FROM a, b RIGHT JOIN c O
 
 ### GROUP BY and Aggregates
 
-```sql
+```text
 SELECT column1, aggregate_function(column2)
 FROM table_name
 GROUP BY column1
@@ -459,7 +460,7 @@ A subquery that stands for a value has one column and at most one row. More rows
 
 ### Common Table Expressions (CTEs)
 
-```sql
+```text
 WITH cte_name AS (
     SELECT ...
 )
@@ -470,7 +471,7 @@ SELECT * FROM cte_name;
 ```sql
 -- Basic CTE
 WITH active_users AS (
-    SELECT * FROM users WHERE last_login > current_timestamp - interval '1 day'
+    SELECT * FROM users WHERE last_login > current_timestamp - CAST('1 day' AS INTERVAL)
 )
 SELECT * FROM active_users;
 
@@ -480,7 +481,7 @@ WITH
         SELECT user_id, COUNT(*) as count FROM posts GROUP BY user_id ORDER BY count DESC LIMIT 10
     ),
     recent_posts AS (
-        SELECT * FROM posts WHERE created_at > current_timestamp - interval '1 week'
+        SELECT * FROM posts WHERE created_at > current_timestamp - CAST('1 week' AS INTERVAL)
     )
 SELECT a.user_id, u.username, a.count
 FROM top_authors a
@@ -516,7 +517,7 @@ already on the way to it, and does not go on from there.
 
 ### Set Operations
 
-```sql
+```text
 SELECT ... UNION [ALL] SELECT ...;
 SELECT ... INTERSECT SELECT ...;
 SELECT ... EXCEPT SELECT ...;
@@ -556,7 +557,7 @@ there, and no expressions.
 
 ### Window Functions
 
-```sql
+```text
 SELECT
     column,
     window_function() OVER (
@@ -612,7 +613,7 @@ FROM metrics;
 
 ### BEGIN
 
-```sql
+```text
 BEGIN [TRANSACTION] [ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SERIALIZABLE}];
 ```
 
@@ -625,13 +626,13 @@ BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 
 ### COMMIT
 
-```sql
+```text
 COMMIT [TRANSACTION];
 ```
 
 ### ROLLBACK
 
-```sql
+```text
 ROLLBACK [TRANSACTION];
 ```
 
@@ -758,7 +759,7 @@ INSERT INTO events VALUES (
     '2024-03-25',
     '14:30:00',
     current_timestamp,
-    interval '2 hours 30 minutes'
+    CAST('2 hours 30 minutes' AS INTERVAL)
 );
 ```
 
@@ -822,22 +823,6 @@ CREATE TABLE articles (
 
 INSERT INTO articles VALUES (1, ARRAY['zig', 'database'], ARRAY[10, 20, 30]);
 SELECT tags[1] FROM articles WHERE id = 1;  -- 'zig'
-```
-
-### Enum Types
-
-```sql
-CREATE TYPE enum_name AS ENUM ('value1', 'value2', ...);
-```
-
-**Example:**
-```sql
-CREATE TYPE status AS ENUM ('pending', 'active', 'inactive');
-
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    status status DEFAULT 'pending'
-);
 ```
 
 ### Serial Types (Auto-increment)
@@ -1221,7 +1206,7 @@ too many digits for the template is shown as `#`.
 
 ### CREATE INDEX
 
-```sql
+```text
 CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] index_name
 ON table_name [USING method] (column1 [ASC|DESC], ...) [INCLUDE (column, ...)];
 ```
@@ -1234,7 +1219,7 @@ There are no partial indexes (`WHERE`) and no indexes of expressions.
 **Index methods:**
 - `BTREE` (default) — B+Tree index
 - `HASH`, `GIST` — The same as `BTREE`
-- `GIN` — Generalized Inverted Index for `@>` and `?` of arrays and JSONB, and for full-text search. It
+- `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, and for `@@` of full-text search. It
   has room for a few dozen different elements. An INSERT after that fails with `StorageError`
 
 **Examples:**
@@ -1254,13 +1239,13 @@ CREATE INDEX idx_posts_slug ON posts(slug) INCLUDE (title);
 -- GIN index (JSONB)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);
 
--- Concurrent creation (no table locks)
-CREATE INDEX CONCURRENTLY idx_large_table ON large_table(column);
+-- CONCURRENTLY is allowed and changes nothing: other statements wait
+CREATE INDEX CONCURRENTLY idx_large_table ON large_table(name);
 ```
 
 ### DROP INDEX
 
-```sql
+```text
 DROP INDEX [IF EXISTS] index_name;
 ```
 
@@ -1277,7 +1262,7 @@ REINDEX TABLE table_name;
 
 ### CREATE VIEW
 
-```sql
+```text
 CREATE [OR REPLACE] VIEW view_name AS
 SELECT ...;
 ```
@@ -1287,32 +1272,15 @@ SELECT ...;
 CREATE VIEW active_users AS
 SELECT id, username, email
 FROM users
-WHERE last_login > current_timestamp - interval '1 day';
+WHERE last_login > current_timestamp - CAST('1 day' AS INTERVAL);
 ```
 
-### CREATE MATERIALIZED VIEW
-
-```sql
-CREATE MATERIALIZED VIEW view_name AS
-SELECT ...;
-```
-
-**Example:**
-```sql
-CREATE MATERIALIZED VIEW user_stats AS
-SELECT user_id, COUNT(*) as post_count, SUM(views) as total_views
-FROM posts
-GROUP BY user_id;
-
--- Refresh when data changes
-REFRESH MATERIALIZED VIEW user_stats;
-```
+There are no materialized views. `CREATE TABLE ... AS SELECT` keeps the rows of a query.
 
 ### DROP VIEW
 
-```sql
+```text
 DROP VIEW [IF EXISTS] view_name;
-DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 ```
 
 ---
@@ -1321,7 +1289,7 @@ DROP MATERIALIZED VIEW [IF EXISTS] view_name;
 
 ### CREATE TRIGGER
 
-```sql
+```text
 CREATE [OR REPLACE] TRIGGER trigger_name
 {BEFORE | AFTER} {INSERT | UPDATE [OF column, ...] | DELETE | TRUNCATE}
 ON table_name
@@ -1357,7 +1325,7 @@ AS 'INSERT INTO price_log (product_id, old_price, new_price) VALUES (NEW.id, OLD
 
 ### DROP TRIGGER
 
-```sql
+```text
 DROP TRIGGER [IF EXISTS] trigger_name ON table_name;
 ```
 
@@ -1367,7 +1335,7 @@ DROP TRIGGER [IF EXISTS] trigger_name ON table_name;
 
 ### CREATE FUNCTION
 
-```sql
+```text
 CREATE [OR REPLACE] FUNCTION function_name(parameter type, ...)
 RETURNS type
 LANGUAGE sql
@@ -1391,13 +1359,13 @@ tables and columns of the query. A name that is not there is an error of the cal
 
 ### DROP FUNCTION
 
-```sql
+```text
 DROP FUNCTION [IF EXISTS] function_name;
 ```
 
 ## Row Level Security
 
-```sql
+```text
 ALTER TABLE table_name ENABLE ROW LEVEL SECURITY;
 
 CREATE POLICY policy_name ON table_name
@@ -1418,75 +1386,40 @@ see. Writing a row that is not allowed is an error (`RlsPolicyViolation`).
 - A condition can ask other tables. A policy that asks its own table is an error when it is used.
 - The policies hold for everybody, also for whoever made the table.
 
-```sql
+```text
 ALTER TABLE orders DISABLE ROW LEVEL SECURITY;
 DROP POLICY [IF EXISTS] policy_name ON table_name;
 ```
 
 ## System Catalog
 
-### Information Schema
+There is no `information_schema`, and none of the tables of `pg_catalog`. The shell has `.tables`,
+`.schema` and `.indexes`.
+
+### Settings
 
 ```sql
--- List tables
-SELECT table_name FROM information_schema.tables WHERE table_schema = 'public';
-
--- List columns
-SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'users';
-```
-
-### System Views
-
-```sql
--- Active connections
-SELECT * FROM pg_stat_activity;
-
--- Locks
-SELECT * FROM pg_locks WHERE NOT granted;
-
--- Configuration
 SHOW ALL;
 SET work_mem = '64MB';
 RESET work_mem;
 ```
 
----
-
-## SQL Conformance
-
-Silica implements SQL:2016 core features with PostgreSQL extensions:
-
-- ✅ E021: Basic data types and DML
-- ✅ E031: Identifiers
-- ✅ E061: Subqueries
-- ✅ E101: Basic data manipulation
-- ✅ F031: Basic schema manipulation
-- ✅ F051: Datetime types
-- ✅ F201: CAST function
-- ✅ F261: CASE expression
-- ✅ F401: JOIN
-- ✅ F850: ORDER BY
-- ✅ F851: LIMIT/OFFSET
-- ✅ T121: CTEs
-- ✅ T141: Window functions
-- ✅ T211: Triggers
-
-See [docs/conformance_test.zig](../src/sql/conformance_test.zig) for conformance tests.
+There are five: `work_mem`, `application_name`, `search_path`, `max_connections` and
+`statement_timeout`. They are kept and shown, and have no effect yet.
 
 ---
 
 ## Performance Tips
 
-1. **Use indexes wisely** — Index columns used in WHERE, JOIN, ORDER BY
-2. **Prepared statements** — 46x-52x faster than exec() for repeated queries
-3. **Batch DML in transactions** — Wrap multiple INSERTs/UPDATEs in single transaction
-4. **Analyze tables** — Run `ANALYZE table_name` after bulk loads
-5. **EXPLAIN queries** — Use `EXPLAIN ANALYZE` to understand query plans
+1. An index finds the rows of `column = value`, also with AND and OR between several, and those that
+   UNIQUE and foreign keys ask for. A GIN index does so for `@>` and `@@`. `<`, `>`, BETWEEN, LIKE,
+   ORDER BY and joins read the whole table.
+2. A prepared statement is parsed and planned once.
+3. Each commit waits for the disk, so put many INSERTs into one transaction.
+4. `EXPLAIN` shows the plan, but not which index a scan uses.
 
 ---
 
 ## See Also
 
-- [API Reference](API_REFERENCE.md) — Zig/C API documentation
-- [Getting Started](GETTING_STARTED.md) — Comprehensive tutorial
-- [Operations Guide](OPERATIONS_GUIDE.md) — Deployment, monitoring, tuning
+- [Getting Started](GETTING_STARTED.md)

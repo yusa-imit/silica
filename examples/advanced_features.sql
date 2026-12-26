@@ -1,16 +1,14 @@
 -- Advanced Silica Features Examples
 --
--- This file demonstrates production-grade features that distinguish Silica
--- from basic SQL databases: MVCC transactions, window functions, CTEs,
--- JSON operators, full-text search, and advanced indexing.
+-- This file shows isolation levels, window functions, CTEs, JSON operators,
+-- full-text search and kinds of indexes.
 --
 -- Run with: silica advanced_demo.db < examples/advanced_features.sql
 
 -- ══════════════════════════════════════════════════════════════════════════
--- 1. MVCC Transactions & Isolation Levels
+-- 1. Transactions & Isolation Levels
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Create accounts table for MVCC demonstration
 CREATE TABLE accounts (
     id INTEGER PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -23,7 +21,7 @@ INSERT INTO accounts (id, holder, balance) VALUES (1, 'Alice', 1000.00);
 INSERT INTO accounts (id, holder, balance) VALUES (2, 'Bob', 500.00);
 INSERT INTO accounts (id, holder, balance) VALUES (3, 'Charlie', 1500.00);
 
--- Transaction with snapshot isolation (default: READ COMMITTED)
+-- READ COMMITTED is the default
 BEGIN;
 UPDATE accounts SET balance = balance - 100 WHERE id = 1;
 UPDATE accounts SET balance = balance + 100 WHERE id = 2;
@@ -36,7 +34,6 @@ SELECT holder, balance FROM accounts ORDER BY id;
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 -- Query sees consistent snapshot throughout transaction
 SELECT COUNT(*), SUM(balance) FROM accounts;
--- Other concurrent transactions won't affect this snapshot
 COMMIT;
 
 -- ══════════════════════════════════════════════════════════════════════════
@@ -240,10 +237,10 @@ WHERE search_vector @@ to_tsquery('database | web')
 ORDER BY relevance DESC;
 
 -- ══════════════════════════════════════════════════════════════════════════
--- 6. Advanced Indexing (Hash, GiST, GIN)
+-- 6. Hash and GIN Indexes
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Hash index for exact-match queries
+-- Hash index for exact-match queries. It is kept as a B+Tree, like GIST.
 CREATE INDEX idx_accounts_holder_hash ON accounts USING HASH (holder);
 
 -- GIN index for JSONB containment queries
@@ -252,18 +249,15 @@ CREATE INDEX idx_products_specs_gin ON products USING GIN (specs);
 -- GIN index for full-text search
 CREATE INDEX idx_documents_search_gin ON documents USING GIN (search_vector);
 
--- GiST index for range queries (example with geometric types if supported)
--- CREATE INDEX idx_spatial_gist ON locations USING GIST (coordinates);
-
--- CREATE INDEX CONCURRENTLY (non-blocking index builds)
+-- CONCURRENTLY is allowed. All clients wait as with every other index.
 CREATE INDEX CONCURRENTLY idx_sales_date ON sales (sale_date);
 
 -- ══════════════════════════════════════════════════════════════════════════
--- 7. Materialized Views
+-- 7. Views and Tables from Queries
 -- ══════════════════════════════════════════════════════════════════════════
 
--- Create materialized view for expensive aggregation
-CREATE MATERIALIZED VIEW regional_sales_summary AS
+-- A view runs its query each time
+CREATE VIEW regional_sales AS
 SELECT
     region,
     COUNT(*) AS total_sales,
@@ -273,11 +267,10 @@ SELECT
 FROM sales
 GROUP BY region;
 
--- Query materialized view (fast, uses pre-computed results)
-SELECT * FROM regional_sales_summary ORDER BY revenue DESC;
+SELECT * FROM regional_sales ORDER BY revenue DESC;
 
--- Refresh materialized view after data changes
--- REFRESH MATERIALIZED VIEW regional_sales_summary;
+-- A table keeps the rows of now. There are no materialized views.
+CREATE TABLE regional_sales_2024 AS SELECT * FROM regional_sales;
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- 8. Set Operations (UNION, INTERSECT, EXCEPT)
@@ -370,13 +363,13 @@ WHERE o.status = 'shipped';
 -- ══════════════════════════════════════════════════════════════════════════
 
 -- This file demonstrates:
--- ✓ MVCC transactions with isolation levels
--- ✓ Window functions (ROW_NUMBER, RANK, LAG, LEAD, running totals)
+-- ✓ Transactions with isolation levels
+-- ✓ Window functions (ROW_NUMBER, RANK, DENSE_RANK)
 -- ✓ CTEs (simple, multiple, recursive)
 -- ✓ JSON/JSONB operators and indexing
 -- ✓ Full-text search with TSVECTOR/TSQUERY
--- ✓ Advanced index types (Hash, GiST, GIN)
--- ✓ Materialized views
+-- ✓ Hash and GIN indexes
+-- ✓ Views and CREATE TABLE AS
 -- ✓ Set operations (UNION, INTERSECT, EXCEPT)
 -- ✓ Comprehensive constraints (CHECK, UNIQUE, FOREIGN KEY)
 -- ✓ Query performance analysis (EXPLAIN, EXPLAIN ANALYZE)

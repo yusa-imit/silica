@@ -1,5 +1,9 @@
 # Silica Architecture Guide
 
+> **Much of this page is a plan.** It was written before the features were there, and names programs,
+> settings and functions that do not exist. [Getting Started](GETTING_STARTED.md) has what works today,
+> and [the README](../README.md#what-is-not-there) what does not.
+
 **Internal design, module structure, and implementation details**
 
 > **Version**: v0.12 (Phase 12: Production Readiness)

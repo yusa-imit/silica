@@ -1,5 +1,9 @@
 # Silica — Product Requirements Document
 
+> **Much of this page is a plan.** It was written before the features were there, and names programs,
+> settings and functions that do not exist. [Getting Started](GETTING_STARTED.md) has what works today,
+> and [the README](../README.md#what-is-not-there) what does not.
+
 > A full-featured relational database engine written in Zig — dual-mode (embedded + client-server), MVCC concurrency, full SQL:2016, streaming replication.
 
 **Version:** 0.2

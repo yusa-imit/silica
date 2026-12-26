@@ -1,287 +1,145 @@
 # Silica
 
-**Production-grade embedded relational database engine written in Zig**
-
-Silica is a full-featured RDBMS inspired by SQLite and PostgreSQL, offering both embedded (in-process) and client-server modes with complete SQL:2016 support, ACID transactions, and streaming replication.
+A relational database in one file, written in Zig. A program can use it as a library, and
+`silica server` serves it to PostgreSQL clients.
 
 [![CI](https://github.com/yusa-imit/silica/workflows/CI/badge.svg)](https://github.com/yusa-imit/silica/actions)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/zig-0.17.x-orange.svg)](https://ziglang.org)
 
----
+> **Silica is experimental.** Do not keep data in it that you have nowhere else, and expect the file
+> format to change again.
+>
+> **Versions 1.0.0 and 1.0.1 lose data**, even without a crash. That is fixed on `main`, which is not
+> released yet. See [Known Issues](docs/KNOWN_ISSUES.md).
 
-## ✨ Features
+Its SQL follows PostgreSQL. What Silica cannot do is meant to be an error and not a wrong answer: CI
+runs random statements in Silica and in PostgreSQL 16, and one different answer makes it fail.
 
-### Database Engine
-- **Storage Engine**: B+Tree indexes, buffer pool with LRU eviction, 4KB pages (configurable 512B-64KB)
-- **Transaction Manager**: MVCC with snapshot isolation, WAL for durability, ACID guarantees
-- **SQL Support**: Full SQL:2016 compliance — DDL, DML, joins, subqueries, CTEs, window functions, triggers, views
-- **Data Types**: INTEGER, TEXT, REAL, BLOB, DATE, TIME, TIMESTAMP, INTERVAL, NUMERIC, UUID, JSON, ARRAY, ENUM
-- **Indexes**: B+Tree (primary), hash, GiST, GIN, concurrent index creation
-- **Full-Text Search**: TSVECTOR/TSQUERY with GIN indexes, ranking functions
-- **JSON/JSONB**: Binary storage, operators (`->`, `->>`, `@>`, `?`), path queries
+## What Works
 
-### Concurrency & Isolation
-- **MVCC**: Multi-version concurrency control for high read throughput
-- **Isolation Levels**: READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE (SSI)
-- **Locking**: Row-level and table-level locks, deadlock detection
-- **VACUUM**: Automatic dead tuple reclamation, free space map
+- **Statements**: SELECT with inner and outer joins, subqueries, recursive CTEs, window functions,
+  GROUPING SETS, UNION, INTERSECT and EXCEPT. INSERT with ON CONFLICT and RETURNING, UPDATE, DELETE,
+  MERGE, COPY from and to a file.
+- **Types**: INTEGER (64 bits), REAL, NUMERIC, BOOLEAN, TEXT, VARCHAR, BLOB, DATE, TIME, TIMESTAMP,
+  INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY and arrays.
+- **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
+  generated columns, domains.
+- **Schema**: views that can be written to, triggers and functions in SQL, row-level security policies,
+  CREATE TABLE AS, and ALTER TABLE for columns, defaults and NOT NULL.
+- **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
+  [What a Commit Promises](#what-a-commit-promises).
+- **Indexes** for `column = value`, and GIN indexes for `@>` and `@@`. PRIMARY KEY and UNIQUE have one.
+- **Server**: version 3 of PostgreSQL's protocol, with psql and the drivers for Python. See
+  [What the Server Supports](docs/GETTING_STARTED.md#what-the-server-supports).
+- **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`, and a browser with
+  `silica --tui mydb.db`.
 
-### Server Mode (PostgreSQL Wire Protocol v3)
-- **Client-Server**: TCP server with async I/O, connection pooling
-- **Wire Protocol**: PostgreSQL-compatible — works with `psql`, `pgcli`, libpq, JDBC, etc.
-- **Authentication**: SCRAM-SHA-256, MD5, trust
-- **TLS**: Encrypted connections
-- **Authorization**: Role-based access control (RBAC), row-level security (RLS)
+## What Is Not There
 
-### Replication
-- **Streaming Replication**: WAL-based physical replication
-- **High Availability**: Automatic failover, replica promotion, cascading replication
-- **Synchronous/Async**: Configurable replication modes
-- **Base Backup**: `pg_basebackup`-compatible initial sync
+- **No passwords, no TLS, no privileges.** Everyone who can reach the port of the server can read and
+  write everything. It listens on 127.0.0.1 unless `--host` says otherwise. CREATE ROLE, GRANT and
+  REVOKE are read and change nothing.
+- **One transaction at a time.** While a client of the server has one open, the statements of the
+  others wait up to five seconds and then fail.
+- **No replication, no failover, no recovery to a point in time.** There is code for parts of it that
+  nothing uses.
+- **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
+  GIN index has room for a few dozen different elements, and an INSERT after that fails.
+- **SQL that is an error**: `::` casts, `DATE '2026-01-31'` (write `CAST('2026-01-31' AS DATE)`),
+  time zones, temporary tables, sequences, schemas, materialized views, enum types, indexes
+  on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, UPDATE with FROM,
+  DELETE with USING, PREPARE, COMMENT, LISTEN, `information_schema` and most of `pg_catalog`.
+- **A statement that fails in a transaction does not end it.** COMMIT keeps what the others did. In
+  PostgreSQL it would undo all of them.
+- **No interface for C** or other languages. They can use the server.
 
-### Operational Tools
-- **EXPLAIN ANALYZE**: Query plan visualization with runtime statistics
-- **VACUUM**: Manual and auto-vacuum for space reclamation
-- **REINDEX**: Rebuild indexes concurrently
-- **Monitoring**: `pg_stat_activity`, `pg_locks` views
-- **Configuration**: `silica.conf` file, `SET`/`SHOW`/`RESET` SQL commands
+## A Database in Your Program
 
----
+```
+zig fetch --save git+https://github.com/yusa-imit/silica
+```
 
-## 🚀 Quick Start
+In `build.zig`:
 
-### Embedded Mode (In-Process)
+```zig build.zig
+const silica = b.dependency("silica", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("silica", silica.module("silica"));
+```
+
+And in the program, which is [`examples/embedded.zig`](examples/embedded.zig):
 
 ```zig
 const std = @import("std");
 const silica = @import("silica");
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    var buffer: [256]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    try printUsers(init.io, init.gpa, "myapp.db", &stdout.interface);
+    try stdout.interface.flush();
+}
 
-    // Open database (creates if not exists)
-    var db = try silica.Database.open(init.io, allocator, "myapp.db", .{});
+/// Opens the database at `path`, and makes it if there is none.
+fn printUsers(io: std.Io, gpa: std.mem.Allocator, path: []const u8, out: *std.Io.Writer) !void {
+    var db = try silica.Database.open(io, gpa, path, .{});
     defer db.close();
+    try run(&db, "CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, name TEXT NOT NULL)");
 
-    // Execute SQL
-    _ = try db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", .{});
-    _ = try db.exec("INSERT INTO users (id, name) VALUES (?, ?)", .{ 1, "Alice" });
-
-    // Query with iteration
-    var result = try db.exec("SELECT id, name FROM users WHERE id = ?", .{1});
-    defer result.deinit();
-
-    if (result.rows) |*rows| {
-        while (try rows.next()) |row| {
-            defer row.deinit();
-            const id = row.values[0].integer;
-            const name = row.values[1].text;
-            std.debug.print("User: id={}, name={s}\n", .{ id, name });
-        }
+    // A value goes in as a parameter, never as a part of the text of the statement
+    var insert = try db.prepare(gpa, "INSERT INTO users (name) VALUES ($1)");
+    defer insert.close();
+    for ([_][]const u8{ "Alice", "Bob" }) |name| {
+        try insert.bind(0, .{ .text = name });
+        var result = try insert.execute();
+        result.close(gpa);
     }
+
+    var users = try db.exec("SELECT id, name FROM users ORDER BY id");
+    defer users.close(gpa);
+    while (try users.rows.?.next()) |next| {
+        var row = next;
+        defer row.deinit();
+        try out.print("{d} {s}\n", .{ row.values[0].integer, row.values[1].text });
+    }
+}
+
+/// For a statement whose result does not matter. It can still fail.
+fn run(db: *silica.Database, sql: []const u8) !void {
+    var result = try db.exec(sql);
+    result.close(db.allocator);
 }
 ```
 
-**Build:**
-```bash
-# Add to build.zig.zon
-.dependencies = .{
-    .silica = .{
-        .url = "https://github.com/yusa-imit/silica/archive/v1.0.0.tar.gz",
-        .hash = "...",
-    },
-},
+Threads can share a `Database`, but the rows of a query are read from the file while you ask for them.
+Use `Database.acquire` around a query and its rows if other threads write at the same time.
 
-# Add to build.zig
-const silica = b.dependency("silica", .{});
-exe.root_module.addImport("silica", silica.module("silica"));
-```
+## The Program
 
-### Server Mode (Client-Server)
-
-**Start server:**
-```bash
-silica server --port 5433 /var/lib/silica/mydb.db
-```
-
-**Connect with psql:**
-```bash
-psql -h localhost -p 5433 -U postgres
-```
-
-**Connect with libpq (C):**
-```c
-#include <libpq-fe.h>
-
-PGconn *conn = PQconnectdb("host=localhost port=5433 user=postgres dbname=mydb");
-PGresult *res = PQexec(conn, "SELECT * FROM users");
-// ... process results
-PQclear(res);
-PQfinish(conn);
-```
-
----
-
-## 📦 Installation
-
-### From Source (Zig 0.17.1 or later 0.17.x required)
+It needs Zig 0.17.1 or a later 0.17.x. There are no packages for `apt` or `brew`.
 
 ```bash
 git clone https://github.com/yusa-imit/silica.git
 cd silica
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 sudo cp zig-out/bin/silica /usr/local/bin/
 ```
 
-### Zig Package Manager
-
-Add to your `build.zig.zon`:
-```zig
-.dependencies = .{
-    .silica = .{
-        .url = "https://github.com/yusa-imit/silica/archive/v0.3.0.tar.gz",
-        .hash = "<hash from zig fetch>",
-    },
-},
-```
-
-Then in `build.zig`:
-```zig
-const silica = b.dependency("silica", .{});
-exe.root_module.addImport("silica", silica.module("silica"));
-```
-
-### System Packages (Coming Soon)
+The shell reads statements from the terminal or from a file:
 
 ```bash
-# Debian/Ubuntu
-sudo apt install silica
-
-# macOS (Homebrew)
-brew install silica
-
-# Arch Linux
-yay -S silica
+silica mydb.db
+silica mydb.db < examples/quickstart.sql
 ```
 
----
-
-## 📚 Documentation
-
-- **[Getting Started Guide](docs/GETTING_STARTED.md)** — Comprehensive tutorial for embedded and server modes
-- **[API Reference](docs/API_REFERENCE.md)** — Zig embedded API documentation
-- **[SQL Reference](docs/SQL_REFERENCE.md)** — Supported SQL statements, functions, operators
-- **[Operations Guide](docs/OPERATIONS_GUIDE.md)** — Backup, restore, replication, monitoring, tuning
-- **[Configuration](docs/CONFIGURATION.md)** — silica.conf file format, SET/SHOW/RESET commands
-- **[Architecture Guide](docs/ARCHITECTURE.md)** — Internal design, storage format, query processing
-- **[PRD](docs/PRD.md)** — Product requirements document (full feature list)
-
----
-
-## 🛠️ Development
-
-### Build & Test
+The server serves one file. It ignores the name of the user and of the database:
 
 ```bash
-# Build (debug)
-zig build
-
-# Build (release)
-zig build -Doptimize=ReleaseSafe
-
-# Run tests
-zig build test
-
-# Run benchmarks
-zig build bench
-
-# Run TPC-C benchmark
-zig build tpcc
-
-# Run TPC-H benchmark
-zig build tpch
-
-# Cross-compile for Linux
-zig build -Dtarget=x86_64-linux -Doptimize=ReleaseSafe
+silica server --port 5433 mydb.db
+psql -h localhost -p 5433 -U me mydb
 ```
 
-### Interactive Shell (Embedded Mode)
-
-```bash
-zig build run -- mydb.db
-```
-
-```sql
-silica> CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, price REAL);
-silica> INSERT INTO products VALUES (1, 'Widget', 19.99);
-silica> SELECT * FROM products;
-┌────┬─────────┬───────┐
-│ id │  name   │ price │
-├────┼─────────┼───────┤
-│  1 │ Widget  │ 19.99 │
-└────┴─────────┴───────┘
-```
-
-### TUI Database Browser
-
-```bash
-zig build run -- --tui mydb.db
-```
-
-Navigate with arrow keys, press `Enter` to view table contents, `q` to quit.
-
----
-
-## 🏗️ Architecture
-
-Silica is organized into six layers:
-
-1. **Client Layer**: Zig API, C FFI, PostgreSQL wire protocol v3
-2. **SQL Frontend**: Tokenizer → Parser → Semantic Analyzer
-3. **Query Engine**: Planner → Cost-based Optimizer → Volcano Executor
-4. **Transaction Manager**: WAL, MVCC, Lock Manager, Snapshot Isolation
-5. **Storage Engine**: B+Tree, Buffer Pool, Page Manager, Overflow Pages
-6. **OS Layer**: File I/O, fsync, mmap (optional)
-
-### File Format
-
-- **Magic bytes**: `SLCA` (Silica)
-- **Page size**: 4096 bytes (default, configurable 512-65536)
-- **Page types**: header, internal, leaf, overflow, free
-- **Checksums**: CRC32C on every page
-- **Single-file database**: `mydb.db`, and `mydb.db-wal` while it is open
-
-### Storage Layout
-
-```
-Database File (mydb.db):
-┌─────────────────────────────────────────┐
-│ File Header (Page 0)                    │ ← Magic, version, page_size, root_page
-├─────────────────────────────────────────┤
-│ B+Tree Root Page (Page 1)               │ ← Root of catalog B+Tree
-├─────────────────────────────────────────┤
-│ B+Tree Internal/Leaf Pages              │ ← Table data, indexes
-├─────────────────────────────────────────┤
-│ Overflow Pages                          │ ← Large rows (>page_size/4)
-├─────────────────────────────────────────┤
-│ Free Pages (linked list)                │ ← Available for reuse
-└─────────────────────────────────────────┘
-
-WAL File (mydb.db-wal):
-┌─────────────────────────────────────────┐
-│ WAL Header                              │ ← Magic, version, salts
-├─────────────────────────────────────────┤
-│ Frame 1: [page_id, data, checksum]     │ ← Write-ahead log entry
-├─────────────────────────────────────────┤
-│ Frame 2: [page_id, data, checksum]     │
-│ ...                                     │
-└─────────────────────────────────────────┘
-```
-
----
-
-## 💾 What a Commit Promises
+## What a Commit Promises
 
 A statement outside a transaction, or a COMMIT, returns when its changes are in `mydb.db-wal` and the
 operating system has reported them as written to the disk. With the default settings:
@@ -322,105 +180,32 @@ Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where 
 `OpenOptions.wal_mode = false` brings the old behaviour back for data that can be made again. A commit
 is then only in memory, and a process that is killed can lose all of it or leave a damaged file.
 
----
+## Tests
 
-## 🔬 Testing & Certification
+| Command | What it does |
+|---|---|
+| `zig build test` | All tests that need nothing but Zig, and the examples |
+| `zig build test-postgres` | Runs random statements here and in the PostgreSQL of this machine, and compares every answer |
+| `zig build test-sqllogictest` | Runs files of SQLite's collection of queries. Syntax that Silica does not have counts as refused, not as wrong |
+| `zig build test-sqlite` | Compares random sessions with SQLite, with reopened files between them |
+| `zig build test-kill` | Kills processes at 200 random moments and compares what is left with SQLite |
+| `zig build bench` | Measures single operations. `tpcc` and `tpch` are small versions of these benchmarks |
 
-Silica has comprehensive test coverage across all layers:
+Other tests let every write and every fsync fail, and open the files that a power cut can leave at every
+write.
 
-- **Unit Tests**: 2766 tests covering all modules (storage, SQL, transactions, server, replication)
-- **Fuzz Tests**: 67 tests for storage, tokenizer, parser, wire protocol, WAL
-- **SQL Conformance**: 35 tests validating SQL:2016 compliance
-- **TPC-C**: OLTP benchmark (new-order, payment transactions)
-- **TPC-H**: OLAP benchmark (Q1, Q3, Q6 queries)
-- **Jepsen-style**: 19 distributed consistency tests (isolation levels, replication)
-- **Crash Recovery**: `zig build test-kill` kills processes at 200 random moments and compares what is
-  left with SQLite. Other tests let every write and fsync fail, and open the files that a power cut
-  can leave at every write
-- **PostgreSQL**: `zig build test-postgres` writes random statements, runs them in Silica and in a
-  PostgreSQL of this machine, and compares every answer. An error is counted apart from a wrong
-  answer, and CI fails on a single wrong one
-- **sqllogictest**: `zig build test-sqllogictest` runs files of SQLite's collection and compares the
-  answers. A query with syntax that Silica does not have counts as refused
+## Documentation
 
-Run all tests:
-```bash
-zig build test  # 2766 tests
-```
+- [Known Issues](docs/KNOWN_ISSUES.md): what is wrong in the released versions, and how to look at a
+  file of theirs
+- [Changelog](CHANGELOG.md)
+- [Getting Started](docs/GETTING_STARTED.md) and [SQL Reference](docs/SQL_REFERENCE.md)
+- [Architecture](docs/ARCHITECTURE_GUIDE.md)
 
----
+The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md), the
+[settings](docs/CONFIGURATION.md) and the [product document](docs/PRD.md) tell a lot of what is planned
+as if it were there. This page is the one to trust.
 
-## 🚧 Project Status
+## License
 
-**Current Version**: v0.3.0 (Phase 3: WAL & Basic Transactions)
-
-**Development Phase**: Phase 12 — Production Readiness
-
-### Completed Features ✅
-- ✅ Storage Engine (B+Tree, buffer pool, overflow pages)
-- ✅ SQL Parser & Analyzer (DDL, DML, joins, subqueries, CTEs, window functions)
-- ✅ Query Optimizer (cost-based, join reordering, index selection)
-- ✅ Transaction Manager (WAL, MVCC, snapshot isolation, savepoints)
-- ✅ Concurrency Control (row/table locks, deadlock detection)
-- ✅ Advanced SQL (views, triggers, JSON/JSONB, full-text search)
-- ✅ Server Mode (PostgreSQL wire protocol v3, TLS, RBAC)
-- ✅ Replication (streaming, synchronous/async, failover)
-- ✅ Operational Tools (EXPLAIN, VACUUM, REINDEX, monitoring)
-- ✅ Testing & Certification (fuzz, conformance, TPC-C, TPC-H, Jepsen)
-
-### In Progress 🚧
-- 🚧 Documentation & Packaging (Milestone 25)
-- 🚧 System packages (deb, rpm, brew)
-
-### Known Limitations 🚧
-- **SERIALIZABLE + Concurrent UPDATEs** ([Issue #20](https://github.com/yusa-imit/silica/issues/20)): Single-version storage architecture causes NoRows errors during concurrent UPDATEs. Use READ COMMITTED or REPEATABLE READ for high-concurrency workloads. Fix planned in Milestone 26+ (multi-version storage).
-- **Multi-Row INSERT** ([Issue #1](https://github.com/yusa-imit/silica/issues/1)): DuplicateKey errors in some edge cases. Workarounds in place.
-
-See [KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) for full details and workarounds.
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
-### Development Setup
-
-1. Install Zig 0.17.1 or later 0.17.x from [ziglang.org](https://ziglang.org/download/)
-2. Clone the repository: `git clone https://github.com/yusa-imit/silica.git`
-3. Build and test: `zig build && zig build test`
-4. Ensure all tests pass before submitting a PR
-
-### Coding Standards
-
-- **Naming**: camelCase for functions/variables, PascalCase for types, SCREAMING_SNAKE for constants
-- **Error handling**: Explicit error unions, never `catch unreachable` in production
-- **Memory**: Arena allocators for request-scoped work, GPA for long-lived allocations
-- **Testing**: TDD — write failing tests first, then implement
-- **Comments**: Only where logic is non-obvious
-
----
-
-## 📄 License
-
-MIT License — see [LICENSE](LICENSE) for details.
-
----
-
-## 🙏 Acknowledgments
-
-- **SQLite**: Inspiration for embedded database design and single-file format
-- **PostgreSQL**: SQL feature set, wire protocol, MVCC architecture
-- **Zig**: Memory safety, compile-time execution, cross-compilation
-
----
-
-## 📬 Contact
-
-- **Author**: Yusa ([@yusa-imit](https://github.com/yusa-imit))
-- **Repository**: [github.com/yusa-imit/silica](https://github.com/yusa-imit/silica)
-- **Issues**: [github.com/yusa-imit/silica/issues](https://github.com/yusa-imit/silica/issues)
-
----
-
-**Built with ❤️ in Zig**
+MIT, see [LICENSE](LICENSE).

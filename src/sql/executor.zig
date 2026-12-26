@@ -15,6 +15,7 @@
 //!   Values   — literal row set (INSERT VALUES)
 
 const std = @import("std");
+const build_options = @import("build_options");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate.zig");
@@ -48,6 +49,10 @@ const value_key = @import("value_key.zig");
 const mvcc_mod = @import("../tx/mvcc.zig");
 const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
+
+/// The answer of `version()`.
+const version_text = "Silica " ++ build_options.version ++ " on Zig " ++
+    @import("builtin").zig_version_string;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -2366,7 +2371,7 @@ fn evalBuiltin(
     // System information functions
     if (std.ascii.eqlIgnoreCase(fc.name, "version")) {
         if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, "Silica 1.0.1 on Zig 0.17") };
+        return Value{ .text = try allocator.dupe(u8, version_text) };
     }
 
     if (std.ascii.eqlIgnoreCase(fc.name, "current_user")) {
@@ -18024,7 +18029,7 @@ test "version() returns text starting with 'Silica'" {
     defer result.free(allocator);
 
     try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.startsWith(u8, result.text, "Silica"));
+    try std.testing.expectEqualStrings(version_text, result.text);
 }
 
 test "version() with arguments should fail" {

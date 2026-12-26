@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
   of large numbers was wrong in the last ones.
 - `CREATE TEMP TABLE` is an error. It made a table like any other, which stayed.
+- `silica --version`, the shell and `version()` say the version of the package. The first two said 1.0.0
+  in version 1.0.1.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
 - **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
   `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
@@ -202,6 +204,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL's names of the types: `BIGINT`, `SMALLINT`, `INT2`, `INT4`, `INT8`, `DOUBLE PRECISION`,
   `FLOAT`, `FLOAT8`, `CHARACTER VARYING(n)`, `BOOL`, `BYTEA` and `TIMESTAMP WITHOUT TIME ZONE`. An
   INTEGER has 64 bits by each of its names.
+- A column can be called `count`, `sum`, `min`, `max`, `avg`, `rank`, `row`, `exists`, `copy` and so on
+  without quotes, as in PostgreSQL. In an expression, such a name was a syntax error.
+- `silica.Database`, `Value`, `Row`, `PreparedStatement`, `QueryResult` and `version` are at the top of
+  the module.
 - `Database.backup(path)` writes a copy of the database to a new file, also of one in memory.
 - **WAL checkpoint retention callback** (`Wal.setRetentionCallback`/`clearRetentionCallback`,
   plan 001 item 1) — `checkpoint()` now flushes committed pages to the main DB file

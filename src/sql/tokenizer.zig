@@ -349,7 +349,7 @@ pub const TokenType = enum {
     invalid,
 
     pub fn isKeyword(self: TokenType) bool {
-        return @backingInt(self) >= @backingInt(TokenType.kw_create) and
+        return @backingInt(self) >= @backingInt(TokenType.kw_copy) and
             @backingInt(self) <= @backingInt(TokenType.kw_false);
     }
 };

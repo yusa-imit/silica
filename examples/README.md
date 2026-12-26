@@ -54,19 +54,18 @@ A complete SQL tutorial covering:
 silica tutorial.db < tutorial.sql
 ```
 
-### `advanced_features.sql` — Production-Grade Features ✨ **NEW**
+### `advanced_features.sql`: more of the SQL
 
-Showcases Silica's unique production capabilities:
-- **MVCC Transactions**: Snapshot isolation, REPEATABLE READ, SERIALIZABLE
-- **Window Functions**: ROW_NUMBER, RANK, LAG, LEAD, running totals with frames
-- **Recursive CTEs**: Organizational hierarchies, graph traversal
-- **JSON/JSONB**: Operators (->>, @>, ?), indexing with GIN
-- **Full-Text Search**: TSVECTOR, TSQUERY, ts_rank ranking
-- **Advanced Indexes**: Hash, GiST, GIN, CREATE INDEX CONCURRENTLY
-- **Materialized Views**: Pre-computed aggregations
-- **Set Operations**: UNION, INTERSECT, EXCEPT
-- **Comprehensive Constraints**: CHECK, UNIQUE, FOREIGN KEY with CASCADE
-- **Performance Analysis**: EXPLAIN, EXPLAIN ANALYZE with runtime stats
+- Isolation levels
+- Window functions: ROW_NUMBER, RANK, DENSE_RANK
+- WITH, also recursive
+- JSON and JSONB with `->`, `->>`, `@>` and `?`
+- Full-text search with TSVECTOR, TSQUERY and ts_rank
+- HASH and GIN indexes
+- Views and CREATE TABLE AS
+- UNION, INTERSECT and EXCEPT
+- CHECK, UNIQUE and foreign keys with CASCADE
+- EXPLAIN and EXPLAIN ANALYZE
 
 **Run:**
 ```bash
@@ -79,17 +78,15 @@ silica> .read advanced_features.sql
 
 **Clean up:**
 ```bash
-rm -f quickstart.db tutorial_simple.db tutorial.db advanced_demo.db *.db-wal *.db-shm
+rm -f quickstart.db tutorial_simple.db tutorial.db advanced_demo.db *.db-wal
 ```
 
-## Code Examples (Coming Soon)
+## Zig Examples
 
-Future additions will include:
-- Embedded API examples (Zig)
-- C FFI examples
-- Server mode examples
-- Replication setup examples
-- Performance benchmarking scripts
+- [`embedded.zig`](embedded.zig): a whole program with a database, as the README shows it
+- [`guide.zig`](guide.zig): the functions of [Getting Started](../docs/GETTING_STARTED.md)
+
+`zig build test-examples` runs everything here, and the statements of the documents. CI does too.
 
 ## Contributing Examples
 
@@ -101,7 +98,5 @@ Have a useful example? Contributions welcome! Please ensure:
 
 ## See Also
 
-- [SQL Reference](../docs/SQL_REFERENCE.md) — Complete SQL syntax guide
-- [API Reference](../docs/API_REFERENCE.md) — Embedded API documentation
-- [Getting Started Guide](../docs/GETTING_STARTED.md) — Installation and setup
-- [Operations Guide](../docs/OPERATIONS_GUIDE.md) — Backup, monitoring, tuning
+- [Getting Started](../docs/GETTING_STARTED.md)
+- [SQL Reference](../docs/SQL_REFERENCE.md)
