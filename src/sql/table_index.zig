@@ -17,21 +17,42 @@ const Value = @import("executor.zig").Value;
 /// Tables number their rows with a u64.
 const row_key_length = 8;
 
-/// The part of a key that stands for the values. Equal values have the same one, and no other key
-/// begins with it. A value that is too long for a key is shortened to its beginning and a hash.
-pub fn keyOf(gpa: Allocator, pool: *const BufferPool, values: []const Value) ![]u8 {
-    const key = try value_key.ofRow(gpa, values);
-    errdefer gpa.free(key);
-    const key_max = btree.maxKeySize(pool.pager.page_size) - row_key_length;
+/// The part of a key that stands for the values of the first columns of an index with
+/// `column_count` columns. Equal values have the same one, and no other key begins with it. A value
+/// that is too long for its share is shortened to its beginning and a hash.
+pub fn keyOf(
+    gpa: Allocator,
+    pool: *const BufferPool,
+    values: []const Value,
+    column_count: usize,
+) ![]u8 {
+    assert(values.len > 0 and values.len <= column_count);
+    const share = keyMax(pool) / column_count;
     // Shorter than a shortened one, so that it cannot be the beginning of it.
-    const whole_max = key_max - Sha256.digest_length;
-    if (key.len <= whole_max) return key;
+    const whole_max = share - Sha256.digest_length;
+    var key: std.ArrayList(u8) = .empty;
+    errdefer key.deinit(gpa);
+    for (values) |value| {
+        const start = key.items.len;
+        try value_key.append(gpa, &key, value);
+        const own = key.items[start..];
+        if (own.len <= whole_max) continue;
+        var hash: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(own, &hash, .{});
+        key.shrinkRetainingCapacity(start + whole_max);
+        try key.appendSlice(gpa, &hash);
+    }
+    return key.toOwnedSlice(gpa);
+}
 
-    const short = try gpa.alloc(u8, key_max);
-    @memcpy(short[0..whole_max], key[0..whole_max]);
-    Sha256.hash(key, short[whole_max..][0..Sha256.digest_length], .{});
-    gpa.free(key);
-    return short;
+fn keyMax(pool: *const BufferPool) usize {
+    return btree.maxKeySize(pool.pager.page_size) - row_key_length;
+}
+
+/// How many columns an index can have. Each needs room for a hash and for the beginning of a value.
+/// PostgreSQL has the same limit for all but the smallest pages.
+pub fn columnCountMax(pool: *const BufferPool) usize {
+    return @min(32, keyMax(pool) / (Sha256.digest_length + 8));
 }
 
 pub fn insert(
@@ -62,8 +83,8 @@ pub fn delete(
     tree.delete(whole) catch |err| if (err != error.KeyNotFound) return err;
 }
 
-/// The keys of the rows that have the values of `key`, at most `count_max` of them. Each is owned
-/// by the caller.
+/// The keys of the rows whose first values are those of `key`, at most `count_max` of them. Each is
+/// owned by the caller.
 pub fn findRows(
     gpa: Allocator,
     pool: *BufferPool,
@@ -86,7 +107,8 @@ pub fn findRows(
         defer gpa.free(entry.key);
         defer gpa.free(entry.value);
         if (!std.mem.startsWith(u8, entry.key, key)) break;
-        const row_key = try gpa.dupe(u8, entry.key[key.len..]);
+        if (entry.key.len < key.len + row_key_length) return error.InvalidIndexEntry;
+        const row_key = try gpa.dupe(u8, entry.key[entry.key.len - row_key_length ..]);
         errdefer gpa.free(row_key);
         try row_keys.append(gpa, row_key);
     }

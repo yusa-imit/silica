@@ -21900,10 +21900,10 @@ test "BitmapAndOp with two inputs partial overlap" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("alice" ++ "row_1", "");
-    try tree1.insert("bob" ++ "row_2", "");
-    try tree1.insert("charlie" ++ "row_3", "");
-    try tree1.insert("david" ++ "row_4", "");
+    try tree1.insert("alice" ++ "row_0001", "");
+    try tree1.insert("bob" ++ "row_0002", "");
+    try tree1.insert("charlie" ++ "row_0003", "");
+    try tree1.insert("david" ++ "row_0004", "");
 
     // Create second index with keys: [bob, charlie, eve, frank]
     var path2_buf: [512]u8 = undefined;
@@ -21924,10 +21924,10 @@ test "BitmapAndOp with two inputs partial overlap" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("bob" ++ "row_2", "");
-    try tree2.insert("charlie" ++ "row_3", "");
-    try tree2.insert("eve" ++ "row_5", "");
-    try tree2.insert("frank" ++ "row_6", "");
+    try tree2.insert("bob" ++ "row_0002", "");
+    try tree2.insert("charlie" ++ "row_0003", "");
+    try tree2.insert("eve" ++ "row_0005", "");
+    try tree2.insert("frank" ++ "row_0006", "");
 
     // Create BitmapIndexScanOp for first index
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
@@ -21979,9 +21979,9 @@ test "BitmapOrOp with two inputs partial overlap" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("alice" ++ "row_1", "");
-    try tree1.insert("bob" ++ "row_2", "");
-    try tree1.insert("charlie" ++ "row_3", "");
+    try tree1.insert("alice" ++ "row_0001", "");
+    try tree1.insert("bob" ++ "row_0002", "");
+    try tree1.insert("charlie" ++ "row_0003", "");
 
     // Create second index with keys: [bob, charlie, david, eve]
     var path2_buf: [512]u8 = undefined;
@@ -22002,10 +22002,10 @@ test "BitmapOrOp with two inputs partial overlap" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("bob" ++ "row_2", "");
-    try tree2.insert("charlie" ++ "row_3", "");
-    try tree2.insert("david" ++ "row_4", "");
-    try tree2.insert("eve" ++ "row_5", "");
+    try tree2.insert("bob" ++ "row_0002", "");
+    try tree2.insert("charlie" ++ "row_0003", "");
+    try tree2.insert("david" ++ "row_0004", "");
+    try tree2.insert("eve" ++ "row_0005", "");
 
     // Create BitmapIndexScanOp for first index
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
@@ -22024,8 +22024,8 @@ test "BitmapOrOp with two inputs partial overlap" {
     defer result.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0002", result.items[1]);
 }
 
 test "BitmapAndOp with three inputs all common" {
@@ -22129,7 +22129,7 @@ test "BitmapAndOp with three inputs all common" {
 test "BitmapOrOp with three disjoint sets" {
     const allocator = std.testing.allocator;
 
-    // Index 1: key "a" -> row_key "row_1"
+    // Index 1: key "a" -> row_key "row_0001"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22154,9 +22154,9 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("a" ++ "row_1", "");
+    try tree1.insert("a" ++ "row_0001", "");
 
-    // Index 2: key "b" -> row_key "row_2"
+    // Index 2: key "b" -> row_key "row_0002"
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_disjoint_2.db", .{dir_path});
 
@@ -22175,9 +22175,9 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("b" ++ "row_2", "");
+    try tree2.insert("b" ++ "row_0002", "");
 
-    // Index 3: key "c" -> row_key "row_3"
+    // Index 3: key "c" -> row_key "row_0003"
     var path3_buf: [512]u8 = undefined;
     const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_or_disjoint_3.db", .{dir_path});
 
@@ -22196,7 +22196,7 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool3.deinit();
 
     var tree3 = BTree.init(&pool3, index_root3);
-    try tree3.insert("c" ++ "row_3", "");
+    try tree3.insert("c" ++ "row_0003", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
@@ -22215,9 +22215,9 @@ test "BitmapOrOp with three disjoint sets" {
 
     // OR should return all three distinct row_keys
     try std.testing.expectEqual(@as(usize, 3), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result.items[1]);
-    try std.testing.expectEqualSlices(u8, "row_3", result.items[2]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0002", result.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0003", result.items[2]);
 }
 
 test "BitmapAndOp with single input returns input unchanged" {
@@ -22247,8 +22247,8 @@ test "BitmapAndOp with single input returns input unchanged" {
     defer pool.deinit();
 
     var tree = BTree.init(&pool, index_root);
-    try tree.insert("key1" ++ "row_1", "");
-    try tree.insert("key2" ++ "row_2", "");
+    try tree.insert("key1" ++ "row_0001", "");
+    try tree.insert("key2" ++ "row_0002", "");
 
     var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
@@ -22261,7 +22261,7 @@ test "BitmapAndOp with single input returns input unchanged" {
 
     // Single input should be returned as-is
     try std.testing.expectEqual(@as(usize, 1), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
 }
 
 test "BitmapOrOp with single input returns input unchanged" {
@@ -22291,8 +22291,8 @@ test "BitmapOrOp with single input returns input unchanged" {
     defer pool.deinit();
 
     var tree = BTree.init(&pool, index_root);
-    try tree.insert("key1" ++ "row_1", "");
-    try tree.insert("key2" ++ "row_2", "");
+    try tree.insert("key1" ++ "row_0001", "");
+    try tree.insert("key2" ++ "row_0002", "");
 
     var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
@@ -22305,7 +22305,7 @@ test "BitmapOrOp with single input returns input unchanged" {
 
     // Single input should be returned as-is
     try std.testing.expectEqual(@as(usize, 1), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
 }
 
 test "BitmapAndOp with disjoint sets returns empty" {
@@ -22336,8 +22336,8 @@ test "BitmapAndOp with disjoint sets returns empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
-    try tree1.insert("key2" ++ "row_2", "");
+    try tree1.insert("key1" ++ "row_0001", "");
+    try tree1.insert("key2" ++ "row_0002", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -22358,8 +22358,8 @@ test "BitmapAndOp with disjoint sets returns empty" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key3" ++ "row_3", "");
-    try tree2.insert("key4" ++ "row_4", "");
+    try tree2.insert("key3" ++ "row_0003", "");
+    try tree2.insert("key4" ++ "row_0004", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -22405,8 +22405,8 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
-    try tree1.insert("key2" ++ "row_2", "");
+    try tree1.insert("key1" ++ "row_0001", "");
+    try tree1.insert("key2" ++ "row_0002", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -22427,8 +22427,8 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key3" ++ "row_3", "");
-    try tree2.insert("key4" ++ "row_4", "");
+    try tree2.insert("key3" ++ "row_0003", "");
+    try tree2.insert("key4" ++ "row_0004", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -22444,8 +22444,8 @@ test "BitmapOrOp with disjoint sets returns union of both" {
 
     // OR of disjoint sets should contain both row_keys
     try std.testing.expectEqual(@as(usize, 2), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_3", result.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0003", result.items[1]);
 }
 
 test "BitmapAndOp with one empty input returns empty" {
@@ -22475,7 +22475,7 @@ test "BitmapAndOp with one empty input returns empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_empty_2.db", .{dir_path});
@@ -22540,7 +22540,7 @@ test "BitmapOrOp with one empty input returns non-empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_empty_2.db", .{dir_path});
@@ -22576,13 +22576,13 @@ test "BitmapOrOp with one empty input returns non-empty" {
 
     // OR with one empty set should return the non-empty set
     try std.testing.expectEqual(@as(usize, 1), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
 }
 
 test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     const allocator = std.testing.allocator;
 
-    // Create index 1: key "a" -> row_key "row_1"
+    // Create index 1: key "a" -> row_key "row_0001"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -22607,9 +22607,9 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("a" ++ "row_1", "");
+    try tree1.insert("a" ++ "row_0001", "");
 
-    // Create index 2: key "b" -> row_key "row_1"
+    // Create index 2: key "b" -> row_key "row_0001"
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_nest_2.db", .{dir_path});
 
@@ -22628,9 +22628,9 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("b" ++ "row_1", "");
+    try tree2.insert("b" ++ "row_0001", "");
 
-    // Create index 3: key "c" -> row_key "row_2"
+    // Create index 3: key "c" -> row_key "row_0002"
     var path3_buf: [512]u8 = undefined;
     const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_nest_3.db", .{dir_path});
 
@@ -22649,7 +22649,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool3.deinit();
 
     var tree3 = BTree.init(&pool3, index_root3);
-    try tree3.insert("c" ++ "row_2", "");
+    try tree3.insert("c" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp scans
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
@@ -22676,8 +22676,8 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer result.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0002", result.items[1]);
 }
 
 test "BitmapAndOp.scan() can be called multiple times without mutation" {
@@ -22708,7 +22708,7 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -22729,7 +22729,7 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key2" ++ "row_1", "");
+    try tree2.insert("key2" ++ "row_0001", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -22745,14 +22745,14 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     defer result1.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), result1.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result1.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result1.items[0]);
 
     // Second scan should give identical results
     var result2 = try and_op.scan();
     defer result2.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), result2.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result2.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result2.items[0]);
 }
 
 test "BitmapOrOp.scan() can be called multiple times without mutation" {
@@ -22782,7 +22782,7 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_reusable_2.db", .{dir_path});
@@ -22802,7 +22802,7 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key2" ++ "row_2", "");
+    try tree2.insert("key2" ++ "row_0002", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -22818,16 +22818,16 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     defer result1.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), result1.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result1.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result1.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result1.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0002", result1.items[1]);
 
     // Second scan should give identical results
     var result2 = try or_op.scan();
     defer result2.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 2), result2.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result2.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result2.items[1]);
+    try std.testing.expectEqualSlices(u8, "row_0001", result2.items[0]);
+    try std.testing.expectEqualSlices(u8, "row_0002", result2.items[1]);
 }
 
 test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
@@ -22882,17 +22882,17 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     const row_values1 = [_]Value{ .{ .text = "Alice" }, .{ .integer = 30 } };
     const row_data1 = try serializeRow(allocator, &row_values1);
     defer allocator.free(row_data1);
-    try data_tree.insert("row_1", row_data1);
+    try data_tree.insert("row_0001", row_data1);
 
     const row_values2 = [_]Value{ .{ .text = "Bob" }, .{ .integer = 25 } };
     const row_data2 = try serializeRow(allocator, &row_values2);
     defer allocator.free(row_data2);
-    try data_tree.insert("row_2", row_data2);
+    try data_tree.insert("row_0002", row_data2);
 
     // Insert index entries: lookup_key -> row_key
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("age_30" ++ "row_1", "");
-    try index_tree.insert("age_25" ++ "row_2", "");
+    try index_tree.insert("age_30" ++ "row_0001", "");
+    try index_tree.insert("age_25" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp targeting age_30
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "age_30");
@@ -22986,25 +22986,25 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
-    try data_tree.insert("row_1", data1);
+    try data_tree.insert("row_0001", data1);
 
     const vals2 = [_]Value{.{ .text = "Bob" }};
     const data2 = try serializeRow(allocator, &vals2);
     defer allocator.free(data2);
-    try data_tree.insert("row_2", data2);
+    try data_tree.insert("row_0002", data2);
 
     const vals3 = [_]Value{.{ .text = "Charlie" }};
     const data3 = try serializeRow(allocator, &vals3);
     defer allocator.free(data3);
-    try data_tree.insert("row_3", data3);
+    try data_tree.insert("row_0003", data3);
 
     // Index 1: status=active -> row_1
     var idx1_tree = BTree.init(&index1_pool, index1_root);
-    try idx1_tree.insert("status_active" ++ "row_1", "");
+    try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> row_1
     var idx2_tree = BTree.init(&index2_pool, index2_root);
-    try idx2_tree.insert("priority_high" ++ "row_1", "");
+    try idx2_tree.insert("priority_high" ++ "row_0001", "");
 
     // Create two BitmapIndexScanOp: one for status, one for priority
     var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
@@ -23103,20 +23103,20 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
-    try data_tree.insert("row_1", data1);
+    try data_tree.insert("row_0001", data1);
 
     const vals2 = [_]Value{.{ .text = "Bob" }};
     const data2 = try serializeRow(allocator, &vals2);
     defer allocator.free(data2);
-    try data_tree.insert("row_2", data2);
+    try data_tree.insert("row_0002", data2);
 
     // Index 1: status=active -> {row_1}
     var idx1_tree = BTree.init(&index1_pool, index1_root);
-    try idx1_tree.insert("status_active" ++ "row_1", "");
+    try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> {row_2}
     var idx2_tree = BTree.init(&index2_pool, index2_root);
-    try idx2_tree.insert("priority_high" ++ "row_2", "");
+    try idx2_tree.insert("priority_high" ++ "row_0002", "");
 
     // Create two BitmapIndexScanOp
     var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
@@ -23209,11 +23209,11 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
     const vals = [_]Value{.{ .text = "Deleted" }};
     const versioned_data = try mvcc_mod.serializeVersionedRow(allocator, deleted_header, &vals);
     defer allocator.free(versioned_data);
-    try data_tree.insert("row_1", versioned_data);
+    try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1" ++ "row_1", "");
+    try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -23303,11 +23303,11 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
     const vals = [_]Value{.{ .text = "Visible" }};
     const versioned_data = try mvcc_mod.serializeVersionedRow(allocator, visible_header, &vals);
     defer allocator.free(versioned_data);
-    try data_tree.insert("row_1", versioned_data);
+    try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1" ++ "row_1", "");
+    try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -23392,19 +23392,19 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
     const vals1 = [_]Value{.{ .text = "First" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
-    try data_tree.insert("row_1", data1);
+    try data_tree.insert("row_0001", data1);
 
     const vals2 = [_]Value{.{ .text = "Third" }};
     const data2 = try serializeRow(allocator, &vals2);
     defer allocator.free(data2);
-    try data_tree.insert("row_3", data2);
+    try data_tree.insert("row_0003", data2);
 
     // Insert index entries: key_1 -> row_1 (exists), key_2 -> row_2 (orphaned), key_3 -> row_3
     // (exists)
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1" ++ "row_1", "");
-    try index_tree.insert("key_2" ++ "row_2", ""); // No corresponding data row
-    try index_tree.insert("key_3" ++ "row_3", "");
+    try index_tree.insert("key_1" ++ "row_0001", "");
+    try index_tree.insert("key_2" ++ "row_0002", ""); // No corresponding data row
+    try index_tree.insert("key_3" ++ "row_0003", "");
 
     // Scan key_1, key_2, key_3 via separate BitmapIndexScanOp and combine with OR to get all three
     // row_key candidates
@@ -23552,11 +23552,11 @@ test "BitmapHeapScanOp memory cleanup with close()" {
     const vals = [_]Value{.{ .text = "Test" }};
     const data = try serializeRow(allocator, &vals);
     defer allocator.free(data);
-    try data_tree.insert("row_1", data);
+    try data_tree.insert("row_0001", data);
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1" ++ "row_1", "");
+    try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -23628,11 +23628,11 @@ test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (
     const row_values = [_]Value{.{ .text = "Alice" }};
     const row_data = try serializeRow(allocator, &row_values);
     defer allocator.free(row_data);
-    try data_tree.insert("row_1", row_data);
+    try data_tree.insert("row_0001", row_data);
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("name_Alice" ++ "row_1", "");
+    try index_tree.insert("name_Alice" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "name_Alice");

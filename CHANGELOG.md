@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REINDEX DATABASE` does. After that, v1.0.x does not open the file any more (`UnsupportedVersion`),
   so keep a copy if you may want to go back. If the file already has two rows with the same value in
   a unique column, both stay, and a warning says so. `REINDEX` fails as long as there are such rows.
+  The same goes for the constraints that v1.0.x did not keep, see "Constraints are kept" below: the
+  file gets their indexes, and a warning if there are rows that break them. A CHECK of the whole table
+  is not in the file, so it has to be made again with the table.
+- `DROP INDEX` needs the name of the index. It took the name of a column too, and could drop the index
+  behind a PRIMARY KEY.
+- The name of an index can be used once in a database, and `IF NOT EXISTS` is about that name. It was
+  about the column, so a second index on a column was not made.
 - `USING HASH` and `USING GIST` make the same kind of index as `BTREE`.
 - Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
 - **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
@@ -199,6 +206,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Constraints are kept.** v1.0.x took these and then did nothing:
+  - `UNIQUE` after a column, `UNIQUE (a, b)` and `PRIMARY KEY (a, b)`, also with one column,
+  - `CHECK` after the columns, and the second `CHECK` of a column,
+  - all columns of `CREATE [UNIQUE] INDEX ... (a, b)` but the first. A UNIQUE index refused rows that
+    differ only in the others,
+  - `NOT NULL` for the columns of a `PRIMARY KEY (...)`.
+- `CREATE TABLE` refuses what no row can be asked: a CHECK with an unknown column, a subquery, an
+  aggregate, or a result that is no boolean, two primary keys, a column twice in a key or in the table.
+  It took them, and then each INSERT failed, or none did.
+- `ON CONFLICT (a)` needs a unique index of these columns. Without one, the clause did nothing.
+- A generated column cannot name another one. It got NULL, or what the other column was before.
 - **WITH RECURSIVE goes on to its end.** It stopped after 1000 runs, and gave the rows until then
   as if they were all. Also:
   - UNION works in it, and leaves out rows that were there before,

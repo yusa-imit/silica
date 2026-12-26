@@ -38,15 +38,18 @@ CREATE TABLE table_name (
 - `PRIMARY KEY` — Unique identifier, creates B+Tree index
 - `NOT NULL` — Disallow NULL values
 - `UNIQUE` — Unique constraint, creates B+Tree index
-- `CHECK (expression)` — Custom validation
+- `CHECK (expression)` — A condition that no row may break. It can name the columns of the row, and no
+  subquery or aggregate. NULL is no violation. A column can have several.
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
   without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
-- `GENERATED ALWAYS AS (expression) STORED` — Computed column
+- `GENERATED ALWAYS AS (expression) STORED` — Computed from the columns that are not generated
 - `REFERENCES table(column)` — Foreign key
 
 **Table constraints:**
-- `PRIMARY KEY (col1, col2, ...)` — Composite primary key
-- `UNIQUE (col1, col2, ...)` — Composite unique constraint
+- `PRIMARY KEY (col1, col2, ...)` — No two rows have the same values in all of these columns, and none
+  has NULL in one of them
+- `UNIQUE (col1, col2, ...)` — No two rows have the same values in all of these columns. A row with
+  NULL in one of them is like no other row.
 - `CHECK (expression)` — Table-level check
 - `FOREIGN KEY (col) REFERENCES table(col) [ON DELETE CASCADE|SET NULL|RESTRICT] [ON UPDATE CASCADE|SET NULL|RESTRICT]`
 
@@ -1119,8 +1122,10 @@ CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] index_name
 ON table_name [USING method] (column1 [ASC|DESC], ...) [INCLUDE (column, ...)];
 ```
 
-An index finds the rows for `column = value`. A query that needs only the indexed column and the
-included ones reads the index and not the table.
+An index finds the rows for `column = value`. One of several columns finds them for its first column,
+or for its first columns with `AND` between them. A query that needs only the indexed columns and the
+included ones reads the index and not the table. The name of an index belongs to the whole database.
+There are no partial indexes (`WHERE`) and no indexes of expressions.
 
 **Index methods:**
 - `BTREE` (default) — B+Tree index
@@ -1146,9 +1151,6 @@ CREATE INDEX idx_users_profile ON users USING GIN (profile);
 
 -- Concurrent creation (no table locks)
 CREATE INDEX CONCURRENTLY idx_large_table ON large_table(column);
-
--- Partial index
-CREATE INDEX idx_active_users ON users(username) WHERE active = true;
 ```
 
 ### DROP INDEX
@@ -1374,8 +1376,7 @@ See [docs/conformance_test.zig](../src/sql/conformance_test.zig) for conformance
 2. **Prepared statements** — 46x-52x faster than exec() for repeated queries
 3. **Batch DML in transactions** — Wrap multiple INSERTs/UPDATEs in single transaction
 4. **Analyze tables** — Run `ANALYZE table_name` after bulk loads
-5. **Partial indexes** — Index only relevant rows (e.g., `WHERE active = true`)
-6. **EXPLAIN queries** — Use `EXPLAIN ANALYZE` to understand query plans
+5. **EXPLAIN queries** — Use `EXPLAIN ANALYZE` to understand query plans
 
 ---
 

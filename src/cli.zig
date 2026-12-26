@@ -17,6 +17,8 @@ const Row = executor.Row;
 const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
 const StatementIterator = silica.tokenizer.StatementIterator;
+const TableInfo = silica.catalog.TableInfo;
+const IndexInfo = silica.catalog.IndexInfo;
 
 // ── Output Mode ──────────────────────────
 
@@ -1428,7 +1430,7 @@ fn showTableIndexes(db: *Database, table_name: []const u8, stdout: anytype, stde
         return;
     }
 
-    for (table_info.indexes) |idx| printIndexLine(stdout, trimmed, idx);
+    for (table_info.indexes) |idx| printIndexLine(stdout, &table_info, &idx);
 }
 
 /// Show indexes for every table, sorted by table name.
@@ -1473,7 +1475,7 @@ fn showAllIndexes(
         if (table_info.indexes.len == 0) continue;
 
         has_indexes = true;
-        for (table_info.indexes) |idx| printIndexLine(stdout, name, idx);
+        for (table_info.indexes) |idx| printIndexLine(stdout, &table_info, &idx);
     }
 
     if (!has_indexes) {
@@ -1482,34 +1484,21 @@ fn showAllIndexes(
 }
 
 /// Print one index as `name (type [UNIQUE] on table.column)[ state]`.
-fn printIndexLine(stdout: anytype, table_name: []const u8, idx: anytype) void {
-    const index_type = @tagName(idx.index_type);
-    const unique_str = if (idx.is_unique) " UNIQUE" else "";
-    const state_str = switch (idx.state) {
-        .valid => "",
-        .building => " (BUILDING)",
-        .invalid => " (INVALID)",
-    };
-
-    if (idx.index_name.len > 0) {
-        stdout.print("{s} ({s}{s} on {s}.{s}){s}\n", .{
-            idx.index_name,
-            index_type,
-            unique_str,
-            table_name,
-            idx.column_name,
-            state_str,
-        }) catch {};
-    } else {
-        // Auto-generated index (e.g., from PRIMARY KEY or UNIQUE constraint)
-        stdout.print("(auto) ({s}{s} on {s}.{s}){s}\n", .{
-            index_type,
-            unique_str,
-            table_name,
-            idx.column_name,
-            state_str,
-        }) catch {};
-    }
+fn printIndexLine(stdout: anytype, table: *const TableInfo, index: *const IndexInfo) void {
+    // Those of PRIMARY KEY and UNIQUE have no name.
+    const name = if (index.index_name.len > 0) index.index_name else "(auto)";
+    stdout.print("{s} ({t}{s} on {s}.{f}){s}\n", .{
+        name,
+        index.index_type,
+        if (index.is_unique) " UNIQUE" else "",
+        table.name,
+        table.indexColumns(index),
+        switch (index.state) {
+            .valid => "",
+            .building => " (BUILDING)",
+            .invalid => " (INVALID)",
+        },
+    }) catch {};
 }
 
 /// Show schema (CREATE TABLE statements) for all tables or a specific table

@@ -456,6 +456,12 @@ pub const Analyzer = struct {
         }
     }
 
+    /// Analyze an expression that reads a row of a table.
+    pub fn analyzeRowExpr(self: *Analyzer, table: *const TableInfo, expr: *const ast.Expr) void {
+        self.clearScope();
+        if (self.addToScope(table.name, table.name, table.columns)) self.analyzeExpr(expr);
+    }
+
     /// Analyze a query in the current scope. Returns its output columns.
     fn analyzeSelect(self: *Analyzer, stmt: *const ast.SelectStmt) []const ColumnInfo {
         return self.analyzeQuery(stmt, null);
@@ -1006,11 +1012,7 @@ pub const Analyzer = struct {
                         }
                     }
                 },
-                .check => |ch| {
-                    // Build a temporary scope for CHECK expression validation
-                    // We can't use the catalog since the table doesn't exist yet
-                    _ = ch;
-                },
+                .check => {}, // See `table_rules.zig`.
                 .foreign_key => |fk| {
                     for (fk.columns) |fk_col| {
                         if (!columnExistsInDef(stmt.columns, fk_col)) {
@@ -1021,8 +1023,8 @@ pub const Analyzer = struct {
                             );
                         }
                     }
-                    // Validate referenced table exists
-                    if (!self.schema.tableExists(fk.ref_table)) {
+                    const is_self = std.ascii.eqlIgnoreCase(fk.ref_table, stmt.name);
+                    if (!is_self and !self.schema.tableExists(fk.ref_table)) {
                         self.addError(
                             .table_not_found,
                             "referenced table '{s}' not found",

@@ -114,6 +114,27 @@ pub fn shareTypesIn(
     return shared.expr(expr);
 }
 
+/// The type of an expression that reads a row of a table.
+pub fn typeIn(
+    arena: *ast.AstArena,
+    db_catalog: *Catalog,
+    schema: analyzer.SchemaProvider,
+    expr: *const Expr,
+    table: *const catalog.TableInfo,
+) Error!ColumnType {
+    const columns = try arena.allocator().alloc(Column, table.columns.len);
+    for (columns, table.columns) |*to, *column| {
+        to.* = .{ .table = table.name, .name = column.name, .type = .ofColumn(column) };
+    }
+    var typing: Typing = .{
+        .arena = arena,
+        .catalog = db_catalog,
+        .schema = schema,
+        .parameters = &.{},
+    };
+    return (try typing.typeOf(expr, &.{ .columns = columns })).column_type;
+}
+
 /// Finds the places whose values share a type.
 const SharedPlaces = struct {
     pub const enters_queries = true;
