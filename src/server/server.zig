@@ -61,7 +61,7 @@ pub const Server = struct {
         errdefer database.close();
 
         // Create the TCP listener
-        var listener = try listener_mod.listen(address, connections_waiting_max);
+        var listener = try listener_mod.listen(io, address, connections_waiting_max);
         errdefer listener.deinit(io);
 
         // Initialize credential store
