@@ -16,12 +16,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // strata dependency: the pages of a database and their log
+    const strata_dep = b.dependency("strata", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
     // Library module — Silica as an embeddable library
     const mod = b.addModule("silica", .{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
+    mod.addImport("strata", strata_dep.module("strata"));
     mod.addImport("zuda", zuda_dep.module("zuda"));
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", @import("build.zig.zon").version);

@@ -3,7 +3,7 @@
 Usage: compare_sqlite.py SESSION_EXE [--seeds FIRST-LAST] [--sessions N] [--statements N]
 
 Each session runs in a new process of SESSION_EXE (see session.zig). After it, the database is
-closed, or the process is killed if it uses the WAL, and the next session opens the file again.
+closed or the process is killed, and the next session opens the file again.
 A seed gives the same statements every time, so a failure can be repeated with `--seeds N-N`.
 """
 
@@ -17,13 +17,14 @@ import sys
 import tempfile
 
 # Options of a session. The small page cache makes Silica write pages in the middle of a
-# transaction, and the small pages make its trees deep.
+# transaction, and the small pages make its trees deep. With a small log, commits copy it to the
+# file.
 CONFIGURATIONS = [
     [],
     ["nowal"],
     ["kill"],
     ["cache=30", "page=512"],
-    ["nowal", "cache=30", "page=512"],
+    ["nowal", "kill", "cache=30", "page=512", "log=20"],
     ["kill", "cache=30", "page=512"],
 ]
 TABLES = [

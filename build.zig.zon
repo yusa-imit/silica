@@ -8,6 +8,11 @@
             .url = "https://github.com/yusa-imit/sailor/archive/refs/tags/v4.0.0.tar.gz",
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
+        .strata = .{
+            // The page store is not in a release yet.
+            .url = "https://github.com/yusa-imit/strata/archive/3c3b8746eea2cf086b9b0e3356a7900385e087a0.tar.gz",
+            .hash = "strata-0.6.0-eginAXdOHwBBbHK8GZzV46hU1ViX7m-mlsOul4X_7IVz",
+        },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
             .hash = "zuda-3.0.0-ih6_-IH_7gA5ftCT_qUbUANpGG2cwK_KBx2S-FXg4Hao",

@@ -2,6 +2,7 @@
 //! (REPL), with dispatch to the TUI browser and the server mode.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const sailor = @import("sailor");
 const silica = @import("silica");
@@ -82,7 +83,7 @@ fn runServer(
     };
 
     // Create server
-    var server = server_mod.Server.init(init.io, init.gpa, .{
+    var server = server_mod.Server.init(init.io, allocatorOf(init), .{
         .host = host,
         .port = port,
         .max_connections = max_connections,
@@ -90,7 +91,12 @@ fn runServer(
         .environ_map = init.environ_map,
     }) catch |err| {
         printError(stderr, switch (err) {
-            error.FileLocked => describeOpenError(err),
+            error.FileLocked,
+            error.Corrupted,
+            error.InvalidMagic,
+            error.PathAlreadyExists,
+            error.UnsupportedVersion,
+            => describeOpenError(err),
             error.AddressInUse => "Another server listens on this port",
             error.AddressUnavailable => "This machine does not have the address",
             error.AccessDenied => "Access to the port or to the database is denied",
@@ -116,9 +122,15 @@ fn runServer(
     };
 }
 
+/// The one of `init` looks for mistakes in the use of memory and asks the operating system for each
+/// page, which takes a large part of the time of a statement.
+fn allocatorOf(init: std.process.Init) std.mem.Allocator {
+    return if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const allocator = init.gpa;
+    const allocator = allocatorOf(init);
 
     var stderr_buf: [4096]u8 = undefined;
     var stdout_buf: [4096]u8 = undefined;
@@ -383,12 +395,12 @@ fn reopenDatabase(
     // Close current database
     db.close();
     // Try to open new database
-    db.* = Database.open(init.io, init.gpa, new_path, options) catch |err| {
+    db.* = Database.open(init.io, allocatorOf(init), new_path, options) catch |err| {
         printError(stderr, describeOpenError(err));
         stderr.writeAll("Reopening original database.\n") catch {};
         stderr.flush() catch {};
         // Reopen original database on failure
-        db.* = Database.open(init.io, init.gpa, db_path.*, options) catch {
+        db.* = Database.open(init.io, allocatorOf(init), db_path.*, options) catch {
             printError(stderr, "Failed to reopen original database. Exiting.");
             stderr.flush() catch {};
             std.process.exit(1);
@@ -1295,68 +1307,22 @@ fn showDatabases(db: *Database, stdout: anytype) void {
     stdout.writeAll("seq  name             file\n") catch {};
     stdout.writeAll("---  ---------------  ") catch {};
     stdout.writeAll("------------------------------------------------------------\n") catch {};
-    stdout.print("0    main             {s}\n", .{db.db_path}) catch {};
+    stdout.print("0    main             {s}\n", .{db.storage.path}) catch {};
 }
 
 fn showDbInfo(db: *Database, db_path: []const u8, stdout: anytype, stderr: anytype) void {
-    const pager = db.pager;
-
-    // Get file size
-    const file_size = pager.getEndPos() catch |err| {
-        const msg = switch (err) {
-            else => "Failed to get file size.",
-        };
-        printError(stderr, msg);
-        return;
+    const facts = db.storage.facts(db.io) catch
+        return printError(stderr, "Failed to read the size of the database.");
+    const rows = [_]struct { []const u8, u64 }{
+        .{ "database page size:", facts.page_size },
+        .{ "write format:", silica.file_info.format_version },
+        .{ "read format:", silica.file_info.format_version },
+        .{ "number of pages:", facts.page_count },
+        .{ "file size in bytes:", facts.file_size },
+        .{ "freelist count:", facts.free_page_count },
     };
-
-    const free_page_count = countFreePages(db.pool);
-
-    // Display database information (SQLite-compatible format)
-    stdout.writeAll("database page size:  ") catch {};
-    stdout.print("{d}\n", .{pager.page_size}) catch {};
-
-    stdout.writeAll("write format:        ") catch {};
-    stdout.print("{d}\n", .{silica.page.FORMAT_VERSION}) catch {};
-
-    stdout.writeAll("read format:         ") catch {};
-    stdout.print("{d}\n", .{silica.page.FORMAT_VERSION}) catch {};
-
-    stdout.writeAll("number of pages:     ") catch {};
-    stdout.print("{d}\n", .{pager.page_count}) catch {};
-
-    stdout.writeAll("page size:           ") catch {};
-    stdout.print("{d}\n", .{pager.page_size}) catch {};
-
-    stdout.writeAll("file size:           ") catch {};
-    stdout.print("{d} bytes ({d} pages)\n", .{ file_size, pager.page_count }) catch {};
-
-    stdout.writeAll("freelist count:      ") catch {};
-    stdout.print("{d}\n", .{free_page_count}) catch {};
-
-    stdout.writeAll("schema version:      ") catch {};
-    stdout.print("{d}\n", .{pager.schema_version}) catch {};
-
-    stdout.writeAll("schema cookie:       ") catch {};
-    stdout.print("{d}\n", .{pager.schema_version}) catch {};
-
-    stdout.writeAll("database path:       ") catch {};
-    stdout.print("{s}\n", .{db_path}) catch {};
-}
-
-/// Count pages on the freelist by walking it (bounded to avoid infinite loops).
-///
-/// The pool knows their contents. The file can have older ones.
-fn countFreePages(pool: *silica.buffer_pool.BufferPool) u32 {
-    var free_page_count: u32 = 0;
-    var page_id = pool.pager.freelist_head;
-    while (page_id != 0 and page_id < pool.pager.page_count and free_page_count < 10_000) {
-        free_page_count += 1;
-        const frame = pool.fetchPage(page_id) catch break;
-        defer pool.unpinPage(page_id, false);
-        page_id = silica.page.nextFreePage(frame.data);
-    }
-    return free_page_count;
+    for (rows) |row| stdout.print("{s: <20} {d}\n", row) catch {};
+    stdout.print("{s: <20} {s}\n", .{ "database path:", db_path }) catch {};
 }
 
 fn listTables(allocator: std.mem.Allocator, db: *Database, stdout: anytype, stderr: anytype) void {
@@ -1727,7 +1693,7 @@ fn backupDatabase(
     stdout: anytype,
     stderr: anytype,
 ) void {
-    if (std.mem.eql(u8, db.db_path, path)) {
+    if (std.mem.eql(u8, db.storage.path, path)) {
         return printError(stderr, "Cannot backup to the same file");
     }
     db.backup(path) catch |err| return printError(stderr, switch (err) {
@@ -1738,7 +1704,7 @@ fn backupDatabase(
         error.AccessDenied, error.PermissionDenied => "Access denied. Check file permissions",
         error.IsDir => "Cannot copy the database to a directory",
         error.FileNotFound, error.NotDir => "Parent directory does not exist",
-        error.NoSpaceLeft, error.DiskQuota => "No space left on device",
+        error.NoSpaceLeft => "No space left on device",
         error.OutOfMemory => "Out of memory",
         else => "Failed to copy the database",
     });
@@ -1894,7 +1860,7 @@ fn handleDotCommand(
         return .quit;
     } else if (std.mem.eql(u8, cmd, ".version")) {
         stdout.print("Silica v{s}\n", .{version}) catch {};
-        stdout.print("Zig {s}\n", .{@import("builtin").zig_version_string}) catch {};
+        stdout.print("Zig {s}\n", .{builtin.zig_version_string}) catch {};
         stdout.writeAll("Dependencies:\n") catch {};
         stdout.writeAll("  sailor v2.0.0\n") catch {};
         stdout.writeAll("  zuda v2.0.1\n") catch {};
@@ -2531,6 +2497,10 @@ fn printUsage(writer: anytype) void {
 fn describeOpenError(err: anyerror) []const u8 {
     return switch (err) {
         error.FileLocked => "Another process has the database open.",
+        error.Corrupted, error.InvalidMagic => "The file is not a Silica database, or is damaged.",
+        error.PathAlreadyExists => "The file of version 1 would be kept as <database>-v1, " ++
+            "but there is another file with that name.",
+        error.UnsupportedVersion => "A newer version of Silica has written the file.",
         else => "Failed to open database.",
     };
 }
@@ -2909,7 +2879,6 @@ test "handleDotCommand dbinfo" {
     try std.testing.expect(std.mem.find(u8, output, "page size") != null);
     try std.testing.expect(std.mem.find(u8, output, "file size") != null);
     try std.testing.expect(std.mem.find(u8, output, "freelist count") != null);
-    try std.testing.expect(std.mem.find(u8, output, "schema version") != null);
     try std.testing.expect(std.mem.find(u8, output, "database path") != null);
     try std.testing.expect(std.mem.find(u8, output, path) != null);
     try std.testing.expect(std.mem.find(u8, output, "4096") != null); // Default page size

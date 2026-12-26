@@ -19,13 +19,10 @@
 
 const std = @import("std");
 const page_mod = @import("page.zig");
-const buffer_pool_mod = @import("buffer_pool.zig");
 const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 const overflow_mod = @import("overflow.zig");
 
-const Pager = page_mod.Pager;
-const BufferPool = buffer_pool_mod.BufferPool;
 const PageEdit = pages_mod.PageEdit;
 const Pages = pages_mod.Pages;
 const PageView = pages_mod.PageView;
@@ -1950,32 +1947,16 @@ test "leaf free space calculation" {
 
 test "BTree insert and get single key" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Allocate a root leaf page
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
+    const root_id = try BTree.create(pages);
 
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("hello", "world");
     const val = try tree.get(allocator, "hello");
@@ -1990,31 +1971,15 @@ test "BTree insert and get single key" {
 
 test "BTree insert multiple keys and get" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_multi.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert several keys
     try tree.insert("banana", "yellow");
@@ -2041,32 +2006,14 @@ test "BTree insert multiple keys and get" {
 }
 
 test "BTree duplicate key rejected" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const root_id = try BTree.create(pages);
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_dup.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("key1", "val1");
     const result = tree.insert("key1", "val2");
@@ -2075,31 +2022,15 @@ test "BTree duplicate key rejected" {
 
 test "BTree delete key" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("a", "1");
     try tree.insert("b", "2");
@@ -2125,32 +2056,14 @@ test "BTree delete key" {
 }
 
 test "BTree delete non-existent key" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const root_id = try BTree.create(pages);
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_del_missing.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("exists", "yes");
     const result = tree.delete("missing");
@@ -2159,32 +2072,16 @@ test "BTree delete non-existent key" {
 
 test "BTree leaf split creates valid tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_split.db", .{dir_path});
 
     // Use small page size to force splits quickly
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
+    const root_id = try BTree.create(pages);
 
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert enough keys to force a leaf split
     // With 512 byte pages: content = 512 - 16 - 8 = 488 bytes
@@ -2213,31 +2110,15 @@ test "BTree leaf split creates valid tree" {
 
 test "BTree many inserts with splits then deletes" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_many.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2282,31 +2163,15 @@ test "BTree many inserts with splits then deletes" {
 
 test "BTree internal node split with many keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 300);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_deep.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 300);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [16]u8 = undefined;
     var val_buf: [16]u8 = undefined;
@@ -2333,31 +2198,15 @@ test "BTree internal node split with many keys" {
 
 test "BTree leaf sibling chain after splits" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_chain.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2414,7 +2263,7 @@ test "BTree leaf sibling chain after splits" {
 
         // Collect keys from this leaf
         for (0..header.cell_count) |i| {
-            const cell = readLeafCell(frame.data, pager.page_size, @intCast(i));
+            const cell = readLeafCell(frame.data, pages.page_size, @intCast(i));
             const key_copy = try allocator.alloc(u8, cell.key.len);
             @memcpy(key_copy, cell.key);
             try collected_keys.append(allocator, key_copy);
@@ -2434,31 +2283,15 @@ test "BTree leaf sibling chain after splits" {
 
 test "BTree insert and delete all keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete_all.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2488,31 +2321,15 @@ test "BTree insert and delete all keys" {
 
 test "BTree reverse order inserts" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_reverse.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2541,31 +2358,15 @@ test "BTree reverse order inserts" {
 
 test "BTree empty key and value" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_empty.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert empty key and empty value
     try tree.insert("", "");
@@ -2587,31 +2388,15 @@ test "BTree empty key and value" {
 
 test "BTree single byte keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_single_byte.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert all 26 lowercase letters
     var i: u8 = 0;
@@ -2635,31 +2420,15 @@ test "BTree single byte keys" {
 
 test "BTree delete first and last keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_delete_edges.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert keys a through z
     var i: u8 = 0;
@@ -2693,31 +2462,15 @@ test "BTree delete first and last keys" {
 
 test "BTree insert after deletes reuses correct positions" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_reuse_positions.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert a, b, c, d
     try tree.insert("a", "value_a");
@@ -2766,31 +2519,15 @@ test "BTree insert after deletes reuses correct positions" {
 
 test "BTree leaf merge on heavy deletion with small pages" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_heavy.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2827,31 +2564,15 @@ test "BTree leaf merge on heavy deletion with small pages" {
 
 test "BTree delete all keys from split tree triggers full merge" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_all.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -2894,31 +2615,15 @@ test "BTree delete all keys from split tree triggers full merge" {
 
 test "BTree interleaved insert and delete" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_interleaved.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [12]u8 = undefined;
     var val_buf: [12]u8 = undefined;
@@ -2965,31 +2670,15 @@ test "BTree interleaved insert and delete" {
 
 test "BTree delete reverse order with merges" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_reverse.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3021,31 +2710,15 @@ test "BTree delete reverse order with merges" {
 
 test "BTree leaf sibling chain intact after merges" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_chain_merge.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3080,7 +2753,7 @@ test "BTree leaf sibling chain intact after merges" {
             if (header.cell_count == 0) {
                 page_id = getRightChild(frame.data);
             } else {
-                const cell = readInternalCell(frame.data, pager.page_size, 0);
+                const cell = readInternalCell(frame.data, pages.page_size, 0);
                 page_id = cell.left_child;
             }
         }
@@ -3100,7 +2773,7 @@ test "BTree leaf sibling chain intact after merges" {
         const header = try PageHeader.deserialize(frame.data[0..PAGE_HEADER_SIZE]);
 
         for (0..header.cell_count) |j| {
-            const cell = readLeafCell(frame.data, pager.page_size, @intCast(j));
+            const cell = readLeafCell(frame.data, pages.page_size, @intCast(j));
             const copy = try allocator.alloc(u8, cell.key.len);
             @memcpy(copy, cell.key);
             try collected.append(allocator, copy);
@@ -3121,31 +2794,15 @@ test "BTree leaf sibling chain intact after merges" {
 
 test "BTree insert-delete-reinsert cycle" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_cycle.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3186,31 +2843,15 @@ test "BTree insert-delete-reinsert cycle" {
 
 test "BTree delete from middle of leaf chain" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_merge_middle.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3246,31 +2887,15 @@ test "BTree delete from middle of leaf chain" {
 
 test "Cursor forward scan all keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_forward.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3309,31 +2934,15 @@ test "Cursor forward scan all keys" {
 
 test "Cursor backward scan all keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_backward.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3372,31 +2981,15 @@ test "Cursor backward scan all keys" {
 
 test "Cursor seek to specific key" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_seek.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert even numbers only: k000000, k000002, k000004, ...
     var key_buf: [10]u8 = undefined;
@@ -3456,31 +3049,15 @@ test "Cursor seek to specific key" {
 
 test "Cursor range scan with seek" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_range.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -3512,31 +3089,15 @@ test "Cursor range scan with seek" {
 
 test "Cursor on empty tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_empty.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Forward scan on empty tree
     var cursor = Cursor.init(allocator, &tree);
@@ -3553,31 +3114,15 @@ test "Cursor on empty tree" {
 
 test "Cursor current without advancing" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_current.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("alpha", "1");
     try tree.insert("beta", "2");
@@ -3618,31 +3163,15 @@ test "Cursor current without advancing" {
 
 test "Cursor single key tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_cursor_single.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     try tree.insert("only", "one");
 
@@ -3677,31 +3206,15 @@ test "Cursor single key tree" {
 
 test "BTree insert and get large value (overflow)" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_basic.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Create a value larger than max inline size (1018 for 4096 pages)
     const large_value = try allocator.alloc(u8, 2000);
@@ -3722,31 +3235,15 @@ test "BTree insert and get large value (overflow)" {
 
 test "BTree insert and get very large value (multi-page overflow)" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_multi.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // 20KB value → multiple overflow pages
     const large_value = try allocator.alloc(u8, 20000);
@@ -3765,31 +3262,15 @@ test "BTree insert and get very large value (multi-page overflow)" {
 
 test "BTree mix of small and large values" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_mixed.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert small values
     try tree.insert("small1", "hello");
@@ -3840,31 +3321,15 @@ test "BTree mix of small and large values" {
 
 test "BTree delete large value frees overflow pages" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_delete.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert a large value
     const large_value = &@as([5000]u8, @splat('X'));
@@ -3877,7 +3342,7 @@ test "BTree delete large value frees overflow pages" {
     allocator.free(v1.?);
 
     // Record page count before delete
-    const pages_before = pager.page_count;
+    const pages_before = pages.pageCount();
 
     // Delete should free overflow pages
     try tree.delete("delete_me");
@@ -3888,7 +3353,7 @@ test "BTree delete large value frees overflow pages" {
 
     // Re-inserting should reuse freed overflow pages
     try tree.insert("new_key", large_value);
-    try std.testing.expect(pager.page_count <= pages_before);
+    try std.testing.expect(pages.pageCount() <= pages_before);
 
     const v3 = try tree.get(allocator, "new_key");
     try std.testing.expect(v3 != null);
@@ -3898,31 +3363,15 @@ test "BTree delete large value frees overflow pages" {
 
 test "BTree cursor with overflow values" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_cursor.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert mix of small and large values in sorted order
     try tree.insert("aaa", "small_a");
@@ -3974,32 +3423,16 @@ test "BTree cursor with overflow values" {
 
 test "BTree multiple large values with splits" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_splits.db", .{dir_path});
 
     // Use smaller page size to trigger more splits
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
+    const root_id = try BTree.create(pages);
 
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // With 512-byte pages, max_inline is ~122 bytes
     // Insert 10 values of 200 bytes each (all overflow)
@@ -4036,31 +3469,15 @@ test "BTree overflow value encoding roundtrip" {
 
 test "BTree empty value with overflow encoding" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_overflow_empty.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Empty value should work fine (stored inline with 0x00 flag)
     try tree.insert("empty", "");
@@ -4075,35 +3492,15 @@ test "BTree empty value with overflow encoding" {
 
 test "BTree delete single key from root leaf" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_btree_delete_root_single.db",
-        .{dir_path},
-    );
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Insert single key
     try tree.insert("solo", "value");
@@ -4128,35 +3525,15 @@ test "BTree delete single key from root leaf" {
 
 test "BTree cursor forward scan after partial deletion" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_btree_cursor_after_delete.db",
-        .{dir_path},
-    );
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4206,116 +3583,52 @@ test "BTree cursor forward scan after partial deletion" {
 
 test "BTree persistence across reopen with splits" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_persist_splits.db", .{dir_path});
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const N: u32 = 80;
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
 
-    // Phase 1: create tree with many keys, close it
-    var final_root_id: u32 = undefined;
+    // Phase 1: create tree with many keys
+    const root_id = try BTree.create(pages);
     {
-        const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-
-        const init_root = try pager.allocPage();
-        {
-            const raw = try pager.allocPageBuf();
-            defer pager.freePageBuf(raw);
-            initLeafPage(raw, pager.page_size, init_root);
-            try pager.writePage(init_root, raw);
-        }
-
-        const pool = try allocator.create(BufferPool);
-        pool.* = try BufferPool.init(allocator, pager, 200);
-
-        var pages: Pages = .ofPool(pool);
-        var tree = BTree.init(&pages, init_root);
-
+        var tree = BTree.init(pages, root_id);
         for (0..N) |i| {
             const k = std.fmt.bufPrint(&key_buf, "k{d:0>6}", .{i}) catch unreachable;
             const v = std.fmt.bufPrint(&val_buf, "v{d:0>6}", .{i}) catch unreachable;
             try tree.insert(k, v);
         }
-
-        // Save final root (may have changed due to splits)
-        final_root_id = tree.root_page_id;
-
-        try pool.flushAll();
-        pool.deinit();
-        pager.deinit();
-        allocator.destroy(pool);
-        allocator.destroy(pager);
+        try std.testing.expectEqual(root_id, tree.root_page_id);
     }
 
     // Phase 2: reopen and verify all keys
-    {
-        const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-        defer {
-            pager.deinit();
-            allocator.destroy(pager);
-        }
-
-        const pool = try allocator.create(BufferPool);
-        pool.* = try BufferPool.init(allocator, pager, 200);
-        defer {
-            pool.deinit();
-            allocator.destroy(pool);
-        }
-
-        var pages: Pages = .ofPool(pool);
-        var tree = BTree.init(&pages, final_root_id);
-
-        for (0..N) |i| {
-            const k = std.fmt.bufPrint(&key_buf, "k{d:0>6}", .{i}) catch unreachable;
-            const expected = std.fmt.bufPrint(&val_buf, "v{d:0>6}", .{i}) catch unreachable;
-            const val = try tree.get(allocator, k);
-            try std.testing.expect(val != null);
-            try std.testing.expectEqualStrings(expected, val.?);
-            allocator.free(val.?);
-        }
+    try fixture.reopen();
+    var tree = BTree.init(pages, root_id);
+    for (0..N) |i| {
+        const k = std.fmt.bufPrint(&key_buf, "k{d:0>6}", .{i}) catch unreachable;
+        const expected = std.fmt.bufPrint(&val_buf, "v{d:0>6}", .{i}) catch unreachable;
+        const val = try tree.get(allocator, k);
+        try std.testing.expect(val != null);
+        try std.testing.expectEqualStrings(expected, val.?);
+        allocator.free(val.?);
     }
 }
 
 test "BTree delete all then reinsert larger dataset" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_btree_delete_reinsert_larger.db",
-        .{dir_path},
-    );
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [12]u8 = undefined;
     var val_buf: [12]u8 = undefined;
@@ -4360,35 +3673,15 @@ test "BTree delete all then reinsert larger dataset" {
 
 test "BTree cursor backward scan after heavy deletion" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_btree_cursor_backward_del.db",
-        .{dir_path},
-    );
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4434,31 +3727,15 @@ test "BTree cursor backward scan after heavy deletion" {
 
 test "BTree alternating insert-delete stress" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_alt_stress.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4498,31 +3775,15 @@ test "BTree alternating insert-delete stress" {
 
 test "BTree get on non-existent key in multi-level tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_get_missing_deep.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [10]u8 = undefined;
     var val_buf: [10]u8 = undefined;
@@ -4556,40 +3817,26 @@ test "BTree get on non-existent key in multi-level tree" {
 
 test "BTree InvalidNodeType error on get from non-leaf/internal page" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 10);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_invalid_type.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-
-        // Create a page with invalid type (overflow page as root)
-        const header = PageHeader{
+    // Create a page with invalid type (overflow page as root)
+    const root_id = new: {
+        const page = try pages.create();
+        defer pages.releaseEdit(page);
+        page.setHeader(.{
             .page_type = .overflow,
-            .page_id = root_id,
+            .page_id = page.id,
             .cell_count = 0,
             .free_offset = 0,
-        };
-        header.serialize(raw[0..PAGE_HEADER_SIZE]);
+        });
+        break :new page.id;
+    };
 
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     // Attempting to get from invalid page type should fail
     const result = tree.get(allocator, "key1");
@@ -4607,31 +3854,15 @@ test "BTree InvalidNodeType error on get from non-leaf/internal page" {
 
 test "BTree depth invariant: all leaves at same depth after heavy insert+delete cycle" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 300);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_btree_depth_invariant.db", .{dir_path});
+    const root_id = try BTree.create(pages);
 
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    const root_id = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        initLeafPage(raw, pager.page_size, root_id);
-        try pager.writePage(root_id, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 300);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, root_id);
+    var tree = BTree.init(pages, root_id);
 
     var key_buf: [16]u8 = undefined;
     var val_buf: [16]u8 = undefined;
@@ -4645,7 +3876,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.insert(k, v);
     }
 
-    try expectAllLeavesSameDepth(&pages, root_id);
+    try expectAllLeavesSameDepth(pages, root_id);
 
     // All keys must survive the bulk insert, including through any internal
     // node splits (multi-level tree growth) that occur along the way.
@@ -4664,7 +3895,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.delete(k);
     }
 
-    try expectAllLeavesSameDepth(&pages, root_id);
+    try expectAllLeavesSameDepth(pages, root_id);
 
     // Reinsert half the deleted keys plus new keys beyond the original range,
     // forcing more splits on top of the post-merge tree shape.
@@ -4680,7 +3911,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         try tree.insert(k, v);
     }
 
-    try expectAllLeavesSameDepth(&pages, root_id);
+    try expectAllLeavesSameDepth(pages, root_id);
 
     // Delete almost everything to force cascading merges back toward the root.
     for (0..N + 100) |j| {
@@ -4688,7 +3919,7 @@ test "BTree depth invariant: all leaves at same depth after heavy insert+delete 
         tree.delete(k) catch {};
     }
 
-    try expectAllLeavesSameDepth(&pages, root_id);
+    try expectAllLeavesSameDepth(pages, root_id);
 }
 
 // Walks every root-to-leaf path in the tree and asserts they all end at the
@@ -4876,7 +4107,7 @@ test "BTree: a key that is too long for a page is rejected" {
     defer fixture.deinit();
     var tree = BTree.init(&fixture.pages, try BTree.create(&fixture.pages));
 
-    const key_max = maxKeySize(4096);
+    const key_max = maxKeySize(fixture.pages.page_size);
     var key: [4096]u8 = @splat('k');
     try std.testing.expectError(error.KeyTooLarge, tree.insert(key[0 .. key_max + 1], "value"));
     // Several of the longest keys, so that pages split.
@@ -4895,11 +4126,11 @@ test "BTree: a key that is too long for a page is rejected" {
 
 test "BTree: a node with a key that only v1.0.x accepted can be split" {
     const allocator = std.testing.allocator;
-    const page_size = 4096;
     var fixture: TestPages = undefined;
-    try fixture.init(page_size, 24);
+    try fixture.init(4096, 24);
     defer fixture.deinit();
     const pages = &fixture.pages;
+    const page_size = pages.page_size;
 
     // Two empty leaves under a root with a key of 3000 bytes.
     const left_id = try BTree.create(pages);
@@ -4922,21 +4153,22 @@ test "BTree: a node with a key that only v1.0.x accepted can be split" {
     }
 
     var tree = BTree.init(pages, root_id);
-    var key: [maxKeySize(page_size)]u8 = @splat('k');
+    var key_buffer: [4096]u8 = @splat('k');
+    const key = key_buffer[0..maxKeySize(page_size)];
     for ("abcdnopq") |first| {
         key[0] = first;
-        try tree.insert(&key, &.{first});
+        try tree.insert(key, &.{first});
     }
     for ("abcdnopq") |first| {
         key[0] = first;
-        const value = try tree.get(allocator, &key) orelse return error.RowIsMissing;
+        const value = try tree.get(allocator, key) orelse return error.RowIsMissing;
         defer allocator.free(value);
         try std.testing.expectEqualStrings(&.{first}, value);
     }
     for ("abcdnopq") |first| {
         key[0] = first;
-        try tree.delete(&key);
-        try std.testing.expectEqual(null, try tree.get(allocator, &key));
+        try tree.delete(key);
+        try std.testing.expectEqual(null, try tree.get(allocator, key));
     }
 }
 

@@ -88,8 +88,8 @@ without `wal_mode` ignores that file. Open and close the database once with `wal
 A process does not see the rows that an earlier process wrote, except in a SELECT outside a
 transaction. DELETE and UPDATE report success and change nothing.
 
-Files of v1.0.x open as before. Rows that a DELETE left behind are still there, and DELETE works on
-them now. An UPDATE that did nothing has to be run again.
+A newer version opens files of v1.0.x. Rows that a DELETE left behind are still there, and DELETE works
+on them now. An UPDATE that did nothing has to be run again.
 
 ### Pages of deleted rows are used twice
 

@@ -19,12 +19,18 @@ pub const FaultyDisk = struct {
     /// The calls from `first_failure` up to `end_of_failures` fail.
     first_failure: usize = 0,
     end_of_failures: usize = 0,
+    /// Whether the file system can give a file a second name.
+    has_links: bool = true,
     /// Nothing fails or counts for now.
     is_paused: bool = false,
 
     pub fn init() FaultyDisk {
         var vtable = real_io.vtable.*;
         vtable.dirCreateFile = createFile;
+        vtable.dirCreateDir = createDir;
+        vtable.dirDeleteFile = deleteFile;
+        vtable.dirHardLink = hardLink;
+        vtable.dirRename = rename;
         vtable.fileWritePositional = writePositional;
         vtable.fileSetLength = setLength;
         vtable.fileSync = sync;
@@ -75,6 +81,50 @@ pub const FaultyDisk = struct {
     ) Io.File.OpenError!Io.File {
         if (nextFails()) return error.NoSpaceLeft;
         return real_io.vtable.dirCreateFile(userdata, dir, path, options);
+    }
+
+    fn createDir(
+        userdata: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+        permissions: Io.Dir.Permissions,
+    ) Io.Dir.CreateDirError!void {
+        if (nextFails()) return error.NoSpaceLeft;
+        return real_io.vtable.dirCreateDir(userdata, dir, path, permissions);
+    }
+
+    fn deleteFile(
+        userdata: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+    ) Io.Dir.DeleteFileError!void {
+        if (nextFails()) return error.FileSystem;
+        return real_io.vtable.dirDeleteFile(userdata, dir, path);
+    }
+
+    fn hardLink(
+        userdata: ?*anyopaque,
+        old_dir: Io.Dir,
+        old_path: []const u8,
+        new_dir: Io.Dir,
+        new_path: []const u8,
+        options: Io.Dir.HardLinkOptions,
+    ) Io.Dir.HardLinkError!void {
+        if (!active.?.has_links) return error.OperationUnsupported;
+        if (nextFails()) return error.NoSpaceLeft;
+        const next = real_io.vtable.dirHardLink;
+        return next(userdata, old_dir, old_path, new_dir, new_path, options);
+    }
+
+    fn rename(
+        userdata: ?*anyopaque,
+        old_dir: Io.Dir,
+        old_path: []const u8,
+        new_dir: Io.Dir,
+        new_path: []const u8,
+    ) Io.Dir.RenameError!void {
+        if (nextFails()) return error.NoSpaceLeft;
+        return real_io.vtable.dirRename(userdata, old_dir, old_path, new_dir, new_path);
     }
 
     fn writePositional(

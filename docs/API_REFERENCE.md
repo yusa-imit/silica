@@ -68,11 +68,13 @@ pub fn open(
 ```zig
 pub const OpenOptions = struct {
     page_size: u32 = 4096,           // Page size in bytes (512-65536)
-    cache_size: u32 = 2000,          // Buffer pool size (pages)
-    wal_mode: bool = true,           // Commits survive a crash: see "What a Commit Promises"
+    cache_size: u32 = 2000,          // Pages kept in memory, and changed ones of a transaction
+    wal_mode: bool = true,           // Commits wait for the disk: see "What a Commit Promises"
                                      // in the README
-    exclusive: bool = true,          // Fail if the file is open already, in any process
-    isolation_level: IsolationLevel = .read_committed,
+    exclusive: bool = true,          // Fail if the file is open already. If all say `false`, each
+                                     // Database of the process is a session of its own
+    write_back_pages: u32 = 1000,    // Pages in the log until a commit copies them to the file
+    lock_timeout_ms: u32 = 5000,     // How long to wait for the transaction of another session
     // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
     environ_map: ?*const std.process.Environ.Map = null,
 };
@@ -96,7 +98,6 @@ task's next cancelation point.
 var db = try Database.open(io, allocator, "myapp.db", .{
     .page_size = 8192,
     .cache_size = 5000,
-    .isolation_level = .repeatable_read,
 });
 defer db.close();
 ```
@@ -113,8 +114,8 @@ pub fn close(self: *Database) void
 
 **Notes:**
 - Rolls back a transaction that is still open
-- Copies the WAL file to the main file and deletes it. If that fails, for example because the disk is
-  full, the WAL file stays, and the next `open` does it
+- The last session copies the log to the file and deletes it. If that fails, for example because the
+  disk is full, the log stays, and the next `open` does it
 - Must be called once
 
 **Example:**
@@ -132,12 +133,12 @@ Writes a copy of everything that is committed to a new file, while the database 
 pub fn backup(self: *Database, path: []const u8) !void
 ```
 
-When it returns, the copy is on the disk. Copying the file by other means misses changes that are
-only in memory or in the WAL file.
+When it returns, the copy is on the disk. Copying the file by other means misses changes that are only
+in the log.
 
 **Errors:**
 - `error.TransactionInProgress` — Run COMMIT or ROLLBACK first
-- `error.PathAlreadyExists` — There is a file at `path`, or a WAL file for it
+- `error.PathAlreadyExists` — There is a file at `path`, or a log for it
 
 ---
 
@@ -796,7 +797,7 @@ zig build-lib src/ffi.zig -dynamic -OReleaseSafe -femit-h=silica.h
 3. **Index Hot Columns**: Create indexes on columns used in WHERE/JOIN clauses
 4. **Tune work_mem**: Increase for complex sorts/aggregates (default 4MB)
 5. **Use COPY for Bulk Loads**: Faster than individual INSERTs (server mode)
-6. **VACUUM Regularly**: Reclaim dead tuple space after large UPDATEs/DELETEs
+6. **No VACUUM**: The pages of deleted rows are free for new ones at once. VACUUM only checks a table
 
 **Batch Insert Example:**
 ```zig

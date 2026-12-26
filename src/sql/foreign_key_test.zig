@@ -953,11 +953,15 @@ test "a table without its neighbors can be used and dropped" {
     });
     defer session.deinit();
     // What DROP TABLE does if it cannot read the table.
+    try session.db.beginWriting();
     try session.db.catalog.dropTable("child", false);
+    try session.db.commitTransaction();
     try session.run("DELETE FROM parent WHERE id = 1");
     try session.run("ALTER TABLE parent RENAME TO other");
     try session.run("CREATE TABLE child (id INTEGER, parent INTEGER REFERENCES other)");
+    try session.db.beginWriting();
     try session.db.catalog.dropTable("other", false);
+    try session.db.commitTransaction();
     try session.expectError(error.TableNotFound, "INSERT INTO child VALUES (1, 1)");
     try session.run("DROP TABLE child");
 }

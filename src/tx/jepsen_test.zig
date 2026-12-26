@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const database_files = @import("../storage/database_files.zig");
 const engine_mod = @import("../sql/engine.zig");
 const Database = engine_mod.Database;
 const executor_mod = @import("../sql/executor.zig");
@@ -29,7 +30,7 @@ const Value = executor_mod.Value;
 const mvcc_mod = @import("mvcc.zig");
 const IsolationLevel = mvcc_mod.IsolationLevel;
 
-/// The connections of a test are several databases on one file. Each would write its own WAL.
+/// The connections of a test are several sessions on one file.
 const shared: engine_mod.OpenOptions = .{ .exclusive = false, .wal_mode = false };
 
 // ════════════════════════════════
@@ -94,13 +95,8 @@ fn getTempDbPath(allocator: std.mem.Allocator, test_name: []const u8) ![]const u
 }
 
 /// Clean up database and WAL files.
-fn cleanupDbFiles(allocator: std.mem.Allocator, db_path: []const u8) void {
-    std.Io.Dir.cwd().deleteFile(std.testing.io, db_path) catch {};
-    const wal_path = std.fmt.allocPrint(allocator, "{s}-wal", .{db_path}) catch return;
-    defer allocator.free(wal_path);
-    std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
-    // Cleanup shared TM registry to prevent memory leaks in tests
-    engine_mod.cleanupGlobalTmRegistry(std.testing.io);
+fn cleanupDbFiles(db_path: []const u8) void {
+    database_files.delete(db_path) catch {};
 }
 
 /// Begin transaction with explicit isolation level.
@@ -276,7 +272,7 @@ fn bankTransferTest(isolation: IsolationLevel) !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "bank_transfer");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
 
     // Setup: Create accounts table with 10 accounts, $100 each
     {
@@ -440,7 +436,7 @@ fn lostUpdateTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "lost_update");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
 
     // Setup: Create counter table
     {
@@ -604,7 +600,7 @@ fn writeSkewTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "write_skew");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
 
     // Setup: Two doctors, both on-call
     {
@@ -690,7 +686,7 @@ fn phantomReadTest(isolation: IsolationLevel, expect_prevented: bool) !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "phantom_read");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
     // Setup: Create table with 5 rows
     {
         var db = try Database.open(std.testing.io, allocator, db_path, shared);
@@ -852,7 +848,7 @@ fn dirtyReadTest(isolation: IsolationLevel) !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "dirty_read");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
 
     // Setup: Create table with initial value
     {
@@ -959,7 +955,7 @@ fn nonRepeatableReadTest(isolation: IsolationLevel, expect_allowed: bool) !void 
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "non_repeatable");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
 
     // Setup
     {
@@ -1079,7 +1075,7 @@ fn longForkTestDisabled() !void {
     const allocator = testing.allocator;
     const db_path = try getTempDbPath(allocator, "long_fork");
     defer allocator.free(db_path);
-    defer cleanupDbFiles(allocator, db_path);
+    defer cleanupDbFiles(db_path);
     // Setup: Create table with 10 rows
     {
         var db = try Database.open(std.testing.io, allocator, db_path, shared);

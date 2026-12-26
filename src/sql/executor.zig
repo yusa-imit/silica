@@ -39,15 +39,14 @@ const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
-const buffer_pool_mod = @import("../storage/buffer_pool.zig");
-const Pages = @import("../storage/pages.zig").Pages;
+const pages_mod = @import("../storage/pages.zig");
+const Pages = pages_mod.Pages;
+const TestPages = pages_mod.TestPages;
 const gin_index_mod = @import("../storage/gin_index.zig");
-const page_mod = @import("../storage/page.zig");
 const index_entry_mod = @import("index_entry.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
 
-const mvcc_mod = @import("../tx/mvcc.zig");
 const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
 
@@ -57,8 +56,6 @@ const version_text = "Silica " ++ build_options.version ++ " on Zig " ++
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
-const BufferPool = buffer_pool_mod.BufferPool;
-const Pager = page_mod.Pager;
 const Catalog = catalog_mod.Catalog;
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
@@ -66,8 +63,7 @@ const TableInfo = catalog_mod.TableInfo;
 const PlanNode = planner_mod.PlanNode;
 const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
-const TupleHeader = mvcc_mod.TupleHeader;
-const Snapshot = mvcc_mod.Snapshot;
+const stored_row = @import("stored_row.zig");
 const LockManager = lock_mod.LockManager;
 const LockMode = lock_mod.LockMode;
 const LockTarget = lock_mod.LockTarget;
@@ -594,21 +590,6 @@ fn generateHeadline(allocator: Allocator, document: []const u8, tsquery: []const
 }
 
 // ── MVCC Context ─────────────────────────
-
-/// MVCC context passed to scan operators for visibility filtering.
-/// When null/disabled, all rows are visible (legacy/auto-commit mode).
-pub const MvccContext = struct {
-    /// For status lookups in `tm`, which take its lock.
-    io: Io,
-    snapshot: Snapshot,
-    current_xid: u32,
-    current_cid: mvcc_mod.CommandId,
-    /// When true, rows carry MVCC headers and need visibility checks.
-    enabled: bool = true,
-    /// Optional reference to TransactionManager for commit/abort status lookup.
-    /// Enables correct visibility for tuples without hint flags (e.g., aborted txns).
-    tm: ?*mvcc_mod.TransactionManager = null,
-};
 
 // ── Value Type ──────────────────────────
 
@@ -2398,9 +2379,7 @@ fn evalBuiltin(
     if (std.ascii.eqlIgnoreCase(fc.name, "txid_current")) {
         if (fc.args.len != 0) return EvalError.TypeError;
         if (catalog) |cat| {
-            if (cat.current_xid != mvcc_mod.INVALID_XID) {
-                return Value{ .integer = @intCast(cat.current_xid) };
-            }
+            if (cat.transaction != 0) return .{ .integer = @intCast(cat.transaction) };
         }
         // Autocommit / no catalog: no explicit transaction xid to report.
         return Value{ .integer = 1 };
@@ -2740,6 +2719,8 @@ pub const ExecError = EvalError || error{
     StorageError,
     ExecutionError,
     LockConflict,
+    /// The rows of a result were asked for after the transaction that they belong to.
+    TransactionEnded,
     /// A WITH query that reads itself has more rows than there is room for.
     RecursionTooLong,
 };
@@ -2868,6 +2849,30 @@ pub const InstrumentedIterator = struct {
     }
 };
 
+/// The values of a stored row under the names of its columns. Columns that ALTER TABLE has added
+/// after the row was written have their default.
+fn readStored(
+    gpa: Allocator,
+    bytes: []const u8,
+    names: []const []const u8,
+    defaults: ?[]const Value,
+) ExecError!Row {
+    const stored = deserializeRow(gpa, bytes) catch return ExecError.InvalidRowData;
+    var values: std.ArrayList(Value) = .fromOwnedSlice(stored);
+    errdefer {
+        for (values.items) |value| value.free(gpa);
+        values.deinit(gpa);
+    }
+    if (values.items.len < names.len) try values.ensureTotalCapacityPrecise(gpa, names.len);
+    while (values.items.len < names.len) {
+        const value: Value = if (defaults) |known| known[values.items.len] else .null_value;
+        values.appendAssumeCapacity(try value.dupe(gpa));
+    }
+    const columns = try gpa.dupe([]const u8, names);
+    errdefer gpa.free(columns);
+    return .{ .columns = columns, .values = try values.toOwnedSlice(gpa), .allocator = gpa };
+}
+
 // ── Scan Operator ─────────────────────────
 
 /// Full table scan via B+Tree cursor.
@@ -2878,8 +2883,7 @@ pub const ScanOp = struct {
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     opened: bool = false,
-    /// MVCC context for visibility filtering (null = all rows visible).
-    mvcc_ctx: ?MvccContext = null,
+    reader: stored_row.Reader = .{},
     /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
     lock_manager: ?*LockManager = null,
     lock_xid: u32 = 0,
@@ -2943,137 +2947,19 @@ pub const ScanOp = struct {
         if (!self.opened) try self.open();
 
         while (true) {
-            const entry = self.cursor.?.next() catch return ExecError.StorageError;
-            if (entry == null) return null;
-
-            defer self.allocator.free(entry.?.key);
+            const found = self.cursor.?.next() catch return ExecError.StorageError;
+            const entry = found orelse return null;
+            defer self.allocator.free(entry.key);
+            defer self.allocator.free(entry.value);
 
             // TABLESAMPLE: probabilistically skip rows using xorshift64 PRNG.
             if (self.sample_pct < 100.0 and !sampleAccept(&self.sample_state, self.sample_pct)) {
-                self.allocator.free(entry.?.value);
                 continue;
             }
-
-            // MVCC visibility check: deserialize header and filter invisible tuples
-            if (self.mvcc_ctx) |ctx| {
-                if (ctx.enabled and mvcc_mod.isVersionedRow(entry.?.value)) {
-                    const header =
-                        TupleHeader.deserialize(entry.?.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-                    if (!mvcc_mod.isTupleVisibleWithTm(
-                        ctx.io,
-                        header,
-                        ctx.snapshot,
-                        ctx.current_xid,
-                        ctx.current_cid,
-                        ctx.tm,
-                    )) {
-                        // Tuple not visible — skip it
-                        self.allocator.free(entry.?.value);
-                        continue;
-                    }
-                    // Row is visible — try to acquire lock if locking is active.
-                    // Explicit catch ensures entry.value is freed on LockConflict (NOWAIT).
-                    const locked = self.acquireLock(entry.?.key) catch |err| {
-                        self.allocator.free(entry.?.value);
-                        return err;
-                    };
-                    if (!locked) {
-                        self.allocator.free(entry.?.value);
-                        continue; // SKIP LOCKED
-                    }
-                    // Visible: deserialize column data (skip MVCC header)
-                    const values = deserializeRow(
-                        self.allocator,
-                        entry.?.value[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                    ) catch {
-                        self.allocator.free(entry.?.value);
-                        return ExecError.InvalidRowData;
-                    };
-                    self.allocator.free(entry.?.value);
-                    errdefer {
-                        for (values) |v| v.free(self.allocator);
-                        self.allocator.free(values);
-                    }
-
-                    // Pad missing columns with defaults (for ALTER TABLE ADD COLUMN)
-                    const padded_values = if (values.len < self.col_names.len) blk: {
-                        const extended = self.allocator.alloc(
-                            Value,
-                            self.col_names.len,
-                        ) catch return ExecError.OutOfMemory;
-                        for (values, 0..) |v, i| extended[i] = v;
-                        for (values.len..self.col_names.len) |i| {
-                            extended[i] = if (self.col_defaults) |defs|
-                                try defs[i].dupe(self.allocator)
-                            else
-                                .null_value;
-                        }
-                        self.allocator.free(values);
-                        break :blk extended;
-                    } else values;
-
-                    const cols = self.allocator.alloc(
-                        []const u8,
-                        self.col_names.len,
-                    ) catch return ExecError.OutOfMemory;
-                    for (self.col_names, 0..) |c, i| cols[i] = c;
-                    return Row{
-                        .columns = cols,
-                        .values = padded_values,
-                        .allocator = self.allocator,
-                    };
-                }
-            }
-
-            defer self.allocator.free(entry.?.value);
-
-            // Row is visible (no MVCC filtering) — try to acquire lock if locking is active
-            if (!try self.acquireLock(entry.?.key)) {
-                continue; // SKIP LOCKED (value freed by defer above)
-            }
-
-            // No MVCC context or legacy row: return all rows.
-            // Still need to detect MVCC format and skip the overhead for committed rows.
-            const row_bytes = if (mvcc_mod.isVersionedRow(entry.?.value))
-                entry.?.value[mvcc_mod.MVCC_ROW_OVERHEAD..]
-            else
-                entry.?.value;
-            const values =
-                deserializeRow(self.allocator, row_bytes) catch return ExecError.InvalidRowData;
-            errdefer {
-                for (values) |v| v.free(self.allocator);
-                self.allocator.free(values);
-            }
-
-            // Pad missing columns with defaults (for ALTER TABLE ADD COLUMN)
-            const padded_values = if (values.len < self.col_names.len) blk: {
-                const extended = self.allocator.alloc(
-                    Value,
-                    self.col_names.len,
-                ) catch return ExecError.OutOfMemory;
-                for (values, 0..) |v, i| extended[i] = v;
-                for (values.len..self.col_names.len) |i| {
-                    extended[i] = if (self.col_defaults) |defs|
-                        try defs[i].dupe(self.allocator)
-                    else
-                        .null_value;
-                }
-                self.allocator.free(values);
-                break :blk extended;
-            } else values;
-
-            // Build column names
-            const cols = self.allocator.alloc(
-                []const u8,
-                self.col_names.len,
-            ) catch return ExecError.OutOfMemory;
-            for (self.col_names, 0..) |c, i| cols[i] = c;
-
-            return Row{
-                .columns = cols,
-                .values = padded_values,
-                .allocator = self.allocator,
-            };
+            const stored = stored_row.split(entry.value);
+            if (!self.reader.sees(stored.header)) continue;
+            if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
+            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
         }
     }
 
@@ -3102,8 +2988,7 @@ pub const IndexScanOp = struct {
     lookup_key: []const u8,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
-    /// MVCC context for visibility filtering (null = all rows visible).
-    mvcc_ctx: ?MvccContext = null,
+    reader: stored_row.Reader = .{},
     /// Read from the index by the first call of `next`.
     row_keys: ?[][]u8 = null,
     /// How many of them `next` has looked at.
@@ -3137,70 +3022,9 @@ pub const IndexScanOp = struct {
         if (row_data == null) return null; // Orphaned index entry
         defer self.allocator.free(row_data.?);
 
-        // MVCC visibility check
-        if (self.mvcc_ctx) |ctx| {
-            if (ctx.enabled and mvcc_mod.isVersionedRow(row_data.?)) {
-                const header =
-                    TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-                if (!mvcc_mod.isTupleVisibleWithTm(
-                    ctx.io,
-                    header,
-                    ctx.snapshot,
-                    ctx.current_xid,
-                    ctx.current_cid,
-                    ctx.tm,
-                )) {
-                    return null; // Tuple not visible
-                }
-                // Visible: deserialize column data (skip MVCC header)
-                const values = deserializeRow(
-                    self.allocator,
-                    row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                ) catch return ExecError.InvalidRowData;
-                errdefer {
-                    for (values) |v| v.free(self.allocator);
-                    self.allocator.free(values);
-                }
-                return try self.padRow(values);
-            }
-        }
-
-        // No MVCC context or legacy row — still detect MVCC format and skip overhead
-        const row_bytes = if (mvcc_mod.isVersionedRow(row_data.?))
-            row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..]
-        else
-            row_data.?;
-        const values =
-            deserializeRow(self.allocator, row_bytes) catch return ExecError.InvalidRowData;
-        errdefer {
-            for (values) |v| v.free(self.allocator);
-            self.allocator.free(values);
-        }
-        return try self.padRow(values);
-    }
-
-    /// Pad `values` (shorter than `col_names` when an old row predates an `ALTER TABLE
-    /// ADD COLUMN`) with `col_defaults`/null and wrap into a `Row`. Takes ownership of `values`.
-    fn padRow(self: *IndexScanOp, values: []Value) ExecError!Row {
-        const padded_values = if (values.len < self.col_names.len) blk: {
-            const extended =
-                self.allocator.alloc(Value, self.col_names.len) catch return ExecError.OutOfMemory;
-            for (values, 0..) |v, i| extended[i] = v;
-            for (values.len..self.col_names.len) |i| {
-                extended[i] = if (self.col_defaults) |defs|
-                    try defs[i].dupe(self.allocator)
-                else
-                    .null_value;
-            }
-            self.allocator.free(values);
-            break :blk extended;
-        } else values;
-
-        const cols =
-            self.allocator.alloc([]const u8, self.col_names.len) catch return ExecError.OutOfMemory;
-        for (self.col_names, 0..) |c, i| cols[i] = c;
-
-        return Row{ .columns = cols, .values = padded_values, .allocator = self.allocator };
+        const stored = stored_row.split(row_data.?);
+        if (!self.reader.sees(stored.header)) return null;
+        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
     }
 
     pub fn next(self: *IndexScanOp) ExecError!?Row {
@@ -3387,8 +3211,7 @@ pub const BitmapHeapScanOp = struct {
     data_root_page_id: u32,
     col_names: []const []const u8,
     bitmap_plan: BitmapPlan,
-    /// MVCC context for visibility filtering (null = all rows visible).
-    mvcc_ctx: ?MvccContext = null,
+    reader: stored_row.Reader = .{},
     /// Lazily-populated RowKeySet from bitmap_plan.scan() (on first next() call).
     /// Owned; freed in close().
     row_key_set: ?bitmap_mod.RowKeySet = null,
@@ -3423,70 +3246,9 @@ pub const BitmapHeapScanOp = struct {
         if (row_data == null) return null; // Orphaned index entry
         defer self.allocator.free(row_data.?);
 
-        // MVCC visibility check
-        if (self.mvcc_ctx) |ctx| {
-            if (ctx.enabled and mvcc_mod.isVersionedRow(row_data.?)) {
-                const header =
-                    TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-                if (!mvcc_mod.isTupleVisibleWithTm(
-                    ctx.io,
-                    header,
-                    ctx.snapshot,
-                    ctx.current_xid,
-                    ctx.current_cid,
-                    ctx.tm,
-                )) {
-                    return null; // Tuple not visible
-                }
-                // Visible: deserialize column data (skip MVCC header)
-                const values = deserializeRow(
-                    self.allocator,
-                    row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                ) catch return ExecError.InvalidRowData;
-                errdefer {
-                    for (values) |v| v.free(self.allocator);
-                    self.allocator.free(values);
-                }
-                return try self.padRow(values);
-            }
-        }
-
-        // No MVCC context or legacy row — still detect MVCC format and skip overhead
-        const row_bytes = if (mvcc_mod.isVersionedRow(row_data.?))
-            row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..]
-        else
-            row_data.?;
-        const values =
-            deserializeRow(self.allocator, row_bytes) catch return ExecError.InvalidRowData;
-        errdefer {
-            for (values) |v| v.free(self.allocator);
-            self.allocator.free(values);
-        }
-        return try self.padRow(values);
-    }
-
-    /// Pad `values` (shorter than `col_names` when an old row predates an `ALTER TABLE
-    /// ADD COLUMN`) with `col_defaults`/null and wrap into a `Row`. Takes ownership of `values`.
-    fn padRow(self: *BitmapHeapScanOp, values: []Value) ExecError!Row {
-        const padded_values = if (values.len < self.col_names.len) blk: {
-            const extended =
-                self.allocator.alloc(Value, self.col_names.len) catch return ExecError.OutOfMemory;
-            for (values, 0..) |v, i| extended[i] = v;
-            for (values.len..self.col_names.len) |i| {
-                extended[i] = if (self.col_defaults) |defs|
-                    try defs[i].dupe(self.allocator)
-                else
-                    .null_value;
-            }
-            self.allocator.free(values);
-            break :blk extended;
-        } else values;
-
-        const cols =
-            self.allocator.alloc([]const u8, self.col_names.len) catch return ExecError.OutOfMemory;
-        for (self.col_names, 0..) |c, i| cols[i] = c;
-
-        return Row{ .columns = cols, .values = padded_values, .allocator = self.allocator };
+        const stored = stored_row.split(row_data.?);
+        if (!self.reader.sees(stored.header)) return null;
+        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
     }
 
     pub fn next(self: *BitmapHeapScanOp) ExecError!?Row {
@@ -3538,8 +3300,7 @@ pub const IndexOnlyScanOp = struct {
     /// Requested output columns, a subset/reordering of `covering_columns`.
     col_names: []const []const u8,
     opened: bool = false,
-    /// MVCC context for visibility filtering (null = all rows visible).
-    mvcc_ctx: ?MvccContext = null,
+    reader: stored_row.Reader = .{},
 
     pub fn init(
         allocator: Allocator,
@@ -3605,21 +3366,7 @@ pub const IndexOnlyScanOp = struct {
                 self.allocator.free(decoded.values);
             }
 
-            if (self.mvcc_ctx) |ctx| {
-                if (ctx.enabled and
-                    !mvcc_mod.isTupleVisibleWithTm(
-                        ctx.io,
-                        decoded.header,
-                        ctx.snapshot,
-                        ctx.current_xid,
-                        ctx.current_cid,
-                        ctx.tm,
-                    ))
-                {
-                    continue; // Tuple not visible — skip it
-                }
-            }
-
+            if (!self.reader.sees(decoded.header)) continue;
             return try self.buildCoveringRow(decoded.values);
         }
     }
@@ -3651,7 +3398,7 @@ pub const GinIndexScanOp = struct {
     strategy: u8,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
-    mvcc_ctx: ?MvccContext = null,
+    reader: stored_row.Reader = .{},
 
     /// Cached candidates from GIN.search (lazily initialized).
     candidates: ?[]gin_index_mod.ItemPointer = null,
@@ -3719,100 +3466,9 @@ pub const GinIndexScanOp = struct {
             }
             defer self.allocator.free(row_data.?);
 
-            // MVCC visibility check (reuse exact same logic as IndexScanOp)
-            if (self.mvcc_ctx) |ctx| {
-                if (ctx.enabled and mvcc_mod.isVersionedRow(row_data.?)) {
-                    const header =
-                        TupleHeader.deserialize(row_data.?[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-                    if (!mvcc_mod.isTupleVisibleWithTm(
-                        ctx.io,
-                        header,
-                        ctx.snapshot,
-                        ctx.current_xid,
-                        ctx.current_cid,
-                        ctx.tm,
-                    )) {
-                        // Row not visible: skip and continue to next candidate
-                        continue;
-                    }
-                    // Visible: deserialize column data (skip MVCC header)
-                    const values = deserializeRow(
-                        self.allocator,
-                        row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..],
-                    ) catch return ExecError.InvalidRowData;
-                    errdefer {
-                        for (values) |v| v.free(self.allocator);
-                        self.allocator.free(values);
-                    }
-                    // Pad missing columns with defaults (for ALTER TABLE ADD COLUMN)
-                    const padded_values = if (values.len < self.col_names.len) blk: {
-                        const extended = self.allocator.alloc(
-                            Value,
-                            self.col_names.len,
-                        ) catch return ExecError.OutOfMemory;
-                        for (values, 0..) |v, i| extended[i] = v;
-                        for (values.len..self.col_names.len) |i| {
-                            extended[i] = if (self.col_defaults) |defs|
-                                try defs[i].dupe(self.allocator)
-                            else
-                                .null_value;
-                        }
-                        self.allocator.free(values);
-                        break :blk extended;
-                    } else values;
-                    const cols = self.allocator.alloc(
-                        []const u8,
-                        self.col_names.len,
-                    ) catch return ExecError.OutOfMemory;
-                    for (self.col_names, 0..) |c, i| cols[i] = c;
-                    return Row{
-                        .columns = cols,
-                        .values = padded_values,
-                        .allocator = self.allocator,
-                    };
-                }
-            }
-
-            // No MVCC context or legacy row — still detect MVCC format and skip overhead
-            const row_bytes = if (mvcc_mod.isVersionedRow(row_data.?))
-                row_data.?[mvcc_mod.MVCC_ROW_OVERHEAD..]
-            else
-                row_data.?;
-            const values =
-                deserializeRow(self.allocator, row_bytes) catch return ExecError.InvalidRowData;
-            errdefer {
-                for (values) |v| v.free(self.allocator);
-                self.allocator.free(values);
-            }
-
-            // Pad missing columns with defaults (for ALTER TABLE ADD COLUMN)
-            const padded_values = if (values.len < self.col_names.len) blk: {
-                const extended = self.allocator.alloc(
-                    Value,
-                    self.col_names.len,
-                ) catch return ExecError.OutOfMemory;
-                for (values, 0..) |v, i| extended[i] = v;
-                for (values.len..self.col_names.len) |i| {
-                    extended[i] = if (self.col_defaults) |defs|
-                        try defs[i].dupe(self.allocator)
-                    else
-                        .null_value;
-                }
-                self.allocator.free(values);
-                break :blk extended;
-            } else values;
-
-            const cols = self.allocator.alloc(
-                []const u8,
-                self.col_names.len,
-            ) catch return ExecError.OutOfMemory;
-            for (self.col_names, 0..) |c, i| cols[i] = c;
-
-            return Row{
-                .columns = cols,
-                .values = padded_values,
-                .allocator = self.allocator,
-            };
+            const stored = stored_row.split(row_data.?);
+            if (!self.reader.sees(stored.header)) continue;
+            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
         }
 
         return null; // No more candidates or no visible rows found
@@ -18470,67 +18126,41 @@ test "BitmapAndOp with two inputs partial overlap" {
     const allocator = std.testing.allocator;
 
     // Create first index with keys: [alice, bob, charlie, david]
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_overlap_1.db", .{dir_path});
+    const index_root1 = try BTree.create(pages1);
 
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("alice" ++ "row_0001", "");
     try tree1.insert("bob" ++ "row_0002", "");
     try tree1.insert("charlie" ++ "row_0003", "");
     try tree1.insert("david" ++ "row_0004", "");
 
     // Create second index with keys: [bob, charlie, eve, frank]
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_overlap_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
+    const index_root2 = try BTree.create(pages2);
 
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("bob" ++ "row_0002", "");
     try tree2.insert("charlie" ++ "row_0003", "");
     try tree2.insert("eve" ++ "row_0005", "");
     try tree2.insert("frank" ++ "row_0006", "");
 
     // Create BitmapIndexScanOp for first index
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "alice");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "alice");
     const scan1_plan = scan1.asBitmapPlan();
 
     // Create BitmapIndexScanOp for second index
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "bob");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "bob");
     const scan2_plan = scan2.asBitmapPlan();
 
     // Create BitmapAndOp with two inputs
@@ -18551,66 +18181,40 @@ test "BitmapOrOp with two inputs partial overlap" {
     const allocator = std.testing.allocator;
 
     // Create first index with keys: [alice, bob, charlie]
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_overlap_1.db", .{dir_path});
+    const index_root1 = try BTree.create(pages1);
 
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("alice" ++ "row_0001", "");
     try tree1.insert("bob" ++ "row_0002", "");
     try tree1.insert("charlie" ++ "row_0003", "");
 
     // Create second index with keys: [bob, charlie, david, eve]
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_overlap_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
+    const index_root2 = try BTree.create(pages2);
 
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("bob" ++ "row_0002", "");
     try tree2.insert("charlie" ++ "row_0003", "");
     try tree2.insert("david" ++ "row_0004", "");
     try tree2.insert("eve" ++ "row_0005", "");
 
     // Create BitmapIndexScanOp for first index
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "alice");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "alice");
     const scan1_plan = scan1.asBitmapPlan();
 
     // Create BitmapIndexScanOp for second index
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "bob");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "bob");
     const scan2_plan = scan2.asBitmapPlan();
 
     // Create BitmapOrOp with two inputs
@@ -18631,88 +18235,52 @@ test "BitmapAndOp with three inputs all common" {
 
     // Create three indices, each with one common row_key inserted at different keys
     // Index 1: key "a" -> row_key "common_1"
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_three_1.db", .{dir_path});
+    const index_root1 = try BTree.create(pages1);
 
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("a" ++ "common_1", "");
     try tree1.insert("other_a" ++ "other_1", "");
 
     // Index 2: key "b" -> row_key "common_1"
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_three_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
+    const index_root2 = try BTree.create(pages2);
 
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("b" ++ "common_1", "");
     try tree2.insert("other_b" ++ "other_2", "");
 
     // Index 3: key "c" -> row_key "common_1"
-    var path3_buf: [512]u8 = undefined;
-    const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_and_three_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
-    defer pager3.deinit();
+    var fixture3: TestPages = undefined;
+    try fixture3.init(4096, 100);
+    defer fixture3.deinit();
+    const pages3 = &fixture3.pages;
 
-    const index_root3 = try pager3.allocPage();
-    {
-        const raw = try pager3.allocPageBuf();
-        defer pager3.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager3.page_size, index_root3);
-        try pager3.writePage(index_root3, raw);
-    }
+    const index_root3 = try BTree.create(pages3);
 
-    var pool3 = try BufferPool.init(allocator, &pager3, 100);
-    defer pool3.deinit();
-    var pages3: Pages = .ofPool(&pool3);
-
-    var tree3 = BTree.init(&pages3, index_root3);
+    var tree3 = BTree.init(pages3, index_root3);
     try tree3.insert("c" ++ "common_1", "");
     try tree3.insert("other_c" ++ "other_3", "");
 
     // Create three scans
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     // AND of three inputs
@@ -18731,84 +18299,48 @@ test "BitmapOrOp with three disjoint sets" {
     const allocator = std.testing.allocator;
 
     // Index 1: key "a" -> row_key "row_0001"
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_disjoint_1.db", .{dir_path});
+    const index_root1 = try BTree.create(pages1);
 
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("a" ++ "row_0001", "");
 
     // Index 2: key "b" -> row_key "row_0002"
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_disjoint_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
+    const index_root2 = try BTree.create(pages2);
 
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("b" ++ "row_0002", "");
 
     // Index 3: key "c" -> row_key "row_0003"
-    var path3_buf: [512]u8 = undefined;
-    const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_or_disjoint_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
-    defer pager3.deinit();
+    var fixture3: TestPages = undefined;
+    try fixture3.init(4096, 100);
+    defer fixture3.deinit();
+    const pages3 = &fixture3.pages;
 
-    const index_root3 = try pager3.allocPage();
-    {
-        const raw = try pager3.allocPageBuf();
-        defer pager3.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager3.page_size, index_root3);
-        try pager3.writePage(index_root3, raw);
-    }
+    const index_root3 = try BTree.create(pages3);
 
-    var pool3 = try BufferPool.init(allocator, &pager3, 100);
-    defer pool3.deinit();
-    var pages3: Pages = .ofPool(&pool3);
-
-    var tree3 = BTree.init(&pages3, index_root3);
+    var tree3 = BTree.init(pages3, index_root3);
     try tree3.insert("c" ++ "row_0003", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan, scan3_plan };
@@ -18827,35 +18359,18 @@ test "BitmapOrOp with three disjoint sets" {
 test "BitmapAndOp with single input returns input unchanged" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root = try BTree.create(pages);
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_and_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, index_root);
+    var tree = BTree.init(pages, index_root);
     try tree.insert("key1" ++ "row_0001", "");
     try tree.insert("key2" ++ "row_0002", "");
 
-    var scan = BitmapIndexScanOp.init(allocator, &pages, index_root, "key1");
+    var scan = BitmapIndexScanOp.init(allocator, pages, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{scan_plan};
@@ -18872,35 +18387,18 @@ test "BitmapAndOp with single input returns input unchanged" {
 test "BitmapOrOp with single input returns input unchanged" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root = try BTree.create(pages);
 
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_or_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
-
-    var tree = BTree.init(&pages, index_root);
+    var tree = BTree.init(pages, index_root);
     try tree.insert("key1" ++ "row_0001", "");
     try tree.insert("key2" ++ "row_0002", "");
 
-    var scan = BitmapIndexScanOp.init(allocator, &pages, index_root, "key1");
+    var scan = BitmapIndexScanOp.init(allocator, pages, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{scan_plan};
@@ -18917,62 +18415,32 @@ test "BitmapOrOp with single input returns input unchanged" {
 test "BitmapAndOp with disjoint sets returns empty" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 =
-        try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_disjoint_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
     try tree1.insert("key2" ++ "row_0002", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 =
-        try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_disjoint_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("key3" ++ "row_0003", "");
     try tree2.insert("key4" ++ "row_0004", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key3");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "key3");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -18988,62 +18456,32 @@ test "BitmapAndOp with disjoint sets returns empty" {
 test "BitmapOrOp with disjoint sets returns union of both" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 =
-        try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_disjoint_pair_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
     try tree1.insert("key2" ++ "row_0002", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 =
-        try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_disjoint_pair_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("key3" ++ "row_0003", "");
     try tree2.insert("key4" ++ "row_0004", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key3");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "key3");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19061,58 +18499,30 @@ test "BitmapOrOp with disjoint sets returns union of both" {
 test "BitmapAndOp with one empty input returns empty" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_empty_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_empty_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     _ = &tree2; // Index 2 is intentionally left empty
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "nonexistent");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "nonexistent");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19128,58 +18538,30 @@ test "BitmapAndOp with one empty input returns empty" {
 test "BitmapOrOp with one empty input returns non-empty" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_empty_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_empty_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     _ = &tree2; // Index 2 is intentionally left empty
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "nonexistent");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "nonexistent");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19197,85 +18579,49 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     const allocator = std.testing.allocator;
 
     // Create index 1: key "a" -> row_key "row_0001"
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_nest_1.db", .{dir_path});
+    const index_root1 = try BTree.create(pages1);
 
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("a" ++ "row_0001", "");
 
     // Create index 2: key "b" -> row_key "row_0001"
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_nest_2.db", .{dir_path});
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
+    const index_root2 = try BTree.create(pages2);
 
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("b" ++ "row_0001", "");
 
     // Create index 3: key "c" -> row_key "row_0002"
-    var path3_buf: [512]u8 = undefined;
-    const path3 = try std.fmt.bufPrint(&path3_buf, "{s}/test_bitmap_nest_3.db", .{dir_path});
 
-    var pager3 = try Pager.init(std.testing.io, allocator, path3, .{});
-    defer pager3.deinit();
+    var fixture3: TestPages = undefined;
+    try fixture3.init(4096, 100);
+    defer fixture3.deinit();
+    const pages3 = &fixture3.pages;
 
-    const index_root3 = try pager3.allocPage();
-    {
-        const raw = try pager3.allocPageBuf();
-        defer pager3.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager3.page_size, index_root3);
-        try pager3.writePage(index_root3, raw);
-    }
+    const index_root3 = try BTree.create(pages3);
 
-    var pool3 = try BufferPool.init(allocator, &pager3, 100);
-    defer pool3.deinit();
-    var pages3: Pages = .ofPool(&pool3);
-
-    var tree3 = BTree.init(&pages3, index_root3);
+    var tree3 = BTree.init(pages3, index_root3);
     try tree3.insert("c" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp scans
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     // Create BitmapAndOp for intersection of scan1 and scan2 (both return row_1)
@@ -19300,60 +18646,30 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
 test "BitmapAndOp.scan() can be called multiple times without mutation" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 =
-        try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_and_reusable_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 =
-        try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_reusable_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("key2" ++ "row_0001", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key2");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "key2");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19377,58 +18693,30 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
 test "BitmapOrOp.scan() can be called multiple times without mutation" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var fixture1: TestPages = undefined;
+    try fixture1.init(4096, 100);
+    defer fixture1.deinit();
+    const pages1 = &fixture1.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    const index_root1 = try BTree.create(pages1);
 
-    var path1_buf: [512]u8 = undefined;
-    const path1 = try std.fmt.bufPrint(&path1_buf, "{s}/test_bitmap_or_reusable_1.db", .{dir_path});
-
-    var pager1 = try Pager.init(std.testing.io, allocator, path1, .{});
-    defer pager1.deinit();
-
-    const index_root1 = try pager1.allocPage();
-    {
-        const raw = try pager1.allocPageBuf();
-        defer pager1.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager1.page_size, index_root1);
-        try pager1.writePage(index_root1, raw);
-    }
-
-    var pool1 = try BufferPool.init(allocator, &pager1, 100);
-    defer pool1.deinit();
-    var pages1: Pages = .ofPool(&pool1);
-
-    var tree1 = BTree.init(&pages1, index_root1);
+    var tree1 = BTree.init(pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
-    var path2_buf: [512]u8 = undefined;
-    const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_reusable_2.db", .{dir_path});
+    var fixture2: TestPages = undefined;
+    try fixture2.init(4096, 100);
+    defer fixture2.deinit();
+    const pages2 = &fixture2.pages;
 
-    var pager2 = try Pager.init(std.testing.io, allocator, path2, .{});
-    defer pager2.deinit();
+    const index_root2 = try BTree.create(pages2);
 
-    const index_root2 = try pager2.allocPage();
-    {
-        const raw = try pager2.allocPageBuf();
-        defer pager2.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager2.page_size, index_root2);
-        try pager2.writePage(index_root2, raw);
-    }
-
-    var pool2 = try BufferPool.init(allocator, &pager2, 100);
-    defer pool2.deinit();
-    var pages2: Pages = .ofPool(&pool2);
-
-    var tree2 = BTree.init(&pages2, index_root2);
+    var tree2 = BTree.init(pages2, index_root2);
     try tree2.insert("key2" ++ "row_0002", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key2");
+    var scan2 = BitmapIndexScanOp.init(allocator, pages2, index_root2, "key2");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19454,54 +18742,24 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
 test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_basic_data.db", .{dir_path});
-
-    var index_path_buf: [512]u8 = undefined;
-    const index_path =
-        try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_basic_index.db", .{dir_path});
-
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
     // Allocate data B+Tree root
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
+    const data_root = try BTree.create(data_pages);
 
     // Allocate index B+Tree root
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
+    const index_root = try BTree.create(index_pages);
 
     // Insert 2 rows into data B+Tree
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const row_values1 = [_]Value{ .{ .text = "Alice" }, .{ .integer = 30 } };
     const row_data1 = try serializeRow(allocator, &row_values1);
     defer allocator.free(row_data1);
@@ -19513,18 +18771,18 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     try data_tree.insert("row_0002", row_data2);
 
     // Insert index entries: lookup_key -> row_key
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("age_30" ++ "row_0001", "");
     try index_tree.insert("age_25" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp targeting age_30
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "age_30");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "age_30");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp (expected to exist and take bitmap_plan + data_root)
     const col_names = [_][]const u8{ "name", "age" };
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Scan should return the matching row
@@ -19544,71 +18802,29 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
 test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index1_fixture: TestPages = undefined;
+    try index1_fixture.init(4096, 10);
+    defer index1_fixture.deinit();
+    const index1_pages = &index1_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_and_data.db", .{dir_path});
+    var index2_fixture: TestPages = undefined;
+    try index2_fixture.init(4096, 10);
+    defer index2_fixture.deinit();
+    const index2_pages = &index2_fixture.pages;
 
-    var index1_path_buf: [512]u8 = undefined;
-    const index1_path =
-        try std.fmt.bufPrint(&index1_path_buf, "{s}/test_bitmap_heap_and_idx1.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index2_path_buf: [512]u8 = undefined;
-    const index2_path =
-        try std.fmt.bufPrint(&index2_path_buf, "{s}/test_bitmap_heap_and_idx2.db", .{dir_path});
+    const index1_root = try BTree.create(index1_pages);
 
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index1_pager = try Pager.init(std.testing.io, allocator, index1_path, .{});
-    defer index1_pager.deinit();
-
-    var index2_pager = try Pager.init(std.testing.io, allocator, index2_path, .{});
-    defer index2_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index1_root = try index1_pager.allocPage();
-    {
-        const raw = try index1_pager.allocPageBuf();
-        defer index1_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index1_pager.page_size, index1_root);
-        try index1_pager.writePage(index1_root, raw);
-    }
-
-    const index2_root = try index2_pager.allocPage();
-    {
-        const raw = try index2_pager.allocPageBuf();
-        defer index2_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index2_pager.page_size, index2_root);
-        try index2_pager.writePage(index2_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index1_pool = try BufferPool.init(allocator, &index1_pager, 10);
-    defer index1_pool.deinit();
-    var index1_pages: Pages = .ofPool(&index1_pool);
-
-    var index2_pool = try BufferPool.init(allocator, &index2_pager, 10);
-    defer index2_pool.deinit();
-    var index2_pages: Pages = .ofPool(&index2_pool);
+    const index2_root = try BTree.create(index2_pages);
 
     // Insert 3 data rows
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -19625,18 +18841,18 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     try data_tree.insert("row_0003", data3);
 
     // Index 1: status=active -> row_1
-    var idx1_tree = BTree.init(&index1_pages, index1_root);
+    var idx1_tree = BTree.init(index1_pages, index1_root);
     try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> row_1
-    var idx2_tree = BTree.init(&index2_pages, index2_root);
+    var idx2_tree = BTree.init(index2_pages, index2_root);
     try idx2_tree.insert("priority_high" ++ "row_0001", "");
 
     // Create two BitmapIndexScanOp: one for status, one for priority
-    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pages, index1_root, "status_active");
+    var scan1 = BitmapIndexScanOp.init(allocator, index1_pages, index1_root, "status_active");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pages, index2_root, "priority_high");
+    var scan2 = BitmapIndexScanOp.init(allocator, index2_pages, index2_root, "priority_high");
     const plan2 = scan2.asBitmapPlan();
 
     // Combine with AND (both match row_1, so intersection = row_1)
@@ -19646,7 +18862,7 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
 
     // Create BitmapHeapScanOp with the AND plan
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, and_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, data_pages, data_root, and_plan, &col_names);
     defer heap_scan.close();
 
     // Should return only row_1 (matching both conditions)
@@ -19664,71 +18880,29 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
 test "BitmapHeapScanOp with BitmapOrOp union input" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index1_fixture: TestPages = undefined;
+    try index1_fixture.init(4096, 10);
+    defer index1_fixture.deinit();
+    const index1_pages = &index1_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_or_data.db", .{dir_path});
+    var index2_fixture: TestPages = undefined;
+    try index2_fixture.init(4096, 10);
+    defer index2_fixture.deinit();
+    const index2_pages = &index2_fixture.pages;
 
-    var index1_path_buf: [512]u8 = undefined;
-    const index1_path =
-        try std.fmt.bufPrint(&index1_path_buf, "{s}/test_bitmap_heap_or_idx1.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index2_path_buf: [512]u8 = undefined;
-    const index2_path =
-        try std.fmt.bufPrint(&index2_path_buf, "{s}/test_bitmap_heap_or_idx2.db", .{dir_path});
+    const index1_root = try BTree.create(index1_pages);
 
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index1_pager = try Pager.init(std.testing.io, allocator, index1_path, .{});
-    defer index1_pager.deinit();
-
-    var index2_pager = try Pager.init(std.testing.io, allocator, index2_path, .{});
-    defer index2_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index1_root = try index1_pager.allocPage();
-    {
-        const raw = try index1_pager.allocPageBuf();
-        defer index1_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index1_pager.page_size, index1_root);
-        try index1_pager.writePage(index1_root, raw);
-    }
-
-    const index2_root = try index2_pager.allocPage();
-    {
-        const raw = try index2_pager.allocPageBuf();
-        defer index2_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index2_pager.page_size, index2_root);
-        try index2_pager.writePage(index2_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index1_pool = try BufferPool.init(allocator, &index1_pager, 10);
-    defer index1_pool.deinit();
-    var index1_pages: Pages = .ofPool(&index1_pool);
-
-    var index2_pool = try BufferPool.init(allocator, &index2_pager, 10);
-    defer index2_pool.deinit();
-    var index2_pages: Pages = .ofPool(&index2_pool);
+    const index2_root = try BTree.create(index2_pages);
 
     // Insert 2 data rows
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -19740,18 +18914,18 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
     try data_tree.insert("row_0002", data2);
 
     // Index 1: status=active -> {row_1}
-    var idx1_tree = BTree.init(&index1_pages, index1_root);
+    var idx1_tree = BTree.init(index1_pages, index1_root);
     try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> {row_2}
-    var idx2_tree = BTree.init(&index2_pages, index2_root);
+    var idx2_tree = BTree.init(index2_pages, index2_root);
     try idx2_tree.insert("priority_high" ++ "row_0002", "");
 
     // Create two BitmapIndexScanOp
-    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pages, index1_root, "status_active");
+    var scan1 = BitmapIndexScanOp.init(allocator, index1_pages, index1_root, "status_active");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pages, index2_root, "priority_high");
+    var scan2 = BitmapIndexScanOp.init(allocator, index2_pages, index2_root, "priority_high");
     const plan2 = scan2.asBitmapPlan();
 
     // Combine with OR (union = row_1 and row_2)
@@ -19761,7 +18935,7 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
 
     // Create BitmapHeapScanOp with the OR plan
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, or_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, data_pages, data_root, or_plan, &col_names);
     defer heap_scan.close();
 
     // Should return both rows (union)
@@ -19779,95 +18953,45 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
 test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path = try std.fmt.bufPrint(
-        &data_path_buf,
-        "{s}/test_bitmap_heap_mvcc_invisible_data.db",
-        .{dir_path},
-    );
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path = try std.fmt.bufPrint(
-        &index_path_buf,
-        "{s}/test_bitmap_heap_mvcc_invisible_idx.db",
-        .{dir_path},
-    );
+    const index_root = try BTree.create(index_pages);
 
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
-
-    // Insert a versioned row with xmax set (deleted)
-    var data_tree = BTree.init(&data_pages, data_root);
-    const deleted_header = TupleHeader{
-        .xmin = 5,
-        .xmax = 20, // Tuple is deleted
-        .cid = 0,
-        .flags = .{},
-    };
-    const vals = [_]Value{.{ .text = "Deleted" }};
-    const versioned_data = try mvcc_mod.serializeVersionedRow(allocator, deleted_header, &vals);
+    // Insert a row of the statement that is running
+    var data_tree = BTree.init(data_pages, data_root);
+    const own_header: stored_row.RowHeader = .{ .transaction = 30, .command = 2 };
+    const vals = [_]Value{.{ .text = "Own" }};
+    const versioned_data = try stored_row.write(allocator, own_header, &vals);
     defer allocator.free(versioned_data);
     try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
-    // Create BitmapHeapScanOp with MVCC context
+    // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
-    // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
-    const mvcc_ctx = MvccContext{
-        .io = std.testing.io,
-        .enabled = true,
-        .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
-        .current_xid = 30,
-        .current_cid = 0,
-        .tm = null,
-    };
-    heap_scan.mvcc_ctx = mvcc_ctx;
+    heap_scan.reader = .{ .transaction = 30, .command = 2 };
 
-    // Should return null (tuple is invisible due to xmax being in committed range)
+    // Should return null: a statement does not see what it writes
     const row = try heap_scan.next();
     try std.testing.expect(row == null);
 }
@@ -19875,93 +18999,43 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
 test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path = try std.fmt.bufPrint(
-        &data_path_buf,
-        "{s}/test_bitmap_heap_mvcc_visible_data.db",
-        .{dir_path},
-    );
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path = try std.fmt.bufPrint(
-        &index_path_buf,
-        "{s}/test_bitmap_heap_mvcc_visible_idx.db",
-        .{dir_path},
-    );
+    const index_root = try BTree.create(index_pages);
 
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
-
-    // Insert a visible versioned row (xmin is committed, xmax is invalid)
-    var data_tree = BTree.init(&data_pages, data_root);
-    const visible_header = TupleHeader{
-        .xmin = 10,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 0,
-        .flags = .{},
-    };
+    // Insert a row of the statement before the one that is running
+    var data_tree = BTree.init(data_pages, data_root);
+    const visible_header: stored_row.RowHeader = .{ .transaction = 30, .command = 1 };
     const vals = [_]Value{.{ .text = "Visible" }};
-    const versioned_data = try mvcc_mod.serializeVersionedRow(allocator, visible_header, &vals);
+    const versioned_data = try stored_row.write(allocator, visible_header, &vals);
     defer allocator.free(versioned_data);
     try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
-    // Create BitmapHeapScanOp with MVCC context
+    // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
-    // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
-    const mvcc_ctx = MvccContext{
-        .io = std.testing.io,
-        .enabled = true,
-        .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
-        .current_xid = 30,
-        .current_cid = 0,
-        .tm = null,
-    };
-    heap_scan.mvcc_ctx = mvcc_ctx;
+    heap_scan.reader = .{ .transaction = 30, .command = 2 };
 
     // Should return the visible row
     const row = try heap_scan.next();
@@ -19978,52 +19052,22 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
 test "BitmapHeapScanOp skips orphaned index entries without stopping" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_orphan_data.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path =
-        try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_orphan_idx.db", .{dir_path});
-
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
+    const index_root = try BTree.create(index_pages);
 
     // Insert 2 data rows
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "First" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -20036,20 +19080,20 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 
     // Insert index entries: key_1 -> row_1 (exists), key_2 -> row_2 (orphaned), key_3 -> row_3
     // (exists)
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
     try index_tree.insert("key_2" ++ "row_0002", ""); // No corresponding data row
     try index_tree.insert("key_3" ++ "row_0003", "");
 
     // Scan key_1, key_2, key_3 via separate BitmapIndexScanOp and combine with OR to get all three
     // row_key candidates
-    var scan1 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
+    var scan1 = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_1");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_2");
+    var scan2 = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_2");
     const plan2 = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_3");
+    var scan3 = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_3");
     const plan3 = scan3.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ plan1, plan2, plan3 };
@@ -20058,7 +19102,7 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, or_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, data_pages, data_root, or_plan, &col_names);
     defer heap_scan.close();
 
     // Should return row_1 and row_3, skip row_2 (orphaned)
@@ -20080,58 +19124,28 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 test "BitmapHeapScanOp with empty RowKeySet returns null immediately" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_empty_data.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path =
-        try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_empty_idx.db", .{dir_path});
-
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
+    const index_root = try BTree.create(index_pages);
 
     // Create BitmapIndexScanOp with a lookup_key that has no matches
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "no_such_key");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "no_such_key");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Should return null immediately (empty RowKeySet)
@@ -20142,69 +19156,39 @@ test "BitmapHeapScanOp with empty RowKeySet returns null immediately" {
 test "BitmapHeapScanOp memory cleanup with close()" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_cleanup_data.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path =
-        try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_cleanup_idx.db", .{dir_path});
-
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
+    const index_root = try BTree.create(index_pages);
 
     // Insert a data row
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const vals = [_]Value{.{ .text = "Test" }};
     const data = try serializeRow(allocator, &vals);
     defer allocator.free(data);
     try data_tree.insert("row_0001", data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
 
     // Call next() to populate the internal RowKeySet
     const row = try heap_scan.next();
@@ -20220,70 +19204,40 @@ test "BitmapHeapScanOp memory cleanup with close()" {
 test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (ADD COLUMN)" {
     const allocator = std.testing.allocator;
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    var data_fixture: TestPages = undefined;
+    try data_fixture.init(4096, 10);
+    defer data_fixture.deinit();
+    const data_pages = &data_fixture.pages;
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
+    var index_fixture: TestPages = undefined;
+    try index_fixture.init(4096, 10);
+    defer index_fixture.deinit();
+    const index_pages = &index_fixture.pages;
 
-    var data_path_buf: [512]u8 = undefined;
-    const data_path =
-        try std.fmt.bufPrint(&data_path_buf, "{s}/test_bitmap_heap_padrow_data.db", .{dir_path});
+    const data_root = try BTree.create(data_pages);
 
-    var index_path_buf: [512]u8 = undefined;
-    const index_path =
-        try std.fmt.bufPrint(&index_path_buf, "{s}/test_bitmap_heap_padrow_idx.db", .{dir_path});
-
-    var data_pager = try Pager.init(std.testing.io, allocator, data_path, .{});
-    defer data_pager.deinit();
-
-    var index_pager = try Pager.init(std.testing.io, allocator, index_path, .{});
-    defer index_pager.deinit();
-
-    const data_root = try data_pager.allocPage();
-    {
-        const raw = try data_pager.allocPageBuf();
-        defer data_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, data_pager.page_size, data_root);
-        try data_pager.writePage(data_root, raw);
-    }
-
-    const index_root = try index_pager.allocPage();
-    {
-        const raw = try index_pager.allocPageBuf();
-        defer index_pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, index_pager.page_size, index_root);
-        try index_pager.writePage(index_root, raw);
-    }
-
-    var data_pool = try BufferPool.init(allocator, &data_pager, 10);
-    defer data_pool.deinit();
-    var data_pages: Pages = .ofPool(&data_pool);
-
-    var index_pool = try BufferPool.init(allocator, &index_pager, 10);
-    defer index_pool.deinit();
-    var index_pages: Pages = .ofPool(&index_pool);
+    const index_root = try BTree.create(index_pages);
 
     // Insert a row with only 1 value (simulating a row inserted before ALTER TABLE ADD COLUMN)
-    var data_tree = BTree.init(&data_pages, data_root);
+    var data_tree = BTree.init(data_pages, data_root);
     const row_values = [_]Value{.{ .text = "Alice" }};
     const row_data = try serializeRow(allocator, &row_values);
     defer allocator.free(row_data);
     try data_tree.insert("row_0001", row_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pages, index_root);
+    var index_tree = BTree.init(index_pages, index_root);
     try index_tree.insert("name_Alice" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "name_Alice");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, index_pages, index_root, "name_Alice");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp with MORE columns than the stored row has
     // (simulating ALTER TABLE ADD COLUMN adding "age" and "email")
     const col_names = [_][]const u8{ "name", "age", "email" };
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Scan should return the row with padding

@@ -1,7 +1,13 @@
-//! Pages — how trees, indexes and the catalog read, change, add and free the pages of a database.
+//! Pages: how a session reads, changes, adds and frees the pages of a database, and how it commits
+//! that or takes it back.
 //!
-//! What a page is read from is a matter of this module alone. The two ways to hold a page have a
-//! type each, so that a change of a page that was only asked for to read does not compile:
+//! The pages are in a store of strata: readers see one commit from beginning to end and never wait,
+//! and one transaction at a time changes pages. A session is one user of the store, with at most
+//! one transaction. `source` says where it reads from now. While no statement is running, that is
+//! the transaction, if there is one, or else the last commit.
+//!
+//! The two ways to hold a page have a type each, so that a change of a page that was only asked for
+//! to read does not compile:
 //!   - `PageView` is for reading. Its bytes stay as they are until `release`, whoever changes the
 //!     page meanwhile through another `PageEdit` or not. So after `edit` of the same page, a view
 //!     may have the old contents.
@@ -9,21 +15,37 @@
 //!     Taking one costs a copy of the page and a place in the log, so a path to a leaf is read with
 //!     views, and only what really changes is taken with `edit` or `editView`.
 //!
-//! Every page that is held has to be released, after an error too.
+//! Every page that is held has to be released, after an error too, and before `source` changes.
 
 const std = @import("std");
+const strata = @import("strata");
 const buffer_pool_mod = @import("buffer_pool.zig");
 const page_mod = @import("page.zig");
 
 const Allocator = std.mem.Allocator;
 const BufferPool = buffer_pool_mod.BufferPool;
+const Io = std.Io;
 const PageHeader = page_mod.PageHeader;
+const Store = strata.store.Store;
+const Transaction = strata.store.Transaction;
 const assert = std.debug.assert;
+
+/// The page with what the database says about itself, see `file_info.zig`.
+pub const info_page_id: u32 = strata.store.page_id_first;
+/// The root of the tree with the schema.
+pub const schema_root_id: u32 = info_page_id + 1;
+
+/// The bytes of a page that belong to strata come first.
+const own_offset = strata.store.page_header_size;
+/// strata wants a type for each page. Silica has types of its own, in the bytes that are its own.
+const strata_page_type = strata.store.page_type_min;
 
 /// A page that is held for reading.
 pub const PageView = struct {
     id: u32,
     data: []const u8,
+    /// Where the page is held; for `Pages.release`.
+    slot: u32 = 0,
 
     pub fn header(self: PageView) !PageHeader {
         return PageHeader.deserialize(self.data[0..page_mod.PAGE_HEADER_SIZE]);
@@ -50,46 +72,192 @@ pub const PageEdit = struct {
     }
 };
 
+/// One commit, for all who go on reading it.
+pub const Lease = struct {
+    snapshot: strata.store.Snapshot,
+    page_count: u32,
+    users: u32,
+};
+
 pub const Pages = struct {
     /// For what the caller builds while it changes pages.
     allocator: Allocator,
+    io: Io,
     /// How many bytes of a page belong to the caller.
     page_size: u32,
-    pool: *BufferPool,
+    backing: Backing,
+    source: Source = .idle,
+    /// Valid while `is_writing`.
+    transaction: Transaction = undefined,
+    is_writing: bool = false,
+    /// How many transactions there have been, to tell one from the next.
+    transaction_count: u64 = 0,
+    /// Pages that were not there or could not be read or changed. Whoever runs a statement finds
+    /// out here that somebody has ignored such an error.
+    failure_count: u64 = 0,
+    /// What is read while no statement is running, and how many pages of it are held.
+    idle_snapshot: strata.store.Snapshot = undefined,
+    idle_count: u32 = 0,
 
-    pub fn ofPool(pool: *BufferPool) Pages {
+    const Backing = union(enum) {
+        store: *Store,
+        /// A file of Silica 1, which is only read.
+        old_file: *BufferPool,
+    };
+
+    pub const Source = union(enum) {
+        /// No statement is running.
+        idle,
+        lease: *Lease,
+        /// The transaction with this number.
+        transaction: u64,
+    };
+
+    pub fn ofStore(allocator: Allocator, io: Io, store: *Store) Pages {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .page_size = store.page_size - own_offset,
+            .backing = .{ .store = store },
+        };
+    }
+
+    pub fn ofOldFile(pool: *BufferPool) Pages {
         return .{
             .allocator = pool.allocator,
+            .io = pool.pager.io,
             .page_size = pool.pager.page_size,
-            .pool = pool,
+            .backing = .{ .old_file = pool },
+        };
+    }
+
+    /// The transaction is gone, and nobody holds a page.
+    pub fn deinit(self: *Pages) void {
+        assert(!self.is_writing);
+        assert(self.idle_count == 0);
+        self.* = undefined;
+    }
+
+    /// The root of the tree with the schema.
+    pub fn schemaRoot(self: *const Pages) u32 {
+        return switch (self.backing) {
+            .store => schema_root_id,
+            .old_file => page_mod.SCHEMA_ROOT_PAGE_ID,
         };
     }
 
     /// How many pages there are. No page has an ID as high as this.
-    pub fn pageCount(self: *const Pages) u32 {
-        return self.pool.pager.page_count;
+    pub fn pageCount(self: *Pages) u32 {
+        const store = switch (self.backing) {
+            .old_file => |pool| return pool.pager.page_count,
+            .store => |store| store,
+        };
+        if (self.readsTransaction()) return self.transaction.meta.page_count;
+        if (self.source == .lease) return self.source.lease.page_count;
+        // Too many are as good as the right number: it is there to notice a ring.
+        const lease = newLease(self, store) catch return std.math.maxInt(u32);
+        defer self.releaseLease(lease);
+        return lease.page_count;
     }
 
     // ── Reading ───────────────
 
     pub fn view(self: *Pages, id: u32) !PageView {
-        const frame = try self.pool.fetchPage(id);
-        return .{ .id = id, .data = frame.data };
+        errdefer self.failure_count += 1;
+        const store = switch (self.backing) {
+            .old_file => |pool| return .{ .id = id, .data = (try pool.fetchPage(id)).data },
+            .store => |store| store,
+        };
+        const page = if (self.readsTransaction())
+            try self.transaction.read(self.io, id)
+        else switch (self.source) {
+            .lease => |lease| try lease.snapshot.read(self.io, id),
+            .transaction => return error.TransactionEnded,
+            .idle => page: {
+                if (self.idle_count == 0) self.idle_snapshot = try store.begin_read(self.io);
+                errdefer if (self.idle_count == 0) self.idle_snapshot.end(self.io);
+                const page = try self.idle_snapshot.read(self.io, id);
+                self.idle_count += 1;
+                break :page page;
+            },
+        };
+        return .{ .id = id, .data = page.bytes[own_offset..], .slot = page.slot };
     }
 
     pub fn release(self: *Pages, page: PageView) void {
-        self.pool.unpinPage(page.id, false);
+        if (self.backing == .old_file) return self.backing.old_file.unpinPage(page.id, false);
+        const bytes = (page.data.ptr - own_offset)[0 .. page.data.len + own_offset];
+        const held: strata.store.View = .{ .id = page.id, .bytes = bytes, .slot = page.slot };
+        if (self.readsTransaction()) return self.transaction.release(self.io, held);
+        switch (self.source) {
+            .lease => |lease| lease.snapshot.release(self.io, held),
+            .transaction => unreachable, // `view` gave none.
+            .idle => {
+                self.idle_snapshot.release(self.io, held);
+                self.idle_count -= 1;
+                if (self.idle_count == 0) self.idle_snapshot.end(self.io);
+            },
+        }
+    }
+
+    /// Whether a transaction was read that is over.
+    pub fn hasEnded(self: *const Pages, source: Source) bool {
+        return switch (source) {
+            .idle, .lease => false,
+            .transaction => |number| !self.is_writing or number != self.transaction_count,
+        };
+    }
+
+    fn readsTransaction(self: *const Pages) bool {
+        return self.is_writing and switch (self.source) {
+            .idle => true,
+            .lease => false,
+            .transaction => |number| number == self.transaction_count,
+        };
+    }
+
+    /// The last commit, to be released by the caller.
+    pub fn newestLease(self: *Pages) !*Lease {
+        return newLease(self, self.backing.store);
+    }
+
+    fn newLease(self: *Pages, store: *Store) !*Lease {
+        const lease = try self.allocator.create(Lease);
+        errdefer self.allocator.destroy(lease);
+        lease.* = .{ .snapshot = try store.begin_read(self.io), .page_count = 0, .users = 1 };
+        errdefer lease.snapshot.end(self.io);
+        lease.page_count = (try lease.snapshot.counts(self.io)).pages;
+        return lease;
+    }
+
+    pub fn shareLease(self: *Pages, lease: *Lease) *Lease {
+        assert(self.backing == .store);
+        assert(lease.users > 0);
+        lease.users += 1;
+        return lease;
+    }
+
+    pub fn releaseLease(self: *Pages, lease: *Lease) void {
+        assert(lease.users > 0);
+        lease.users -= 1;
+        if (lease.users > 0) return;
+        lease.snapshot.end(self.io);
+        self.allocator.destroy(lease);
     }
 
     // ── Changing ───────────────
 
     pub fn edit(self: *Pages, id: u32) !PageEdit {
-        const frame = try self.pool.fetchPage(id);
-        return .{ .id = id, .data = frame.data };
+        errdefer self.failure_count += 1;
+        try self.checkWriting();
+        if (id < info_page_id) return error.PageCorrupt;
+        return ownPart(try self.transaction.write(self.io, id));
     }
 
     pub fn releaseEdit(self: *Pages, page: PageEdit) void {
-        self.pool.unpinPage(page.id, true);
+        assert(self.is_writing);
+        const bytes = (page.data.ptr - own_offset)[0 .. page.data.len + own_offset];
+        self.transaction.release_edit(.{ .id = page.id, .bytes = bytes });
     }
 
     /// Hold a page for changing it that was held for reading. Gives `page` back, after an error
@@ -99,42 +267,146 @@ pub const Pages = struct {
         return self.edit(page.id);
     }
 
+    fn ownPart(page: strata.store.Edit) PageEdit {
+        return .{ .id = page.id, .data = page.bytes[own_offset..] };
+    }
+
+    fn checkWriting(self: *const Pages) !void {
+        if (self.backing == .old_file or !self.is_writing) return error.NoTransaction;
+        if (self.source == .lease) return error.NoTransaction;
+    }
+
     // ── Adding and freeing ───────────────
 
     /// A page that nobody uses, all zero, held for changing it.
     pub fn create(self: *Pages) !PageEdit {
-        const id = try self.pool.allocPage();
-        const frame = try self.pool.fetchNewPage(id);
-        assert(frame.data.len >= self.page_size);
-        return .{ .id = id, .data = frame.data };
+        errdefer self.failure_count += 1;
+        try self.checkWriting();
+        return ownPart(try self.transaction.create(self.io, strata_page_type));
     }
 
     /// Nobody uses page `id` any more, and nobody holds it.
     pub fn free(self: *Pages, id: u32) !void {
-        assert(id > page_mod.HEADER_PAGE_ID);
-        try self.pool.freePage(id);
+        errdefer self.failure_count += 1;
+        try self.checkWriting();
+        // Only a damaged tree has such a page.
+        if (id <= schema_root_id or id >= self.pageCount()) return error.PageCorrupt;
+        try self.transaction.free(self.io, id);
+    }
+
+    // ── Transactions ───────────────
+
+    /// Begins a transaction on top of the last commit. Only one session has one at a time: waits
+    /// for it up to `timeout`, then `Timeout`.
+    pub fn begin(self: *Pages, timeout: Io.Timeout) !void {
+        assert(!self.is_writing);
+        try self.backing.store.begin_write(&self.transaction, self.io, timeout);
+        self.is_writing = true;
+        self.transaction_count += 1;
+    }
+
+    /// Whether the transaction begins where `lease` is, so that all that was read there still
+    /// holds.
+    pub fn isBasedOn(self: *const Pages, lease: *const Lease) bool {
+        assert(self.is_writing);
+        return self.transaction.base == lease.snapshot.lsn;
+    }
+
+    /// The changes are durable when this returns, and others can see them. After an error, none of
+    /// them is left, and there is no transaction.
+    pub fn commit(self: *Pages) !void {
+        assert(self.is_writing);
+        self.transaction.commit(self.io) catch |err| {
+            self.rollback();
+            return err;
+        };
+        self.is_writing = false;
+    }
+
+    /// Takes all changes back. Cannot fail.
+    pub fn rollback(self: *Pages) void {
+        assert(self.is_writing);
+        self.transaction.rollback(self.io);
+        self.is_writing = false;
+    }
+
+    /// A point to go back to. Its number is one more than that of the one before.
+    pub fn savepoint(self: *Pages) !u32 {
+        assert(self.is_writing);
+        return self.transaction.savepoint_begin();
+    }
+
+    /// Takes back what has changed since the savepoint, which stays. Later ones are gone. After an
+    /// error only `rollback` is left.
+    pub fn rollbackTo(self: *Pages, number: u32) !void {
+        assert(self.is_writing);
+        try self.transaction.savepoint_rollback(self.io, number);
+    }
+
+    /// Forgets the savepoint and later ones. The changes stay.
+    pub fn releaseSavepoint(self: *Pages, number: u32) void {
+        assert(self.is_writing);
+        self.transaction.savepoint_release(number);
     }
 };
 
-/// Pages in a temporary file. For tests only.
+/// Pages in a temporary file, with a transaction that is always open. For tests only.
 pub const TestPages = struct {
-    file: buffer_pool_mod.TestPool,
+    tmp: std.testing.TmpDir,
+    store: Store,
     pages: Pages,
+    options: strata.store.Options,
 
-    /// In place, because the pages keep a pointer to the pool.
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const file_name = "test.db";
+
+    /// In place, because the pages keep a pointer to the store. The pages that every database has
+    /// are there, all zero.
     pub fn init(self: *TestPages, page_size: u32, capacity: u32) !void {
-        try self.file.init(page_size, capacity);
-        self.pages = .ofPool(&self.file.pool);
+        self.options = .{
+            .page_size = page_size,
+            .page_count_max = 1 << 24,
+            .cache_pages_max = @max(capacity, 16),
+            .transaction_pages_max = @max(capacity, 16),
+            .sync_policy = .none,
+            .write_back_bytes = 1 << 20,
+            .log_segment_bytes_max = 1 << 20,
+        };
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.open();
+        errdefer self.close();
+        for ([_]u32{ info_page_id, schema_root_id }) |id| {
+            const page = try self.pages.create();
+            defer self.pages.releaseEdit(page);
+            assert(page.id == id);
+        }
     }
 
-    /// Write everything to the file and read it again with nothing in memory.
+    fn open(self: *TestPages) !void {
+        try self.store.open(io, gpa, self.tmp.dir, file_name, self.options);
+        errdefer self.store.close(io);
+        self.pages = .ofStore(gpa, io, &self.store);
+        try self.pages.begin(.none);
+    }
+
+    fn close(self: *TestPages) void {
+        if (self.pages.is_writing) self.pages.rollback();
+        self.pages.deinit();
+        self.store.close(io);
+    }
+
+    /// Commit, and read everything again with nothing in memory.
     pub fn reopen(self: *TestPages) !void {
-        try self.file.reopen();
-        self.pages = .ofPool(&self.file.pool);
+        try self.pages.commit();
+        self.close();
+        try self.open();
     }
 
     pub fn deinit(self: *TestPages) void {
-        self.file.deinit();
+        self.close();
+        self.tmp.cleanup();
     }
 };
 

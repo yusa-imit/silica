@@ -2421,7 +2421,7 @@ test "CREATE TABLE AS reads the rows of its transaction and changes with it" {
     });
     defer session.deinit();
     try session.expect("SELECT id FROM c ORDER BY id", "3;12");
-    try session.expect("SELECT count(*) FROM gone", "0");
+    try session.expectError(error.AnalysisError, "SELECT count(*) FROM gone");
 }
 
 test "sums and averages are exact, and too large ones are errors" {

@@ -1,502 +1,176 @@
-//! Crash Injection Tests
+//! What is left of a database when its process is killed.
 //!
-//! Simulates power failures and crashes at various points during database operations
-//! to verify WAL recovery and ACID guarantees.
-//!
-//! Each test:
-//! 1. Performs database operations
-//! 2. Simulates crash at specific point (file manipulation or bypass close())
-//! 3. Reopens database
-//! 4. Verifies data integrity and consistency
+//! The operating system keeps what the process has written, whether it was flushed or not. So the
+//! tests copy the files of a database while it is running, and open the copy. What a power cut
+//! leaves is another matter: see `power_cut_test.zig`.
 
 const std = @import("std");
-const engine_mod = @import("../sql/engine.zig");
-const Database = engine_mod.Database;
-const Row = @import("../sql/executor.zig").Row;
-const wal_mod = @import("../tx/wal.zig");
-const testing = std.testing;
+const database_files = @import("../storage/database_files.zig");
+const disk_fault_test = @import("disk_fault_test.zig");
+const engine = @import("../sql/engine.zig");
+const Database = engine.Database;
+const Fixture = disk_fault_test.Fixture;
+const contents = disk_fault_test.contents;
+const exec = disk_fault_test.exec;
+const allocator = std.testing.allocator;
+const io = std.testing.io;
 
-fn openTestDb(allocator: std.mem.Allocator, path: []const u8) !Database {
-    return Database.open(std.testing.io, allocator, path, .{ .page_size = 4096, .wal_mode = true });
-}
+/// The small cache makes a transaction write its pages to the log before it ends.
+const options: engine.OpenOptions = .{ .page_size = 1024, .cache_size = 16 };
 
-fn execSql(db: *Database, sql: []const u8) !void {
-    var result = try db.exec(sql);
-    result.close(db.allocator);
-}
+const setup = [_][]const u8{
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+    "INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+};
+const long_text = "'" ++ @as([2500]u8, @splat('x')) ++ "'";
+const script = [_][]const u8{
+    "INSERT INTO t " ++ disk_fault_test.many_rows,
+    "CREATE UNIQUE INDEX by_id_and_v ON t (id, v)",
+    "BEGIN",
+    "INSERT INTO t VALUES (20, " ++ long_text ++ ")",
+    "UPDATE t SET v = 'a longer text than there was before' WHERE id >= 100 AND id < 160",
+    "CREATE TABLE u (id INTEGER)",
+    "COMMIT",
+    // The pages that it frees are still in use if the process ends here.
+    "BEGIN",
+    "DELETE FROM t WHERE id > 1",
+    "INSERT INTO u VALUES (1)",
+    "ROLLBACK",
+    "UPDATE t SET v = 'short' WHERE id = 20",
+    "DELETE FROM t WHERE id >= 130",
+    "DROP TABLE u",
+    "INSERT INTO t VALUES (10, 'ten')",
+};
 
-fn materializeRows(
-    allocator: std.mem.Allocator,
-    result: *engine_mod.QueryResult,
-) !std.ArrayList(Row) {
-    var rows: std.ArrayList(Row) = .empty;
-    errdefer {
-        for (rows.items) |*row| row.deinit();
-        rows.deinit(allocator);
-    }
-    if (result.rows) |*iter| {
-        while (try iter.next()) |row| {
-            try rows.append(allocator, row);
-        }
-    }
-    return rows;
-}
+const Killed = struct {
+    fixture: Fixture,
+    path: []const u8,
 
-/// Simulate a crash: close WAL file without checkpoint, then close DB normally.
-/// This leaves the WAL file on disk with whatever frames were written, matching
-/// the behavior of a power failure between WAL writes and checkpoint.
-fn simulateCrash(db: *Database) void {
-    if (db.wal) |w| {
-        w.deinit(); // close WAL file handle — no checkpoint
-        db.allocator.destroy(w);
-        db.wal = null;
-        db.pool.wal = null;
-    }
-    db.close(); // frees all other resources without WAL checkpoint
-}
-
-// ════════════════════════════════
-// Crash Point 1: During Transaction Commit (before WAL flush)
-// ════════════════════════════════
-
-test "crash: commit before WAL flush" {
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash1.db" });
-    defer allocator.free(db_path);
-    const wal_path = try std.fmt.allocPrint(allocator, "{s}-wal", .{db_path});
-    defer allocator.free(wal_path);
-
-    // Session 1: create table and commit TX1 (row 1)
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE t (id INTEGER)");
-        try execSql(&db, "INSERT INTO t VALUES (1)");
-        // Normal close: checkpoints TX1 committed frames to main DB
-        db.close();
+    fn init() !Killed {
+        var fixture = try Fixture.init();
+        errdefer fixture.deinit();
+        const path = try std.fs.path.join(allocator, &.{ fixture.directory, "killed.db" });
+        return .{ .fixture = fixture, .path = path };
     }
 
-    // Simulate crash before WAL flush for TX2:
-    // TX2 inserts row 2, but crash happens before WAL write completes.
-    // We simulate by truncating the WAL file to header-only AFTER TX2 writes.
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "INSERT INTO t VALUES (2)"); // auto-commit: WAL gets commit frame
-        // Crash simulation: truncate WAL to just the header (WAL write didn't persist)
-        const wal_file = try std.Io.Dir.cwd().openFile(
-            std.testing.io,
-            wal_path,
-            .{ .mode = .write_only },
-        );
-        // simulate failed fsync/write
-        try wal_file.setLength(std.testing.io, wal_mod.WAL_HEADER_SIZE);
-        wal_file.close(std.testing.io);
-        simulateCrash(&db);
+    fn deinit(self: *Killed) void {
+        allocator.free(self.path);
+        self.fixture.deinit();
     }
 
-    // Recovery: WAL has no valid committed frames for TX2 (truncated)
-    // Main DB has row 1 from checkpoint in session 1, row 2 is lost
-    {
-        var db = try openTestDb(allocator, db_path);
+    fn expect(self: *const Killed, expected: []const u8) !void {
+        var db = try Database.open(io, allocator, self.path, options);
         defer db.close();
+        const found = try contents(&db);
+        defer allocator.free(found);
+        try std.testing.expectEqualStrings(expected, found);
+    }
 
-        var result = try db.exec("SELECT id FROM t");
-        defer result.close(allocator);
-        var rows = try materializeRows(allocator, &result);
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(allocator);
+    /// The last file of the log.
+    fn lastSegment(self: *const Killed) !std.Io.File {
+        const log_path = try database_files.logPath(self.path);
+        defer allocator.free(log_path);
+        const dir = try std.Io.Dir.cwd().openDir(io, log_path, .{ .iterate = true });
+        defer dir.close(io);
+        var last: [64]u8 = @splat(0);
+        var last_length: usize = 0;
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            if (std.mem.lessThan(u8, entry.name, last[0..last_length])) continue;
+            @memcpy(last[0..entry.name.len], entry.name);
+            last_length = entry.name.len;
         }
-        try testing.expectEqual(@as(usize, 1), rows.items.len);
-        try testing.expectEqual(@as(i64, 1), rows.items[0].values[0].integer);
+        return dir.openFile(io, last[0..last_length], .{ .mode = .read_write });
     }
-}
+};
 
-// ════════════════════════════════
-// Crash Point 2: During WAL Checkpoint
-// ════════════════════════════════
-
-test "crash: during checkpoint" {
-    // The WAL recovery is designed to be idempotent: if checkpoint was interrupted,
-    // the WAL still holds the committed frames and recovery replays them on next open.
-    // This test verifies that committed WAL data survives a crash mid-checkpoint.
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash2.db" });
-    defer allocator.free(db_path);
-
-    // Session 1: write committed data to WAL, then crash before checkpoint completes
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE t (id INTEGER)");
-        try execSql(&db, "INSERT INTO t VALUES (42)");
-        // Simulate crash mid-checkpoint: WAL has committed frames, no checkpoint done
-        simulateCrash(&db);
-    }
-
-    // Recovery: WAL holds committed frames; reopen triggers WAL recovery
-    {
-        var db = try openTestDb(allocator, db_path);
+test "after every statement, what is committed is there and nothing else" {
+    // With few pages in the log, commits copy them to the file.
+    for ([_]u32{ 8, 1000 }) |write_back_pages| {
+        var killed = try Killed.init();
+        defer killed.deinit();
+        var running = options;
+        running.write_back_pages = write_back_pages;
+        var db = try Database.open(io, allocator, killed.fixture.path, running);
         defer db.close();
-
-        var result = try db.exec("SELECT id FROM t");
-        defer result.close(allocator);
-        var rows = try materializeRows(allocator, &result);
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(allocator);
-        }
-        // Row 42 must be visible — recovered from WAL committed frames
-        try testing.expectEqual(@as(usize, 1), rows.items.len);
-        try testing.expectEqual(@as(i64, 42), rows.items[0].values[0].integer);
-    }
-}
-
-// ════════════════════════════════
-// Crash Point 4: During Page Write (Torn Page Scenario)
-// ════════════════════════════════
-
-test "crash: torn page during write" {
-    // A torn page occurs when a power failure interrupts a page write,
-    // leaving partial data on disk. The WAL protects against this:
-    // if the WAL frame checksum fails, recovery stops and discards that frame.
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash4.db" });
-    defer allocator.free(db_path);
-    const wal_path = try std.fmt.allocPrint(allocator, "{s}-wal", .{db_path});
-    defer allocator.free(wal_path);
-
-    // Session 1: create table, commit row 1 (TX1)
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE t (id INTEGER)");
-        try execSql(&db, "INSERT INTO t VALUES (1)");
-        // Simulate crash before checkpoint: WAL has TX1 committed, main DB is stale
-        simulateCrash(&db);
-    }
-
-    // Append a partial corrupt frame to simulate a torn page mid-write.
-    // The existing WAL only contains TX1's committed frames. We append a fake
-    // frame header with wrong salts, which is what would be left on disk if a
-    // power failure occurred while writing a new (uncommitted) frame header.
-    // Recovery stops at the first salt mismatch, leaving TX1 committed.
-    {
-        const wal_file = try std.Io.Dir.cwd().openFile(
-            std.testing.io,
-            wal_path,
-            .{ .mode = .read_write },
-        );
-        defer wal_file.close(std.testing.io);
-        const end_pos = try wal_file.length(std.testing.io);
-        // Write a frame header full of 0xFF — wrong salts → recovery stops here
-        var partial_frame: [wal_mod.WAL_FRAME_HEADER_SIZE]u8 = undefined;
-        @memset(&partial_frame, 0xFF);
-        try wal_file.writePositionalAll(std.testing.io, &partial_frame, end_pos);
-    }
-
-    // Recovery: corrupt/partial frame detected (salt mismatch), stops before it.
-    // TX1's committed frames precede the corrupt frame → row 1 visible.
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-
-        var result = try db.exec("SELECT id FROM t");
-        defer result.close(allocator);
-        var rows = try materializeRows(allocator, &result);
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(allocator);
-        }
-        // Row 1 should be visible (TX1 committed before corruption)
-        try testing.expectEqual(@as(usize, 1), rows.items.len);
-        try testing.expectEqual(@as(i64, 1), rows.items[0].values[0].integer);
-    }
-}
-
-// ════════════════════════════════
-// Crash Point 5: Multiple Transactions, Partial Commits
-// ════════════════════════════════
-
-test "crash: multiple transactions, partial commits" {
-    // TX1 commits successfully (WAL has committed frames).
-    // TX2 starts but crash occurs before commit (pending WAL frames only).
-    // Recovery: TX1 visible, TX2 discarded.
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash5.db" });
-    defer allocator.free(db_path);
-
-    // Session: TX1 commits, TX2 is in-flight when crash happens
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE t (id INTEGER)");
-
-        // TX1: committed
-        try execSql(&db, "INSERT INTO t VALUES (100)");
-
-        // TX2: explicit transaction, NOT committed before crash
-        try execSql(&db, "BEGIN");
-        try execSql(&db, "INSERT INTO t VALUES (200)");
-        // Crash here: TX2's dirty pages may be in buffer pool (not yet in WAL)
-        // WAL has: CREATE TABLE + TX1 committed, TX2 has no commit frame
-        simulateCrash(&db);
-    }
-
-    // Recovery: only TX1 (and DDL) survive; TX2's uncommitted data is lost
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-
-        var result = try db.exec("SELECT id FROM t ORDER BY id");
-        defer result.close(allocator);
-        var rows = try materializeRows(allocator, &result);
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(allocator);
-        }
-        // Only row 100 visible — TX1 committed; row 200 lost — TX2 crashed uncommitted
-        try testing.expectEqual(@as(usize, 1), rows.items.len);
-        try testing.expectEqual(@as(i64, 100), rows.items[0].values[0].integer);
-    }
-}
-
-// ════════════════════════════════
-// Crash Point 3, 6, 7: Deferred — require additional infrastructure
-// ════════════════════════════════
-
-test "crash: after WAL write, before main DB update" {
-    // This scenario (committed WAL, crash before checkpoint, data recovered on reopen)
-    // is covered by "crash: during checkpoint" above. Marking as covered.
-    // The original stub noted a hang issue; "crash: during checkpoint" covers the
-    // same semantics and has been verified to work.
-    return error.SkipZigTest;
-}
-
-test "crash: during index update" {
-    // Verify that WAL recovery restores indexed tables with data and index in sync.
-    // WAL contains committed frames for data btree pages AND index btree pages.
-    // After crash + recovery, the index must reflect the same state as the data table.
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{ dir_path, "/crash_idx.db" });
-    defer allocator.free(db_path);
-
-    // Session 1: create table with unique index + insert row → crash before checkpoint
-    // WAL has committed frames: schema pages + data btree page + index btree page
-    {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE products (id INTEGER, name TEXT)");
-        try execSql(&db, "CREATE UNIQUE INDEX idx_products_name ON products (name)");
-        try execSql(&db, "INSERT INTO products VALUES (1, 'widget')");
-        simulateCrash(&db); // WAL committed, main DB not checkpointed
-    }
-
-    // Recovery: reopen → WAL replays all frames (schema + data + index pages)
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-
-        // Data must be visible after recovery
-        {
-            var result = try db.exec("SELECT id, name FROM products ORDER BY id");
-            defer result.close(allocator);
-            var rows = try materializeRows(allocator, &result);
-            defer {
-                for (rows.items) |*row| row.deinit();
-                rows.deinit(allocator);
+        for (setup) |sql| try exec(&db, sql);
+        var committed = try contents(&db);
+        defer allocator.free(committed);
+        for (script) |sql| {
+            errdefer std.log.err("after {s}", .{sql});
+            try exec(&db, sql);
+            if (db.current_txn == null) {
+                const now = try contents(&db);
+                allocator.free(committed);
+                committed = now;
             }
-            try testing.expectEqual(@as(usize, 1), rows.items.len);
-            try testing.expectEqual(@as(i64, 1), rows.items[0].values[0].integer);
-            try testing.expectEqualStrings("widget", rows.items[0].values[1].text);
-        }
-
-        // Index must be consistent: unique constraint must reject duplicate 'widget'
-        if (db.exec("INSERT INTO products VALUES (99, 'widget')")) |_r| {
-            var r = _r;
-            r.close(allocator);
-            return error.ExpectedUniqueConstraintViolation;
-        } else |_| {}
-
-        // Index allows new unique value (index not stuck or corrupted)
-        try execSql(&db, "INSERT INTO products VALUES (2, 'gadget')");
-
-        // Both original + new row must be visible
-        {
-            var result = try db.exec("SELECT count(*) FROM products");
-            defer result.close(allocator);
-            var rows = try materializeRows(allocator, &result);
-            defer {
-                for (rows.items) |*row| row.deinit();
-                rows.deinit(allocator);
-            }
-            try testing.expectEqual(@as(usize, 1), rows.items.len);
-            try testing.expectEqual(@as(i64, 2), rows.items[0].values[0].integer);
+            try database_files.copy(killed.fixture.path, killed.path);
+            try killed.expect(committed);
+            // It was closed. What is in the file is all there is now.
+            try killed.expect(committed);
         }
     }
 }
 
-test "crash: during recovery (double crash)" {
-    // Verify WAL recovery is idempotent: two consecutive crashes are handled correctly.
-    // First crash: TX committed, WAL has frames, main DB stale.
-    // Second crash "during recovery": DB opened (WAL replayed into buffer pool) then
-    //   immediately crashed again without checkpointing — main DB still stale.
-    // Third open: WAL recovery runs again (idempotent), all data correctly recovered.
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+test "a process that is killed right after open finds everything the next time" {
+    var killed = try Killed.init();
+    defer killed.deinit();
+    var db = try Database.open(io, allocator, killed.fixture.path, options);
+    defer db.close();
+    for (setup ++ script) |sql| try exec(&db, sql);
+    const committed = try contents(&db);
+    defer allocator.free(committed);
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &[_][]const u8{
-        dir_path,
-        "/crash_double.db",
-    });
-    defer allocator.free(db_path);
-
-    // Session 1: commit TX → first crash (WAL has committed frames, main DB stale)
+    const middle = try std.mem.concat(allocator, u8, &.{ killed.path, "2" });
+    defer allocator.free(middle);
+    try database_files.copy(killed.fixture.path, middle);
     {
-        var db = try openTestDb(allocator, db_path);
-        try execSql(&db, "CREATE TABLE t (id INTEGER, val TEXT)");
-        try execSql(&db, "INSERT INTO t VALUES (1, 'a')");
-        try execSql(&db, "INSERT INTO t VALUES (2, 'b')");
-        try execSql(&db, "INSERT INTO t VALUES (3, 'c')");
-        simulateCrash(&db); // first crash: WAL committed, not checkpointed
-    }
-
-    // "Recovery attempt 1": open triggers WAL replay into buffer pool → second crash
-    // Main DB is still stale because crash prevents checkpoint flush
-    {
-        var db = try openTestDb(allocator, db_path); // WAL recovery into buffer pool
-        simulateCrash(&db); // second crash: buffer pool lost, WAL file still intact
-    }
-
-    // Recovery 2: WAL replay is idempotent — replaying already-applied frames is safe
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-
-        var result = try db.exec("SELECT id, val FROM t ORDER BY id");
-        defer result.close(allocator);
-        var rows = try materializeRows(allocator, &result);
-        defer {
-            for (rows.items) |*row| row.deinit();
-            rows.deinit(allocator);
-        }
-        try testing.expectEqual(@as(usize, 3), rows.items.len);
-        try testing.expectEqual(@as(i64, 1), rows.items[0].values[0].integer);
-        try testing.expectEqualStrings("a", rows.items[0].values[1].text);
-        try testing.expectEqual(@as(i64, 2), rows.items[1].values[0].integer);
-        try testing.expectEqualStrings("b", rows.items[1].values[1].text);
-        try testing.expectEqual(@as(i64, 3), rows.items[2].values[0].integer);
-        try testing.expectEqualStrings("c", rows.items[2].values[1].text);
+        var second = try Database.open(io, allocator, middle, options);
+        defer second.close();
+        try database_files.copy(middle, killed.path);
+        try killed.expect(committed);
+        try exec(&second, "BEGIN");
+        try exec(&second, "DELETE FROM t");
+        try database_files.copy(middle, killed.path);
+        try killed.expect(committed);
     }
 }
 
-/// Copy a file as the operating system has it when the process dies.
-fn copyFileIfExists(from: []const u8, to: []const u8) !void {
-    const cwd = std.Io.Dir.cwd();
-    cwd.copyFile(from, cwd, to, testing.io, .{}) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+test "a commit that is cut short in the log is not there, and those before it are" {
+    var killed = try Killed.init();
+    defer killed.deinit();
+    var db = try Database.open(io, allocator, killed.fixture.path, options);
+    defer db.close();
+    for (setup) |sql| try exec(&db, sql);
+    const before = try contents(&db);
+    defer allocator.free(before);
+    try database_files.copy(killed.fixture.path, killed.path);
+    const length_before = length: {
+        const file = try killed.lastSegment();
+        defer file.close(io);
+        break :length try file.length(io);
     };
-}
+    try exec(&db, "INSERT INTO t VALUES (10, 'ten')");
+    const after = try contents(&db);
+    defer allocator.free(after);
 
-fn insertLongRows(db: *Database, first_id: usize, count: usize, letter: u8) !void {
-    const value: [5000]u8 = @splat(letter); // More than a page.
-    for (first_id..first_id + count) |id| {
-        var sql_buffer: [5100]u8 = undefined;
-        const sql =
-            try std.fmt.bufPrint(&sql_buffer, "INSERT INTO t VALUES ({d}, '{s}')", .{ id, &value });
-        try execSql(db, sql);
+    const missing = [_]u64{ 1, 8, 40, 600, 1500 };
+    for (missing) |count| {
+        try database_files.copy(killed.fixture.path, killed.path);
+        const file = try killed.lastSegment();
+        const length = try file.length(io);
+        try std.testing.expect(length - count > length_before);
+        try file.setLength(io, length - count);
+        file.close(io);
+        try killed.expect(before);
     }
-}
-
-fn expectLongRows(db: *Database, letters: []const u8) !void {
-    var result = try db.exec("SELECT id, val FROM t ORDER BY id");
-    defer result.close(testing.allocator);
-    var rows = try materializeRows(testing.allocator, &result);
-    defer {
-        for (rows.items) |*row| row.deinit();
-        rows.deinit(testing.allocator);
+    // Whatever follows the last commit was never one.
+    for ([_]u8{ 0, 0xFF }) |byte| {
+        try database_files.copy(killed.fixture.path, killed.path);
+        const file = try killed.lastSegment();
+        const rest: [100]u8 = @splat(byte);
+        try file.writePositionalAll(io, &rest, try file.length(io));
+        file.close(io);
+        try killed.expect(after);
     }
-    try testing.expectEqual(letters.len, rows.items.len);
-    for (rows.items, letters, 0..) |row, letter, id| {
-        try testing.expectEqual(@as(i64, @intCast(id)), row.values[0].integer);
-        try testing.expectEqual(@as(usize, 5000), row.values[1].text.len);
-        try testing.expect(std.mem.allEqual(u8, row.values[1].text, letter));
-    }
-}
-
-test "crash: pages that an open transaction has freed are still in use" {
-    const allocator = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-    const db_path = try std.mem.concat(allocator, u8, &.{ dir_path, "/open.db" });
-    defer allocator.free(db_path);
-    const crashed_path = try std.mem.concat(allocator, u8, &.{ dir_path, "/crashed.db" });
-    defer allocator.free(crashed_path);
-
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-        try execSql(&db, "CREATE TABLE t (id INTEGER, val TEXT)");
-        try insertLongRows(&db, 0, 10, 'a');
-    }
-    {
-        var db = try openTestDb(allocator, db_path);
-        defer db.close();
-        try execSql(&db, "BEGIN");
-        try execSql(&db, "DELETE FROM t");
-        try copyFileIfExists(db_path, crashed_path);
-        const wal_path = try std.mem.concat(allocator, u8, &.{ db_path, "-wal" });
-        defer allocator.free(wal_path);
-        const crashed_wal_path = try std.mem.concat(allocator, u8, &.{ crashed_path, "-wal" });
-        defer allocator.free(crashed_wal_path);
-        try copyFileIfExists(wal_path, crashed_wal_path);
-        try execSql(&db, "ROLLBACK");
-    }
-    for (0..2) |_| {
-        var db = try openTestDb(allocator, crashed_path);
-        defer db.close();
-        if (try countRows(&db) == 10) {
-            // Free the pages again, now for good, and use them.
-            inline for (.{ "9", "8", "7", "6", "5" }) |id| {
-                try execSql(&db, "DELETE FROM t WHERE id = " ++ id);
-            }
-            try insertLongRows(&db, 5, 10, 'b');
-        }
-        try expectLongRows(&db, "aaaaabbbbbbbbbb");
-    }
-}
-
-fn countRows(db: *Database) !i64 {
-    var result = try db.exec("SELECT count(*) FROM t");
-    defer result.close(testing.allocator);
-    var row = try result.rows.?.next() orelse return error.NoRow;
-    defer row.deinit();
-    return row.values[0].integer;
 }

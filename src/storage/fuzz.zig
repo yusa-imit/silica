@@ -7,68 +7,29 @@
 //! Each test uses a deterministic seed for reproducibility.
 
 const std = @import("std");
-const page_mod = @import("page.zig");
-const buffer_pool_mod = @import("buffer_pool.zig");
 const btree_mod = @import("btree.zig");
 const overflow_mod = @import("overflow.zig");
-const Pages = @import("pages.zig").Pages;
+const TestPages = @import("pages.zig").TestPages;
 
-const Pager = page_mod.Pager;
-const BufferPool = buffer_pool_mod.BufferPool;
 const BTree = btree_mod.BTree;
 
 // ── Test Helpers ─────────────────────────
 
-/// Create a B+Tree backed by a temporary file for testing.
-/// Uses heap allocation to avoid pointer invalidation from struct moves.
+/// A B+Tree backed by a temporary file for testing.
 const TestTree = struct {
-    pager: *Pager,
-    pool: *BufferPool,
-    pages: *Pages,
+    fixture: TestPages,
     tree: BTree,
-    path: []const u8,
-    allocator: std.mem.Allocator,
 
-    fn init(
-        allocator: std.mem.Allocator,
-        path: []const u8,
-        page_size: u32,
-        pool_size: u32,
-    ) !TestTree {
-        const pager = try allocator.create(Pager);
-        pager.* = try Pager.init(std.testing.io, allocator, path, .{ .page_size = page_size });
-
-        const root_id = try pager.allocPage();
-        {
-            const raw = try pager.allocPageBuf();
-            defer pager.freePageBuf(raw);
-            btree_mod.initLeafPage(raw, pager.page_size, root_id);
-            try pager.writePage(root_id, raw);
-        }
-
-        const pool = try allocator.create(BufferPool);
-        pool.* = try BufferPool.init(allocator, pager, pool_size);
-        const pages = try allocator.create(Pages);
-        pages.* = .ofPool(pool);
-        const tree = BTree.init(pages, root_id);
-
-        return .{
-            .pager = pager,
-            .pool = pool,
-            .pages = pages,
-            .tree = tree,
-            .path = path,
-            .allocator = allocator,
-        };
+    /// In place, because the tree points to the pages.
+    fn init(self: *TestTree, page_size: u32, capacity: u32) !void {
+        try self.fixture.init(page_size, capacity);
+        errdefer self.fixture.deinit();
+        const pages = &self.fixture.pages;
+        self.tree = BTree.init(pages, try BTree.create(pages));
     }
 
     fn deinit(self: *TestTree) void {
-        self.pool.deinit();
-        self.pager.deinit();
-        self.allocator.destroy(self.pages);
-        self.allocator.destroy(self.pool);
-        self.allocator.destroy(self.pager);
-        std.Io.Dir.cwd().deleteFile(std.testing.io, self.path) catch {};
+        self.fixture.deinit();
     }
 };
 
@@ -150,16 +111,9 @@ fn verifyTreeContents(
 
 test "fuzz: random insert-delete sequences" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_insert_delete.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 4096, 500);
+    var tt: TestTree = undefined;
+    try tt.init(4096, 500);
     defer tt.deinit();
 
     // Track which keys are currently in the tree and their values
@@ -225,16 +179,9 @@ test "fuzz: random insert-delete sequences" {
 
 test "fuzz: random operations with 512-byte pages" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_small_pages.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 512, 500);
+    var tt: TestTree = undefined;
+    try tt.init(512, 500);
     defer tt.deinit();
 
     var live_keys = std.StringHashMap([]const u8).init(allocator);
@@ -294,16 +241,9 @@ test "fuzz: random operations with 512-byte pages" {
 
 test "fuzz: mixed overflow and inline values" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_overflow_mix.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 4096, 500);
+    var tt: TestTree = undefined;
+    try tt.init(4096, 500);
     defer tt.deinit();
 
     var live_keys = std.StringHashMap([]const u8).init(allocator);
@@ -371,16 +311,9 @@ test "fuzz: mixed overflow and inline values" {
 
 test "fuzz: insert all, delete all, reinsert all" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_reinsert.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 4096, 500);
+    var tt: TestTree = undefined;
+    try tt.init(4096, 500);
     defer tt.deinit();
 
     var key_buf: [20]u8 = undefined;
@@ -444,18 +377,9 @@ test "fuzz: insert all, delete all, reinsert all" {
 
 test "fuzz: cursor scan matches point lookups after random ops" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_cursor_consistency.db", .{
-        dir_path,
-    });
-
-    var tt = try TestTree.init(allocator, path, 1024, 500);
+    var tt: TestTree = undefined;
+    try tt.init(1024, 500);
     defer tt.deinit();
 
     var live_keys = std.StringHashMap([]const u8).init(allocator);
@@ -540,16 +464,9 @@ test "fuzz: cursor scan matches point lookups after random ops" {
 
 test "fuzz: cursor seek finds correct positions" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_cursor_seek.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 2048, 500);
+    var tt: TestTree = undefined;
+    try tt.init(2048, 500);
     defer tt.deinit();
 
     // Insert keys with gaps: 0, 3, 6, 9, ... to leave room for seek targets
@@ -609,20 +526,9 @@ test "fuzz: correctness across page sizes" {
     const allocator = std.testing.allocator;
     const page_sizes = [_]u32{ 512, 1024, 2048, 4096 };
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
     for (page_sizes) |ps| {
-        var path_buf: [512]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_pagesize_{d}.db", .{
-            dir_path,
-            ps,
-        }) catch unreachable;
-
-        var tt = try TestTree.init(allocator, path, ps, 500);
+        var tt: TestTree = undefined;
+        try tt.init(ps, 500);
         defer tt.deinit();
 
         var key_buf: [20]u8 = undefined;
@@ -678,18 +584,9 @@ test "fuzz: correctness across page sizes" {
 
 test "fuzz: sequential insert, random delete pattern" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_seq_insert_rand_delete.db", .{
-        dir_path,
-    });
-
-    var tt = try TestTree.init(allocator, path, 4096, 500);
+    var tt: TestTree = undefined;
+    try tt.init(4096, 500);
     defer tt.deinit();
 
     var key_buf: [20]u8 = undefined;
@@ -750,16 +647,9 @@ test "fuzz: sequential insert, random delete pattern" {
 
 test "fuzz: reverse order inserts with small pages" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_reverse_small.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 512, 500);
+    var tt: TestTree = undefined;
+    try tt.init(512, 500);
     defer tt.deinit();
 
     var key_buf: [20]u8 = undefined;
@@ -800,18 +690,9 @@ test "fuzz: reverse order inserts with small pages" {
 
 test "fuzz: overflow values with 512-byte pages" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_overflow_small_pages.db", .{
-        dir_path,
-    });
-
-    var tt = try TestTree.init(allocator, path, 512, 500);
+    var tt: TestTree = undefined;
+    try tt.init(512, 500);
     defer tt.deinit();
 
     var live_keys = std.StringHashMap([]const u8).init(allocator);
@@ -871,16 +752,9 @@ test "fuzz: overflow values with 512-byte pages" {
 
 test "fuzz: grow-shrink cycles" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_grow_shrink.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 2048, 500);
+    var tt: TestTree = undefined;
+    try tt.init(2048, 500);
     defer tt.deinit();
 
     var key_buf: [20]u8 = undefined;
@@ -945,16 +819,9 @@ test "fuzz: grow-shrink cycles" {
 
 test "fuzz: duplicate key rejection is consistent" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_fuzz_duplicates.db", .{dir_path});
-
-    var tt = try TestTree.init(allocator, path, 4096, 500);
+    var tt: TestTree = undefined;
+    try tt.init(4096, 500);
     defer tt.deinit();
 
     var key_buf: [20]u8 = undefined;

@@ -228,6 +228,7 @@ test "a view with an INSTEAD OF trigger from an older version takes no rows" {
         "INSERT INTO v VALUES (1)",
     });
     defer session.deinit();
+    try session.db.beginWriting();
     try session.db.catalog.createTrigger(.{
         .name = "instead",
         .table_name = "v",
@@ -235,6 +236,7 @@ test "a view with an INSTEAD OF trigger from an older version takes no rows" {
         .event = .insert,
         .body = "SELECT 1",
     });
+    try session.db.commitTransaction();
     try session.expectError(error.ViewNotUpdatable, "INSERT INTO v VALUES (2)");
     try session.run("DELETE FROM v");
     try session.run("ALTER TRIGGER instead DISABLE");
