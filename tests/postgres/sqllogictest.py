@@ -4,7 +4,8 @@ Usage: sqllogictest.py SESSION [FILE...] [--show N]
 
 SESSION is the program of tests/reopen/session.zig. sqllogictest is a collection of statements
 from SQLite, with answers on which several databases agree: https://sqlite.org/sqllogictest.
-Without files, those in `FILES` come from a copy of the collection on GitHub.
+Without files, those in `FILES` come from a copy of the collection on GitHub, and stay in
+`.zig-cache` for the next time.
 
 Each query is one of these:
   right    Silica has the rows of the file
@@ -19,14 +20,18 @@ import collections
 import concurrent.futures
 import hashlib
 import os
+import pathlib
 import re
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 COMMIT = "c93ac416f05635ff5cc490009add936d9753d01d"
 COPY = f"https://raw.githubusercontent.com/gregrahn/sqllogictest/{COMMIT}/test"
+KEPT = pathlib.Path(__file__).resolve().parents[2] / ".zig-cache" / "sqllogictest" / COMMIT
 FILES = [
     *["select1", "select2", "select3"],
     *["evidence/in1", "evidence/in2", "evidence/slt_lang_aggfunc", "evidence/slt_lang_update"],
@@ -83,12 +88,29 @@ def records(lines):
         is_skipped = False
 
 
+def download(name):
+    """The site is too busy at times, so ask again for about a minute."""
+    for wait in (1, 2, 4, 8, 16, 32, None):
+        try:
+            with urllib.request.urlopen(f"{COPY}/{name}.test", timeout=60) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            if wait is None or getattr(error, "code", 500) == 404:
+                raise
+            print(f"{name}: {error}, trying again in {wait} s", file=sys.stderr)
+            time.sleep(wait)
+
+
 def read(name):
+    path = pathlib.Path(name)
     if name in FILES:
-        with urllib.request.urlopen(f"{COPY}/{name}.test", timeout=60) as response:
-            return response.read().decode()
-    with open(name, encoding="utf-8") as file:
-        return file.read()
+        path = KEPT / f"{name}.test"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_suffix(".part")
+            part.write_bytes(download(name))
+            part.rename(path)
+    return path.read_text(encoding="utf-8")
 
 
 # ── Answers ──
