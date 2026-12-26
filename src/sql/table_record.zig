@@ -6,6 +6,7 @@
 //!   count: u16, columns: name, type: u8, flags: u8
 //!   count: u16, constraints: tag: u8, and what the tag asks for
 //!   0xffff: u16, version: u8, count: u16, indexes
+//!   count: u16, names of the tables with a foreign key to this one: from version 2 on
 //!
 //! Older records have the count of the indexes at once, and indexes of one column.
 
@@ -14,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
+const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const ColumnType = catalog.ColumnType;
@@ -25,9 +27,9 @@ const TableConstraintInfo = catalog.TableConstraintInfo;
 const TableInfo = catalog.TableInfo;
 
 const versioned_mark = 0xffff;
-const version_now = 1;
+const version_now = 2;
 
-const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3 };
+const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
 
 pub const ReadError = error{ OutOfMemory, InvalidSchemaData };
 
@@ -60,11 +62,20 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
             try out.writeByte(@backingInt(ConstraintTag.check));
             try writeText(out, sql);
         },
+        .foreign_key => |*key| {
+            try out.writeByte(@backingInt(ConstraintTag.foreign_key));
+            try writeNames(out, key.columns);
+            try writeText(out, key.parent);
+            try writeNames(out, key.parent_columns);
+            try out.writeByte(@backingInt(key.on_delete));
+            try out.writeByte(@backingInt(key.on_update));
+        },
     };
     try out.writeInt(u16, versioned_mark, .little);
     try out.writeByte(version_now);
     try writeCount(out, table.indexes.len);
     for (table.indexes) |*index| try writeIndex(out, index);
+    try writeNames(out, table.children);
 }
 
 fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
@@ -118,12 +129,16 @@ pub fn read(gpa: Allocator, name: []const u8, data: []const u8) ReadError!TableI
         for (constraints) |*constraint| constraint.deinit(gpa);
         gpa.free(constraints);
     }
+    const children = record.children;
+    record.children = &.{};
+    errdefer record.freeNames(children);
     return .{
         .name = own_name,
         .columns = columns,
         .table_constraints = constraints,
         .data_root_page_id = root_page_id,
         .indexes = try record.indexes.toOwnedSlice(gpa),
+        .children = children,
     };
 }
 
@@ -134,6 +149,7 @@ const Record = struct {
     columns: std.ArrayList(ColumnInfo) = .empty,
     constraints: std.ArrayList(TableConstraintInfo) = .empty,
     indexes: std.ArrayList(IndexInfo) = .empty,
+    children: []const []const u8 = &.{},
 
     const Error = ReadError || Reader.Error;
 
@@ -144,6 +160,12 @@ const Record = struct {
         self.constraints.deinit(self.gpa);
         for (self.indexes.items) |*index| index.deinit(self.gpa);
         self.indexes.deinit(self.gpa);
+        self.freeNames(self.children);
+    }
+
+    fn freeNames(self: *Record, list: []const []const u8) void {
+        for (list) |name| self.gpa.free(name);
+        self.gpa.free(list);
     }
 
     fn readParts(self: *Record) Error!void {
@@ -166,6 +188,7 @@ const Record = struct {
                 .primary_key => .{ .primary_key = try self.names() },
                 .unique => .{ .unique = try self.names() },
                 .check => .{ .check = try self.text() },
+                .foreign_key => .{ .foreign_key = try self.foreignKey() },
             });
         }
         // The first records had no indexes.
@@ -182,8 +205,26 @@ const Record = struct {
             for (0..first) |_| try self.readIndex(format);
             return;
         }
-        if (try self.in.takeByte() != version_now) return error.InvalidSchemaData;
+        const version = try self.in.takeByte();
+        if (version == 0 or version > version_now) return error.InvalidSchemaData;
         for (0..try self.count()) |_| try self.readIndex(null);
+        if (version > 1) self.children = try self.names();
+    }
+
+    fn foreignKey(self: *Record) Error!catalog.ForeignKey {
+        const columns = try self.names();
+        errdefer self.freeNames(columns);
+        const parent = try self.text();
+        errdefer self.gpa.free(parent);
+        const parent_columns = try self.names();
+        errdefer self.freeNames(parent_columns);
+        return .{
+            .columns = columns,
+            .parent = parent,
+            .parent_columns = parent_columns,
+            .on_delete = try self.takeEnum(ast.ForeignKeyAction),
+            .on_update = try self.takeEnum(ast.ForeignKeyAction),
+        };
     }
 
     /// `old` is null for a record of today.

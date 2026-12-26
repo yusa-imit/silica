@@ -78,20 +78,35 @@ pub const ColumnConstraint = union(enum) {
         expr: *const Expr,
         sql: []const u8 = "",
     },
-    foreign_key: struct {
-        table: []const u8,
-        column: ?[]const u8 = null,
-        on_delete: ?ForeignKeyAction = null,
-        on_update: ?ForeignKeyAction = null,
-    },
+    foreign_key: References,
 };
 
-pub const ForeignKeyAction = enum {
-    cascade,
-    restrict,
-    set_null,
-    set_default,
-    no_action,
+/// What stands after REFERENCES: the rows that a foreign key names.
+pub const References = struct {
+    table: []const u8,
+    /// Empty if the statement does not say it. Then it is the PRIMARY KEY.
+    columns: []const []const u8 = &.{},
+    on_delete: ForeignKeyAction = .no_action,
+    on_update: ForeignKeyAction = .no_action,
+};
+
+/// What becomes of the rows that name a row when it goes or gets another key. The numbers are in
+/// the database file.
+pub const ForeignKeyAction = enum(u8) {
+    /// An error, if no other row has the key after the statement.
+    no_action = 0,
+    /// An error.
+    restrict = 1,
+    /// They go too, or get the new key.
+    cascade = 2,
+    set_null = 3,
+    set_default = 4,
+};
+
+/// Columns of a table that name a row of another one, or of the same one.
+pub const ForeignKey = struct {
+    columns: []const []const u8,
+    references: References,
 };
 
 /// Column definition in a CREATE TABLE statement.
@@ -115,13 +130,7 @@ pub const TableConstraint = union(enum) {
         expr: *const Expr,
         sql: []const u8 = "",
     },
-    foreign_key: struct {
-        columns: []const []const u8,
-        ref_table: []const u8,
-        ref_columns: []const []const u8,
-        on_delete: ?ForeignKeyAction = null,
-        on_update: ?ForeignKeyAction = null,
-    },
+    foreign_key: ForeignKey,
 };
 
 /// ORDER BY direction.
@@ -1144,6 +1153,8 @@ pub const AlterTableAction = union(enum) {
         col_def: ColumnDef,
         if_not_exists: bool = false,
     },
+    /// ADD [CONSTRAINT name] FOREIGN KEY (columns) REFERENCES table
+    add_foreign_key: ForeignKey,
     /// DROP [COLUMN] [IF EXISTS] col_name [CASCADE|RESTRICT]
     drop_column: struct {
         name: []const u8,

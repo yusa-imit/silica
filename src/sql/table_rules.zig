@@ -38,7 +38,7 @@ pub fn checkTable(
         },
         .unique => |key| try checkKey(db, key.columns),
         .check => |check| try checkCondition(db, arena, &table, check.sql),
-        .foreign_key => {},
+        .foreign_key => {}, // See `foreign_key.zig`.
     };
     if (primary_key_count > 1) return EngineError.AnalysisError;
 }

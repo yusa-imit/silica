@@ -19,6 +19,7 @@ const Value = @import("executor.zig").Value;
 const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Database = engine.Database;
+const TableConstraintInfo = catalog.TableConstraintInfo;
 const TableInfo = catalog.TableInfo;
 
 pub const Dump = struct {
@@ -52,7 +53,10 @@ pub const Dump = struct {
             .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
             .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
             .function => for (try self.entries(kind)) |entry| try self.writeFunction(entry.name),
-            .table => for (tables) |entry| try self.writeTable(entry.name),
+            .table => {
+                for (tables) |entry| try self.writeTable(entry.name);
+                for (tables) |entry| try self.writeForeignKeys(entry.name);
+            },
             .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
             .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
             // Only after all rows, because they apply to INSERT.
@@ -78,7 +82,7 @@ pub const Dump = struct {
         defer exclusive.release();
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
-        try self.writeDefinition(&table);
+        try self.writeDefinition(&table, table.table_constraints);
         try self.writeIndexes(&table);
     }
 
@@ -93,26 +97,81 @@ pub const Dump = struct {
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
         try self.out.writeAll("\n");
-        try self.writeDefinition(&table);
+        try self.writeDefinition(&table, try self.withoutForeignKeys(&table));
         try self.writeRows(&table);
         try self.writeIndexes(&table);
         try self.writeSequences(&table);
     }
 
-    fn writeDefinition(self: *Dump, table: *const TableInfo) !void {
+    fn withoutForeignKeys(
+        self: *Dump,
+        table: *const TableInfo,
+    ) Allocator.Error![]const TableConstraintInfo {
+        var constraints: std.ArrayList(TableConstraintInfo) = .empty;
+        for (table.table_constraints) |constraint| {
+            if (constraint == .foreign_key) continue;
+            try constraints.append(self.arena.allocator(), constraint);
+        }
+        return constraints.items;
+    }
+
+    /// Only after all rows of all tables, because a row can name one that comes after it.
+    fn writeForeignKeys(self: *Dump, name: []const u8) anyerror!void {
+        self.object = name;
+        const table = try self.db.catalog.getTable(name);
+        defer table.deinit(self.db.allocator);
+        for (table.table_constraints) |constraint| {
+            if (constraint != .foreign_key) continue;
+            try self.out.writeAll("ALTER TABLE ");
+            try self.writeName(table.name);
+            try self.out.writeAll(" ADD ");
+            try self.writeForeignKey(&constraint.foreign_key);
+            try self.out.writeAll(";\n");
+        }
+    }
+
+    fn writeForeignKey(self: *Dump, key: *const catalog.ForeignKey) !void {
+        try self.out.writeAll("FOREIGN KEY ");
+        try self.writeNames(key.columns);
+        try self.out.writeAll(" REFERENCES ");
+        try self.writeName(key.parent);
+        try self.out.writeAll(" ");
+        try self.writeNames(key.parent_columns);
+        const events = [_][]const u8{ "DELETE", "UPDATE" };
+        for (events, [_]ast.ForeignKeyAction{ key.on_delete, key.on_update }) |event, action| {
+            const text = switch (action) {
+                .no_action => continue,
+                .restrict => "RESTRICT",
+                .cascade => "CASCADE",
+                .set_null => "SET NULL",
+                .set_default => "SET DEFAULT",
+            };
+            try self.out.print(" ON {s} {s}", .{ event, text });
+        }
+    }
+
+    fn writeDefinition(
+        self: *Dump,
+        table: *const TableInfo,
+        constraints: []const TableConstraintInfo,
+    ) !void {
         try self.out.writeAll("CREATE TABLE ");
         try self.writeName(table.name);
         try self.out.writeAll(" (\n");
-        const count = table.columns.len + table.table_constraints.len;
+        const count = table.columns.len + constraints.len;
         for (table.columns, 1..) |*column, number| {
             try self.writeColumn(column);
             try self.out.writeAll(if (number < count) ",\n" else "\n");
         }
-        for (table.table_constraints, table.columns.len + 1..) |constraint, number| {
+        for (constraints, table.columns.len + 1..) |constraint, number| {
             switch (constraint) {
                 .primary_key => try self.out.writeAll("  PRIMARY KEY "),
                 .unique => try self.out.writeAll("  UNIQUE "),
                 .check => |sql| try self.writeExpression("  CHECK (", sql, ")"),
+                .foreign_key => |*key| {
+                    try self.out.writeAll("  ");
+                    try self.writeForeignKey(key);
+                },
             }
             if (constraint.keyColumns()) |names| try self.writeNames(names);
             try self.out.writeAll(if (number < count) ",\n" else "\n");
@@ -733,6 +792,27 @@ test "a dump makes constraints and indexes of several columns again" {
         \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
         \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
         \\
+    );
+}
+
+test "a dump makes foreign keys again" {
+    try expectRoundTrip(
+        \\CREATE TABLE z_parent (id INTEGER, k TEXT, PRIMARY KEY (id, k));
+        \\CREATE TABLE a_child (k TEXT, id INTEGER DEFAULT 1, UNIQUE (id),
+        \\  FOREIGN KEY (id, k) REFERENCES z_parent ON DELETE CASCADE ON UPDATE SET DEFAULT);
+        \\INSERT INTO z_parent VALUES (1, 'x'), (2, 'y');
+        \\INSERT INTO a_child VALUES ('y', 2), (NULL, 5);
+        \\CREATE TABLE tree (id INTEGER PRIMARY KEY,
+        \\  "up to" INTEGER REFERENCES tree ON DELETE SET NULL);
+        \\INSERT INTO tree VALUES (1, 3), (2, NULL), (3, 1);
+        \\CREATE TABLE "Left" (id INTEGER, other INTEGER);
+        \\CREATE UNIQUE INDEX left_id ON "Left" (id);
+        \\CREATE TABLE "Right" (id INTEGER PRIMARY KEY,
+        \\  other INTEGER REFERENCES "Left" (id) ON UPDATE RESTRICT);
+        \\ALTER TABLE "Left" ADD CONSTRAINT back FOREIGN KEY (other) REFERENCES "Right";
+        \\INSERT INTO "Left" VALUES (1, NULL);
+        \\INSERT INTO "Right" VALUES (1, 1);
+        \\UPDATE "Left" SET other = 1;
     );
 }
 

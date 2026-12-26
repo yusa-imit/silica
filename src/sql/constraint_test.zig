@@ -5,24 +5,8 @@ const std = @import("std");
 const testing = std.testing;
 
 const answer_test = @import("answer_test.zig");
+const expectAnswers = answer_test.expectAnswers;
 const Session = answer_test.Session;
-
-/// Runs the statements one after another. Only a SELECT has rows.
-fn expectAnswers(cases: []const struct { []const u8, anyerror![]const u8 }) !void {
-    var session: Session = try .init(&.{});
-    defer session.deinit();
-    for (cases) |case| {
-        errdefer std.log.err("{s}", .{case[0]});
-        const rows = case[1] catch |err| {
-            try session.expectError(err, case[0]);
-            continue;
-        };
-        if (std.mem.startsWith(u8, case[0], "SELECT"))
-            try session.expect(case[0], rows)
-        else
-            try session.run(case[0]);
-    }
-}
 
 test "the columns of a PRIMARY KEY are one key" {
     try expectAnswers(&.{

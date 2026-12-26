@@ -31,12 +31,17 @@ const depth_max = 32;
 pub const ChangedRow = struct {
     old: ?[]const Value,
     new: ?[]const Value,
+    /// Where the row is in its table. Empty until a new row has a place.
+    key: []const u8 = "",
 
     fn event(self: ChangedRow) ast.TriggerEvent {
         if (self.old == null) return .insert;
         return if (self.new == null) .delete else .update;
     }
 };
+
+/// The order in which the triggers after a statement fire, if it does several things.
+pub const events_after = [_]ast.TriggerEvent{ .truncate, .delete, .update, .insert };
 
 /// What a statement can do to the rows of a table.
 pub const Events = struct {
@@ -149,6 +154,15 @@ pub const Triggers = struct {
         }
     }
 
+    /// Whether `beforeStatement` has fired a trigger for an event.
+    pub fn hasBefore(self: *const Triggers, event: ast.TriggerEvent) bool {
+        for (self.items) |trigger| {
+            if (trigger.event != event or trigger.level != .statement) continue;
+            if (trigger.timing == .before) return true;
+        }
+        return false;
+    }
+
     /// Before the first of `rows` is written. Returns whether a trigger could have changed the
     /// table, so that the caller has to look whether the rows are still what they were.
     pub fn beforeRows(self: *const Triggers, rows: []const ChangedRow) EngineError!bool {
@@ -161,10 +175,16 @@ pub const Triggers = struct {
 
     /// After all rows are written.
     pub fn after(self: *const Triggers, rows: []const ChangedRow) EngineError!void {
-        for (rows) |row| try self.fireAll(row.event(), .after, .row, row);
-        for ([_]ast.TriggerEvent{ .truncate, .delete, .update, .insert }) |event| {
-            try self.fireAll(event, .after, .statement, null);
-        }
+        for (rows) |row| try self.afterRow(row);
+        for (events_after) |event| try self.afterStatement(event);
+    }
+
+    pub fn afterRow(self: *const Triggers, row: ChangedRow) EngineError!void {
+        try self.fireAll(row.event(), .after, .row, row);
+    }
+
+    pub fn afterStatement(self: *const Triggers, event: ast.TriggerEvent) EngineError!void {
+        try self.fireAll(event, .after, .statement, null);
     }
 
     fn fireAll(

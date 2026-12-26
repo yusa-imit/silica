@@ -490,3 +490,30 @@ test "CREATE INDEX takes in the rows that the table has" {
         \\rows 2;3;4
     );
 }
+
+test "a foreign key holds in another process" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    try fixture.session(&.{},
+        \\CREATE TABLE parent (id INTEGER PRIMARY KEY)
+        \\CREATE TABLE child (id INTEGER, parent INTEGER REFERENCES parent ON DELETE CASCADE)
+        \\INSERT INTO parent VALUES (1), (2)
+        \\INSERT INTO child VALUES (10, 1), (20, 2)
+    ,
+        \\ok 0
+        \\ok 0
+        \\ok 2
+        \\ok 2
+    );
+    try fixture.session(&.{},
+        \\INSERT INTO child VALUES (30, 3)
+        \\DELETE FROM parent WHERE id = 1
+        \\DROP TABLE parent
+        \\SELECT id, parent FROM child
+    ,
+        \\err ForeignKeyViolation
+        \\ok 1
+        \\err DependentObjects
+        \\rows 20|2
+    );
+}

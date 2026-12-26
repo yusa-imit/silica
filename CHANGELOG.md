@@ -214,7 +214,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `CHECK` after the columns, and the second `CHECK` of a column,
   - all columns of `CREATE [UNIQUE] INDEX ... (a, b)` but the first. A UNIQUE index refused rows that
     differ only in the others,
-  - `NOT NULL` for the columns of a `PRIMARY KEY (...)`.
+  - `NOT NULL` for the columns of a `PRIMARY KEY (...)`,
+  - `REFERENCES` and `FOREIGN KEY`, see "Foreign keys hold" below.
+- **Foreign keys hold.** `CREATE TABLE` took `REFERENCES` and `FOREIGN KEY` and forgot them. So a row
+  could name one that is not there, `ON DELETE CASCADE` deleted nothing, and a dump did not have them.
+  Now:
+  - INSERT, UPDATE, MERGE and COPY refuse a row that names none, with `ForeignKeyViolation` (23503),
+  - `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT` and `NO ACTION` do what they do in PostgreSQL, in
+    the same order, and fire the same triggers,
+  - `CREATE TABLE` refuses a foreign key to columns that are not unique or have another type,
+  - DROP TABLE, TRUNCATE, DROP INDEX and DROP COLUMN refuse to take away what a foreign key of another
+    table needs, with `DependentObjects` (2BP01). RENAME keeps foreign keys right,
+  - `ALTER TABLE ... ADD FOREIGN KEY` is new. A dump uses it after all rows.
+
+  **The tables of a file of v1.0.x have no foreign keys**, because the file does not say that there
+  were any. `ALTER TABLE ... ADD FOREIGN KEY` gives them to a table, and fails as long as a row names
+  one that is not there.
 - `CREATE TABLE` refuses what no row can be asked: a CHECK with an unknown column, a subquery, an
   aggregate, or a result that is no boolean, two primary keys, a column twice in a key or in the table.
   It took them, and then each INSERT failed, or none did.

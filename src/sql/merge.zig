@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
+const cascade = @import("cascade.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
@@ -340,14 +341,16 @@ const Merge = struct {
         try db.deleteRows(table, self.deletes.items);
         try db.updateRows(table, self.updates.items);
         const inserts = self.inserts.items;
-        _ = try db.insertRows(self.arena, self.insert_target, inserts, null, &self.triggers);
+        const inserted =
+            try db.insertRows(self.arena, self.insert_target, inserts, null, &self.triggers);
         db.auto_vacuum.recordModification(
             self.target.table.name,
             self.inserts.items.len,
             self.updates.items.len,
             self.deletes.items.len,
         ) catch {};
-        try self.triggers.after(changes);
+        const written = try std.mem.concat(gpa, ChangedRow, &.{ deleted, updated, inserted });
+        try cascade.finish(table, &self.triggers, written);
     }
 
     /// What the clauses can do. An UPDATE counts for all columns that one of them sets.

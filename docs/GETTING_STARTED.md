@@ -167,7 +167,7 @@ _ = try db.exec(schema, .{});
 - `UNIQUE` — Unique constraint, creates index
 - `CHECK` — Custom validation expression
 - `DEFAULT` — Default value
-- `FOREIGN KEY` — Referential integrity
+- `FOREIGN KEY`, `REFERENCES` — The value has to be in a row of another table
 
 **Example with constraints:**
 ```zig

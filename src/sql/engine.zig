@@ -34,7 +34,9 @@ const parser_mod = @import("parser.zig");
 const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
 const cast = @import("cast.zig");
+const cascade = @import("cascade.zig");
 const csv = @import("csv.zig");
+const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
@@ -550,6 +552,12 @@ pub const EngineError = error{
     UnboundParameter,
     GeneratedColumnViolation,
     CheckConstraintViolation,
+    /// A foreign key would name a row that is not there.
+    ForeignKeyViolation,
+    /// A foreign key names columns that are neither a PRIMARY KEY nor UNIQUE.
+    InvalidForeignKey,
+    /// A foreign key of another table needs what the statement drops.
+    DependentObjects,
     RlsPolicyViolation,
     ConstraintViolation,
     /// Two rows are there where only one can be: MERGE would change a row twice, or a subquery
@@ -575,7 +583,7 @@ pub const EngineError = error{
 };
 
 /// The error of a statement for an error in one of its expressions.
-fn evalError(err: executor_mod.EvalError) EngineError {
+pub fn evalError(err: executor_mod.EvalError) EngineError {
     return switch (err) {
         error.OutOfMemory => EngineError.OutOfMemory,
         error.InvalidValue => EngineError.InvalidValue,
@@ -2500,6 +2508,11 @@ pub const Database = struct {
         return 0; // Auto-commit: CID doesn't matter
     }
 
+    /// Lets the next part of a statement see what the parts before it have written.
+    pub fn advanceStatement(self: *Database) EngineError!void {
+        _ = try self.advanceStatementCid();
+    }
+
     /// Execute a SQL statement and return results.
     pub fn exec(self: *Database, sql: []const u8) EngineError!QueryResult {
         self.exec_mutex.lockUncancelable(self.io);
@@ -2520,7 +2533,26 @@ pub const Database = struct {
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
         for (stmt.columns) |*column| _ = try self.checkedDefault(arena, column);
+        const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        try foreign_key.add(self, arena.allocator(), stmt.name, foreign_keys);
+    }
+
+    fn dropTable(
+        self: *Database,
+        gpa: Allocator,
+        stmt: *const ast_mod.DropTableStmt,
+    ) EngineError!void {
+        // A damaged table can go too, although nobody knows what it names.
+        if (self.catalog.getTable(stmt.name)) |table| {
+            defer table.deinit(self.allocator);
+            try foreign_key.checkDrop(self, &table);
+            try foreign_key.forget(self, gpa, &table, &.{});
+        } else |err| switch (err) {
+            error.TableNotFound, error.InvalidSchemaData => {},
+            else => return catalogError(err),
+        }
+        self.catalog.dropTable(stmt.name, stmt.if_exists) catch |err| return catalogError(err);
     }
 
     fn createTableAs(
@@ -5401,7 +5433,7 @@ pub const Database = struct {
         if (inserted_count > 0) {
             self.auto_vacuum.recordModification(table.name, inserted_count, 0, 0) catch {};
         }
-        try triggers.after(changes);
+        try cascade.finish(table, &triggers, changes);
         return self.writeResult("INSERT", written.len, returned);
     }
 
@@ -5447,7 +5479,8 @@ pub const Database = struct {
             const undo_mark = self.undoMark();
             if (self.insertRow(&target.table, &row_key, row_data, values, header)) |_| {
                 next_key += 1;
-                try changes.append(gpa, row);
+                const own_key = try gpa.dupe(u8, &row_key);
+                try changes.append(gpa, .{ .old = row.old, .new = row.new, .key = own_key });
                 continue;
             } else |err| if (err != error.UniqueConstraintViolation or on_conflict == null) {
                 return rowWriteError(err);
@@ -5543,7 +5576,7 @@ pub const Database = struct {
     }
 
     /// Whether two rows may not have the same values.
-    fn isUniqueIndex(table_info: *const catalog_mod.TableInfo, idx: catalog_mod.IndexInfo) bool {
+    pub fn isUniqueIndex(table_info: *const TableInfo, idx: catalog_mod.IndexInfo) bool {
         // CREATE INDEX of today refuses a unique index that only lists what is in the values.
         if (!idx.hasRowEntries()) return false;
         if (idx.is_unique) return true;
@@ -5793,6 +5826,7 @@ pub const Database = struct {
             of_table.* = try .loadFor(self, arena, name, &.{}, .{ .truncate = true });
             try of_table.beforeStatement();
         }
+        try foreign_key.checkTruncate(self, names);
         for (names) |name| self.truncateTable(name) catch |err| return switch (err) {
             error.TableNotFound => EngineError.TableNotFound,
             else => rowWriteError(err),
@@ -5930,7 +5964,11 @@ pub const Database = struct {
             .new_values = new_values,
             .new_header = header,
         };
-        const change: ChangedRow = .{ .old = old_row.values, .new = new_values };
+        const change: ChangedRow = .{
+            .old = old_row.values,
+            .new = new_values,
+            .key = try gpa.dupe(u8, row_key),
+        };
         if (try triggers.beforeRows(&.{change})) try self.checkUnchanged(table, row_key, old_data);
         self.updateRow(table, update) catch |err| return rowWriteError(err);
         self.indexUpdatedRow(table, update) catch |err| return rowWriteError(err);
@@ -5975,7 +6013,7 @@ pub const Database = struct {
     }
 
     /// The error of a statement for an error of a row write.
-    fn rowWriteError(err: anyerror) EngineError {
+    pub fn rowWriteError(err: anyerror) EngineError {
         return switch (err) {
             error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
             error.OutOfMemory => EngineError.OutOfMemory,
@@ -6038,7 +6076,7 @@ pub const Database = struct {
         if (updates.len > 0) {
             self.auto_vacuum.recordModification(table.name, 0, updates.len, 0) catch {};
         }
-        try triggers.after(changes);
+        try cascade.finish(table, &triggers, changes);
         return self.writeResult("UPDATE", updates.len, returned);
     }
 
@@ -6075,7 +6113,7 @@ pub const Database = struct {
     ) Allocator.Error![]const ChangedRow {
         const rows = try gpa.alloc(ChangedRow, updates.len);
         for (rows, updates) |*row, update| {
-            row.* = .{ .old = update.old_values, .new = update.new_values };
+            row.* = .{ .old = update.old_values, .new = update.new_values, .key = update.key };
         }
         return rows;
     }
@@ -6210,18 +6248,30 @@ pub const Database = struct {
                     gpa.free(entry.key);
                     gpa.free(entry.value);
                 }
-                if (!try self.isWritable(entry.value)) continue;
-                _ = self.scratch.reset(.retain_capacity);
-                const arena = self.scratch.allocator();
-                const row = readRow(arena, self.table, entry.value) catch
-                    return EngineError.StorageError;
-                return .{
-                    .key = try arena.dupe(u8, entry.key),
-                    .data = try arena.dupe(u8, entry.value),
-                    .values = row.values,
-                };
+                if (try self.take(entry.key, entry.value)) |stored| return stored;
             }
             return null;
+        }
+
+        /// The row with a key, if the statement can see it. Valid until the next call.
+        pub fn find(self: *RowScan, key: []const u8) EngineError!?StoredEntry {
+            const gpa = self.db.allocator;
+            const found = self.tree.get(gpa, key) catch return EngineError.StorageError;
+            const data = found orelse return null;
+            defer gpa.free(data);
+            return self.take(key, data);
+        }
+
+        fn take(self: *RowScan, key: []const u8, data: []const u8) EngineError!?StoredEntry {
+            if (!try self.isWritable(data)) return null;
+            _ = self.scratch.reset(.retain_capacity);
+            const arena = self.scratch.allocator();
+            const row = readRow(arena, self.table, data) catch return EngineError.StorageError;
+            return .{
+                .key = try arena.dupe(u8, key),
+                .data = try arena.dupe(u8, data),
+                .values = row.values,
+            };
         }
 
         /// Whether the statement sees a version of a row. An error if another transaction has
@@ -6307,7 +6357,7 @@ pub const Database = struct {
         if (deletes.len > 0) {
             self.auto_vacuum.recordModification(table.name, 0, 0, deletes.len) catch {};
         }
-        try triggers.after(changes);
+        try cascade.finish(table, &triggers, changes);
         return self.writeResult("DELETE", deletes.len, returned);
     }
 
@@ -6327,7 +6377,9 @@ pub const Database = struct {
         deletes: []const RowScan.StoredEntry,
     ) Allocator.Error![]const ChangedRow {
         const rows = try gpa.alloc(ChangedRow, deletes.len);
-        for (rows, deletes) |*row, stored| row.* = .{ .old = stored.values, .new = null };
+        for (rows, deletes) |*row, stored| {
+            row.* = .{ .old = stored.values, .new = null, .key = stored.key };
+        }
         return rows;
     }
 
@@ -6565,6 +6617,7 @@ pub const Database = struct {
     ) EngineError!void {
         return switch (action.*) {
             .add_column => |*add| self.addColumn(arena, table, &add.col_def, add.if_not_exists),
+            .add_foreign_key => |definition| self.addForeignKey(arena, table, definition),
             .drop_column => |drop| self.dropColumn(arena, table, drop.name, drop.if_exists),
             .rename_column => |names| self.renameColumn(
                 arena,
@@ -6577,7 +6630,7 @@ pub const Database = struct {
         };
     }
 
-    fn catalogError(err: anyerror) EngineError {
+    pub fn catalogError(err: anyerror) EngineError {
         return switch (err) {
             error.TableNotFound => EngineError.TableNotFound,
             error.TableAlreadyExists => EngineError.TableAlreadyExists,
@@ -6593,6 +6646,7 @@ pub const Database = struct {
         default: ?*const ast_mod.Expr,
         generated: ?*const ast_mod.Expr,
         checks: []const *const ast_mod.Expr,
+        foreign_keys: foreign_key.Added,
     };
 
     fn addColumn(
@@ -6617,20 +6671,6 @@ pub const Database = struct {
             &.{ table.columns, &.{column} },
         );
         try table_rules.checkColumn(self, arena, &altered, definition);
-        const added: AddedColumn = .{
-            .index = index,
-            .default = try self.checkedDefault(arena, definition),
-            .generated = if (flags.is_generated)
-                try self.storedExpr(arena, table, &.{}, column.generated_expr)
-            else
-                null,
-            .checks = try self.addedChecks(arena, &altered, definition),
-        };
-        altered.table_constraints = try std.mem.concat(
-            gpa,
-            catalog_mod.TableConstraintInfo,
-            &.{ table.table_constraints, try catalog_mod.moreChecks(gpa, definition) },
-        );
         if (flags.unique) {
             const unique: catalog_mod.IndexInfo = .{
                 .column_name = column.name,
@@ -6644,6 +6684,24 @@ pub const Database = struct {
                 &.{ table.indexes, &.{unique} },
             );
         }
+        const keys = try foreign_key.ofColumn(self, gpa, &altered, definition);
+        const foreign_keys: foreign_key.Added = try .init(self, gpa, &altered, keys);
+        defer foreign_keys.deinit(self);
+        const added: AddedColumn = .{
+            .index = index,
+            .default = try self.checkedDefault(arena, definition),
+            .generated = if (flags.is_generated)
+                try self.storedExpr(arena, table, &.{}, column.generated_expr)
+            else
+                null,
+            .checks = try self.addedChecks(arena, &altered, definition),
+            .foreign_keys = foreign_keys,
+        };
+        altered.table_constraints = try std.mem.concat(
+            gpa,
+            catalog_mod.TableConstraintInfo,
+            &.{ table.table_constraints, try catalog_mod.moreChecks(gpa, definition) },
+        );
 
         // A row without a value for the last columns has NULL there.
         const is_null_everywhere = !flags.has_default and !flags.is_generated and
@@ -6656,6 +6714,27 @@ pub const Database = struct {
             try self.rewriteTable(arena, table, altered, sources, added);
         }
         self.catalog.storeColumnEntries(table.name, &column) catch |err| return catalogError(err);
+        try foreign_key.add(self, gpa, table.name, keys);
+    }
+
+    /// The rows that are there have to follow the new foreign key.
+    fn addForeignKey(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        definition: ast_mod.ForeignKey,
+    ) EngineError!void {
+        const gpa = arena.allocator();
+        const keys = [_]catalog_mod.ForeignKey{
+            try foreign_key.resolve(self, gpa, table, definition),
+        };
+        const added: foreign_key.Added = try .init(self, gpa, table, &keys);
+        defer added.deinit(self);
+        var scan: RowScan = undefined;
+        try scan.init(self, table);
+        defer scan.deinit();
+        while (try scan.next()) |row| try added.check(self, scan.scratch.allocator(), row.values);
+        try foreign_key.add(self, gpa, table.name, &keys);
     }
 
     fn addedChecks(
@@ -6737,6 +6816,7 @@ pub const Database = struct {
         const dropped = table.columnIndex(name) orelse
             return if (!if_exists) EngineError.ColumnNotFound;
         if (table.columns.len == 1) return EngineError.AnalysisError;
+        try foreign_key.checkDropColumn(self, table, name);
         try self.checkRulesWithout(arena, table.name, name);
 
         const gpa = arena.allocator();
@@ -6759,6 +6839,7 @@ pub const Database = struct {
         try self.rewriteTable(arena, table, altered, sources.items, null);
         self.catalog.deleteColumnEntries(table.name, table.columns[dropped].name) catch |err|
             return catalogError(err);
+        try foreign_key.forget(self, gpa, table, altered.table_constraints);
     }
 
     fn constraintsWithout(
@@ -6771,6 +6852,7 @@ pub const Database = struct {
             const needs_it = switch (constraint) {
                 .primary_key, .unique => |names| hasName(names, column),
                 .check => |sql| namesColumn(sql, column),
+                .foreign_key => |*key| hasName(key.columns, column),
             };
             if (!needs_it) try rest.append(gpa, constraint);
         }
@@ -6797,7 +6879,7 @@ pub const Database = struct {
         return rest.items;
     }
 
-    fn hasName(names: []const []const u8, wanted: []const u8) bool {
+    pub fn hasName(names: []const []const u8, wanted: []const u8) bool {
         for (names) |name| {
             if (std.ascii.eqlIgnoreCase(name, wanted)) return true;
         }
@@ -6907,6 +6989,7 @@ pub const Database = struct {
                     return EngineError.CheckConstraintViolation;
                 }
             }
+            try added.foreign_keys.check(self.db, gpa, values);
         }
 
         /// A row keeps the transaction that it has: a ROLLBACK does not take ALTER TABLE back, and
@@ -7062,6 +7145,9 @@ pub const Database = struct {
                 names.* = try renameInNames(gpa, names.*, old_name, new_name);
             },
             .check => |*sql| sql.* = try renameInSql(gpa, sql.*, old_name, new_name),
+            .foreign_key => |*key| {
+                key.columns = try renameInNames(gpa, key.columns, old_name, new_name);
+            },
         };
         const indexes = try gpa.dupe(catalog_mod.IndexInfo, table.indexes);
         for (indexes) |*index| {
@@ -7076,6 +7162,7 @@ pub const Database = struct {
         altered.indexes = indexes;
         self.storeRenamedColumn(&altered, table.columns[renamed].name, new_name) catch |err|
             return catalogError(err);
+        try foreign_key.renameColumn(self, gpa, table, old_name, new_name);
     }
 
     fn storeRenamedColumn(
@@ -7089,7 +7176,7 @@ pub const Database = struct {
         for (table.columns) |*column| try self.catalog.storeColumnEntries(table.name, column);
     }
 
-    fn renameInNames(
+    pub fn renameInNames(
         gpa: Allocator,
         names: []const []const u8,
         old_name: []const u8,
@@ -7117,6 +7204,7 @@ pub const Database = struct {
         if (has_rules) return EngineError.AnalysisError;
 
         self.catalog.renameTable(table.name, new_name) catch |err| return catalogError(err);
+        try foreign_key.renameTable(self, gpa, table, new_name);
         if (self.current_txn) |*txn| try txn.renameTable(table.name, new_name);
     }
 
@@ -7401,13 +7489,7 @@ pub const Database = struct {
                     };
                 };
 
-                self.catalog.dropTable(dt.name, dt.if_exists) catch |err| {
-                    return switch (err) {
-                        error.TableNotFound => EngineError.TableNotFound,
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+                try self.dropTable(arena.?.allocator(), &dt);
                 // Remove table from auto-vacuum tracking
                 self.auto_vacuum.removeTable(dt.name);
                 return .{ .message = "DROP TABLE" };
@@ -8407,6 +8489,9 @@ pub const Database = struct {
         defer self.allocator.free(rest);
         var altered = found.table;
         altered.indexes = rest;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        try foreign_key.checkDropIndex(self, arena.allocator(), &altered);
         self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
     }
 

@@ -1013,25 +1013,7 @@ pub const Analyzer = struct {
                     }
                 },
                 .check => {}, // See `table_rules.zig`.
-                .foreign_key => |fk| {
-                    for (fk.columns) |fk_col| {
-                        if (!columnExistsInDef(stmt.columns, fk_col)) {
-                            self.addError(
-                                .column_not_found,
-                                "column '{s}' in FOREIGN KEY not found in table definition",
-                                .{fk_col},
-                            );
-                        }
-                    }
-                    const is_self = std.ascii.eqlIgnoreCase(fk.ref_table, stmt.name);
-                    if (!is_self and !self.schema.tableExists(fk.ref_table)) {
-                        self.addError(
-                            .table_not_found,
-                            "referenced table '{s}' not found",
-                            .{fk.ref_table},
-                        );
-                    }
-                },
+                .foreign_key => {}, // See `foreign_key.zig`.
             }
         }
 
