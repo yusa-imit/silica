@@ -837,30 +837,70 @@ pub const OperatorChain = struct {
 /// The rows of a result, until the caller closes it. They come from the pages that the statement
 /// had, whatever the session has done since.
 const OpenRows = struct {
+    db: *Database,
     pages: *Pages,
     rows: RowIterator,
     source: Pages.Source,
     /// See `Database.Scope`.
     skips_all: bool = false,
+    /// In `Database.changing_rows`, if the pages are those of a transaction that changes them.
+    node: std.DoublyLinkedList.Node = .{},
+    /// The rows that `keepRest` has read, and how many of them `next` has given out.
+    kept: std.ArrayList(Row) = .empty,
+    kept_count: usize = 0,
+    /// Whether nothing comes after `kept`, or this error.
+    is_read: bool = false,
+    failure: ?ExecError = null,
 
-    fn init(pages: *Pages, rows: RowIterator) OpenRows {
-        const source = pages.source;
-        if (source == .lease) _ = pages.shareLease(source.lease);
-        return .{ .pages = pages, .rows = rows, .source = source };
+    fn init(db: *Database, rows: RowIterator) OpenRows {
+        const source = db.pages.source;
+        if (source == .lease) _ = db.pages.shareLease(source.lease);
+        return .{ .db = db, .pages = db.pages, .rows = rows, .source = source };
     }
 
     pub fn next(self: *OpenRows) ExecError!?Row {
+        if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
+        if (self.skips_all) return null;
+        if (self.kept_count < self.kept.items.len) {
+            defer self.kept_count += 1;
+            return self.kept.items[self.kept_count];
+        }
+        if (self.is_read) return self.failure orelse null;
         const outer = self.enter();
         defer self.pages.source = outer;
-        if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
-        return if (self.skips_all) null else self.rows.next();
+        return self.rows.next();
+    }
+
+    /// Read all rows that are left, before a statement of the same transaction changes the pages
+    /// that they are on. Nobody else changes them.
+    fn keepRest(self: *OpenRows) Allocator.Error!void {
+        if (self.is_read or self.skips_all or self.pages.hasEnded(self.source)) return;
+        const outer = self.enter();
+        defer self.pages.source = outer;
+        const gpa = self.db.allocator;
+        while (true) {
+            try self.kept.ensureUnusedCapacity(gpa, 1);
+            const row = self.rows.next() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                self.failure = err;
+                break;
+            };
+            self.kept.appendAssumeCapacity(row orelse break);
+        }
+        self.is_read = true;
     }
 
     pub fn close(self: *OpenRows) void {
         const outer = self.enter();
         defer self.pages.source = outer;
+        for (self.kept.items[self.kept_count..]) |*row| row.deinit();
+        self.kept.deinit(self.db.allocator);
         self.rows.close();
-        if (self.source == .lease) self.pages.releaseLease(self.source.lease);
+        switch (self.source) {
+            .idle => {},
+            .lease => |lease| self.pages.releaseLease(lease),
+            .transaction => self.db.changing_rows.remove(&self.node),
+        }
         self.source = .idle;
     }
 
@@ -1052,6 +1092,8 @@ pub const Database = struct {
     trigger_depth: u8 = 0,
     /// Currently active transaction (null = auto-commit mode).
     current_txn: ?TransactionContext = null,
+    /// The open results that read the pages of a transaction, while it goes on changing them.
+    changing_rows: std.DoublyLinkedList = .{},
     /// Serializes all SQL execution against this Database instance. Server mode
     /// shares one Database across per-connection threads (src/server/server.zig);
     /// pages/catalog/schema_arena are not independently thread-safe,
@@ -1677,6 +1719,7 @@ pub const Database = struct {
     pub fn rollbackToSavepoint(self: *Database, name: []const u8) EngineError!void {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
+        try self.keepOpenRows();
         if (txn.savepoints.items[place].number) |number| try self.takeBackTo(number);
         txn.forgetSavepoints(place + 1);
     }
@@ -1782,6 +1825,7 @@ pub const Database = struct {
             },
         }
         if (scope.access == .write and !scope.is_transaction) {
+            try self.keepOpenRows();
             scope.savepoint = try self.newSavepoint();
         }
         self.pages.source = .{ .transaction = self.pages.transaction_count };
@@ -1841,10 +1885,20 @@ pub const Database = struct {
         const ops = result._ops.?;
         assert(ops.open_rows == null);
         const open_rows = try self.allocator.create(OpenRows);
-        open_rows.* = .init(self.pages, result.rows.?);
+        open_rows.* = .init(self, result.rows.?);
         open_rows.skips_all = skips_all;
+        if (open_rows.source == .transaction) self.changing_rows.append(&open_rows.node);
         ops.open_rows = open_rows;
         result.rows = .from(open_rows);
+    }
+
+    /// The rows of a result stay the ones of its statement, also when the next one changes them.
+    fn keepOpenRows(self: *Database) EngineError!void {
+        var next = self.changing_rows.first;
+        while (next) |node| : (next = node.next) {
+            const open_rows: *OpenRows = @fieldParentPtr("node", node);
+            try open_rows.keepRest();
+        }
     }
 
     fn accessOf(stmt: *const ast_mod.Stmt) Access {
