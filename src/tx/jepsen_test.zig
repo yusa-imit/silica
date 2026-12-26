@@ -86,10 +86,11 @@ fn execSqlGetRows(
     return rows;
 }
 
-/// Generate unique temporary database path for each test.
+/// Generate unique temporary database path for each test. The tests can run twice at once.
 fn getTempDbPath(allocator: std.mem.Allocator, test_name: []const u8) ![]const u8 {
-    const timestamp = std.Io.Clock.real.now(std.testing.io).toSeconds();
-    return std.fmt.allocPrint(allocator, "/tmp/jepsen_test_{s}_{d}.db", .{ test_name, timestamp });
+    var number: u64 = undefined;
+    std.testing.io.random(std.mem.asBytes(&number));
+    return std.fmt.allocPrint(allocator, "/tmp/jepsen_test_{s}_{x}.db", .{ test_name, number });
 }
 
 /// Clean up database and WAL files.
