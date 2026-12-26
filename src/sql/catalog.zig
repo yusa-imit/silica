@@ -280,20 +280,18 @@ pub const IndexInfo = struct {
     state: IndexState = .valid,
     /// Native GIN storage strategy (`.none` for non-GIN or legacy B+Tree-fallback GIN indexes)
     gin_opclass: GinOpClass = .none,
-    /// Whether this index's B+Tree leaf entries carry a covering payload (row_key + TupleHeader +
-    /// included_columns values, via src/sql/index_entry.zig) instead of a bare row_key. Defaults to
-    /// false for indexes serialized before this field existed — that, not `included_columns.len >
-    /// 0`,
-    /// is what gates index-only scan selection, since a legacy INCLUDE index still has row_key-only
-    /// leaves.
-    covering_storage: bool = false,
-    /// Whether this index's B+Tree keys are composite (encoded_value ++ row_key) for non-unique
-    /// indexes
-    /// to allow duplicate values, or bare encoded_value keys (current format). Composite keys
-    /// enable
-    /// duplicate values within the same index. Defaults to false for indexes serialized before this
-    /// field existed — meaning leaf entries use bare encoded_value keys.
-    composite_key: bool = false,
+
+    /// A native GIN index lists what is in the values. All others have an entry for each row
+    /// (`table_index.zig`).
+    pub fn hasRowEntries(self: *const IndexInfo) bool {
+        return self.gin_opclass == .none;
+    }
+
+    /// Whether the entries have the values of the columns, so that a query that needs only these
+    /// does not have to read the table.
+    pub fn isCovering(self: *const IndexInfo) bool {
+        return self.hasRowEntries() and self.included_columns.len > 0;
+    }
 };
 
 /// Complete table metadata.
@@ -404,8 +402,7 @@ fn serializedTableSize(
             size += 2 + included_col.len; // name_len + name
         }
         size += 1; // gin_opclass: u8
-        size += 1; // covering_storage: u8
-        size += 1; // composite_key: u8
+        size += index_storage_size;
     }
     return size;
 }
@@ -513,15 +510,16 @@ pub fn serializeTableFull(
         }
         buf[pos] = @backingInt(idx.gin_opclass);
         pos += 1;
-        buf[pos] = if (idx.covering_storage) @as(u8, 1) else @as(u8, 0);
-        pos += 1;
-        buf[pos] = if (idx.composite_key) @as(u8, 1) else @as(u8, 0);
-        pos += 1;
+        @memset(buf[pos..][0..index_storage_size], 1);
+        pos += index_storage_size;
     }
 
     std.debug.assert(pos == size);
     return buf;
 }
+
+/// Two bytes that told indexes with different entries apart, before all of them had the same.
+const index_storage_size = 2;
 
 /// What an index record ends with. Each version of the format has added something to its end, and
 /// the record does not say which one wrote it. v1.0.x ends with the included columns.
@@ -766,19 +764,8 @@ pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8
                     idx.gin_opclass = .none; // Backward compat: old DBs have no native GIN
                 }
 
-                if (format.has(.covering_storage)) {
-                    idx.covering_storage = data[pos] != 0;
-                    pos += 1;
-                } else {
-                    idx.covering_storage = false; // Backward compat: row_key-only leaves
-                }
-
-                if (format.has(.composite_key)) {
-                    idx.composite_key = data[pos] != 0;
-                    pos += 1;
-                } else {
-                    idx.composite_key = false; // Backward compat: old DBs lack composite keys
-                }
+                if (format.has(.covering_storage)) pos += 1;
+                if (format.has(.composite_key)) pos += 1;
 
                 idxs_initialized += 1;
             }
@@ -8609,101 +8596,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
 }
 
-test "serialize and deserialize IndexInfo with covering_storage = true" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]ColumnInfo{
-        .{
-            .name = "id",
-            .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
-        },
-        .{ .name = "data", .column_type = .jsonb, .flags = .{} },
-    };
-
-    const included_cols = [_][]const u8{"data"};
-
-    const indexes = [_]IndexInfo{
-        .{
-            .index_name = "idx_id_covering",
-            .column_name = "id",
-            .column_index = 0,
-            .root_page_id = 100,
-            .included_columns = &included_cols,
-            .index_type = .btree,
-            .is_unique = false,
-            .state = .valid,
-            .gin_opclass = .none,
-            .covering_storage = true,
-        },
-    };
-
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 42);
-    defer allocator.free(data);
-
-    const table = try deserializeTable(allocator, "users", data);
-    defer table.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
-    const idx = table.indexes[0];
-    try std.testing.expectEqualStrings("idx_id_covering", idx.index_name);
-    try std.testing.expectEqualStrings("id", idx.column_name);
-    try std.testing.expectEqual(@as(u16, 0), idx.column_index);
-    try std.testing.expectEqual(@as(u32, 100), idx.root_page_id);
-    try std.testing.expectEqual(IndexType.btree, idx.index_type);
-    try std.testing.expectEqual(false, idx.is_unique);
-    try std.testing.expectEqual(IndexState.valid, idx.state);
-    try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    try std.testing.expectEqual(true, idx.covering_storage);
-}
-
-test "serialize and deserialize IndexInfo with covering_storage = false" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]ColumnInfo{
-        .{
-            .name = "id",
-            .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
-        },
-        .{ .name = "name", .column_type = .text, .flags = .{} },
-    };
-
-    const indexes = [_]IndexInfo{
-        .{
-            .index_name = "idx_name",
-            .column_name = "name",
-            .column_index = 1,
-            .root_page_id = 150,
-            .included_columns = &.{},
-            .index_type = .btree,
-            .is_unique = false,
-            .state = .valid,
-            .gin_opclass = .none,
-            .covering_storage = false,
-        },
-    };
-
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 43);
-    defer allocator.free(data);
-
-    const table = try deserializeTable(allocator, "products", data);
-    defer table.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
-    const idx = table.indexes[0];
-    try std.testing.expectEqualStrings("idx_name", idx.index_name);
-    try std.testing.expectEqualStrings("name", idx.column_name);
-    try std.testing.expectEqual(@as(u16, 1), idx.column_index);
-    try std.testing.expectEqual(@as(u32, 150), idx.root_page_id);
-    try std.testing.expectEqual(IndexType.btree, idx.index_type);
-    try std.testing.expectEqual(false, idx.is_unique);
-    try std.testing.expectEqual(IndexState.valid, idx.state);
-    try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    try std.testing.expectEqual(false, idx.covering_storage);
-}
-
-test "backward compatibility: deserialize old format without covering_storage defaults to false" {
+test "backward compatibility: an index record without covering_storage" {
     const allocator = std.testing.allocator;
 
     // Manually construct old format data (without covering_storage byte at the end)
@@ -8777,107 +8670,9 @@ test "backward compatibility: deserialize old format without covering_storage de
     try std.testing.expectEqual(false, idx.is_unique);
     try std.testing.expectEqual(IndexState.valid, idx.state);
     try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    // CRITICAL: covering_storage should default to false for backward compatibility
-    try std.testing.expectEqual(false, idx.covering_storage);
 }
 
-test "serialize and deserialize IndexInfo with composite_key = true" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]ColumnInfo{
-        .{
-            .name = "id",
-            .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
-        },
-        .{ .name = "email", .column_type = .text, .flags = .{} },
-    };
-
-    const indexes = [_]IndexInfo{
-        .{
-            .index_name = "idx_email_composite",
-            .column_name = "email",
-            .column_index = 1,
-            .root_page_id = 250,
-            .included_columns = &.{},
-            .index_type = .btree,
-            .is_unique = false,
-            .state = .valid,
-            .gin_opclass = .none,
-            .covering_storage = false,
-            .composite_key = true,
-        },
-    };
-
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 44);
-    defer allocator.free(data);
-
-    const table = try deserializeTable(allocator, "users_with_composite", data);
-    defer table.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
-    const idx = table.indexes[0];
-    try std.testing.expectEqualStrings("idx_email_composite", idx.index_name);
-    try std.testing.expectEqualStrings("email", idx.column_name);
-    try std.testing.expectEqual(@as(u16, 1), idx.column_index);
-    try std.testing.expectEqual(@as(u32, 250), idx.root_page_id);
-    try std.testing.expectEqual(IndexType.btree, idx.index_type);
-    try std.testing.expectEqual(false, idx.is_unique);
-    try std.testing.expectEqual(IndexState.valid, idx.state);
-    try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    try std.testing.expectEqual(false, idx.covering_storage);
-    try std.testing.expectEqual(true, idx.composite_key);
-}
-
-test "serialize and deserialize IndexInfo with composite_key = false" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]ColumnInfo{
-        .{
-            .name = "id",
-            .column_type = .integer,
-            .flags = .{ .primary_key = true, .not_null = true },
-        },
-        .{ .name = "status", .column_type = .text, .flags = .{} },
-    };
-
-    const indexes = [_]IndexInfo{
-        .{
-            .index_name = "idx_status",
-            .column_name = "status",
-            .column_index = 1,
-            .root_page_id = 260,
-            .included_columns = &.{},
-            .index_type = .btree,
-            .is_unique = false,
-            .state = .valid,
-            .gin_opclass = .none,
-            .covering_storage = false,
-            .composite_key = false,
-        },
-    };
-
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 45);
-    defer allocator.free(data);
-
-    const table = try deserializeTable(allocator, "orders_simple", data);
-    defer table.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
-    const idx = table.indexes[0];
-    try std.testing.expectEqualStrings("idx_status", idx.index_name);
-    try std.testing.expectEqualStrings("status", idx.column_name);
-    try std.testing.expectEqual(@as(u16, 1), idx.column_index);
-    try std.testing.expectEqual(@as(u32, 260), idx.root_page_id);
-    try std.testing.expectEqual(IndexType.btree, idx.index_type);
-    try std.testing.expectEqual(false, idx.is_unique);
-    try std.testing.expectEqual(IndexState.valid, idx.state);
-    try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    try std.testing.expectEqual(false, idx.covering_storage);
-    try std.testing.expectEqual(false, idx.composite_key);
-}
-
-test "backward compatibility: deserialize old format without composite_key defaults to false" {
+test "backward compatibility: an index record without composite_key" {
     const allocator = std.testing.allocator;
 
     // Manually construct old format data (without composite_key byte at the end)
@@ -8949,9 +8744,6 @@ test "backward compatibility: deserialize old format without composite_key defau
     try std.testing.expectEqual(false, idx.is_unique);
     try std.testing.expectEqual(IndexState.valid, idx.state);
     try std.testing.expectEqual(GinOpClass.none, idx.gin_opclass);
-    try std.testing.expectEqual(false, idx.covering_storage);
-    // CRITICAL: composite_key should default to false for backward compatibility
-    try std.testing.expectEqual(false, idx.composite_key);
 }
 
 // ── Schema of many tables ─────────────────────

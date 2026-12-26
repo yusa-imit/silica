@@ -636,9 +636,6 @@ maintenance_work_mem = 512MB
 -- B+Tree index (default, sorted data)
 CREATE INDEX idx_users_age ON users(age);
 
--- Hash index (equality lookups only)
-CREATE INDEX idx_users_email ON users USING HASH (email);
-
 -- GIN index (full-text search, JSONB)
 CREATE INDEX idx_articles_content ON articles USING GIN (to_tsvector('english', content));
 

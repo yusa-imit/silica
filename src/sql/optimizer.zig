@@ -429,7 +429,7 @@ pub const Optimizer = struct {
             // Use effectiveScanColumns to filter to only the columns actually needed
             const eff_cols = self.effectiveScanColumns(scan);
             const covers = indexCoversColumns(eff_cols, idx.column_name, idx.included_columns);
-            if (idx.covering_storage and covers and eff_cols.len > 0) {
+            if (idx.isCovering() and covers and eff_cols.len > 0) {
                 return self.createNode(.{
                     .scan = .{
                         .table = scan.table,

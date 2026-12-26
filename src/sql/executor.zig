@@ -36,18 +36,18 @@ const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
-const hash_index_mod = @import("../storage/hash_index.zig");
 const buffer_pool_mod = @import("../storage/buffer_pool.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
 const page_mod = @import("../storage/page.zig");
 const index_entry_mod = @import("index_entry.zig");
+const table_index = @import("table_index.zig");
+const value_key = @import("value_key.zig");
 
 const mvcc_mod = @import("../tx/mvcc.zig");
 const lock_mod = @import("../tx/lock.zig");
 const pattern_mod = @import("pattern.zig");
 
 const BTree = btree_mod.BTree;
-const HashIndex = hash_index_mod.HashIndex;
 const Cursor = btree_mod.Cursor;
 const BufferPool = buffer_pool_mod.BufferPool;
 const Pager = page_mod.Pager;
@@ -4797,121 +4797,28 @@ pub const ScanOp = struct {
 
 // ── Index Scan Operator ───────────────────────
 
-/// Build a composite B+Tree key for a non-unique secondary index that allows
-/// duplicate indexed-column values: `4-byte BE length of idx_key ++ idx_key ++ row_key`.
-/// The length prefix (rather than bare `idx_key ++ row_key` concatenation) is required
-/// to disambiguate variable-length TEXT-encoded idx_keys — without it, value "ab" with
-/// one row_key can byte-collide with value "a" with a different row_key that happens to
-/// start with 'b'. Caller owns the returned slice.
-pub fn buildCompositeIndexKey(
-    allocator: Allocator,
-    idx_key: []const u8,
-    row_key: []const u8,
-) ![]u8 {
-    const buf = try allocator.alloc(u8, 4 + idx_key.len + row_key.len);
-    std.mem.writeInt(u32, buf[0..4], @intCast(idx_key.len), .big);
-    @memcpy(buf[4 .. 4 + idx_key.len], idx_key);
-    @memcpy(buf[4 + idx_key.len ..], row_key);
-    return buf;
-}
-
-/// Build the seekable prefix (no row_key) for a composite index key — every composite
-/// key for the same idx_key starts with exactly these bytes. Caller owns the returned slice.
-pub fn compositeIndexKeyPrefix(allocator: Allocator, idx_key: []const u8) ![]u8 {
-    const buf = try allocator.alloc(u8, 4 + idx_key.len);
-    std.mem.writeInt(u32, buf[0..4], @intCast(idx_key.len), .big);
-    @memcpy(buf[4..], idx_key);
-    return buf;
-}
-
-/// Collect every row_key stored under a composite-key non-unique `.btree` index for a
-/// given equality value (idx_key). Range-scans the index B+Tree from `compositeIndexKeyPrefix`
-/// and stops at the first entry whose key no longer starts with that prefix. Returns an
-/// empty (but non-null) slice when there are no matches. Caller owns the returned slice and
-/// each element.
-pub fn collectRowKeysForEquality(
-    allocator: Allocator,
-    pool: *BufferPool,
-    index_root_page_id: u32,
-    idx_key: []const u8,
-) ![][]u8 {
-    const prefix = try compositeIndexKeyPrefix(allocator, idx_key);
-    defer allocator.free(prefix);
-
-    var result = std.ArrayListUnmanaged([]u8).empty;
-    errdefer {
-        for (result.items) |rk| allocator.free(rk);
-        result.deinit(allocator);
-    }
-
-    var tree = BTree.init(pool, index_root_page_id);
-    var cursor = btree_mod.Cursor.init(allocator, &tree);
-    defer cursor.deinit();
-    try cursor.seek(prefix);
-
-    while (try cursor.next()) |entry| {
-        defer allocator.free(entry.key);
-        defer allocator.free(entry.value);
-
-        if (entry.key.len < prefix.len or !std.mem.eql(u8, entry.key[0..prefix.len], prefix)) {
-            break;
-        }
-
-        const row_key = try allocator.dupe(u8, entry.key[prefix.len..]);
-        try result.append(allocator, row_key);
-    }
-
-    return result.toOwnedSlice(allocator);
-}
-
-/// Index-based point lookup: uses a secondary index B+Tree to find
-/// matching row keys, then fetches full rows from the data B+Tree.
-/// Returns at most one row for an equality lookup (or multiple rows, in
-/// indexed-key order, when `composite_key` is set — see `next()`).
+/// The rows of a table that have a value, found with an index.
 pub const IndexScanOp = struct {
     allocator: Allocator,
     pool: *BufferPool,
     data_root_page_id: u32,
     index_root_page_id: u32,
-    index_type: catalog_mod.IndexType,
+    /// From `table_index.keyOf`.
     lookup_key: []const u8,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
-    exhausted: bool = false,
     /// MVCC context for visibility filtering (null = all rows visible).
     mvcc_ctx: ?MvccContext = null,
-    /// When true, the index leaf value is a covering (INCLUDE) entry encoded via
-    /// `index_entry.encodeIndexEntry` — skip the heap fetch entirely and decode the
-    /// row directly from the index leaf. Only ever true for `.btree` (see catalog.zig
-    /// `IndexInfo.covering_storage` gating).
-    covering: bool = false,
-    /// Column names in the exact order they were encoded into the covering entry
-    /// (index key column first, then INCLUDE columns). Used to remap decoded values
-    /// onto `col_names` (the requested output columns, a subset/reordering of this).
-    covering_columns: []const []const u8 = &.{},
-    /// Typed key value for covering scan (optional). When set, used in buildCoveringRow
-    /// instead of the raw lookup_key reinterpreted as text. If null, falls back to
-    /// raw-bytes-as-text.
-    covering_key_value: ?Value = null,
-    /// When true, the index is a non-unique `.btree` index whose B+Tree keys are
-    /// `idx_key ++ row_key` composites (see `buildCompositeIndexKey`) rather than a
-    /// bare `idx_key`, so an equality lookup can match multiple rows. `next()` then
-    /// iterates `row_key_queue` instead of doing a single point `.get()`. Never true
-    /// for `.hash`/`.gist`/`.gin` (composite-key storage is `.btree`-only, mirroring
-    /// `covering_storage`'s own `.btree`-only restriction).
-    composite_key: bool = false,
-    /// Lazily-populated queue of candidate row_keys for a composite_key scan (populated
-    /// on the first `next()` call). Owned; freed in `close()`.
-    row_key_queue: ?[][]u8 = null,
-    /// Current position in `row_key_queue`.
-    queue_cursor: usize = 0,
+    /// Read from the index by the first call of `next`.
+    row_keys: ?[][]u8 = null,
+    /// How many of them `next` has looked at.
+    seen_count: usize = 0,
 
     pub fn init(
         allocator: Allocator,
         pool: *BufferPool,
         data_root_page_id: u32,
         index_root_page_id: u32,
-        index_type: catalog_mod.IndexType,
         lookup_key: []const u8,
         col_names: []const []const u8,
     ) IndexScanOp {
@@ -4920,68 +4827,14 @@ pub const IndexScanOp = struct {
             .pool = pool,
             .data_root_page_id = data_root_page_id,
             .index_root_page_id = index_root_page_id,
-            .index_type = index_type,
             .lookup_key = lookup_key,
             .col_names = col_names,
         };
     }
 
-    /// Build a Row for `self.col_names` from a covering entry. `covering_columns[0]` is the
-    /// index key column — its value is NOT stored in the entry (only INCLUDE columns are, per
-    /// `engine.zig`'s `insertIndexEntries`), so it's supplied separately as `key_value` (the raw
-    /// index lookup key, treated as text — good enough for this operator-level step; a future
-    /// planner cutover that needs a properly-typed key value for a non-text key column should
-    /// supply it directly rather than relying on this raw-bytes fallback). `covering_columns[1..]`
-    /// maps 1:1, in order, onto `decoded_values`. Values not present in `covering_columns` fall
-    /// back to `col_defaults`/null, matching the missing-column padding convention used elsewhere
-    /// in this file.
-    fn buildCoveringRow(
-        self: *IndexScanOp,
-        key_value: Value,
-        decoded_values: []const Value,
-    ) ExecError!Row {
-        const out_values =
-            self.allocator.alloc(Value, self.col_names.len) catch return ExecError.OutOfMemory;
-        var out_i: usize = 0;
-        errdefer {
-            for (out_values[0..out_i]) |v| v.free(self.allocator);
-            self.allocator.free(out_values);
-        }
-        for (self.col_names) |want_col| {
-            var matched: ?Value = null;
-            if (self.covering_columns.len > 0 and
-                std.mem.eql(u8, want_col, self.covering_columns[0]))
-            {
-                matched = key_value;
-            } else if (self.covering_columns.len > 0) {
-                for (self.covering_columns[1..], 0..) |cov_col, j| {
-                    if (std.mem.eql(u8, want_col, cov_col)) {
-                        matched = decoded_values[j];
-                        break;
-                    }
-                }
-            }
-            out_values[out_i] = if (matched) |mv|
-                try mv.dupe(self.allocator)
-            else if (self.col_defaults) |defs|
-                try defs[out_i].dupe(self.allocator)
-            else
-                .null_value;
-            out_i += 1;
-        }
-
-        const cols =
-            self.allocator.alloc([]const u8, self.col_names.len) catch return ExecError.OutOfMemory;
-        for (self.col_names, 0..) |c, i| cols[i] = c;
-
-        return Row{ .columns = cols, .values = out_values, .allocator = self.allocator };
-    }
-
     /// Fetch a row from the data B+Tree by row_key, applying MVCC visibility filtering
     /// and default-column padding. Returns null for an orphaned index entry (no matching
-    /// data row) or an MVCC-invisible tuple. Callers iterating multiple candidates (the
-    /// `composite_key` path) must treat a null result as "skip this candidate," not
-    /// "the scan is exhausted" — see `next()`.
+    /// data row) or an MVCC-invisible tuple. `next` skips it.
     fn fetchRowFromDataTree(self: *IndexScanOp, data_row_key: []const u8) ExecError!?Row {
         var data_tree = BTree.init(self.pool, self.data_root_page_id);
         const row_data =
@@ -5056,116 +4909,22 @@ pub const IndexScanOp = struct {
     }
 
     pub fn next(self: *IndexScanOp) ExecError!?Row {
-        // Composite-key indexes can hold multiple rows for the same lookup_key — iterate
-        // a lazily-populated queue of candidate row_keys instead of a single point lookup.
-        if (self.composite_key) {
-            if (self.row_key_queue == null) {
-                self.row_key_queue = collectRowKeysForEquality(
-                    self.allocator,
-                    self.pool,
-                    self.index_root_page_id,
-                    self.lookup_key,
-                ) catch return ExecError.StorageError;
-            }
-            const queue = self.row_key_queue.?;
-            while (self.queue_cursor < queue.len) {
-                const candidate = queue[self.queue_cursor];
-                self.queue_cursor += 1;
-                // An invisible or orphaned candidate just means "skip it," not "stop
-                // the scan" — unlike the single-row path below, there may be more
-                // matching rows still queued.
-                if (try self.fetchRowFromDataTree(candidate)) |row| {
-                    return row;
-                }
-            }
-            return null;
+        if (self.row_keys == null) self.row_keys = try rowsWithKey(self, self.lookup_key);
+        const row_keys = self.row_keys.?;
+        while (self.seen_count < row_keys.len) {
+            const row_key = row_keys[self.seen_count];
+            self.seen_count += 1;
+            // There can be more rows behind one that is not visible.
+            if (try self.fetchRowFromDataTree(row_key)) |row| return row;
         }
-
-        if (self.exhausted) return null;
-        self.exhausted = true;
-
-        // Look up the index to find the row key (dispatch based on index type)
-        const row_key = switch (self.index_type) {
-            .btree => blk: {
-                var idx_tree = BTree.init(self.pool, self.index_root_page_id);
-                break :blk idx_tree.get(
-                    self.allocator,
-                    self.lookup_key,
-                ) catch return ExecError.StorageError;
-            },
-            .hash => blk: {
-                var idx_hash = HashIndex.init(self.pool, self.index_root_page_id);
-                break :blk idx_hash.get(
-                    self.allocator,
-                    self.lookup_key,
-                ) catch return ExecError.StorageError;
-            },
-            .gist, .gin => blk: {
-                // GiST/GIN pages use B+Tree layout (initialized as B+Tree at CREATE INDEX time),
-                // so we fall back to B+Tree point lookup until native GiST/GIN lookup is
-                // integrated.
-                var idx_tree = BTree.init(self.pool, self.index_root_page_id);
-                break :blk idx_tree.get(
-                    self.allocator,
-                    self.lookup_key,
-                ) catch return ExecError.StorageError;
-            },
-        };
-        if (row_key == null) return null; // No matching index entry
-        defer self.allocator.free(row_key.?);
-
-        // When the index uses covering storage, the leaf value is ALWAYS an encoded
-        // index entry (never a plain row_key) — see `engine.zig`'s `insertIndexEntries`.
-        // Decode it to recover the real data-tree row_key. If the decoded entry also
-        // covers every requested output column (`covering_columns` non-empty), we can
-        // build the row directly and skip the heap fetch entirely.
-        var decoded: ?index_entry_mod.DecodedIndexEntry = null;
-        defer if (decoded) |d| {
-            self.allocator.free(d.row_key);
-            for (d.values) |v| v.free(self.allocator);
-            self.allocator.free(d.values);
-        };
-
-        const data_row_key: []const u8 = blk: {
-            if (!self.covering) break :blk row_key.?;
-
-            const d = index_entry_mod.decodeIndexEntry(
-                self.allocator,
-                row_key.?,
-            ) catch return ExecError.InvalidRowData;
-            decoded = d;
-
-            if (self.covering_columns.len > 0) {
-                if (self.mvcc_ctx) |ctx| {
-                    if (ctx.enabled and
-                        !mvcc_mod.isTupleVisibleWithTm(
-                            ctx.io,
-                            d.header,
-                            ctx.snapshot,
-                            ctx.current_xid,
-                            ctx.current_cid,
-                            ctx.tm,
-                        ))
-                    {
-                        return null; // Tuple not visible
-                    }
-                }
-                // Use covering_key_value if provided (typed key from WHERE clause), fall back to
-                // raw text
-                const key_val = self.covering_key_value orelse Value{ .text = self.lookup_key };
-                return try self.buildCoveringRow(key_val, d.values);
-            }
-            break :blk d.row_key;
-        };
-
-        return try self.fetchRowFromDataTree(data_row_key);
+        return null;
     }
 
     pub fn close(self: *IndexScanOp) void {
-        if (self.row_key_queue) |queue| {
-            for (queue) |rk| self.allocator.free(rk);
-            self.allocator.free(queue);
-        }
+        const row_keys = self.row_keys orelse return;
+        for (row_keys) |row_key| self.allocator.free(row_key);
+        self.allocator.free(row_keys);
+        self.row_keys = null;
     }
 
     pub fn columns(self: *IndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
@@ -5177,6 +4936,20 @@ pub const IndexScanOp = struct {
     }
 };
 
+/// The keys of the rows that `scan`, which is one of the operators below, finds in its index.
+fn rowsWithKey(scan: anytype, key: []const u8) ExecError![][]u8 {
+    return table_index.findRows(
+        scan.allocator,
+        scan.pool,
+        scan.index_root_page_id,
+        key,
+        std.math.maxInt(usize),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => ExecError.OutOfMemory,
+        else => ExecError.StorageError,
+    };
+}
+
 /// Bitmap index scan: performs an equality lookup against one .btree secondary
 /// index and returns matching row_keys as a sorted, deduped RowKeySet.
 /// No heap I/O, no MVCC visibility checks — those are deferred to BitmapHeapScanOp.
@@ -5185,7 +4958,6 @@ pub const BitmapIndexScanOp = struct {
     pool: *BufferPool,
     index_root_page_id: u32,
     lookup_key: []const u8,
-    composite_key: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -5206,30 +4978,10 @@ pub const BitmapIndexScanOp = struct {
     /// check — deferred to BitmapHeapScanOp (later phase). Caller owns the
     /// returned RowKeySet.
     pub fn scan(self: *BitmapIndexScanOp) ExecError!bitmap_mod.RowKeySet {
-        if (self.composite_key) {
-            const row_keys = collectRowKeysForEquality(
-                self.allocator,
-                self.pool,
-                self.index_root_page_id,
-                self.lookup_key,
-            ) catch return ExecError.StorageError;
-            return bitmap_mod.RowKeySet.fromOwnedUnsorted(
-                self.allocator,
-                row_keys,
-            ) catch return ExecError.OutOfMemory;
-        }
-
-        var idx_tree = BTree.init(self.pool, self.index_root_page_id);
-        const row_key =
-            idx_tree.get(self.allocator, self.lookup_key) catch return ExecError.StorageError;
-        const items = self.allocator.alloc(
-            []u8,
-            if (row_key != null) 1 else 0,
-        ) catch return ExecError.OutOfMemory;
-        if (row_key) |rk| items[0] = rk;
+        const row_keys = try rowsWithKey(self, self.lookup_key);
         return bitmap_mod.RowKeySet.fromOwnedUnsorted(
             self.allocator,
-            items,
+            row_keys,
         ) catch return ExecError.OutOfMemory;
     }
 
@@ -5347,6 +5099,7 @@ pub const BitmapHeapScanOp = struct {
     row_key_set: ?bitmap_mod.RowKeySet = null,
     /// Current position in row_key_set.items.
     row_key_set_cursor: usize = 0,
+    col_defaults: ?[]const Value = null,
 
     pub fn init(
         allocator: Allocator,
@@ -5418,14 +5171,17 @@ pub const BitmapHeapScanOp = struct {
     }
 
     /// Pad `values` (shorter than `col_names` when an old row predates an `ALTER TABLE
-    /// ADD COLUMN`) with null and wrap into a `Row`. Takes ownership of `values`.
+    /// ADD COLUMN`) with `col_defaults`/null and wrap into a `Row`. Takes ownership of `values`.
     fn padRow(self: *BitmapHeapScanOp, values: []Value) ExecError!Row {
         const padded_values = if (values.len < self.col_names.len) blk: {
             const extended =
                 self.allocator.alloc(Value, self.col_names.len) catch return ExecError.OutOfMemory;
             for (values, 0..) |v, i| extended[i] = v;
             for (values.len..self.col_names.len) |i| {
-                extended[i] = .null_value;
+                extended[i] = if (self.col_defaults) |defs|
+                    try defs[i].dupe(self.allocator)
+                else
+                    .null_value;
             }
             self.allocator.free(values);
             break :blk extended;
@@ -5476,7 +5232,7 @@ pub const BitmapHeapScanOp = struct {
 /// directly, decoding each leaf via `index_entry.decodeIndexEntry` instead of
 /// fetching from the data B+Tree. Modeled on `ScanOp` but iterating the index
 /// tree — used for full/ordered scans where the WHERE clause (if any) doesn't
-/// narrow to a single equality lookup (that case is `IndexScanOp.covering`).
+/// narrow to a single equality lookup (that case is `IndexScanOp`).
 pub const IndexOnlyScanOp = struct {
     allocator: Allocator,
     tree: BTree,
@@ -5486,13 +5242,9 @@ pub const IndexOnlyScanOp = struct {
     covering_columns: []const []const u8,
     /// Requested output columns, a subset/reordering of `covering_columns`.
     col_names: []const []const u8,
-    col_defaults: ?[]const Value = null,
     opened: bool = false,
     /// MVCC context for visibility filtering (null = all rows visible).
     mvcc_ctx: ?MvccContext = null,
-    /// If true, the B+Tree leaf keys are composite format (4-byte-length ++ idx_key ++ row_key);
-    /// extract idx_key for decoding. If false (default), leaf keys are plain idx_key.
-    composite_key: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -5520,50 +5272,22 @@ pub const IndexOnlyScanOp = struct {
         self.opened = true;
     }
 
-    /// Build a Row for `self.col_names` from a covering entry. `covering_columns[0]` is the
-    /// index key column, supplied separately as `key_value` (the raw B+Tree leaf key, treated
-    /// as text) since its value isn't stored inside the entry — see
-    /// `IndexScanOp.buildCoveringRow`
-    /// for the full rationale. `covering_columns[1..]` maps 1:1, in order, onto `decoded_values`.
-    fn buildCoveringRow(
-        self: *IndexOnlyScanOp,
-        key_value: Value,
-        decoded_values: []const Value,
-    ) ExecError!Row {
-        const out_values =
-            self.allocator.alloc(Value, self.col_names.len) catch return ExecError.OutOfMemory;
+    /// The values of an entry are those of `covering_columns`, in the same order.
+    fn buildCoveringRow(self: *IndexOnlyScanOp, entry_values: []const Value) ExecError!Row {
+        const out_values = try self.allocator.alloc(Value, self.col_names.len);
         var out_i: usize = 0;
         errdefer {
             for (out_values[0..out_i]) |v| v.free(self.allocator);
             self.allocator.free(out_values);
         }
-        for (self.col_names) |want_col| {
-            var matched: ?Value = null;
-            if (self.covering_columns.len > 0 and
-                std.mem.eql(u8, want_col, self.covering_columns[0]))
-            {
-                matched = key_value;
-            } else if (self.covering_columns.len > 0) {
-                for (self.covering_columns[1..], 0..) |cov_col, j| {
-                    if (std.mem.eql(u8, want_col, cov_col)) {
-                        matched = decoded_values[j];
-                        break;
-                    }
-                }
-            }
-            out_values[out_i] = if (matched) |mv|
-                try mv.dupe(self.allocator)
-            else if (self.col_defaults) |defs|
-                try defs[out_i].dupe(self.allocator)
-            else
-                .null_value;
-            out_i += 1;
+        while (out_i < out_values.len) : (out_i += 1) {
+            const i = for (self.covering_columns, 0..) |column, i| {
+                if (std.mem.eql(u8, column, self.col_names[out_i])) break i;
+            } else return ExecError.ColumnNotFound;
+            if (i >= entry_values.len) return ExecError.InvalidRowData;
+            out_values[out_i] = try entry_values[i].dupe(self.allocator);
         }
-
-        const cols =
-            self.allocator.alloc([]const u8, self.col_names.len) catch return ExecError.OutOfMemory;
-        for (self.col_names, 0..) |c, i| cols[i] = c;
-
+        const cols = try self.allocator.dupe([]const u8, self.col_names);
         return Row{ .columns = cols, .values = out_values, .allocator = self.allocator };
     }
 
@@ -5601,17 +5325,7 @@ pub const IndexOnlyScanOp = struct {
                 }
             }
 
-            // If composite_key=true, the leaf key is in composite format:
-            // [4-byte BE length of idx_key] [idx_key bytes] [row_key bytes]
-            // Extract just the idx_key portion for use as the indexed column value.
-            const key_value = if (self.composite_key) blk: {
-                if (entry.?.key.len < 4) return ExecError.InvalidRowData;
-                const idx_key_len = std.mem.readInt(u32, entry.?.key[0..4], .big);
-                if (entry.?.key.len < 4 + idx_key_len) return ExecError.InvalidRowData;
-                break :blk Value{ .text = entry.?.key[4 .. 4 + idx_key_len] };
-            } else Value{ .text = entry.?.key };
-
-            return try self.buildCoveringRow(key_value, decoded.values);
+            return try self.buildCoveringRow(decoded.values);
         }
     }
 
@@ -7221,7 +6935,9 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
     switch (value) {
         .integer, .real, .numeric => {
             const number = value.toReal().?;
-            const bits: u64 = if (number == 0) 0 else @bitCast(number); // -0.0 is equal to 0.0.
+            // -0.0 is equal to 0.0, and all kinds of NaN are.
+            const is_nan = std.math.isNan(number);
+            const bits: u64 = if (number == 0) 0 else if (is_nan) 1 else @bitCast(number);
             hasher.update(std.mem.asBytes(&bits));
         },
         .date => |days| {
@@ -7231,9 +6947,8 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
         .timestamp => |micros| hasher.update(std.mem.asBytes(&micros)),
         .time => |micros| hasher.update(std.mem.asBytes(&micros)),
         .interval => |interval| {
-            hasher.update(std.mem.asBytes(&interval.months));
-            hasher.update(std.mem.asBytes(&interval.days));
-            hasher.update(std.mem.asBytes(&interval.micros));
+            const micros = intervalMicros(interval); // '1 day' is equal to '24:00:00'.
+            hasher.update(std.mem.asBytes(&micros));
         },
         .text, .blob, .tsvector, .tsquery => |bytes| hasher.update(bytes),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
@@ -7732,11 +7447,9 @@ pub const DistinctOp = struct {
     /// Build the dedup key for a row.
     fn buildKey(self: *DistinctOp, row: *const Row) ExecError![]u8 {
         if (self.on_exprs.len == 0) {
-            // Plain DISTINCT: serialize all columns
-            return serializeRow(self.allocator, row.values) catch return ExecError.OutOfMemory;
+            return value_key.ofRow(self.allocator, row.values);
         }
 
-        // DISTINCT ON: evaluate each expression and serialize
         var vals = std.ArrayListUnmanaged(Value).empty;
         defer {
             for (vals.items) |v| v.free(self.allocator);
@@ -7749,7 +7462,7 @@ pub const DistinctOp = struct {
                 return ExecError.OutOfMemory;
             };
         }
-        return serializeRow(self.allocator, vals.items) catch return ExecError.OutOfMemory;
+        return value_key.ofRow(self.allocator, vals.items);
     }
 
     pub fn next(self: *DistinctOp) ExecError!?Row {
@@ -7796,7 +7509,7 @@ pub const DistinctOp = struct {
 // ── Set Operation Operator ──────────────────────
 
 /// Executes UNION, UNION ALL, INTERSECT, EXCEPT between two row iterators.
-/// For UNION/INTERSECT/EXCEPT, uses a hash set of serialized rows for dedup.
+/// For UNION/INTERSECT/EXCEPT, uses a hash set of the keys of the rows for dedup.
 pub const SetOpOp = struct {
     allocator: Allocator,
     left: RowIterator,
@@ -7805,9 +7518,9 @@ pub const SetOpOp = struct {
     /// Phase: true = reading from left, false = reading from right
     reading_left: bool = true,
     /// For deduplication (UNION, INTERSECT, EXCEPT):
-    /// Stores serialized row keys that have been seen/materialized.
+    /// Stores the keys of the rows that have been seen/materialized.
     seen: std.StringHashMapUnmanaged(void) = .empty,
-    /// For INTERSECT/EXCEPT: materialized right side rows (serialized keys).
+    /// For INTERSECT/EXCEPT: the keys of the rows of the right side.
     right_set: ?std.StringHashMapUnmanaged(void) = null,
     /// Track all allocated keys for cleanup.
     allocated_keys: std.ArrayListUnmanaged([]u8) = .empty,
@@ -7827,9 +7540,8 @@ pub const SetOpOp = struct {
         };
     }
 
-    /// Serialize a row's values into a comparable key for dedup.
     fn rowKey(self: *SetOpOp, row: *const Row) ![]u8 {
-        return serializeRow(self.allocator, row.values);
+        return value_key.ofRow(self.allocator, row.values);
     }
 
     /// Materialize all rows from the right side into a hash set.
@@ -22128,1434 +21840,6 @@ test "JSON_EXISTS returns false when path does not exist" {
     try std.testing.expectEqual(false, result.boolean);
 }
 
-// ── Index-Only Scan Step 5/7 Tests (TDD Red Phase) ──────────────
-//
-// Tests for IndexScanOp.covering fast path and new IndexOnlyScanOp struct.
-// These tests construct covering index B+Tree entries and verify that operators
-// can decode and return rows without heap fetches. All tests will fail to compile
-// until zig-developer adds the .covering and .covering_columns fields to IndexScanOp
-// and creates the new IndexOnlyScanOp struct.
-
-test "step 5: IndexScanOp.covering fast path decodes covering entry and returns correct columns" {
-    const allocator = std.testing.allocator;
-
-    // Create a temporary database file
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_covering.db", .{dir_path});
-
-    // Create a test pager and buffer pool
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate and initialize the root page
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Build a covering index entry:
-    // index_key = 42 (the indexed column)
-    // row_key = big-endian u64 of 1
-    // header = TupleHeader with xmin=100, xmax=INVALID, cid=0
-    // included_values = ["Alice"] (one INCLUDE column: name)
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 1, .big);
-
-    const header = TupleHeader{
-        .xmin = 100,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 0,
-        .flags = .{},
-    };
-
-    const included_vals = [_]Value{.{ .text = "Alice" }};
-
-    // Encode the covering entry
-    const covering_entry =
-        try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &included_vals);
-    defer allocator.free(covering_entry);
-
-    // Insert into the index B+Tree using a simple index key (e.g., "42" as text for simplicity)
-    const index_key = "42";
-    var idx_tree = BTree.init(&pool, index_root);
-    try idx_tree.insert(index_key, covering_entry);
-
-    // Create IndexScanOp with .covering = true and .covering_columns set
-    // covering_columns order: ["id", "name"] (index key first, then INCLUDE columns)
-    // col_names = ["name"] (just the INCLUDE column we want to retrieve)
-    const covering_col_names = [_][]const u8{ "id", "name" };
-    const col_names = [_][]const u8{"name"};
-
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        0, // data_root_page_id (unused in covering fast path)
-        index_root,
-        .btree,
-        index_key,
-        &col_names,
-    );
-
-    // Set covering fields (these will not compile until implementation)
-    index_scan.covering = true;
-    index_scan.covering_columns = &covering_col_names;
-
-    // Call next() and verify it returns the correct row without heap fetch
-    var row = try index_scan.next();
-    defer if (row) |*r| r.deinit();
-
-    try std.testing.expect(row != null);
-    try std.testing.expectEqual(@as(usize, 1), row.?.columns.len);
-    try std.testing.expectEqualStrings("name", row.?.columns[0]);
-    try std.testing.expectEqual(@as(usize, 1), row.?.values.len);
-    try std.testing.expectEqualStrings("Alice", row.?.values[0].text);
-}
-
-test "step 5: IndexScanOp.covering with column reordering/subset returns correct order" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_reorder.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Build a covering entry with multiple INCLUDE columns
-    // indexed column: id=5
-    // included columns: name="Bob", age=30
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 10, .big);
-
-    const header = TupleHeader{
-        .xmin = 50,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 0,
-        .flags = .{},
-    };
-
-    const included_vals = [_]Value{
-        .{ .text = "Bob" },
-        .{ .integer = 30 },
-    };
-
-    const covering_entry =
-        try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &included_vals);
-    defer allocator.free(covering_entry);
-
-    const index_key = "5";
-    var idx_tree = BTree.init(&pool, index_root);
-    try idx_tree.insert(index_key, covering_entry);
-
-    // covering_columns = ["id", "name", "age"]
-    // col_names = ["age", "name"] (different order, subset)
-    const covering_col_names = [_][]const u8{ "id", "name", "age" };
-    const col_names = [_][]const u8{ "age", "name" };
-
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        0,
-        index_root,
-        .btree,
-        index_key,
-        &col_names,
-    );
-
-    index_scan.covering = true;
-    index_scan.covering_columns = &covering_col_names;
-
-    var row = try index_scan.next();
-    defer if (row) |*r| r.deinit();
-
-    try std.testing.expect(row != null);
-    try std.testing.expectEqual(@as(usize, 2), row.?.columns.len);
-    try std.testing.expectEqualStrings("age", row.?.columns[0]);
-    try std.testing.expectEqualStrings("name", row.?.columns[1]);
-    try std.testing.expectEqual(@as(usize, 2), row.?.values.len);
-    // values should be in col_names order: age first (30), then name ("Bob")
-    try std.testing.expectEqual(@as(i64, 30), row.?.values[0].integer);
-    try std.testing.expectEqualStrings("Bob", row.?.values[1].text);
-}
-
-test "step 5: IndexScanOp.covering MVCC filters invisible tuples" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_mvcc.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Build a covering entry with xmax set (deleted tuple)
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 99, .big);
-
-    const deleted_header = TupleHeader{
-        .xmin = 10,
-        .xmax = 20, // Tuple is deleted
-        .cid = 0,
-        .flags = .{},
-    };
-
-    const included_vals = [_]Value{.{ .text = "Deleted" }};
-    const covering_entry = try index_entry_mod.encodeIndexEntry(
-        allocator,
-        &row_key_buf,
-        deleted_header,
-        &included_vals,
-    );
-    defer allocator.free(covering_entry);
-
-    const index_key = "999";
-    var idx_tree = BTree.init(&pool, index_root);
-    try idx_tree.insert(index_key, covering_entry);
-
-    const covering_col_names = [_][]const u8{ "id", "name" };
-    const col_names = [_][]const u8{"name"};
-
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        0,
-        index_root,
-        .btree,
-        index_key,
-        &col_names,
-    );
-
-    index_scan.covering = true;
-    index_scan.covering_columns = &covering_col_names;
-
-    // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed (none active)
-    const mvcc_ctx = MvccContext{
-        .io = std.testing.io,
-        .enabled = true,
-        .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
-        .current_xid = 30,
-        .current_cid = 0,
-        .tm = null,
-    };
-    index_scan.mvcc_ctx = mvcc_ctx;
-
-    // Should return null (tuple not visible)
-    const row = try index_scan.next();
-    try std.testing.expect(row == null);
-}
-
-test "step 5: IndexScanOp.covering with missing index entry returns null" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_scan_missing.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    const covering_col_names = [_][]const u8{ "id", "name" };
-    const col_names = [_][]const u8{"name"};
-
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        0,
-        index_root,
-        .btree,
-        "nonexistent_key",
-        &col_names,
-    );
-
-    index_scan.covering = true;
-    index_scan.covering_columns = &covering_col_names;
-
-    const row = try index_scan.next();
-    try std.testing.expect(row == null);
-}
-
-test "step 5: IndexOnlyScanOp iterates covering index B+Tree returning all rows" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_scan_iterate.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Insert multiple covering entries in order
-    var idx_tree = BTree.init(&pool, index_root);
-
-    // Entry 1: key="Alice", row_key=1, included=(100)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 1, .big);
-        const header = TupleHeader{
-            .xmin = 5,
-            .xmax = mvcc_mod.INVALID_XID,
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .integer = 100 }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("Alice", entry);
-    }
-
-    // Entry 2: key="Bob", row_key=2, included=(200)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 2, .big);
-        const header = TupleHeader{
-            .xmin = 6,
-            .xmax = mvcc_mod.INVALID_XID,
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .integer = 200 }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("Bob", entry);
-    }
-
-    // Entry 3: key="Charlie", row_key=3, included=(300)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 3, .big);
-        const header = TupleHeader{
-            .xmin = 7,
-            .xmax = mvcc_mod.INVALID_XID,
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .integer = 300 }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("Charlie", entry);
-    }
-
-    // Create IndexOnlyScanOp
-    // covering_columns = ["name", "salary"] (key col first, then INCLUDE cols)
-    // col_names = ["name", "salary"] (want both)
-    const covering_col_names = [_][]const u8{ "name", "salary" };
-    const col_names = [_][]const u8{ "name", "salary" };
-
-    var index_only_scan = IndexOnlyScanOp.init(
-        allocator,
-        &pool,
-        index_root,
-        &covering_col_names,
-        &col_names,
-    );
-
-    // Iterate and collect all rows
-    var rows = std.ArrayListUnmanaged(Row).empty;
-    defer {
-        for (rows.items) |*r| r.deinit();
-        rows.deinit(allocator);
-    }
-
-    try index_only_scan.open();
-    while (try index_only_scan.next()) |row| {
-        try rows.append(allocator, row);
-    }
-    index_only_scan.close();
-
-    // Should have 3 rows
-    try std.testing.expectEqual(@as(usize, 3), rows.items.len);
-
-    // Verify row 1
-    try std.testing.expectEqual(@as(usize, 2), rows.items[0].columns.len);
-    try std.testing.expectEqualStrings("name", rows.items[0].columns[0]);
-    try std.testing.expectEqualStrings("salary", rows.items[0].columns[1]);
-    try std.testing.expectEqualStrings("Alice", rows.items[0].values[0].text);
-    try std.testing.expectEqual(@as(i64, 100), rows.items[0].values[1].integer);
-
-    // Verify row 2
-    try std.testing.expectEqualStrings("Bob", rows.items[1].values[0].text);
-    try std.testing.expectEqual(@as(i64, 200), rows.items[1].values[1].integer);
-
-    // Verify row 3
-    try std.testing.expectEqualStrings("Charlie", rows.items[2].values[0].text);
-    try std.testing.expectEqual(@as(i64, 300), rows.items[2].values[1].integer);
-}
-
-test "step 5: IndexOnlyScanOp MVCC filters invisible rows" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_mvcc.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    var idx_tree = BTree.init(&pool, index_root);
-
-    // Entry 1: visible (xmin=5, xmax=INVALID)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 1, .big);
-        const header = TupleHeader{
-            .xmin = 5,
-            .xmax = mvcc_mod.INVALID_XID,
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .text = "Visible" }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("key1", entry);
-    }
-
-    // Entry 2: invisible (xmin=50, current snapshot is 30)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 2, .big);
-        const header = TupleHeader{
-            .xmin = 50, // Future transaction
-            .xmax = mvcc_mod.INVALID_XID,
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .text = "Invisible" }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("key2", entry);
-    }
-
-    // Entry 3: deleted (xmin=6, xmax=20, current snapshot is 30)
-    {
-        var row_key_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &row_key_buf, 3, .big);
-        const header = TupleHeader{
-            .xmin = 6,
-            .xmax = 20, // Deleted before current snapshot
-            .cid = 0,
-            .flags = .{},
-        };
-        const vals = [_]Value{.{ .text = "Deleted" }};
-        const entry = try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-        defer allocator.free(entry);
-        try idx_tree.insert("key3", entry);
-    }
-
-    const covering_col_names = [_][]const u8{ "name", "value" };
-    const col_names = [_][]const u8{ "name", "value" };
-
-    var index_only_scan = IndexOnlyScanOp.init(
-        allocator,
-        &pool,
-        index_root,
-        &covering_col_names,
-        &col_names,
-    );
-
-    // Set MVCC context: snapshot sees xids < 31 as committed (none active)
-    const mvcc_ctx = MvccContext{
-        .io = std.testing.io,
-        .enabled = true,
-        .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
-        .current_xid = 30,
-        .current_cid = 0,
-        .tm = null,
-    };
-    index_only_scan.mvcc_ctx = mvcc_ctx;
-
-    // Iterate and collect visible rows only
-    var rows = std.ArrayListUnmanaged(Row).empty;
-    defer {
-        for (rows.items) |*r| r.deinit();
-        rows.deinit(allocator);
-    }
-
-    try index_only_scan.open();
-    while (try index_only_scan.next()) |row| {
-        try rows.append(allocator, row);
-    }
-    index_only_scan.close();
-
-    // Should have only 1 visible row (the first one).
-    // values[0] = "name" (covering_columns[0], the index key column, from the raw B+Tree key)
-    // values[1] = "value" (covering_columns[1], the decoded INCLUDE column)
-    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
-    try std.testing.expectEqualStrings("key1", rows.items[0].values[0].text);
-    try std.testing.expectEqualStrings("Visible", rows.items[0].values[1].text);
-}
-
-test "step 5: IndexOnlyScanOp returns empty result on empty index" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step5_index_only_empty.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Empty index - no entries inserted
-    const covering_col_names = [_][]const u8{ "name", "value" };
-    const col_names = [_][]const u8{ "name", "value" };
-
-    var index_only_scan = IndexOnlyScanOp.init(
-        allocator,
-        &pool,
-        index_root,
-        &covering_col_names,
-        &col_names,
-    );
-
-    var rows = std.ArrayListUnmanaged(Row).empty;
-    defer {
-        for (rows.items) |*r| r.deinit();
-        rows.deinit(allocator);
-    }
-
-    try index_only_scan.open();
-    while (try index_only_scan.next()) |row| {
-        try rows.append(allocator, row);
-    }
-    index_only_scan.close();
-
-    // Should return no rows
-    try std.testing.expectEqual(@as(usize, 0), rows.items.len);
-}
-
-test "step 5b: IndexOnlyScanOp with composite_key decodes indexed column correctly" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_step5b_index_only_composite.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Build a non-unique covering index with composite keys for 2 distinct indexed values,
-    // each with 2 rows (4 entries total).
-    // Each composite key is: [4-byte BE length] [idx_key] [row_key]
-    // But the index entry (covering data) is encoded separately.
-    var idx_tree = BTree.init(&pool, index_root);
-
-    // Group 1: idx_key="Alice", 2 rows (row1, row2)
-    {
-        const idx_key = "Alice";
-        const row_keys = [2][]const u8{ "row1", "row2" };
-        for (row_keys) |rk| {
-            var row_key_buf: [16]u8 = undefined;
-            @memcpy(row_key_buf[0..rk.len], rk);
-
-            const header = TupleHeader{
-                .xmin = 5,
-                .xmax = mvcc_mod.INVALID_XID,
-                .cid = 0,
-                .flags = .{},
-            };
-            const vals = [_]Value{.{ .integer = 100 }};
-            const entry =
-                try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-            defer allocator.free(entry);
-
-            // Build composite key: [4-byte length] + idx_key + row_key
-            const composite_key = try buildCompositeIndexKey(allocator, idx_key, rk);
-            defer allocator.free(composite_key);
-            try idx_tree.insert(composite_key, entry);
-        }
-    }
-
-    // Group 2: idx_key="Bob", 2 rows (row3, row4)
-    {
-        const idx_key = "Bob";
-        const row_keys = [2][]const u8{ "row3", "row4" };
-        for (row_keys, 0..) |rk, i| {
-            var row_key_buf: [16]u8 = undefined;
-            @memcpy(row_key_buf[0..rk.len], rk);
-
-            const header = TupleHeader{
-                .xmin = 6,
-                .xmax = mvcc_mod.INVALID_XID,
-                .cid = 0,
-                .flags = .{},
-            };
-            // Use different included column values for row3 vs row4
-            const included_value = if (i == 0) @as(i64, 200) else @as(i64, 201);
-            const vals = [_]Value{.{ .integer = included_value }};
-            const entry =
-                try index_entry_mod.encodeIndexEntry(allocator, &row_key_buf, header, &vals);
-            defer allocator.free(entry);
-
-            // Build composite key
-            const composite_key = try buildCompositeIndexKey(allocator, idx_key, rk);
-            defer allocator.free(composite_key);
-            try idx_tree.insert(composite_key, entry);
-        }
-    }
-
-    // Create IndexOnlyScanOp with composite_key=true
-    // covering_columns = ["name", "salary"] (indexed column first, then INCLUDE columns)
-    // col_names = ["name", "salary"] (want both)
-    const covering_col_names = [_][]const u8{ "name", "salary" };
-    const col_names = [_][]const u8{ "name", "salary" };
-
-    var index_only_scan = IndexOnlyScanOp.init(
-        allocator,
-        &pool,
-        index_root,
-        &covering_col_names,
-        &col_names,
-    );
-
-    // THIS SHOULD FAIL TO COMPILE OR ASSIGN: composite_key field doesn't exist on IndexOnlyScanOp
-    // yet
-    // (This is the expected TDD red state for the regression fix)
-    index_only_scan.composite_key = true;
-
-    var rows = std.ArrayListUnmanaged(Row).empty;
-    defer {
-        for (rows.items) |*r| r.deinit();
-        rows.deinit(allocator);
-    }
-
-    try index_only_scan.open();
-    while (try index_only_scan.next()) |row| {
-        try rows.append(allocator, row);
-    }
-    index_only_scan.close();
-
-    // Should have 4 rows total (2 "Alice" + 2 "Bob")
-    try std.testing.expectEqual(@as(usize, 4), rows.items.len);
-
-    // Verify indexed column (name) is decoded correctly from the composite key, not
-    // garbage bytes. Row order is NOT asserted here: buildCompositeIndexKey prefixes
-    // each key with a 4-byte BE length, so B+Tree scan order groups by idx_key length
-    // first (3-byte "Bob" sorts before 5-byte "Alice"), not by idx_key content — so
-    // "Bob" rows legitimately precede "Alice" rows in this fixture.
-    var alice_count: usize = 0;
-    var bob_salaries = [_]i64{ 0, 0 };
-    var bob_count: usize = 0;
-    for (rows.items) |row| {
-        const name = row.values[0].text;
-        const salary = row.values[1].integer;
-        if (std.mem.eql(u8, name, "Alice")) {
-            try std.testing.expectEqual(@as(i64, 100), salary);
-            alice_count += 1;
-        } else if (std.mem.eql(u8, name, "Bob")) {
-            bob_salaries[bob_count] = salary;
-            bob_count += 1;
-        } else {
-            try std.testing.expect(false); // unexpected decoded name
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 2), alice_count);
-    try std.testing.expectEqual(@as(usize, 2), bob_count);
-    std.mem.sort(i64, &bob_salaries, {}, std.sort.asc(i64));
-    try std.testing.expectEqual(@as(i64, 200), bob_salaries[0]);
-    try std.testing.expectEqual(@as(i64, 201), bob_salaries[1]);
-}
-
-// ── Phase 0c: IndexScanOp Multi-Row Iteration Tests (TDD Red Phase) ────────
-//
-// Tests for IndexScanOp.composite_key field and multi-row .next() iteration behavior.
-// When composite_key=true, the same indexed column value can have multiple rows (non-unique index).
-// Each .next() call must return a different row_key from the composite index, continuing the
-// scan even if a candidate row is MVCC-invisible or orphaned (missing from heap).
-//
-// These tests will fail to compile until zig-developer adds:
-// 1. IndexScanOp.composite_key: bool = false field
-// 2. Internal queue/cursor state for storing candidate row_keys
-// 3. Modified next() logic for multi-row iteration when composite_key=true
-
-test "phase 0c: IndexScanOp.composite_key multi-row returns all rows under same indexed value" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_multi_row.db", .{dir_path});
-
-    // Setup: create index and data B+Trees
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    const data_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, data_root);
-        try pager.writePage(data_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Insert 3 rows into data B+Tree, each with a unique row_key
-    var data_tree = BTree.init(&pool, data_root);
-    const row_keys = [3][]const u8{ "row1", "row2", "row3" };
-
-    for (row_keys) |rk| {
-        const values = [_]Value{.{ .text = rk }};
-        const row_data = try serializeRow(allocator, &values);
-        defer allocator.free(row_data);
-        try data_tree.insert(rk, row_data);
-    }
-
-    // Insert 3 composite keys into index B+Tree, all for the same idx_key "age=42"
-    // Composite key format: [4 bytes BE length of idx_key] [idx_key] [row_key]
-    var idx_tree = BTree.init(&pool, index_root);
-    const idx_key = "age=42";
-
-    for (row_keys) |rk| {
-        const composite_key = try buildCompositeIndexKey(allocator, idx_key, rk);
-        defer allocator.free(composite_key);
-        // Value is just the row_key (same as legacy behavior at storage layer)
-        try idx_tree.insert(composite_key, rk);
-    }
-
-    // Create IndexScanOp with composite_key=true
-    const col_names = [_][]const u8{"id"};
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        data_root,
-        index_root,
-        .btree,
-        idx_key,
-        &col_names,
-    );
-    index_scan.composite_key = true;
-    defer index_scan.close();
-
-    // Call next() 3 times and collect all rows
-    var returned_rows: usize = 0;
-    var row1 = try index_scan.next();
-    if (row1 != null) {
-        returned_rows += 1;
-        row1.?.deinit();
-    }
-    var row2 = try index_scan.next();
-    if (row2 != null) {
-        returned_rows += 1;
-        row2.?.deinit();
-    }
-    var row3 = try index_scan.next();
-    if (row3 != null) {
-        returned_rows += 1;
-        row3.?.deinit();
-    }
-
-    // Should have 3 rows
-    try std.testing.expectEqual(@as(usize, 3), returned_rows);
-
-    // 4th call should return null
-    const row4 = try index_scan.next();
-    try std.testing.expect(row4 == null);
-}
-
-test "phase 0c: IndexScanOp.composite_key MVCC filters but continues to next row" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_mvcc_filter.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    const data_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, data_root);
-        try pager.writePage(data_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Insert 3 rows into data B+Tree:
-    // row1: visible (xmin=5, xmax=INVALID)
-    // row2: invisible (xmin=50, future transaction)
-    // row3: visible (xmin=6, xmax=INVALID)
-    var data_tree = BTree.init(&pool, data_root);
-
-    const headers = [3]TupleHeader{
-        .{ .xmin = 5, .xmax = mvcc_mod.INVALID_XID, .cid = 0, .flags = .{} },
-        .{ .xmin = 50, .xmax = mvcc_mod.INVALID_XID, .cid = 0, .flags = .{} }, // Future xid
-        .{ .xmin = 6, .xmax = mvcc_mod.INVALID_XID, .cid = 0, .flags = .{} },
-    };
-
-    const row_keys = [3][]const u8{ "row1", "row2", "row3" };
-    for (row_keys, headers) |rk, hdr| {
-        const values = [_]Value{.{ .text = rk }};
-        const row_data = try mvcc_mod.serializeVersionedRow(allocator, hdr, &values);
-        defer allocator.free(row_data);
-        try data_tree.insert(rk, row_data);
-    }
-
-    // Insert composite keys for all 3 rows
-    var idx_tree = BTree.init(&pool, index_root);
-    const idx_key = "age=42";
-    for (row_keys) |rk| {
-        const composite_key = try buildCompositeIndexKey(allocator, idx_key, rk);
-        defer allocator.free(composite_key);
-        try idx_tree.insert(composite_key, rk);
-    }
-
-    // Create IndexScanOp with composite_key=true and MVCC context
-    const col_names = [_][]const u8{"id"};
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        data_root,
-        index_root,
-        .btree,
-        idx_key,
-        &col_names,
-    );
-    index_scan.composite_key = true;
-    defer index_scan.close();
-
-    // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
-    const mvcc_ctx = MvccContext{
-        .io = std.testing.io,
-        .enabled = true,
-        .snapshot = .{ .xmin = 0, .xmax = 31, .active_xids = &.{}, .allocator = null },
-        .current_xid = 30,
-        .current_cid = 0,
-        .tm = null,
-    };
-    index_scan.mvcc_ctx = mvcc_ctx;
-
-    // Collect visible rows (should skip invisible row2 and return row1 and row3)
-    var visible_count: usize = 0;
-    while (try index_scan.next()) |row| {
-        visible_count += 1;
-        var r = row;
-        r.deinit();
-    }
-
-    // Should have exactly 2 visible rows (row1 and row3), row2 filtered out
-    try std.testing.expectEqual(@as(usize, 2), visible_count);
-}
-
-test "phase 0c: IndexScanOp.composite_key orphaned entry doesn't terminate scan" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_orphan.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    const data_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, data_root);
-        try pager.writePage(data_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Insert only 2 rows into data B+Tree (row1 and row3)
-    var data_tree = BTree.init(&pool, data_root);
-    const row_keys = [2][]const u8{ "row1", "row3" };
-    for (row_keys) |rk| {
-        const values = [_]Value{.{ .text = rk }};
-        const row_data = try serializeRow(allocator, &values);
-        defer allocator.free(row_data);
-        try data_tree.insert(rk, row_data);
-    }
-
-    // Insert 3 composite keys in index (including row2 which is orphaned)
-    var idx_tree = BTree.init(&pool, index_root);
-    const idx_key = "age=42";
-    const all_row_keys = [_][]const u8{ "row1", "row2", "row3" };
-    for (all_row_keys) |rk| {
-        const composite_key = try buildCompositeIndexKey(allocator, idx_key, rk);
-        defer allocator.free(composite_key);
-        try idx_tree.insert(composite_key, rk);
-    }
-
-    // Create IndexScanOp with composite_key=true
-    const col_names = [_][]const u8{"id"};
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        data_root,
-        index_root,
-        .btree,
-        idx_key,
-        &col_names,
-    );
-    index_scan.composite_key = true;
-    defer index_scan.close();
-
-    // Collect rows, skipping the orphaned row2
-    var found_rows: usize = 0;
-    while (try index_scan.next()) |row| {
-        found_rows += 1;
-        var r = row;
-        r.deinit();
-    }
-
-    // Should have exactly 2 rows (row1 and row3), orphaned row2 skipped
-    try std.testing.expectEqual(@as(usize, 2), found_rows);
-}
-
-test "phase 0c: IndexScanOp.composite_key=false (legacy) single-row point lookup unchanged" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_legacy_single_row.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    const data_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, data_root);
-        try pager.writePage(data_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Insert one row into data B+Tree
-    var data_tree = BTree.init(&pool, data_root);
-    const values = [_]Value{.{ .text = "row1" }};
-    const row_data = try serializeRow(allocator, &values);
-    defer allocator.free(row_data);
-    try data_tree.insert("row1", row_data);
-
-    // Insert one index entry (legacy format: bare idx_key → row_key)
-    var idx_tree = BTree.init(&pool, index_root);
-    const idx_key = "age=42";
-    try idx_tree.insert(idx_key, "row1");
-
-    // Create IndexScanOp with composite_key=false (or default)
-    const col_names = [_][]const u8{"id"};
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        data_root,
-        index_root,
-        .btree,
-        idx_key,
-        &col_names,
-    );
-    // composite_key defaults to false, don't set it (this should compile & work today)
-
-    // First call returns the row
-    var row1 = try index_scan.next();
-    try std.testing.expect(row1 != null);
-    if (row1) |*r| r.deinit();
-
-    // Second call returns null (exhausted = true)
-    const row2 = try index_scan.next();
-    try std.testing.expect(row2 == null);
-
-    // Third call also returns null (still exhausted)
-    const row3 = try index_scan.next();
-    try std.testing.expect(row3 == null);
-}
-
-test "phase 0c: IndexScanOp.composite_key empty match returns null immediately" {
-    const allocator = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_phase0c_composite_empty.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    const data_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, data_root);
-        try pager.writePage(data_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-
-    // Index is empty, no composite keys inserted
-
-    // Create IndexScanOp with composite_key=true for a non-existent value
-    const col_names = [_][]const u8{"id"};
-    var index_scan = IndexScanOp.init(
-        allocator,
-        &pool,
-        data_root,
-        index_root,
-        .btree,
-        "nonexistent_value",
-        &col_names,
-    );
-    index_scan.composite_key = true;
-    defer index_scan.close();
-
-    // First next() call should return null immediately
-    const row = try index_scan.next();
-    try std.testing.expect(row == null);
-
-    // Second call also null
-    const row2 = try index_scan.next();
-    try std.testing.expect(row2 == null);
-}
-
-test "BitmapIndexScanOp point lookup single match (composite_key=false)" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate a root leaf page for the index
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-
-    var tree = BTree.init(&pool, index_root);
-
-    // Insert a single key-value pair: lookup_key -> row_key
-    const lookup_key = "user_id_123";
-    const row_key = "row_1";
-    try tree.insert(lookup_key, row_key);
-
-    // Create BitmapIndexScanOp with composite_key=false
-    var op = BitmapIndexScanOp.init(allocator, &pool, index_root, lookup_key);
-    op.composite_key = false;
-
-    // Scan should return a RowKeySet with exactly one row_key
-    var result = try op.scan();
-    defer result.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 1), result.items.len);
-    try std.testing.expectEqualSlices(u8, row_key, result.items[0]);
-}
-
-test "BitmapIndexScanOp point lookup no match (composite_key=false)" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_no_match.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate a root leaf page for the index
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-
-    var tree = BTree.init(&pool, index_root);
-
-    // Insert a key-value pair with a different key
-    try tree.insert("other_key", "row_999");
-
-    // Create BitmapIndexScanOp looking for a non-existent key
-    var op = BitmapIndexScanOp.init(allocator, &pool, index_root, "nonexistent_key");
-    op.composite_key = false;
-
-    // Scan should return an empty RowKeySet (no error, just empty result)
-    var result = try op.scan();
-    defer result.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 0), result.items.len);
-}
-
-test "BitmapIndexScanOp composite-key lookup multiple matches" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_composite.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate a root leaf page for the index
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-
-    var tree = BTree.init(&pool, index_root);
-
-    const idx_key = "status_active";
-
-    // Insert composite keys for the same idx_key with multiple row_keys
-    const composite_key_1 = try buildCompositeIndexKey(allocator, idx_key, "row_1");
-    defer allocator.free(composite_key_1);
-    try tree.insert(composite_key_1, "");
-
-    const composite_key_2 = try buildCompositeIndexKey(allocator, idx_key, "row_2");
-    defer allocator.free(composite_key_2);
-    try tree.insert(composite_key_2, "");
-
-    const composite_key_3 = try buildCompositeIndexKey(allocator, idx_key, "row_3");
-    defer allocator.free(composite_key_3);
-    try tree.insert(composite_key_3, "");
-
-    // Insert a composite key for a different idx_key to verify no over-matching
-    const other_idx_key = "status_inactive";
-    const composite_key_other = try buildCompositeIndexKey(allocator, other_idx_key, "row_other");
-    defer allocator.free(composite_key_other);
-    try tree.insert(composite_key_other, "");
-
-    // Create BitmapIndexScanOp with composite_key=true
-    var op = BitmapIndexScanOp.init(allocator, &pool, index_root, idx_key);
-    op.composite_key = true;
-
-    // Scan should return a RowKeySet with exactly the 3 matching row_keys, sorted
-    var result = try op.scan();
-    defer result.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 3), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_1", result.items[0]);
-    try std.testing.expectEqualSlices(u8, "row_2", result.items[1]);
-    try std.testing.expectEqualSlices(u8, "row_3", result.items[2]);
-}
-
-test "BitmapIndexScanOp composite-key lookup no match" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_bitmap_index_scan_composite_no_match.db",
-        .{dir_path},
-    );
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate a root leaf page for the index
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-
-    var tree = BTree.init(&pool, index_root);
-
-    // Insert composite keys for a different idx_key
-    const other_idx_key = "status_inactive";
-    const composite_key = try buildCompositeIndexKey(allocator, other_idx_key, "row_999");
-    defer allocator.free(composite_key);
-    try tree.insert(composite_key, "");
-
-    // Create BitmapIndexScanOp looking for non-existent idx_key with composite_key=true
-    var op = BitmapIndexScanOp.init(allocator, &pool, index_root, "status_active");
-    op.composite_key = true;
-
-    // Scan should return an empty RowKeySet
-    var result = try op.scan();
-    defer result.deinit(allocator);
-
-    try std.testing.expectEqual(@as(usize, 0), result.items.len);
-}
-
-test "BitmapIndexScanOp memory cleanup" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path =
-        try std.fmt.bufPrint(&path_buf, "{s}/test_bitmap_index_scan_memory.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    // Allocate a root leaf page
-    const index_root = try pager.allocPage();
-    {
-        const raw = try pager.allocPageBuf();
-        defer pager.freePageBuf(raw);
-        btree_mod.initLeafPage(raw, pager.page_size, index_root);
-        try pager.writePage(index_root, raw);
-    }
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-
-    var tree = BTree.init(&pool, index_root);
-
-    try tree.insert("key1", "row_a");
-    try tree.insert("key2", "row_b");
-
-    var op = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
-
-    // Test that scan() properly allocates and returns a RowKeySet
-    var result = try op.scan();
-    defer result.deinit(allocator); // Must not leak
-
-    try std.testing.expectEqual(@as(usize, 1), result.items.len);
-    try std.testing.expectEqualSlices(u8, "row_a", result.items[0]);
-
-    // Allocator will panic if we leak memory, so clean deallocation is validated
-}
-
 // ── Phase 3: BitmapAndOp and BitmapOrOp Tests ────────────────
 
 test "BitmapAndOp with two inputs partial overlap" {
@@ -23586,10 +21870,10 @@ test "BitmapAndOp with two inputs partial overlap" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("alice", "row_1");
-    try tree1.insert("bob", "row_2");
-    try tree1.insert("charlie", "row_3");
-    try tree1.insert("david", "row_4");
+    try tree1.insert("alice" ++ "row_1", "");
+    try tree1.insert("bob" ++ "row_2", "");
+    try tree1.insert("charlie" ++ "row_3", "");
+    try tree1.insert("david" ++ "row_4", "");
 
     // Create second index with keys: [bob, charlie, eve, frank]
     var path2_buf: [512]u8 = undefined;
@@ -23610,10 +21894,10 @@ test "BitmapAndOp with two inputs partial overlap" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("bob", "row_2");
-    try tree2.insert("charlie", "row_3");
-    try tree2.insert("eve", "row_5");
-    try tree2.insert("frank", "row_6");
+    try tree2.insert("bob" ++ "row_2", "");
+    try tree2.insert("charlie" ++ "row_3", "");
+    try tree2.insert("eve" ++ "row_5", "");
+    try tree2.insert("frank" ++ "row_6", "");
 
     // Create BitmapIndexScanOp for first index
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
@@ -23665,9 +21949,9 @@ test "BitmapOrOp with two inputs partial overlap" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("alice", "row_1");
-    try tree1.insert("bob", "row_2");
-    try tree1.insert("charlie", "row_3");
+    try tree1.insert("alice" ++ "row_1", "");
+    try tree1.insert("bob" ++ "row_2", "");
+    try tree1.insert("charlie" ++ "row_3", "");
 
     // Create second index with keys: [bob, charlie, david, eve]
     var path2_buf: [512]u8 = undefined;
@@ -23688,10 +21972,10 @@ test "BitmapOrOp with two inputs partial overlap" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("bob", "row_2");
-    try tree2.insert("charlie", "row_3");
-    try tree2.insert("david", "row_4");
-    try tree2.insert("eve", "row_5");
+    try tree2.insert("bob" ++ "row_2", "");
+    try tree2.insert("charlie" ++ "row_3", "");
+    try tree2.insert("david" ++ "row_4", "");
+    try tree2.insert("eve" ++ "row_5", "");
 
     // Create BitmapIndexScanOp for first index
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
@@ -23743,8 +22027,8 @@ test "BitmapAndOp with three inputs all common" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("a", "common_1");
-    try tree1.insert("other_a", "other_1");
+    try tree1.insert("a" ++ "common_1", "");
+    try tree1.insert("other_a" ++ "other_1", "");
 
     // Index 2: key "b" -> row_key "common_1"
     var path2_buf: [512]u8 = undefined;
@@ -23765,8 +22049,8 @@ test "BitmapAndOp with three inputs all common" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("b", "common_1");
-    try tree2.insert("other_b", "other_2");
+    try tree2.insert("b" ++ "common_1", "");
+    try tree2.insert("other_b" ++ "other_2", "");
 
     // Index 3: key "c" -> row_key "common_1"
     var path3_buf: [512]u8 = undefined;
@@ -23787,8 +22071,8 @@ test "BitmapAndOp with three inputs all common" {
     defer pool3.deinit();
 
     var tree3 = BTree.init(&pool3, index_root3);
-    try tree3.insert("c", "common_1");
-    try tree3.insert("other_c", "other_3");
+    try tree3.insert("c" ++ "common_1", "");
+    try tree3.insert("other_c" ++ "other_3", "");
 
     // Create three scans
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
@@ -23840,7 +22124,7 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("a", "row_1");
+    try tree1.insert("a" ++ "row_1", "");
 
     // Index 2: key "b" -> row_key "row_2"
     var path2_buf: [512]u8 = undefined;
@@ -23861,7 +22145,7 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("b", "row_2");
+    try tree2.insert("b" ++ "row_2", "");
 
     // Index 3: key "c" -> row_key "row_3"
     var path3_buf: [512]u8 = undefined;
@@ -23882,7 +22166,7 @@ test "BitmapOrOp with three disjoint sets" {
     defer pool3.deinit();
 
     var tree3 = BTree.init(&pool3, index_root3);
-    try tree3.insert("c", "row_3");
+    try tree3.insert("c" ++ "row_3", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
@@ -23933,8 +22217,8 @@ test "BitmapAndOp with single input returns input unchanged" {
     defer pool.deinit();
 
     var tree = BTree.init(&pool, index_root);
-    try tree.insert("key1", "row_1");
-    try tree.insert("key2", "row_2");
+    try tree.insert("key1" ++ "row_1", "");
+    try tree.insert("key2" ++ "row_2", "");
 
     var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
@@ -23977,8 +22261,8 @@ test "BitmapOrOp with single input returns input unchanged" {
     defer pool.deinit();
 
     var tree = BTree.init(&pool, index_root);
-    try tree.insert("key1", "row_1");
-    try tree.insert("key2", "row_2");
+    try tree.insert("key1" ++ "row_1", "");
+    try tree.insert("key2" ++ "row_2", "");
 
     var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
@@ -24022,8 +22306,8 @@ test "BitmapAndOp with disjoint sets returns empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
-    try tree1.insert("key2", "row_2");
+    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key2" ++ "row_2", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -24044,8 +22328,8 @@ test "BitmapAndOp with disjoint sets returns empty" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key3", "row_3");
-    try tree2.insert("key4", "row_4");
+    try tree2.insert("key3" ++ "row_3", "");
+    try tree2.insert("key4" ++ "row_4", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -24091,8 +22375,8 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
-    try tree1.insert("key2", "row_2");
+    try tree1.insert("key1" ++ "row_1", "");
+    try tree1.insert("key2" ++ "row_2", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -24113,8 +22397,8 @@ test "BitmapOrOp with disjoint sets returns union of both" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key3", "row_3");
-    try tree2.insert("key4", "row_4");
+    try tree2.insert("key3" ++ "row_3", "");
+    try tree2.insert("key4" ++ "row_4", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -24161,7 +22445,7 @@ test "BitmapAndOp with one empty input returns empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
+    try tree1.insert("key1" ++ "row_1", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_and_empty_2.db", .{dir_path});
@@ -24226,7 +22510,7 @@ test "BitmapOrOp with one empty input returns non-empty" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
+    try tree1.insert("key1" ++ "row_1", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_empty_2.db", .{dir_path});
@@ -24293,7 +22577,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("a", "row_1");
+    try tree1.insert("a" ++ "row_1", "");
 
     // Create index 2: key "b" -> row_key "row_1"
     var path2_buf: [512]u8 = undefined;
@@ -24314,7 +22598,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("b", "row_1");
+    try tree2.insert("b" ++ "row_1", "");
 
     // Create index 3: key "c" -> row_key "row_2"
     var path3_buf: [512]u8 = undefined;
@@ -24335,7 +22619,7 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
     defer pool3.deinit();
 
     var tree3 = BTree.init(&pool3, index_root3);
-    try tree3.insert("c", "row_2");
+    try tree3.insert("c" ++ "row_2", "");
 
     // Create BitmapIndexScanOp scans
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
@@ -24394,7 +22678,7 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
+    try tree1.insert("key1" ++ "row_1", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 =
@@ -24415,7 +22699,7 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key2", "row_1");
+    try tree2.insert("key2" ++ "row_1", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -24468,7 +22752,7 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     defer pool1.deinit();
 
     var tree1 = BTree.init(&pool1, index_root1);
-    try tree1.insert("key1", "row_1");
+    try tree1.insert("key1" ++ "row_1", "");
 
     var path2_buf: [512]u8 = undefined;
     const path2 = try std.fmt.bufPrint(&path2_buf, "{s}/test_bitmap_or_reusable_2.db", .{dir_path});
@@ -24488,7 +22772,7 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
     defer pool2.deinit();
 
     var tree2 = BTree.init(&pool2, index_root2);
-    try tree2.insert("key2", "row_2");
+    try tree2.insert("key2" ++ "row_2", "");
 
     var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
@@ -24577,8 +22861,8 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
 
     // Insert index entries: lookup_key -> row_key
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("age_30", "row_1");
-    try index_tree.insert("age_25", "row_2");
+    try index_tree.insert("age_30" ++ "row_1", "");
+    try index_tree.insert("age_25" ++ "row_2", "");
 
     // Create BitmapIndexScanOp targeting age_30
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "age_30");
@@ -24686,11 +22970,11 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
 
     // Index 1: status=active -> row_1
     var idx1_tree = BTree.init(&index1_pool, index1_root);
-    try idx1_tree.insert("status_active", "row_1");
+    try idx1_tree.insert("status_active" ++ "row_1", "");
 
     // Index 2: priority=high -> row_1
     var idx2_tree = BTree.init(&index2_pool, index2_root);
-    try idx2_tree.insert("priority_high", "row_1");
+    try idx2_tree.insert("priority_high" ++ "row_1", "");
 
     // Create two BitmapIndexScanOp: one for status, one for priority
     var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
@@ -24798,11 +23082,11 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
 
     // Index 1: status=active -> {row_1}
     var idx1_tree = BTree.init(&index1_pool, index1_root);
-    try idx1_tree.insert("status_active", "row_1");
+    try idx1_tree.insert("status_active" ++ "row_1", "");
 
     // Index 2: priority=high -> {row_2}
     var idx2_tree = BTree.init(&index2_pool, index2_root);
-    try idx2_tree.insert("priority_high", "row_2");
+    try idx2_tree.insert("priority_high" ++ "row_2", "");
 
     // Create two BitmapIndexScanOp
     var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
@@ -24899,7 +23183,7 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1", "row_1");
+    try index_tree.insert("key_1" ++ "row_1", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -24993,7 +23277,7 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1", "row_1");
+    try index_tree.insert("key_1" ++ "row_1", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -25088,9 +23372,9 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
     // Insert index entries: key_1 -> row_1 (exists), key_2 -> row_2 (orphaned), key_3 -> row_3
     // (exists)
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1", "row_1");
-    try index_tree.insert("key_2", "row_2"); // No corresponding data row
-    try index_tree.insert("key_3", "row_3");
+    try index_tree.insert("key_1" ++ "row_1", "");
+    try index_tree.insert("key_2" ++ "row_2", ""); // No corresponding data row
+    try index_tree.insert("key_3" ++ "row_3", "");
 
     // Scan key_1, key_2, key_3 via separate BitmapIndexScanOp and combine with OR to get all three
     // row_key candidates
@@ -25242,7 +23526,7 @@ test "BitmapHeapScanOp memory cleanup with close()" {
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("key_1", "row_1");
+    try index_tree.insert("key_1" ++ "row_1", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
@@ -25318,7 +23602,7 @@ test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (
 
     // Insert index entry
     var index_tree = BTree.init(&index_pool, index_root);
-    try index_tree.insert("name_Alice", "row_1");
+    try index_tree.insert("name_Alice" ++ "row_1", "");
 
     // Create BitmapIndexScanOp
     var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "name_Alice");

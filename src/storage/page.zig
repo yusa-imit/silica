@@ -19,7 +19,8 @@ const log = std.log.scoped(.pager);
 // ── Constants ──────────────────────────
 
 pub const MAGIC = [4]u8{ 'S', 'L', 'C', 'A' };
-pub const FORMAT_VERSION: u32 = 1;
+/// 1 is the format of v1.0.x. Files of 2 have other keys in their indexes, and v1.0.x refuses them.
+pub const FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 pub const MIN_PAGE_SIZE: u32 = 512;
 pub const MAX_PAGE_SIZE: u32 = 65536;
@@ -130,7 +131,7 @@ pub const DatabaseHeader = struct {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);
         if (!std.mem.eql(u8, buf[0..4], &MAGIC)) return error.InvalidMagic;
         const version = std.mem.readInt(u32, buf[4..8], .little);
-        if (version != FORMAT_VERSION) return error.UnsupportedVersion;
+        if (version < 1 or version > FORMAT_VERSION) return error.UnsupportedVersion;
         const page_size = std.mem.readInt(u32, buf[8..12], .little);
         if (!isValidPageSize(page_size)) return error.InvalidPageSize;
 
@@ -168,6 +169,7 @@ pub const Pager = struct {
     page_count: u32,
     freelist_head: u32,
     schema_version: u32,
+    format_version: u32 = FORMAT_VERSION,
     /// See `DatabaseHeader.next_xid`.
     next_xid: u32 = 0,
     /// See `DatabaseHeader.has_typed_values`.
@@ -246,6 +248,7 @@ pub const Pager = struct {
         var self = Pager{
             .io = io,
             .backing = .{ .file = file },
+            .format_version = db_header.format_version,
             .page_size = db_header.page_size,
             .page_count = db_header.page_count,
             .freelist_head = db_header.freelist_head,
@@ -282,6 +285,7 @@ pub const Pager = struct {
     }
 
     fn setHeader(self: *Pager, db_header: DatabaseHeader) void {
+        self.format_version = db_header.format_version;
         self.page_count = db_header.page_count;
         self.freelist_head = db_header.freelist_head;
         self.schema_version = db_header.schema_version;
@@ -292,6 +296,7 @@ pub const Pager = struct {
 
     fn currentHeader(self: *const Pager) DatabaseHeader {
         return .{
+            .format_version = self.format_version,
             .page_size = self.page_size,
             .page_count = self.page_count,
             .freelist_head = self.freelist_head,
@@ -526,6 +531,14 @@ pub const Pager = struct {
         defer guard.end();
         assert(next_xid > 0);
         self.next_xid = next_xid;
+        try self.updateHeaderPage();
+    }
+
+    /// Store in the file that it has the format of today.
+    pub fn setFormatVersion(self: *Pager) !void {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        self.format_version = FORMAT_VERSION;
         try self.updateHeaderPage();
     }
 

@@ -1094,14 +1094,16 @@ too many digits for the template is shown as `#`.
 
 ```sql
 CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] index_name
-ON table_name [USING method] (column1 [ASC|DESC], ...);
+ON table_name [USING method] (column1 [ASC|DESC], ...) [INCLUDE (column, ...)];
 ```
 
+An index finds the rows for `column = value`. A query that needs only the indexed column and the
+included ones reads the index and not the table.
+
 **Index methods:**
-- `BTREE` (default) — B+Tree index (range + equality)
-- `HASH` — Hash index (equality only, faster)
+- `BTREE` (default) — B+Tree index
+- `HASH`, `GIST` — The same as `BTREE`
 - `GIN` — Generalized Inverted Index (arrays, JSON, full-text)
-- `GIST` — Generalized Search Tree (spatial, custom types)
 
 **Examples:**
 ```sql
@@ -1114,8 +1116,8 @@ CREATE UNIQUE INDEX idx_users_username ON users(username);
 -- Multi-column index
 CREATE INDEX idx_posts_user_status ON posts(user_id, status);
 
--- Hash index
-CREATE INDEX idx_sessions_token ON sessions USING HASH (token);
+-- With the values of another column
+CREATE INDEX idx_posts_slug ON posts(slug) INCLUDE (title);
 
 -- GIN index (JSON)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);
