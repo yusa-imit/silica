@@ -642,8 +642,9 @@ test "conformance: T611-03 AVG aggregate" {
             }
             rows.deinit(allocator);
         }
-        // AVG returns a real (floating point), not integer
-        try std.testing.expectEqual(@as(f64, 20.0), rows.items[0].values[0].real);
+        const average = rows.items[0].values[0];
+        try std.testing.expect(average == .numeric);
+        try std.testing.expectEqual(20.0, average.toReal().?);
     } else {
         return error.NoRowsReturned;
     }

@@ -32,7 +32,7 @@ pub const roman_months = [_][]const u8{
 pub fn format(gpa: Allocator, value: Value, template_text: []const u8) Error!Value {
     if (template_text.len == 0) return .null_value; // As in PostgreSQL.
     const interval = time_function.intervalOf(value);
-    const timestamp = if (interval == null) time_function.timestampOf(value) else 0;
+    const timestamp = if (interval == null) try time_function.timestampOf(value) else 0;
     var writer: Writer = .{
         .gpa = gpa,
         .parts = if (interval) |span| .ofInterval(span) else .ofTimestamp(timestamp),

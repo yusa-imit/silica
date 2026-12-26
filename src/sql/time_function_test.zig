@@ -405,3 +405,101 @@ test "to_timestamp reads times" {
         .{ "to_timestamp(NULL)", "NULL" },
     });
 }
+
+test "a year before the year 1 has BC behind the date" {
+    try expectCases(&.{
+        .{ "CAST('0001-01-01' AS DATE) - 1", "0001-12-31 BC" },
+        .{ "CAST('0001-01-01' AS DATE) - 400", "0002-11-28 BC" },
+        .{
+            "CAST('0001-01-01' AS TIMESTAMP) - CAST('1 second' AS INTERVAL)",
+            "0001-12-31 23:59:59 BC",
+        },
+        .{ "CAST('0044-03-15 BC' AS DATE)", "0044-03-15 BC" },
+        .{ "CAST('0044-03-15 bc' AS DATE)", "0044-03-15 BC" },
+        .{ "CAST('0044-03-15BC' AS DATE)", "0044-03-15 BC" },
+        .{ "CAST('0044-03-15 AD' AS DATE)", "0044-03-15" },
+        .{ "CAST('0001-02-29 BC' AS DATE)", "0001-02-29 BC" },
+        .{ "CAST('0044-02-29 BC' AS DATE)", error.ValueOutOfRange },
+        .{ "CAST('0045-02-29 BC' AS DATE)", "0045-02-29 BC" },
+        .{ "CAST('0000-01-01' AS DATE)", error.ValueOutOfRange },
+        .{ "CAST('0000-01-01 BC' AS DATE)", error.ValueOutOfRange },
+        .{ "CAST('0044-03-15 BC BC' AS DATE)", error.InvalidValue },
+        .{ "CAST('0044-03-15 AD BC' AS DATE)", error.InvalidValue },
+        .{ "CAST('2024-01-01 BCE' AS DATE)", error.InvalidValue },
+        .{ "CAST('0044-03-15 10:00:00.5 BC' AS TIMESTAMP)", "0044-03-15 10:00:00.5 BC" },
+        .{ "CAST('0044-03-15 BC 10:00' AS TIMESTAMP)", "0044-03-15 10:00:00 BC" },
+        .{ "CAST('0044-03-15 10:00+09 BC' AS TIMESTAMP)", "0044-03-15 10:00:00 BC" },
+        .{ "CAST('0044-03-15 BC' AS TIMESTAMP)", "0044-03-15 00:00:00 BC" },
+        .{ "CAST(CAST('0044-03-15 BC' AS DATE) AS TEXT)", "0044-03-15 BC" },
+        .{ "CAST('0044-03-15 BC' AS DATE) < CAST('0044-03-15' AS DATE)", "t" },
+        .{ "CAST('0044-03-15 BC' AS DATE) = '0044-03-15 BC'", "t" },
+        .{ "CAST('0044-03-16 BC' AS DATE) - CAST('0044-03-15 BC' AS DATE)", "1" },
+        .{
+            "CAST('0044-03-15 BC' AS DATE) + CAST('100 years' AS INTERVAL)",
+            "0057-03-15 00:00:00",
+        },
+        .{ "ARRAY[CAST('0044-03-15 BC' AS DATE)]", "{\"0044-03-15 BC\"}" },
+        .{ "to_jsonb(CAST('0044-03-15 BC' AS DATE))", "\"0044-03-15 BC\"" },
+        .{ "to_jsonb(CAST('0044-03-15 10:00 BC' AS TIMESTAMP))", "\"0044-03-15T10:00:00 BC\"" },
+        .{ "make_date(-44, 3, 15)", "0044-03-15 BC" },
+        .{ "make_timestamp(-44, 3, 15, 10, 0, 0)", "0044-03-15 10:00:00 BC" },
+        .{ "extract(year FROM CAST('0044-03-15 BC' AS DATE))", "-44" },
+        .{
+            "to_char(CAST('0044-03-15 BC' AS DATE), 'YYYY-MM-DD BC')",
+            "0044-03-15 BC",
+        },
+        .{
+            "date_trunc('year', CAST('0044-03-15 BC' AS TIMESTAMP))",
+            "0044-01-01 00:00:00 BC",
+        },
+        .{
+            "date_trunc('century', CAST('0101-12-01 BC' AS TIMESTAMP))",
+            "0200-01-01 00:00:00 BC",
+        },
+        .{
+            "date_trunc('decade', CAST('0005-12-01' AS TIMESTAMP))",
+            "0001-01-01 00:00:00 BC",
+        },
+        .{
+            "date_trunc('week', CAST('4714-11-26 BC' AS TIMESTAMP))",
+            "4714-11-24 00:00:00 BC",
+        },
+    });
+}
+
+test "each date can be read back, and one that is too late is no TIMESTAMP" {
+    try expectCases(&.{
+        .{ "CAST('4714-11-24 BC' AS DATE)", "4714-11-24 BC" },
+        .{ "CAST('4714-11-23 BC' AS DATE)", error.ValueOutOfRange },
+        .{ "CAST('4714-11-24 BC' AS DATE) - 1", error.ValueOutOfRange },
+        .{ "make_date(-4714, 11, 24)", "4714-11-24 BC" },
+        .{ "make_date(-4714, 11, 23)", error.ValueOutOfRange },
+        .{ "CAST('4714-11-24 BC' AS TIMESTAMP)", "4714-11-24 00:00:00 BC" },
+        .{
+            "date_trunc('year', CAST('4714-12-01 BC' AS TIMESTAMP))",
+            error.ValueOutOfRange,
+        },
+        .{ "CAST('5874897-12-31' AS DATE)", "5874897-12-31" },
+        .{ "CAST('5874898-01-01' AS DATE)", error.ValueOutOfRange },
+        .{ "make_date(5874897, 12, 31)", "5874897-12-31" },
+        .{ "make_date(5874898, 1, 1)", error.ValueOutOfRange },
+        .{ "to_date('5874897', 'YYYY')", "5874897-01-01" },
+        .{ "CAST('5874897-12-31' AS DATE) - 1", "5874897-12-30" },
+        .{ "CAST('5874897-12-31' AS TIMESTAMP)", error.ValueOutOfRange },
+        .{ "CAST(CAST('5874897-12-31' AS DATE) AS TIMESTAMP)", error.ValueOutOfRange },
+        .{
+            "CAST('5874897-12-31' AS DATE) + CAST('1 day' AS INTERVAL)",
+            error.ValueOutOfRange,
+        },
+        .{
+            "CAST('5874897-12-31' AS DATE) - CAST('2024-01-01' AS TIMESTAMP)",
+            error.ValueOutOfRange,
+        },
+        .{
+            "date_trunc('month', CAST('5874897-12-31' AS DATE))",
+            error.ValueOutOfRange,
+        },
+        .{ "to_char(CAST('5874897-12-31' AS DATE), 'YYYY')", error.ValueOutOfRange },
+        .{ "to_timestamp('5874897', 'YYYY')", error.ValueOutOfRange },
+    });
+}

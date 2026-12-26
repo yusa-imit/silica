@@ -10083,11 +10083,8 @@ test "AVG aggregate" {
         defer row.deinit();
         // AVG(10,20,30) = 20.0
         const avg_val = row.values[0];
-        switch (avg_val) {
-            .real => |r| try testing.expectApproxEqAbs(@as(f64, 20.0), r, 0.001),
-            .integer => |i| try testing.expectEqual(@as(i64, 20), i),
-            else => return error.TestUnexpectedResult,
-        }
+        try testing.expect(avg_val == .numeric);
+        try testing.expectEqual(20.0, avg_val.toReal().?);
     } else {
         return error.TestUnexpectedResult;
     }
@@ -21655,17 +21652,17 @@ test "Window aggregate AVG with NULLs" {
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqual(@as(i64, 1), row1.values[0].integer);
-    try testing.expectApproxEqAbs(@as(f64, 15.0), row1.values[2].real, 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 15.0), row1.values[2].toReal().?, 0.001);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqual(@as(i64, 2), row2.values[0].integer);
-    try testing.expectApproxEqAbs(@as(f64, 15.0), row2.values[2].real, 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 15.0), row2.values[2].toReal().?, 0.001);
 
     var row3 = (try r.rows.?.next()).?;
     defer row3.deinit();
     try testing.expectEqual(@as(i64, 3), row3.values[0].integer);
-    try testing.expectApproxEqAbs(@as(f64, 15.0), row3.values[2].real, 0.001);
+    try testing.expectApproxEqAbs(@as(f64, 15.0), row3.values[2].toReal().?, 0.001);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -33142,8 +33139,8 @@ test "FILTER — AVG(x) FILTER (WHERE x IS NOT NULL)" {
         defer row.deinit();
 
         try testing.expectEqual(@as(usize, 1), row.values.len);
-        try testing.expect(row.values[0] == .real);
-        result_value = row.values[0].real;
+        try testing.expect(row.values[0] == .numeric);
+        result_value = row.values[0].toReal().?;
     }
 
     // Should be (10 + 20 + 30) / 3 = 20.0

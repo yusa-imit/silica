@@ -679,7 +679,7 @@ pub const Value = union(enum) {
                 .date => |bv| std.math.order(av, bv),
                 .timestamp => |bv| {
                     // Convert date to timestamp (midnight) and compare
-                    const a_ts = @as(i64, av) * MICROS_PER_DAY;
+                    const a_ts = @as(i128, av) * MICROS_PER_DAY;
                     return std.math.order(a_ts, bv);
                 },
                 else => .lt, // dates < time/text/blob/bool
@@ -692,7 +692,7 @@ pub const Value = union(enum) {
                 .timestamp => |bv| std.math.order(av, bv),
                 .date => |bv| {
                     // Convert date to timestamp (midnight) and compare
-                    const b_ts = @as(i64, bv) * MICROS_PER_DAY;
+                    const b_ts = @as(i128, bv) * MICROS_PER_DAY;
                     return std.math.order(av, b_ts);
                 },
                 else => .lt, // timestamps < text/blob/bool
@@ -5250,7 +5250,8 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             hasher.update(std.mem.asBytes(&bits));
         },
         .date => |days| {
-            const micros = @as(i64, days) * MICROS_PER_DAY; // As in `Value.compare`.
+            // As in `Value.compare`. No TIMESTAMP is equal to a DATE that is too late for one.
+            const micros = @as(i64, days) *% MICROS_PER_DAY;
             hasher.update(std.mem.asBytes(&micros));
         },
         .timestamp => |micros| hasher.update(std.mem.asBytes(&micros)),
@@ -6639,7 +6640,7 @@ test "AggregateOp sum and avg" {
     var row = (try agg.next()).?;
     defer row.deinit();
     try std.testing.expectEqual(@as(i64, 60), row.getColumn("total").?.integer);
-    try std.testing.expectEqual(@as(f64, 20.0), row.getColumn("average").?.real);
+    try std.testing.expectEqual(@as(f64, 20.0), row.getColumn("average").?.toReal().?);
 }
 
 test "AggregateOp min and max" {

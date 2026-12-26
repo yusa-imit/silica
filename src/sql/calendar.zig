@@ -13,9 +13,6 @@ pub const micros_per_day = 24 * micros_per_hour;
 
 pub const Error = error{ValueOutOfRange};
 
-/// The last year that a date can be read back from. Its microseconds fit into an i64.
-const year_max = 200_000;
-
 pub const Parts = struct {
     year: i64 = 0,
     /// From 1 for a date, and from 0 for an interval.
@@ -66,19 +63,14 @@ pub const Parts = struct {
         };
     }
 
-    /// Days since 1970-01-01. The parts have to be those of a day after the year 0.
+    /// Days since 1970-01-01.
     pub fn date(self: Parts) Error!i32 {
-        if (self.year < 1 or self.year > year_max) return error.ValueOutOfRange;
-        if (self.month < 1 or self.month > 12) return error.ValueOutOfRange;
-        const year: i32 = @intCast(self.year);
-        const month: u8 = @intCast(self.month);
-        if (self.day < 1 or self.day > cast.daysInMonth(month, year)) return error.ValueOutOfRange;
-        return cast.dateToDays(year, month, @intCast(self.day));
+        return cast.dayOf(self.year, self.month, self.day);
     }
 
     pub fn toTimestamp(self: Parts) Error!i64 {
-        const midnight = @as(i64, try self.date()) * micros_per_day;
-        return midnight + self.time();
+        const midnight = try cast.midnight(try self.date());
+        return std.math.add(i64, midnight, self.time()) catch error.ValueOutOfRange;
     }
 };
 

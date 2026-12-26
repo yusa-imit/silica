@@ -725,10 +725,13 @@ other conversions; it fails if there is no result.
 
 | Type | Storage | Range | Description |
 |------|---------|-------|-------------|
-| `DATE` | 4 bytes | 4713 BC to 294276 AD | Calendar date |
+| `DATE` | 4 bytes | 4714 BC to 5874897 | Calendar date |
 | `TIME` | 8 bytes | 00:00:00 to 23:59:59.999999 | Time of day |
-| `TIMESTAMP` | 8 bytes | 4713 BC to 294276 AD | Date and time |
+| `TIMESTAMP` | 8 bytes | 4714 BC to 294246 | Date and time |
 | `INTERVAL` | 16 bytes | -178000000 to 178000000 years | Time span |
+
+A year before the year 1 has BC behind the date, or behind the time: `0044-03-15 BC`,
+`0044-03-15 10:00:00 BC`. There is no year 0.
 
 **Examples:**
 ```sql
@@ -859,7 +862,7 @@ of one line go from left to right.
 | all others, such as `\|\|` `&` `<<` `->` and `~` |
 | `BETWEEN` `IN` `LIKE` `ILIKE` `SIMILAR TO` |
 | `=` `<>` `<` `>` `<=` `>=` |
-| `IS NULL` `IS DISTINCT FROM` `IS JSON` |
+| `IS NULL` `IS TRUE` `IS DISTINCT FROM` `IS JSON` |
 | `NOT` |
 | `AND` |
 | `OR` |
@@ -879,6 +882,9 @@ of one line go from left to right.
 | `NOT IN (values)` | Value not in list |
 | `IS NULL` | Is NULL |
 | `IS NOT NULL` | Is not NULL |
+| `IS TRUE`, `IS FALSE`, `IS UNKNOWN` | Whether a BOOLEAN is that. UNKNOWN is NULL |
+| `IS NOT TRUE`, `IS NOT FALSE`, `IS NOT UNKNOWN` | The opposite, which is never NULL |
+| `IS DISTINCT FROM` | Not equal, and NULL is equal to NULL |
 | `LIKE pattern` | The whole text fits: `%` is any text, `_` is one character |
 | `ILIKE pattern` | The same, and A is equal to a |
 | `SIMILAR TO pattern` | The same with `\|`, `*`, `+`, `?`, `{2,3}`, `(...)` and `[a-z]` |
@@ -1172,7 +1178,7 @@ too many digits for the template is shown as `#`.
 | `count(expr)` | Non-null count | `SELECT count(email) FROM users` |
 | `count(DISTINCT expr)` | Distinct count | `SELECT count(DISTINCT city) FROM users` |
 | `sum(expr)` | Sum | `SELECT sum(amount) FROM orders` |
-| `avg(expr)` | Average | `SELECT avg(price) FROM products` |
+| `avg(expr)` | Average. NUMERIC for INTEGER and NUMERIC | `SELECT avg(price) FROM products` |
 | `min(expr)` | Minimum | `SELECT min(created_at) FROM posts` |
 | `max(expr)` | Maximum | `SELECT max(score) FROM games` |
 | `string_agg(expr, delim)` | Concat strings | `SELECT string_agg(name, ', ') FROM users` |

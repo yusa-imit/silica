@@ -366,6 +366,7 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
             if (isInfinite(since_2000)) return error.ValueOutOfRange;
             const days = std.math.add(i32, since_2000, days_to_2000) catch
                 return error.ValueOutOfRange;
+            if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
             return .{ .date = days };
         },
         oid.time => {
@@ -378,6 +379,7 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
             if (isInfinite(since_2000)) return error.ValueOutOfRange;
             const micros = std.math.add(i64, since_2000, micros_to_2000) catch
                 return error.ValueOutOfRange;
+            if (micros < cast.day_first * micros_per_day) return error.ValueOutOfRange;
             return .{ .timestamp = micros };
         },
         oid.interval => {

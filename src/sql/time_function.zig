@@ -58,9 +58,9 @@ fn ofTimes(
 }
 
 /// The microseconds of a DATE or a TIMESTAMP.
-pub fn timestampOf(value: Value) i64 {
+pub fn timestampOf(value: Value) Error!i64 {
     return switch (value) {
-        .date => |days| @as(i64, days) * micros_per_day,
+        .date => |days| try cast.midnight(days),
         .timestamp => |micros| micros,
         else => unreachable,
     };
@@ -156,7 +156,7 @@ fn extract(values: []const Value) Error!Value {
 
 fn partOf(value: Value, field: Field) Error!Numeric {
     return switch (value) {
-        .date, .timestamp => partOfTimestamp(timestampOf(value), field),
+        .date, .timestamp => partOfTimestamp(try timestampOf(value), field),
         .time => |micros| switch (field) {
             .microseconds, .milliseconds, .second, .minute, .hour, .epoch => partOfInterval(
                 .{ .months = 0, .days = 0, .micros = micros },
@@ -259,7 +259,7 @@ fn dateTrunc(values: []const Value) Error!Value {
         try cutOff(&parts, field, 0);
         return .{ .interval = parts.toInterval() };
     }
-    const timestamp = timestampOf(values[1]);
+    const timestamp = try timestampOf(values[1]);
     if (field == .week) {
         const days = cast.daysOf(timestamp);
         const monday = days - calendar.isoWeekday(days) + 1;
@@ -309,13 +309,17 @@ fn makeTime(values: []const Value) Error!Value {
 }
 
 fn makeTimestamp(values: []const Value) Error!Value {
-    const midnight = @as(i64, try dateOf(values[0..3])) * micros_per_day;
-    return .{ .timestamp = midnight + try timeOf(values[3..6]) };
+    const midnight = try cast.midnight(try dateOf(values[0..3]));
+    const time = try timeOf(values[3..6]);
+    return .{ .timestamp = std.math.add(i64, midnight, time) catch return error.ValueOutOfRange };
 }
 
+/// The year -1 is 1 BC, and there is no year 0.
 fn dateOf(values: *const [3]Value) Error!i32 {
+    const year = values[0].integer;
+    if (year == 0) return error.ValueOutOfRange;
     const parts: Parts = .{
-        .year = values[0].integer,
+        .year = if (year > 0) year else year +| 1,
         .month = values[1].integer,
         .day = values[2].integer,
     };
@@ -375,8 +379,8 @@ fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
 
 /// `age(later, earlier)` in years, months and days, as people count them.
 pub fn age(values: []const Value) Error!Value {
-    const a = timestampOf(values[0]);
-    const b = timestampOf(values[1]);
+    const a = try timestampOf(values[0]);
+    const b = try timestampOf(values[1]);
     if (a >= b) return .{ .interval = between(a, b) };
     const interval = between(b, a);
     return .{ .interval = .{
