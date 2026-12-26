@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `'f'` or `'yes'` is read as a BOOLEAN. For a column with 0 and 1, write `WHERE active <> 0`.
 - `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
   of large numbers was wrong in the last ones.
+- `CREATE TEMP TABLE` is an error. It made a table like any other, which stayed.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
 - **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
   `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
