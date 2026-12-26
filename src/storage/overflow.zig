@@ -185,11 +185,16 @@ pub fn freeOverflowChain(pages: *Pages, first_page_id: u32) !void {
             defer pages.release(page);
             const header = try page.header();
             if (header.page_type != .overflow) return OverflowError.CorruptOverflowChain;
-            break :next std.mem.readInt(u32, page.data[PAGE_HEADER_SIZE..][0..4], .little);
+            break :next nextPage(page.data);
         };
         try pages.free(current_page);
         current_page = next_page;
     }
+}
+
+/// The page after this one of its chain, or 0.
+pub fn nextPage(data: []const u8) u32 {
+    return std.mem.readInt(u32, data[PAGE_HEADER_SIZE..][0..4], .little);
 }
 
 /// Calculate the total number of overflow pages needed for a given overflow data size.

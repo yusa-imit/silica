@@ -251,7 +251,7 @@ const OldFile = struct {
         var table = old_table;
         table.indexes = indexes;
         table.data_root_page_id = try BTree.create(db.pages);
-        try db.catalog.replaceTable(&table);
+        try db.catalog.storeTable(&table); // The trees of `old_table` are in the old file.
 
         var old_tree: BTree = .init(&self.pages, old_table.data_root_page_id);
         var tree: BTree = .init(db.pages, table.data_root_page_id);

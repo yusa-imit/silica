@@ -4,7 +4,10 @@
 const std = @import("std");
 const engine = @import("engine.zig");
 const Database = engine.Database;
+const BTree = @import("../storage/btree.zig").BTree;
+const GIN = @import("../storage/gin_index.zig").GIN;
 const Session = @import("answer_test.zig").Session;
+const pages_mod = @import("../storage/pages.zig");
 const allocator = std.testing.allocator;
 const io = std.testing.io;
 
@@ -486,4 +489,83 @@ test "the rows of a result in a transaction do not change with later statements"
         try std.testing.expectEqual(null, try result.rows.?.next());
         try a.run("ROLLBACK");
     }
+}
+
+test "a table that is dropped stays whole for a session that reads it" {
+    var pair = try Pair.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+        "INSERT INTO t SELECT generate_series, 'old' FROM generate_series(1, 1000)",
+    });
+    defer pair.deinit();
+    var result = try pair.a.db.exec("SELECT id, v FROM t");
+    defer result.close(allocator);
+    try expectNext(&result, 1);
+
+    try pair.b.run("DROP TABLE t");
+    // The new table gets the pages of the old one.
+    const page_count = (try pair.b.db.storage.facts(io)).page_count;
+    try pair.b.run("CREATE TABLE u (id INTEGER PRIMARY KEY, v TEXT)");
+    try pair.b.run("INSERT INTO u SELECT generate_series, 'new' FROM generate_series(1, 1000)");
+    try std.testing.expectEqual(page_count, (try pair.b.db.storage.facts(io)).page_count);
+
+    for (2..1001) |expected| {
+        errdefer std.log.err("row {d}", .{expected});
+        var row = (try result.rows.?.next()) orelse return error.NoRow;
+        defer row.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(expected)), row.values[0].integer);
+        try std.testing.expectEqualStrings("old", row.values[1].text);
+    }
+    try std.testing.expectEqual(null, try result.rows.?.next());
+}
+
+test "the pages of what is dropped or written anew are used again" {
+    var a: Session = try .init(&.{});
+    defer a.deinit();
+    const round = [_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE, long TEXT, tags INTEGER[])",
+        "CREATE INDEX by_tags ON t USING gin (tags)",
+        "INSERT INTO t SELECT generate_series, 'v' || generate_series, repeat('x', 9000), " ++
+            "ARRAY[1, 2] FROM generate_series(1, 300)",
+        "CREATE INDEX by_long ON t (long)",
+        "REINDEX TABLE t",
+        "UPDATE t SET long = repeat('y', 20000) WHERE id < 20",
+        "UPDATE t SET long = NULL WHERE id < 10",
+        "DELETE FROM t WHERE id > 100",
+        "ALTER TABLE t ADD COLUMN k INTEGER DEFAULT 7",
+        "ALTER TABLE t DROP COLUMN long",
+        "TRUNCATE t",
+        "INSERT INTO t SELECT generate_series, 'v', ARRAY[3], 8 FROM generate_series(1, 1)",
+        "DROP INDEX by_tags",
+        "DROP TABLE t",
+    };
+    for (round) |sql| {
+        errdefer std.log.err("{s}", .{sql});
+        try a.run(sql);
+        try expectNoLostPages(&a.db);
+    }
+}
+
+/// Every page that is in use belongs to a tree.
+fn expectNoLostPages(db: *Database) !void {
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var schema: BTree = .init(db.pages, pages_mod.schema_root_id);
+    // Three more: two of the store, and the one with what is known about the file.
+    var count: usize = 3 + (try schema.listPages(arena.allocator())).len;
+    for (try db.catalog.listTables(arena.allocator())) |name| {
+        const table = try db.catalog.getTable(name);
+        defer table.deinit(allocator);
+        var rows: BTree = .init(db.pages, table.data_root_page_id);
+        count += (try rows.listPages(arena.allocator())).len;
+        for (table.indexes) |index| {
+            var tree: BTree = .init(db.pages, index.root_page_id);
+            const page_ids = if (index.gin_opclass == .none)
+                try tree.listPages(arena.allocator())
+            else
+                try GIN.listPages(db.pages, arena.allocator(), index.root_page_id);
+            count += page_ids.len;
+        }
+    }
+    const facts = try db.storage.facts(io);
+    try std.testing.expectEqual(facts.page_count - facts.free_page_count, count);
 }

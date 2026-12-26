@@ -350,6 +350,16 @@ pub const Pages = struct {
     }
 };
 
+/// The pages of a tree are all different ones. A page that two places lead to would be given back
+/// twice. Changes the order of `ids`.
+pub fn checkDistinct(ids: []u32) !void {
+    if (ids.len == 0) return;
+    std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+    for (ids[1..], ids[0 .. ids.len - 1]) |id, before| {
+        if (id == before) return error.PageCorrupt;
+    }
+}
+
 /// Pages in a temporary file, with a transaction that is always open. For tests only.
 pub const TestPages = struct {
     tmp: std.testing.TmpDir,

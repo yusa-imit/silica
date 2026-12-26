@@ -201,6 +201,43 @@ pub const BTree = struct {
         return root.id;
     }
 
+    /// The pages of the tree and of its long values, once each. Fails if one of them is damaged.
+    pub fn listPages(self: *BTree, gpa: std.mem.Allocator) ![]const u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(gpa);
+        try ids.append(gpa, self.root_page_id);
+        // Each page adds the ones that it leads to.
+        var visited: usize = 0;
+        while (visited < ids.items.len) : (visited += 1) {
+            if (ids.items.len > self.pages.pageCount()) return BTreeError.PageCorrupt; // A circle.
+            const page = try self.pages.view(ids.items[visited]);
+            defer self.pages.release(page);
+            const header = try page.header();
+            switch (header.page_type) {
+                .internal => {
+                    for (0..header.cell_count) |i| {
+                        const cell = readInternalCell(page.data, self.pages.page_size, @intCast(i));
+                        try ids.append(gpa, cell.left_child);
+                    }
+                    const right_child = getRightChild(page.data);
+                    if (right_child != 0) try ids.append(gpa, right_child);
+                },
+                .leaf => for (0..header.cell_count) |i| {
+                    const cell = readLeafCell(page.data, self.pages.page_size, @intCast(i));
+                    const overflow_id = getOverflowPageId(cell.value);
+                    if (overflow_id != 0) try ids.append(gpa, overflow_id);
+                },
+                .overflow => {
+                    const next_id = overflow_mod.nextPage(page.data);
+                    if (next_id != 0) try ids.append(gpa, next_id);
+                },
+                else => return BTreeError.PageCorrupt,
+            }
+        }
+        try pages_mod.checkDistinct(ids.items);
+        return ids.toOwnedSlice(gpa);
+    }
+
     // ── Point Lookup ────────────────────────
 
     /// Look up a key and return its value. Caller must free the returned slice.

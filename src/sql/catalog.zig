@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const btree_mod = @import("../storage/btree.zig");
+const gin_index = @import("../storage/gin_index.zig");
 const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
 const stats_mod = @import("stats.zig");
@@ -614,6 +615,7 @@ pub const Catalog = struct {
         try self.dropPoliciesOf(name);
         try self.dropTriggersOf(name);
         try self.tree.delete(name);
+        if (table) |*info| try self.freeUnused(info, null);
     }
 
     /// Whether there are triggers or row security policies for a table.
@@ -650,13 +652,64 @@ pub const Catalog = struct {
         }
     }
 
-    /// Store a new definition of a table under its name. What the columns have beside it stays, see
-    /// `storeColumnEntries` and `deleteColumnEntries`.
+    /// Store a new definition of a table under its name, and free the trees of the old one that it
+    /// does not have any more. What the columns have beside it stays, see `storeColumnEntries` and
+    /// `deleteColumnEntries`.
     pub fn replaceTable(self: *Catalog, table: *const TableInfo) !void {
+        const old_value = try self.tree.get(self.allocator, table.name) orelse
+            return error.TableNotFound;
+        defer self.allocator.free(old_value);
+        try self.storeTable(table);
+        const old = table_record.read(self.allocator, table.name, old_value) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory;
+        defer old.deinit(self.allocator);
+        try self.freeUnused(&old, table);
+    }
+
+    /// Store a new definition of a table under its name, and nothing else.
+    pub fn storeTable(self: *Catalog, table: *const TableInfo) !void {
         const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
         try self.tree.delete(table.name);
         try self.tree.insert(table.name, value);
+    }
+
+    /// Free the trees that `old` has and `new` has not. Null stands for no table at all.
+    fn freeUnused(self: *Catalog, old: *const TableInfo, new: ?*const TableInfo) !void {
+        // To look for pages changes nothing, so the statement does not fail with it.
+        const failure_count = self.pages.failure_count;
+        defer self.pages.failure_count = failure_count;
+        const has_rows = if (new) |table|
+            table.data_root_page_id == old.data_root_page_id
+        else
+            false;
+        if (!has_rows) {
+            var tree: BTree = .init(self.pages, old.data_root_page_id);
+            try self.freePages(old.name, tree.listPages(self.allocator));
+        }
+        for (old.indexes) |index| {
+            const is_used = for (if (new) |table| table.indexes else &.{}) |other| {
+                if (other.root_page_id == index.root_page_id) break true;
+            } else false;
+            if (is_used) continue;
+            var tree: BTree = .init(self.pages, index.root_page_id);
+            try self.freePages(old.name, if (index.gin_opclass == .none)
+                tree.listPages(self.allocator)
+            else
+                gin_index.GIN.listPages(self.pages, self.allocator, index.root_page_id));
+        }
+    }
+
+    fn freePages(self: *Catalog, table_name: []const u8, listed: anyerror![]const u32) !void {
+        const page_ids = listed catch |err| {
+            if (err == error.OutOfMemory) return err;
+            // A damaged tree can go too. Its pages stay where they are, because nobody knows which
+            // of them are its own. Nothing is lost with that but the space.
+            log.warn("cannot free the pages of table {s}: {t}", .{ table_name, err });
+            return;
+        };
+        defer self.allocator.free(page_ids);
+        for (page_ids) |page_id| try self.pages.free(page_id);
     }
 
     /// Rename a table.

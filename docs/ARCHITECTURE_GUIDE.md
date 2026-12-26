@@ -731,7 +731,8 @@ pub const NestedLoopJoinOp = struct {
    last commit or, if somebody still reads an older one, at that one.
 
 A deleted row is gone from the tree at once: whoever still reads it has a snapshot with the old page. That
-is why nothing is left for VACUUM to clean up.
+is why nothing is left for VACUUM to clean up. DROP, TRUNCATE, REINDEX and an ALTER TABLE that writes the rows
+anew free all pages of the old trees (`Catalog.replaceTable` and `Catalog.dropTable`).
 
 **After a crash**, `open` reads the log up to the last record that is complete, and goes on from there.
 
