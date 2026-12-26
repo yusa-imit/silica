@@ -11,6 +11,8 @@ const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const executor = @import("executor.zig");
+const json = @import("json.zig");
+const json_function = @import("json_function.zig");
 const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
@@ -55,7 +57,8 @@ pub const Accumulator = struct {
     /// Take the arguments for one more row. The caller keeps them.
     pub fn add(self: *Accumulator, args: []const Value) Error!void {
         const takes_null = switch (self.func) {
-            .array_agg, .json_agg, .json_object_agg, .string_agg => true,
+            .array_agg, .string_agg => true,
+            .json_agg, .json_object_agg, .jsonb_agg, .jsonb_object_agg => true,
             else => false,
         };
         if (!takes_null) for (args) |arg| if (arg == .null_value) return;
@@ -73,11 +76,14 @@ pub const Accumulator = struct {
                 self.elements.appendAssumeCapacity(try args[0].dupe(self.gpa));
             },
             .string_agg => return self.addText(args[0], args[1]),
-            .json_agg => {
-                try self.text.appendSlice(self.gpa, if (self.count == 0) "[" else ", ");
-                try appendJson(self.gpa, &self.text, args[0]);
+            .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg => {
+                var output: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &self.text);
+                defer self.text = output.toArrayList();
+                self.writeJson(&output.writer, args) catch |err| switch (err) {
+                    error.WriteFailed => return error.OutOfMemory,
+                    else => |other| return other,
+                };
             },
-            .json_object_agg => try self.addMember(args[0], args[1]),
             .var_pop, .var_samp, .variance, .stddev_pop, .stddev_samp, .stddev => {
                 self.points.add(0, try realOf(args[0]));
             },
@@ -121,14 +127,27 @@ pub const Accumulator = struct {
         try self.text.appendSlice(self.gpa, text);
     }
 
-    fn addMember(self: *Accumulator, key: Value, value: Value) Error!void {
-        if (key == .null_value) return error.InvalidValue;
-        const name = try cast.format(self.gpa, key);
-        defer self.gpa.free(name);
-        try self.text.appendSlice(self.gpa, if (self.count == 0) "{ " else ", ");
-        try appendJson(self.gpa, &self.text, .{ .text = name });
-        try self.text.appendSlice(self.gpa, " : ");
-        try appendJson(self.gpa, &self.text, value);
+    /// The next element of an array, or the next member of an object.
+    fn writeJson(
+        self: *const Accumulator,
+        writer: *std.Io.Writer,
+        args: []const Value,
+    ) (std.Io.Writer.Error || json_function.Error)!void {
+        if (args.len == 2) {
+            try writer.writeAll(if (self.count == 0) "{ " else ", ");
+            return json_function.writeMember(self.gpa, writer, args[0], args[1]);
+        }
+        try writer.writeAll(if (self.count == 0) "[" else ", ");
+        return json_function.writeValue(self.gpa, writer, args[0]);
+    }
+
+    fn jsonResult(self: *const Accumulator) Error!Value {
+        const is_object = self.func == .json_object_agg or self.func == .jsonb_object_agg;
+        const end = if (is_object) " }" else "]";
+        const text = try std.mem.concat(self.gpa, u8, &.{ self.text.items, end });
+        if (self.func == .json_agg or self.func == .json_object_agg) return .{ .json = text };
+        defer self.gpa.free(text);
+        return .{ .jsonb = try json.normalized(self.gpa, text) };
     }
 
     /// The value for what the function has taken. The caller owns it.
@@ -147,10 +166,7 @@ pub const Accumulator = struct {
             .bit_and, .bit_or => .{ .integer = self.bits.? },
             .array_agg => try (Value{ .array = self.elements.items }).dupe(self.gpa),
             .string_agg => .{ .text = try self.gpa.dupe(u8, self.text.items) },
-            .json_agg => .{ .text = try std.mem.concat(self.gpa, u8, &.{ self.text.items, "]" }) },
-            .json_object_agg => .{
-                .text = try std.mem.concat(self.gpa, u8, &.{ self.text.items, " }" }),
-            },
+            .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg => try self.jsonResult(),
             else => if (self.points.result(func)) |real| .{ .real = real } else .null_value,
         };
     }
@@ -298,39 +314,6 @@ fn realOf(value: Value) Error!f64 {
         .numeric => |decimal| cast.realOfNumeric(decimal),
         else => error.TypeError,
     };
-}
-
-/// Append a value as JSON, as to_json of PostgreSQL writes it.
-/// Append the JSON text of a value. A TEXT is a string there, also if it holds JSON.
-pub fn appendJson(
-    gpa: Allocator,
-    out: *std.ArrayList(u8),
-    value: Value,
-) Allocator.Error!void {
-    switch (value) {
-        .null_value => return out.appendSlice(gpa, "null"),
-        .array => |elements| {
-            try out.append(gpa, '[');
-            for (elements, 0..) |element, i| {
-                if (i > 0) try out.append(gpa, ',');
-                try appendJson(gpa, out, element);
-            }
-            return out.append(gpa, ']');
-        },
-        else => {},
-    }
-    const text = try cast.format(gpa, value);
-    defer gpa.free(text);
-    const is_bare = switch (value) {
-        .integer, .numeric, .boolean => true,
-        .real => |real| std.math.isFinite(real),
-        else => false,
-    };
-    if (is_bare) return out.appendSlice(gpa, text);
-    if (value == .timestamp) std.mem.replaceScalar(u8, text, ' ', 'T');
-    const json = try std.json.Stringify.valueAlloc(gpa, text, .{});
-    defer gpa.free(json);
-    try out.appendSlice(gpa, json);
 }
 
 // ── Calls ────────────────────────────
@@ -850,15 +833,15 @@ test "functions that collect values" {
         },
         .{ .string_agg, &.{ &.{ a, comma }, &.{ a, null_value } }, .{ .text = "aa" } },
         .{ .string_agg, &.{&.{ null_value, comma }}, .null_value },
-        .{ .json_agg, &.{ &.{one}, &.{b}, &.{null_value} }, .{ .text = "[1, \"b\\\"\", null]" } },
-        .{ .json_agg, &.{&.{.{ .date = 0 }}}, .{ .text = "[\"1970-01-01\"]" } },
-        .{ .json_agg, &.{&.{.{ .timestamp = 0 }}}, .{ .text = "[\"1970-01-01T00:00:00\"]" } },
-        .{ .json_agg, &.{&.{.{ .array = &.{ one, a } }}}, .{ .text = "[[1,\"a\"]]" } },
+        .{ .json_agg, &.{ &.{one}, &.{b}, &.{null_value} }, .{ .json = "[1, \"b\\\"\", null]" } },
+        .{ .json_agg, &.{&.{.{ .date = 0 }}}, .{ .json = "[\"1970-01-01\"]" } },
+        .{ .json_agg, &.{&.{.{ .timestamp = 0 }}}, .{ .json = "[\"1970-01-01T00:00:00\"]" } },
+        .{ .json_agg, &.{&.{.{ .array = &.{ one, a } }}}, .{ .json = "[[1,\"a\"]]" } },
         .{ .json_agg, &.{}, .null_value },
         .{
             .json_object_agg,
             &.{ &.{ a, one }, &.{ one, null_value } },
-            .{ .text = "{ \"a\" : 1, \"1\" : null }" },
+            .{ .json = "{ \"a\" : 1, \"1\" : null }" },
         },
         .{ .json_object_agg, &.{}, .null_value },
     };
@@ -879,7 +862,7 @@ test "a value that a function cannot take is an error" {
         .{ .sum, reals(&.{ 1e308, 1e308 }), error.ValueOutOfRange },
         .{ .sum, &.{ &.{day}, &.{.{ .integer = 0 }} }, error.TypeError },
         .{ .sum, &.{ &.{.{ .integer = 0 }}, &.{day} }, error.TypeError },
-        .{ .json_object_agg, &.{&.{ .null_value, .null_value }}, error.InvalidValue },
+        .{ .json_object_agg, &.{&.{ .null_value, .null_value }}, error.InvalidArgument },
     };
     for (cases) |case| {
         var accumulator: Accumulator = .{ .gpa = testing.allocator, .func = case[0] };

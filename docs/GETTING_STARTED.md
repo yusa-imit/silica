@@ -454,7 +454,7 @@ _ = try db.exec("DROP INDEX idx_users_email", .{});
 
 ### JSON/JSONB
 
-Silica supports JSON with binary storage (JSONB) and rich operators.
+Silica has JSON, which keeps the text, and JSONB, which compares by value and can have an index.
 
 **Store JSON:**
 ```zig
@@ -463,7 +463,7 @@ const json_data =
 ;
 
 _ = try db.exec(
-    "INSERT INTO users (id, profile) VALUES (?, ?::jsonb)",
+    "INSERT INTO users (id, profile) VALUES (?, ?)",
     .{ 1, json_data }
 );
 ```
@@ -491,7 +491,7 @@ defer result2.deinit();
 ```zig
 // Find users with tag "developer"
 var result = try db.exec(
-    "SELECT * FROM users WHERE profile->'tags' @> '[\"developer\"]'::jsonb",
+    "SELECT * FROM users WHERE profile->'tags' @> '[\"developer\"]'",
     .{}
 );
 defer result.deinit();

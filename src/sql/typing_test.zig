@@ -305,7 +305,6 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "json_build_object('a', 1)",
         "json_extract_path('{\"a\":1}', 'a')",
         "json_object('{a,1}')",
-        "json_set('{\"a\":1}', '{a}', '2')",
         "json_strip_nulls('{\"a\":null}')",
         "to_json(1)",
         "j -> 'a'",
@@ -315,6 +314,9 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
     } },
     .{ .jsonb, .untyped, &.{
         "jsonb_set('{\"a\":1}', '{a}', '2')",
+        "json_set('{\"a\":1}', '{a}', '2')",
+        "jsonb_agg(id)",
+        "jsonb_object_agg(name, id)",
         "to_jsonb('a')",
     } },
     .{ .tsvector, .untyped, &.{

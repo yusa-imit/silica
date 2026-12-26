@@ -142,6 +142,8 @@ pub const AggFunc = enum {
     mode,
     grouping,
     json_object_agg,
+    jsonb_agg,
+    jsonb_object_agg,
 
     /// How many arguments a call has in its parentheses. Null if it is not called that way.
     pub fn argsLen(self: AggFunc) ?usize {
@@ -160,6 +162,7 @@ pub const AggFunc = enum {
             .regr_sxy,
             .string_agg,
             .json_object_agg,
+            .jsonb_object_agg,
             => 2,
             .count_star, .percentile_cont, .percentile_disc, .mode, .grouping => null,
             else => 1,
@@ -1310,7 +1313,8 @@ const agg_func_names: std.StaticStringMap(AggFunc) = .initComptime(.{
     .{ "grouping", .grouping },
     .{ "json_object_agg", .json_object_agg },
     .{ "json_objectagg", .json_object_agg },
-    .{ "jsonb_object_agg", .json_object_agg },
+    .{ "jsonb_agg", .jsonb_agg },
+    .{ "jsonb_object_agg", .jsonb_object_agg },
 });
 
 /// The aggregate with this name, in any case.

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const json = @import("json.zig");
 const Value = @import("executor.zig").Value;
 
 pub const ColumnType = catalog.ColumnType;
@@ -79,6 +80,9 @@ pub const Target = struct {
 /// The value as a value of the type. The caller owns the result.
 pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Error!Value {
     if (value == .null_value) return .null_value;
+    if (value == .jsonb and context == .explicit) {
+        if (try scalarOfJsonb(value.jsonb, target)) |scalar| return scalar;
+    }
     return switch (target.column_type) {
         .untyped => try value.dupe(gpa),
         .integer => .{ .integer = try toInteger(value, context) },
@@ -97,7 +101,8 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
             else => return Error.TypeError,
         } },
         .array => .{ .array = try toArray(gpa, value, target.modifier, context) },
-        .json, .jsonb => .{ .text = try toJson(gpa, value, context) },
+        .json => .{ .json = try toJson(gpa, value, context) },
+        .jsonb => .{ .jsonb = try toJsonb(gpa, value, context) },
         .tsvector => .{ .tsvector = try searchText(gpa, value) },
         .tsquery => .{ .tsquery = try searchText(gpa, value) },
     };
@@ -180,6 +185,8 @@ pub fn typeOf(value: Value) ColumnType {
         .array => .array,
         .tsvector => .tsvector,
         .tsquery => .tsquery,
+        .json => .json,
+        .jsonb => .jsonb,
     };
 }
 
@@ -188,7 +195,6 @@ pub fn isOfType(value: Value, column_type: ColumnType) bool {
     if (value == .null_value) return true;
     return switch (column_type) {
         .untyped => true,
-        .json, .jsonb => value == .text,
         else => typeOf(value) == column_type,
     };
 }
@@ -472,8 +478,9 @@ pub fn parseHex(gpa: Allocator, digits: []const u8) Error![]u8 {
 
 fn toJson(gpa: Allocator, value: Value, context: Context) Error![]u8 {
     switch (value) {
+        .json, .jsonb => |text| return try gpa.dupe(u8, text),
         .text => |text| {
-            if (!try std.json.validate(gpa, text)) return Error.InvalidValue;
+            try json.check(text);
             return try gpa.dupe(u8, text);
         },
         .integer, .real, .numeric, .boolean => {
@@ -481,6 +488,34 @@ fn toJson(gpa: Allocator, value: Value, context: Context) Error![]u8 {
         },
         else => return Error.TypeError,
     }
+}
+
+fn toJsonb(gpa: Allocator, value: Value, context: Context) Error![]u8 {
+    if (value == .jsonb) return gpa.dupe(u8, value.jsonb);
+    const text = try toJson(gpa, value, context);
+    defer gpa.free(text);
+    return json.normalized(gpa, text);
+}
+
+/// The number or the truth value that a JSONB has. Null if the type is no type of numbers and not
+/// BOOLEAN.
+fn scalarOfJsonb(jsonb: []const u8, target: Target) Error!?Value {
+    const is_boolean = target.column_type == .boolean;
+    const text: Value = .{ .text = jsonb };
+    const kind = json.kindOf(jsonb);
+    switch (target.column_type) {
+        .boolean, .integer, .real, .numeric => {},
+        else => return null,
+    }
+    if (kind != @as(json.Kind, if (is_boolean) .boolean else .number)) return Error.InvalidValue;
+    return switch (target.column_type) {
+        .boolean => .{ .boolean = try toBoolean(text, .explicit) },
+        .real => .{ .real = try toReal(text) },
+        .numeric => .{ .numeric = try toNumeric(text, target.modifier) },
+        else => .{
+            .integer = try toInteger(.{ .numeric = try toNumeric(text, .{}) }, .explicit),
+        },
+    };
 }
 
 // ── Dates and times ─────────────────────
@@ -990,7 +1025,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .integer => |v| std.fmt.allocPrint(gpa, "{d}", .{v}),
         .real => |v| formatReal(gpa, v),
         .boolean => |v| gpa.dupe(u8, if (v) "true" else "false"),
-        .text, .tsvector, .tsquery => |text| gpa.dupe(u8, text),
+        .text, .tsvector, .tsquery, .json, .jsonb => |text| gpa.dupe(u8, text),
         .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
@@ -1109,6 +1144,8 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .boolean => |boolean| return .{ .boolean_literal = boolean },
         .array => |elements| return .{ .string_literal = try formatArray(arena, elements) },
         .text => .type_text,
+        .json => .type_json,
+        .jsonb => .type_jsonb,
         .date => .type_date,
         .time => .type_time,
         .timestamp => .type_timestamp,

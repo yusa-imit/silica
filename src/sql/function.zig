@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const array_function = @import("array_function.zig");
 const cast = @import("cast.zig");
+const json_function = @import("json_function.zig");
 const math_function = @import("math_function.zig");
 const regexp_function = @import("regexp_function.zig");
 const text_function = @import("text_function.zig");
@@ -42,6 +43,14 @@ pub const Argument = enum {
     time,
     /// What `to_char` shows: a time or a number.
     shown,
+    boolean,
+    /// JSON, or JSONB, or a text that holds one of them.
+    json,
+    jsonb,
+    /// JSON that goes into another one. A text of a column would leave open whether it is a string.
+    new_jsonb,
+    /// A list of texts.
+    texts,
 
     /// The type that a text of the statement gets here: `round('2.5')`. Null if it stays a text.
     /// The arrays of the call have elements of the type `element`.
@@ -55,9 +64,31 @@ pub const Argument = enum {
             .decimal => .numeric,
             .array => return .{ .column_type = .array, .modifier = .{ .element = element } },
             .moment, .time, .shown => .timestamp,
+            .boolean => .boolean,
+            .json => .json,
+            .jsonb, .new_jsonb => .jsonb,
+            .texts => return texts_target,
         };
         return .{ .column_type = column_type };
     }
+
+    /// The type that a value gets here if it is one of another type that can stand for it. Null if
+    /// it stays as it is.
+    pub fn typeOfValue(self: Argument, value: Value) ?cast.Target {
+        const holds_json = value == .json or value == .jsonb or value == .text;
+        return switch (self) {
+            .json => if (holds_json and value != .json) .{ .column_type = .json } else null,
+            .jsonb => if (holds_json and value != .jsonb) .{ .column_type = .jsonb } else null,
+            .new_jsonb => if (value == .json) .{ .column_type = .jsonb } else null,
+            .texts => if (value == .array or value == .text) texts_target else null,
+            else => null,
+        };
+    }
+
+    const texts_target: cast.Target = .{
+        .column_type = .array,
+        .modifier = .{ .element = .text },
+    };
 
     pub fn takes(self: Argument, value: Value) bool {
         return switch (self) {
@@ -67,7 +98,10 @@ pub const Argument = enum {
             .text_or_bytes => value == .text or value == .blob,
             .integer => value == .integer,
             .number, .decimal => value == .integer or value == .numeric or value == .real,
-            .array => value == .array,
+            .array, .texts => value == .array,
+            .boolean => value == .boolean,
+            .json => value == .json,
+            .jsonb, .new_jsonb => value == .jsonb,
             .moment => value == .date or value == .timestamp,
             .time => switch (value) {
                 .date, .timestamp, .time, .interval => true,
@@ -102,8 +136,8 @@ pub const Function = struct {
 pub const Entry = struct { []const u8, Function };
 
 const functions = std.StaticStringMap(Function).initComptime(
-    array_function.functions ++ math_function.functions ++ regexp_function.functions ++
-        text_function.functions ++ time_function.functions,
+    array_function.functions ++ json_function.functions ++ math_function.functions ++
+        regexp_function.functions ++ text_function.functions ++ time_function.functions,
 );
 
 pub fn find(name: []const u8) ?Function {

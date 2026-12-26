@@ -4583,8 +4583,9 @@ pub const Parser = struct {
             .regex_no_match,
             .regex_no_match_any_case,
             => precedence.other,
-            // NOTE: .json_key_exists (?) is now used as bind parameter, not binary op
             .json_extract, .json_extract_text => precedence.other,
+            // A parameter cannot follow a value, so `?` there is the operator for a key.
+            .placeholder => precedence.other,
             .json_contains, .json_contained_by => precedence.other,
             .json_any_key_exists, .json_all_keys_exist => precedence.other,
             .json_path_extract, .json_path_extract_text, .json_delete_path => precedence.other,
@@ -4620,7 +4621,7 @@ pub const Parser = struct {
             .json_extract_text => .json_extract_text,
             .json_contains => .json_contains,
             .json_contained_by => .json_contained_by,
-            // NOTE: .json_key_exists (?) is now used as bind parameter, not binary op
+            .placeholder => .json_key_exists,
             .json_any_key_exists => .json_any_key_exists,
             .json_all_keys_exist => .json_all_keys_exist,
             .json_path_extract => .json_path_extract,
@@ -6188,16 +6189,18 @@ test "parse JSON contained by operator (<@)" {
     try std.testing.expectEqual(ast.BinaryOp.json_contained_by, where_expr.binary_op.op);
 }
 
-// NOTE: Disabled because ? is now used for bind parameters, not JSON key exists operator.
-// If we need JSON key exists, we should use ?| or ?& operators with explicit syntax,
-// or use a different bind parameter syntax (e.g., $1, $2 like PostgreSQL).
-//test "parse JSON key exists operator (?)" {
-//    var r = try testParseWithArena("SELECT * FROM users WHERE data ? 'name'");
-//    defer r.deinit();
-//    const where_expr = r.stmt.select.where.?;
-//    try std.testing.expect(where_expr.* == .binary_op);
-//    try std.testing.expectEqual(ast.BinaryOp.json_key_exists, where_expr.binary_op.op);
-//}
+test "parse JSON key exists operator (?), also beside parameters" {
+    const sql = "SELECT * FROM users WHERE id = ? AND data ? 'name' AND data ? ?";
+    var r = try testParseWithArena(sql);
+    defer r.deinit();
+    const last = r.stmt.select.where.?.binary_op;
+    try std.testing.expectEqual(ast.BinaryOp.json_key_exists, last.right.binary_op.op);
+    try std.testing.expectEqual(1, last.right.binary_op.right.bind_parameter);
+    const others = last.left.binary_op;
+    try std.testing.expectEqual(0, others.left.binary_op.right.bind_parameter);
+    try std.testing.expectEqual(ast.BinaryOp.json_key_exists, others.right.binary_op.op);
+    try std.testing.expectEqualStrings("name", others.right.binary_op.right.string_literal);
+}
 
 test "parse JSON any key exists operator (?|)" {
     var r = try testParseWithArena("SELECT * FROM users WHERE data ?| ARRAY['a','b']");

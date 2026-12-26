@@ -13,6 +13,7 @@ const Expr = ast.Expr;
 const catalog = @import("catalog.zig");
 const Catalog = catalog.Catalog;
 const ColumnType = catalog.ColumnType;
+const TableFunction = @import("json_function.zig").TableFunction;
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
@@ -191,9 +192,7 @@ const Shared = struct {
 
     fn changes(value: *const Expr, from: Target, target: Target) error{TypesDiffer}!bool {
         if (isTyped(from)) return differs(from, target);
-        const is_text = ColumnType.isComparableWith(.text, target.column_type);
-        const is_json = target.column_type == .json or target.column_type == .jsonb;
-        if (is_text and !is_json) return false;
+        if (target.column_type == .text or target.column_type == .untyped) return false;
         return switch (rewrite.bare(value).*) {
             .string_literal => true,
             // A program can bind 2.5 where the others are integers, and means it.
@@ -205,7 +204,7 @@ const Shared = struct {
     /// Whether a value of a type has to change to become one of the other.
     fn differs(from: Target, target: Target) error{TypesDiffer}!bool {
         if (!isTyped(from) or !isTyped(target)) return false;
-        if (!from.column_type.isComparableWith(target.column_type)) return error.TypesDiffer;
+        if (!from.column_type.canShareWith(target.column_type)) return error.TypesDiffer;
         if (from.column_type == .array) {
             const element = from.modifier.element;
             const is_same = element == target.modifier.element or element == .untyped or
@@ -213,7 +212,7 @@ const Shared = struct {
             return if (is_same) false else error.TypesDiffer;
         }
         // All of these are texts.
-        if (ColumnType.isComparableWith(.text, target.column_type)) return false;
+        if (target.column_type == .text) return false;
         return from.column_type != target.column_type;
     }
 
@@ -688,7 +687,7 @@ const Typing = struct {
                 .type = if (is_ordinality)
                     plain(.integer)
                 else
-                    rowFunctionType(scan.function_name, name, arguments),
+                    rowFunctionType(scan.function_name, i, arguments),
             };
         }
         return columns;
@@ -905,6 +904,7 @@ const Typing = struct {
         const b = try self.typeOf(right, scope);
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
+                if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
                 // A date plus something can be a number or an interval.
                 if (isNumber(b.column_type)) self.give(left, b);
                 if (isNumber(a.column_type)) self.give(right, a);
@@ -928,12 +928,12 @@ const Typing = struct {
             },
             .concat => {
                 if (a.column_type == .array or b.column_type == .array) return joinedArray(a, b);
-                const has_blob = a.column_type == .blob or b.column_type == .blob;
-                const is_blob = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
-                if (has_blob and is_blob) {
-                    self.give(left, plain(.blob));
-                    self.give(right, plain(.blob));
-                    return plain(.blob);
+                const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
+                const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
+                if ((own == .blob or own == .jsonb) and is_same) {
+                    self.give(left, plain(own));
+                    self.give(right, plain(own));
+                    return plain(own);
                 }
                 self.give(left, plain(.text));
                 self.give(right, plain(.text));
@@ -945,7 +945,7 @@ const Typing = struct {
                 return plain(.integer);
             },
             .json_extract, .json_path_extract => {
-                return if (isTyped(a)) a else plain(.json);
+                return plain(if (a.column_type == .jsonb) .jsonb else .json);
             },
             .json_extract_text, .json_path_extract_text => return plain(.text),
             .json_delete_path => return plain(.jsonb),
@@ -1126,14 +1126,13 @@ fn seriesType(arguments: []const Target) Target {
     return if (is_time) plain(.timestamp) else target;
 }
 
-fn rowFunctionType(name: []const u8, column: []const u8, arguments: []const Target) Target {
+fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) Target {
     const is = std.ascii.eqlIgnoreCase;
     const first = if (arguments.len > 0) arguments[0] else untyped;
     if (is(name, "unnest")) return elementOf(first);
     if (is(name, "generate_series")) return seriesType(arguments);
-    if (std.ascii.findIgnoreCase(name, "_text") != null or is(column, "key")) return plain(.text);
-    if (std.ascii.findIgnoreCase(name, "json") != null) return plain(.json);
-    return untyped;
+    const function = TableFunction.find(name) orelse return untyped;
+    return plain(function.columnType(column));
 }
 
 const Result = union(enum) {
@@ -1179,6 +1178,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "first_value", .first },
     .{ "grouping", gives(.integer) },
     .{ "json_agg", gives(.json) },
+    .{ "jsonb_agg", gives(.jsonb) },
+    .{ "jsonb_object_agg", gives(.jsonb) },
     .{ "json_object_agg", gives(.json) },
     .{ "lag", .first },
     .{ "last_value", .first },
@@ -1327,7 +1328,11 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "json_key_exists", gives(.boolean) },
     .{ "json_object", gives(.json) },
     .{ "json_pretty", gives(.text) },
-    .{ "json_set", gives(.json) },
+    .{ "row_to_jsonb", gives(.jsonb) },
+    .{ "json_query", gives(.json) },
+    .{ "json_exists", gives(.boolean) },
+    .{ "json_insert", gives(.jsonb) },
+    .{ "json_set", gives(.jsonb) },
     .{ "json_strip_nulls", gives(.json) },
     .{ "json_typeof", gives(.text) },
     .{ "json_value", gives(.text) },
