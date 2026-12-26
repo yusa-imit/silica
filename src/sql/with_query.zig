@@ -1,0 +1,592 @@
+//! WITH queries: their rows, and the rules for those that read themselves.
+//!
+//! The rows are made when something asks for them, and kept: every place that names the query reads
+//! the same rows, and a LIMIT ends a recursion that has no end by itself.
+//!
+//! A recursion goes as in PostgreSQL. First come the rows of the part that does not name the query.
+//! Then the last part runs again and again, and each time the name stands for the rows that the run
+//! before gave. It is over when a run gives no rows. With UNION, a row that was there before does
+//! not count.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const cast = @import("cast.zig");
+const engine = @import("engine.zig");
+const executor = @import("executor.zig");
+const planner = @import("planner.zig");
+const rewrite = @import("rewrite.zig");
+const select_plan = @import("select_plan.zig");
+const value_key = @import("value_key.zig");
+
+const Database = engine.Database;
+const EngineError = engine.EngineError;
+const ExecError = executor.ExecError;
+const Row = executor.Row;
+const RowIterator = executor.RowIterator;
+const Value = executor.Value;
+const OperatorChain = engine.OperatorChain;
+
+// ── Rules ──
+
+/// Whether a query of WITH RECURSIVE names itself. If not, it is a query like all others.
+pub fn readsItself(cte: *const ast.CteDefinition) bool {
+    return references(cte.name, *const ast.SelectStmt, cte.select) > 0;
+}
+
+/// What is wrong with a query that names itself, or null. These are the rules of PostgreSQL. The
+/// answer to a query that breaks one would hang on the order in which the rows come.
+pub fn mistake(cte: *const ast.CteDefinition) ?[]const u8 {
+    const stmt = cte.select;
+    const last = lastOperation(stmt) orelse return needs_union;
+    if (last.op != .@"union" and last.op != .union_all) return needs_union;
+    if (stmt.order_by.len > 0 or stmt.limit != null or stmt.offset != null or
+        stmt.locking_clauses.len > 0)
+    {
+        return "ORDER BY, LIMIT and FOR UPDATE have no place in a query that reads itself";
+    }
+    const all = references(cte.name, *const ast.SelectStmt, stmt);
+    const in_last = references(cte.name, *const ast.SelectStmt, last.right);
+    if (all > in_last) return "a query can read itself only after its last UNION";
+    if (in_last > 1) return "a query can read itself only once";
+    return mistakeOfStep(cte, last.right);
+}
+
+const needs_union = "a query that reads itself has the form SELECT ... UNION [ALL] SELECT ...";
+
+/// `step` has one reference to the query.
+fn mistakeOfStep(cte: *const ast.CteDefinition, step: *const ast.SelectStmt) ?[]const u8 {
+    for (step.columns) |column| {
+        if (column != .expr) continue;
+        if (select_plan.contains(.aggregate, column.expr.value)) return no_aggregates;
+        if (cte.cycle != null and select_plan.contains(.window, column.expr.value)) {
+            return no_groups_in_cycle;
+        }
+    }
+    if (step.having != null) return no_aggregates;
+    const has_groups = step.group_by.len > 0 or step.group_by_spec != null or step.distinct;
+    if (cte.cycle != null and has_groups) return no_groups_in_cycle;
+
+    var is_found = false;
+    if (step.from) |from| if (isIn(cte, from)) {
+        is_found = true;
+        if (mistakeOfPlace(cte, from)) |text| return text;
+    };
+    for (step.joins) |join| {
+        const is_here = isIn(cte, join.table);
+        if (is_here) if (mistakeOfPlace(cte, join.table)) |text| return text;
+        switch (join.join_type) {
+            .full => if (is_found or is_here) return no_outer_join,
+            .left => if (is_here) return no_outer_join,
+            .right => if (is_found) return no_outer_join,
+            else => {},
+        }
+        is_found = is_found or is_here;
+    }
+    return if (is_found) null else "a query cannot read itself inside an expression";
+}
+
+const no_aggregates = "a query that reads itself cannot have an aggregate over its own rows";
+const no_outer_join = "a query cannot read itself on the side of an outer join that can be NULL";
+const no_groups_in_cycle = "CYCLE does not go with DISTINCT, GROUP BY and window functions";
+
+fn isIn(cte: *const ast.CteDefinition, table: *const ast.TableRef) bool {
+    return references(cte.name, *const ast.TableRef, table) > 0;
+}
+
+fn mistakeOfPlace(cte: *const ast.CteDefinition, table: *const ast.TableRef) ?[]const u8 {
+    return switch (table.*) {
+        .subquery => |query| if (query.select.set_operation == null)
+            mistakeOfStep(cte, query.select)
+        else
+            needs_union,
+        else => null,
+    };
+}
+
+/// How many times something names a table.
+fn references(name: []const u8, comptime T: type, value: T) usize {
+    const Context = struct {
+        name: []const u8,
+        count: *usize,
+
+        pub const enters_queries = true;
+
+        pub fn holds(_: @This(), _: *const ast.Expr) ?bool {
+            return null;
+        }
+
+        pub fn holdsForTable(context: @This(), table: *const ast.TableRef) ?bool {
+            if (table.* != .table_name) return null;
+            context.count.* += @intFromBool(std.mem.eql(u8, table.table_name.name, context.name));
+            return null;
+        }
+    };
+    var count: usize = 0;
+    _ = rewrite.any(Context{ .name = name, .count = &count }, T, value);
+    return count;
+}
+
+fn lastOperation(stmt: *const ast.SelectStmt) ?*const ast.SetOperation {
+    var last = stmt.set_operation orelse return null;
+    while (last.right.set_operation) |next| last = next;
+    return last;
+}
+
+/// The part of a query that reads itself that comes before its last UNION. It gives the columns
+/// their types.
+pub fn withoutStep(arena: Allocator, stmt: *const ast.SelectStmt) Allocator.Error!ast.SelectStmt {
+    var copy = stmt.*;
+    const operation = stmt.set_operation.?;
+    if (operation.right.set_operation == null) {
+        copy.set_operation = null;
+        return copy;
+    }
+    const right = try arena.create(ast.SelectStmt);
+    right.* = try withoutStep(arena, operation.right);
+    const shorter = try arena.create(ast.SetOperation);
+    shorter.* = operation.*;
+    shorter.right = right;
+    copy.set_operation = shorter;
+    return copy;
+}
+
+// ── Rows ──
+
+/// The rows of a WITH query for all places that name it.
+pub const CommonTable = struct {
+    gpa: Allocator,
+    name: []const u8,
+    /// Without the name of the table.
+    columns: []const []const u8,
+    rows: std.ArrayList([]Value) = .empty,
+    /// Gives the rows that are not there yet. Null once it has no more.
+    source: ?RowIterator,
+    /// The queries that the same places can name if this one has another name.
+    outer: ?*const CommonTable,
+
+    /// A table without rows. `rows` tells the names of the columns.
+    pub fn create(
+        gpa: Allocator,
+        cte: planner.CtePlan,
+        rows: RowIterator,
+        outer: ?*const CommonTable,
+    ) EngineError!*CommonTable {
+        const given = try rows.columns(gpa);
+        defer gpa.free(given);
+        if (cte.column_names.len > given.len) return EngineError.ExecutionError;
+        const names = try gpa.alloc([]const u8, given.len);
+        defer gpa.free(names);
+        for (names, given, 0..) |*name, column, i| {
+            const is_named = i < cte.column_names.len;
+            name.* = if (is_named) cte.column_names[i] else executor.bareName(column);
+        }
+        const self = try gpa.create(CommonTable);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .gpa = gpa,
+            .name = cte.name,
+            .columns = try dupeNames(gpa, names),
+            .source = null,
+            .outer = outer,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *CommonTable) void {
+        self.closeSource();
+        self.clear();
+        self.rows.deinit(self.gpa);
+        for (self.columns) |name| self.gpa.free(name);
+        self.gpa.free(self.columns);
+        self.gpa.destroy(self);
+    }
+
+    pub fn closeSource(self: *CommonTable) void {
+        if (self.source) |source| source.close();
+        self.source = null;
+    }
+
+    fn clear(self: *CommonTable) void {
+        for (self.rows.items) |values| freeValues(self.gpa, values);
+        self.rows.clearRetainingCapacity();
+    }
+
+    pub fn find(first: ?*const CommonTable, name: []const u8) ?*CommonTable {
+        var next = first;
+        while (next) |table| : (next = table.outer) {
+            if (std.mem.eql(u8, table.name, name)) return @constCast(table);
+        }
+        return null;
+    }
+
+    /// The row with this number, or null if there are not so many. The table keeps the row.
+    fn row(self: *CommonTable, index: usize) ExecError!?[]const Value {
+        while (index >= self.rows.items.len) {
+            const source = self.source orelse return null;
+            var next = try source.next() orelse {
+                self.closeSource();
+                return null;
+            };
+            defer next.deinit();
+            try self.rows.ensureUnusedCapacity(self.gpa, 1);
+            self.rows.appendAssumeCapacity(try dupeValues(self.gpa, next.values));
+        }
+        return self.rows.items[index];
+    }
+};
+
+/// Reads a `CommonTable` from its first row on.
+pub const CommonScanOp = struct {
+    table: *CommonTable,
+    /// With the name that the table has in the query.
+    names: []const []const u8,
+    index: usize = 0,
+
+    pub fn create(table: *CommonTable, alias: []const u8) Allocator.Error!*CommonScanOp {
+        const gpa = table.gpa;
+        const names = try gpa.alloc([]const u8, table.columns.len);
+        var count: usize = 0;
+        errdefer {
+            for (names[0..count]) |name| gpa.free(name);
+            gpa.free(names);
+        }
+        for (names, table.columns) |*name, column| {
+            name.* = try executor.qualifiedName(gpa, alias, column);
+            count += 1;
+        }
+        const self = try gpa.create(CommonScanOp);
+        self.* = .{ .table = table, .names = names };
+        return self;
+    }
+
+    pub fn destroy(self: *CommonScanOp, gpa: Allocator) void {
+        for (self.names) |name| gpa.free(name);
+        gpa.free(self.names);
+        gpa.destroy(self);
+    }
+
+    pub fn next(self: *CommonScanOp) ExecError!?Row {
+        const gpa = self.table.gpa;
+        const kept = try self.table.row(self.index) orelse return null;
+        self.index += 1;
+        const values = try dupeValues(gpa, kept);
+        errdefer freeValues(gpa, values);
+        const names = try self.columns(gpa);
+        return .{ .columns = names, .values = values, .allocator = gpa };
+    }
+
+    pub fn close(self: *CommonScanOp) void {
+        _ = self; // The table stays for others, and the chain frees this.
+    }
+
+    pub fn columns(self: *CommonScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.names);
+    }
+
+    pub fn iterator(self: *CommonScanOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};
+
+/// Starts to read the rows of a query that reads itself. `chain` is that of the statement around
+/// it. The answer frees itself when it is closed.
+pub fn openRecursion(
+    db: *Database,
+    chain: *OperatorChain,
+    cte: planner.CtePlan,
+) EngineError!RowIterator {
+    assert(cte.recursive);
+    const operation = switch (cte.plan.*) {
+        .set_op => |operation| operation,
+        else => return EngineError.PlanError,
+    };
+    assert(operation.op == .@"union" or operation.op == .union_all);
+
+    const op = try db.allocator.create(RecursionOp);
+    errdefer db.allocator.destroy(op);
+    const part = try db.openPart(operation.left, chain, chain.common);
+    errdefer part.close(db.allocator);
+    const working: *CommonTable = try .create(db.allocator, cte, part.rows, chain.common);
+    errdefer working.destroy();
+    op.* = .{
+        .db = db,
+        .chain = chain,
+        .operation = operation,
+        .working = working,
+        .names = working.columns,
+        .part = part,
+    };
+    if (cte.cycle) |clause| {
+        op.cycle = try .init(db, clause, working.columns);
+        op.names = op.cycle.?.names;
+    }
+    return RowIterator.from(op);
+}
+
+const RecursionOp = struct {
+    db: *Database,
+    chain: *OperatorChain,
+    operation: planner.PlanNode.SetOp,
+    /// What the name of the query stands for while the last part runs.
+    working: *CommonTable,
+    names: []const []const u8,
+    /// The part that runs, first the one before UNION. Null between two runs.
+    part: ?Database.Part,
+    /// The rows that the next runs read, from `found_next` on.
+    found: std.ArrayList([]Value) = .empty,
+    found_next: usize = 0,
+    row_count: usize = 0,
+    /// The keys of all rows, for UNION.
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    cycle: ?Cycle = null,
+
+    pub fn next(self: *RecursionOp) ExecError!?Row {
+        while (self.part != null or try self.runAgain()) {
+            var row = try self.part.?.rows.next() orelse {
+                self.closePart();
+                continue;
+            };
+            errdefer row.deinit();
+            try executor.giveTypes(&row, self.operation.types);
+            const own_count = row.values.len;
+            const step = if (self.cycle) |*cycle| try cycle.add(&row) else null;
+            if (self.operation.op == .@"union" and !try self.isNew(&row)) {
+                row.deinit();
+                continue;
+            }
+            self.row_count += 1;
+            if (self.row_count > self.db.recursion_rows_max) return error.RecursionTooLong;
+            if (step == null or !step.?.is_repeated) {
+                try self.keep(row.values[0..own_count], step);
+            }
+            return row;
+        }
+        return null;
+    }
+
+    /// Lets the last part run with the rows that are new. False if there are none.
+    fn runAgain(self: *RecursionOp) ExecError!bool {
+        assert(self.part == null);
+        self.working.clear();
+        if (self.found_next == self.found.items.len) return false;
+        if (self.cycle) |*cycle| {
+            // One row at a time, to know from which row the new ones come.
+            try self.working.rows.ensureUnusedCapacity(self.db.allocator, 1);
+            self.working.rows.appendAssumeCapacity(self.found.items[self.found_next]);
+            cycle.current = cycle.steps.items[self.found_next];
+            self.found_next += 1;
+        } else {
+            std.mem.swap(std.ArrayList([]Value), &self.working.rows, &self.found);
+        }
+        self.part = self.db.openPart(self.operation.right, self.chain, self.working) catch |err|
+            return Database.subqueryError(err);
+        return true;
+    }
+
+    fn isNew(self: *RecursionOp, row: *const Row) Allocator.Error!bool {
+        const gpa = self.db.allocator;
+        const key = try value_key.ofRow(gpa, row.values);
+        errdefer gpa.free(key);
+        const entry = try self.seen.getOrPut(gpa, key);
+        if (entry.found_existing) gpa.free(key);
+        return !entry.found_existing;
+    }
+
+    fn keep(self: *RecursionOp, values: []const Value, step: ?*const Step) Allocator.Error!void {
+        const gpa = self.db.allocator;
+        try self.found.ensureUnusedCapacity(gpa, 1);
+        if (self.cycle) |*cycle| try cycle.steps.append(gpa, step.?);
+        self.found.appendAssumeCapacity(try dupeValues(gpa, values));
+    }
+
+    fn closePart(self: *RecursionOp) void {
+        if (self.part) |part| part.close(self.db.allocator);
+        self.part = null;
+    }
+
+    pub fn close(self: *RecursionOp) void {
+        const gpa = self.db.allocator;
+        self.closePart();
+        for (self.found.items[self.found_next..]) |values| freeValues(gpa, values);
+        self.found.deinit(gpa);
+        var keys = self.seen.keyIterator();
+        while (keys.next()) |key| gpa.free(key.*);
+        self.seen.deinit(gpa);
+        if (self.cycle) |*cycle| cycle.deinit(gpa);
+        self.working.destroy();
+        gpa.destroy(self);
+    }
+
+    pub fn columns(self: *RecursionOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return gpa.dupe([]const u8, self.names);
+    }
+};
+
+/// A row on the way from a row of the first part to the one that is read now.
+const Step = struct {
+    /// The columns that CYCLE names, to compare them and to show them.
+    key: []const u8,
+    text: []const u8,
+    before: ?*const Step,
+    is_repeated: bool,
+};
+
+/// CYCLE marks a row that comes again on its own way, and the recursion does not go on from there.
+const Cycle = struct {
+    /// Owns the steps, and what is below.
+    arena: std.heap.ArenaAllocator,
+    names: []const []const u8,
+    /// The numbers of the columns that CYCLE names.
+    columns: []const usize,
+    repeated: Value,
+    not_repeated: Value,
+    has_path: bool,
+    /// The steps of the rows in `RecursionOp.found`.
+    steps: std.ArrayList(*const Step) = .empty,
+    current: ?*const Step = null,
+
+    fn init(
+        db: *Database,
+        clause: ast.CycleClause,
+        own: []const []const u8,
+    ) EngineError!Cycle {
+        var arena: std.heap.ArenaAllocator = .init(db.allocator);
+        errdefer arena.deinit();
+        const gpa = arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        try names.appendSlice(gpa, own);
+        try names.append(gpa, clause.cycle_column);
+        if (clause.path_column) |name| try names.append(gpa, name);
+        const numbers = try gpa.alloc(usize, clause.columns.len);
+        for (numbers, clause.columns) |*number, column| {
+            number.* = for (own, 0..) |name, i| {
+                if (std.ascii.eqlIgnoreCase(name, column)) break i;
+            } else return EngineError.ColumnNotFound;
+        }
+        const repeated = try db.constant(gpa, clause.cycle_value);
+        const not_repeated = try db.constant(gpa, clause.no_cycle_value);
+        return .{
+            .arena = arena,
+            .names = names.items,
+            .columns = numbers,
+            .repeated = repeated,
+            .not_repeated = not_repeated,
+            .has_path = clause.path_column != null,
+        };
+    }
+
+    fn deinit(self: *Cycle, gpa: Allocator) void {
+        self.steps.deinit(gpa);
+        self.arena.deinit();
+    }
+
+    /// Gives a row the columns of CYCLE.
+    fn add(self: *Cycle, row: *Row) ExecError!*const Step {
+        const step = try self.stepOf(row.values);
+        const count = row.values.len;
+        const names = try row.allocator.dupe([]const u8, self.names);
+        row.allocator.free(row.columns);
+        row.columns = names;
+        const mark = if (step.is_repeated) self.repeated else self.not_repeated;
+        const path: Value = if (self.has_path) try pathOf(row.allocator, step) else .null_value;
+        errdefer path.free(row.allocator);
+        const own_mark = try mark.dupe(row.allocator);
+        errdefer own_mark.free(row.allocator);
+        row.values = try row.allocator.realloc(row.values, self.names.len);
+        row.values[count] = own_mark;
+        if (self.has_path) row.values[count + 1] = path;
+        return step;
+    }
+
+    fn stepOf(self: *Cycle, values: []const Value) ExecError!*const Step {
+        const gpa = self.arena.allocator();
+        const named = try gpa.alloc(Value, self.columns.len);
+        defer gpa.free(named);
+        for (named, self.columns) |*value, number| value.* = values[number];
+        const key = try value_key.ofRow(gpa, named);
+        var before = self.current;
+        const is_repeated = while (before) |step| : (before = step.before) {
+            if (std.mem.eql(u8, step.key, key)) break true;
+        } else false;
+        const step = try gpa.create(Step);
+        step.* = .{
+            .key = key,
+            .text = if (self.has_path) try rowText(gpa, named) else "",
+            .before = self.current,
+            .is_repeated = is_repeated,
+        };
+        return step;
+    }
+};
+
+/// The rows from the first one to `last`, as an array of texts.
+fn pathOf(gpa: Allocator, last: *const Step) Allocator.Error!Value {
+    var count: usize = 0;
+    var next: ?*const Step = last;
+    while (next) |step| : (next = step.before) count += 1;
+    const texts = try gpa.alloc(Value, count);
+    @memset(texts, .null_value);
+    errdefer freeValues(gpa, texts);
+    next = last;
+    while (next) |step| : (next = step.before) {
+        count -= 1;
+        texts[count] = .{ .text = try gpa.dupe(u8, step.text) };
+    }
+    assert(count == 0);
+    return .{ .array = texts };
+}
+
+/// `(1,a)`, as PostgreSQL writes a row.
+fn rowText(gpa: Allocator, values: []const Value) ExecError![]const u8 {
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    try result.append(gpa, '(');
+    for (values, 0..) |value, i| {
+        if (i > 0) try result.append(gpa, ',');
+        if (value == .null_value) continue;
+        const text = try cast.format(gpa, value);
+        defer gpa.free(text);
+        const has_quotes = text.len == 0 or
+            std.mem.findAny(u8, text, "\"\\(), \t\n\r\x0b\x0c") != null;
+        if (has_quotes) try result.append(gpa, '"');
+        for (text) |byte| {
+            if (byte == '"' or byte == '\\') try result.append(gpa, byte);
+            try result.append(gpa, byte);
+        }
+        if (has_quotes) try result.append(gpa, '"');
+    }
+    try result.append(gpa, ')');
+    return result.toOwnedSlice(gpa);
+}
+
+// ── Helpers ──
+
+fn dupeValues(gpa: Allocator, values: []const Value) Allocator.Error![]Value {
+    const copy = try gpa.alloc(Value, values.len);
+    @memset(copy, .null_value);
+    errdefer freeValues(gpa, copy);
+    for (copy, values) |*to, value| to.* = try value.dupe(gpa);
+    return copy;
+}
+
+fn freeValues(gpa: Allocator, values: []const Value) void {
+    for (values) |value| value.free(gpa);
+    gpa.free(values);
+}
+
+fn dupeNames(gpa: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+    const copy = try gpa.alloc([]const u8, names.len);
+    var count: usize = 0;
+    errdefer {
+        for (copy[0..count]) |name| gpa.free(name);
+        gpa.free(copy);
+    }
+    for (copy, names) |*to, name| {
+        to.* = try gpa.dupe(u8, name);
+        count += 1;
+    }
+    return copy;
+}

@@ -96,6 +96,10 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "21000",
             .message = "more than one row where only one can be",
         },
+        error.RecursionTooLong => .{
+            .sqlstate = "54000",
+            .message = "a query of WITH RECURSIVE has too many rows, or no end",
+        },
         error.RlsPolicyViolation => .{
             .sqlstate = "42501",
             .message = "the row violates a row security policy",

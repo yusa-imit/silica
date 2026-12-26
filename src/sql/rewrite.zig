@@ -70,11 +70,15 @@ pub fn children(
 
 /// Whether something holds for one of the expressions in `value`. `context.holds` gives null to
 /// be asked about the expressions inside. `enters_queries` is as for `map`. With `holdsFor`, the
-/// context is asked about the types of all other nodes too.
+/// context is asked about the types of all other nodes too, and `holdsForTable` is as `holds` for
+/// the tables of queries.
 pub fn any(context: anytype, comptime T: type, value: T) bool {
     if (T == *const Expr) return context.holds(value) orelse any(context, Expr, value.*);
     if (T == *const ast.SelectStmt and !@TypeOf(context).enters_queries) return false;
     if (@hasDecl(@TypeOf(context), "holdsFor") and context.holdsFor(T)) return true;
+    if (T == *const ast.TableRef and @hasDecl(@TypeOf(context), "holdsForTable")) {
+        if (context.holdsForTable(value)) |holds| return holds;
+    }
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             if (T == []const u8) return false;

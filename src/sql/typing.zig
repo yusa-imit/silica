@@ -18,6 +18,7 @@ const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const rewrite = @import("rewrite.zig");
 const Target = @import("cast.zig").Target;
+const with_query = @import("with_query.zig");
 
 pub const Column = struct {
     /// The table or its alias, for a column inside a query.
@@ -406,19 +407,33 @@ const Typing = struct {
         outer: *const Scope,
     ) Error!void {
         const arena = self.arena.allocator();
-        if (is_recursive and cte.select.set_operation != null) {
-            // The part that does not read the query itself has the types.
-            var first = cte.select.*;
-            first.set_operation = null;
-            try self.ctes.append(arena, .{
-                .name = cte.name,
-                .columns = try self.cteColumns(cte, try self.query(&first, outer)),
-            });
-            _ = try self.query(cte.select, outer);
-            return;
+        if (is_recursive and with_query.mistake(cte) == null and with_query.readsItself(cte)) {
+            return self.addRecursion(cte, outer);
         }
         const columns = try self.cteColumns(cte, try self.query(cte.select, outer));
         try self.ctes.append(arena, .{ .name = cte.name, .columns = columns });
+    }
+
+    /// The part that does not read the query itself has the types.
+    fn addRecursion(
+        self: *Typing,
+        cte: *const ast.CteDefinition,
+        outer: *const Scope,
+    ) Error!void {
+        const arena = self.arena.allocator();
+        const first = try with_query.withoutStep(arena, cte.select);
+        const columns = try self.query(&first, outer);
+        var inner = cte.*;
+        inner.cycle = null;
+        const own = try self.cteColumns(&inner, columns);
+        try self.ctes.append(arena, .{ .name = cte.name, .columns = own });
+        const both = try self.query(cte.select, outer);
+        for (columns, 0..) |column, i| {
+            if (i == both.len) break;
+            // The next run would read another type than this one.
+            if (try Shared.differs(both[i].type, column.type)) return error.TypesDiffer;
+        }
+        self.ctes.items[self.ctes.items.len - 1].columns = try self.cteColumns(cte, both);
     }
 
     fn cteColumns(
@@ -427,17 +442,25 @@ const Typing = struct {
         own: []const Column,
     ) Error![]const Column {
         const arena = self.arena.allocator();
-        const columns = try arena.alloc(Column, own.len + @intFromBool(cte.cycle != null));
+        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
+        const columns = try arena.alloc(Column, own.len + cycle_count);
         for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
             .table = cte.name,
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
             .type = column.type,
         };
-        if (cte.cycle) |cycle| columns[own.len] = .{
-            .table = cte.name,
-            .name = cycle.cycle_column,
-            .type = try self.typeOf(cycle.cycle_value, &.{}),
-        };
+        if (cte.cycle) |cycle| {
+            columns[own.len] = .{
+                .table = cte.name,
+                .name = cycle.cycle_column,
+                .type = try self.typeOf(cycle.cycle_value, &.{}),
+            };
+            if (cycle.path_column) |path| columns[own.len + 1] = .{
+                .table = cte.name,
+                .name = path,
+                .type = arrayOf(plain(.text)),
+            };
+        }
         return columns;
     }
 

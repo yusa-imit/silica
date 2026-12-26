@@ -199,6 +199,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **WITH RECURSIVE goes on to its end.** It stopped after 1000 runs, and gave the rows until then
+  as if they were all. Also:
+  - UNION works in it, and leaves out rows that were there before,
+  - a query that does not name itself gives its rows once, and not 1001 times,
+  - a LIMIT of the statement ends a recursion without an end. If nothing does, it fails with
+    `RecursionTooLong` after `Database.recursion_rows_max` rows, a million at first,
+  - what PostgreSQL refuses is an error: aggregates, more than one reference to the query, and one
+    inside a subquery or an outer join,
+  - CYCLE marks a row that comes again on its own way. It marked every row that was there before.
+    `TO ... DEFAULT ...` can be left out, and `USING path` gives the way.
+- A WITH query that nothing reads does not run, and one without an end of its own can have a LIMIT
+  around it.
 - **Values that share a place have one type**: the arguments of COALESCE, GREATEST and LEAST, the
   results of a CASE, the rows of VALUES, the elements of ARRAY[...], both sides of a UNION, and the
   default of `lag` and `lead`. Each row had a type of its own:

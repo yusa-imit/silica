@@ -676,7 +676,7 @@ silica --tui app.db
 - [ ] Updatable views (single-table, no aggregates)
 - [ ] `WITH CHECK OPTION`
 - [x] Common Table Expressions (`WITH ... AS`)
-- [ ] Recursive CTEs (`WITH RECURSIVE`)
+- [x] Recursive CTEs (`WITH RECURSIVE`)
 - [x] Set operations: `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`
 - [x] `DISTINCT ON` support
 
