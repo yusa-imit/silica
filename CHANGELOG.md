@@ -227,6 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **`UPDATE` and `DELETE` use an index to find their rows.** They read the whole table, so changing one row
+  by its PRIMARY KEY took longer the more rows there were.
 - **A port belongs to one server.** `silica server` started without an error on a port that another
   server already had. The system then gave each client to one of the two, so that what a client wrote
   went to one database or the other. Now the second one says so and ends.

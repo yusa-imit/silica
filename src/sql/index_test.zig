@@ -2,6 +2,8 @@
 //! from PostgreSQL 16.
 
 const std = @import("std");
+const ast = @import("ast.zig");
+const Database = @import("engine.zig").Database;
 const Session = @import("answer_test.zig").Session;
 const allocator = std.testing.allocator;
 const expectError = std.testing.expectError;
@@ -206,4 +208,120 @@ test "a text can be longer than a key" {
     try session.run("DELETE FROM t WHERE id = 2");
     try session.run("INSERT INTO t VALUES (4, '" ++ long ++ "b')");
     try session.expect("SELECT id FROM t WHERE s = '" ++ long ++ "b'", "4");
+}
+
+/// Runs `sql`, with the name of a table in place of each `@`, for a table with indexes and for one
+/// without. Both must do the same.
+fn runForBoth(session: *Session, sql: []const u8) !void {
+    errdefer std.log.err("{s}", .{sql});
+    const indexed = try std.mem.replaceOwned(u8, allocator, sql, "@", "indexed");
+    defer allocator.free(indexed);
+    const plain = try std.mem.replaceOwned(u8, allocator, sql, "@", "plain");
+    defer allocator.free(plain);
+    const expected = session.run(plain);
+    try std.testing.expectEqual(expected, session.run(indexed));
+    try session.expect("SELECT * FROM indexed EXCEPT SELECT * FROM plain", "");
+    try session.expect("SELECT * FROM plain EXCEPT SELECT * FROM indexed", "");
+}
+
+const changes = [_][]const u8{
+    "UPDATE @ SET v = 1000 WHERE id = 5",
+    "UPDATE @ SET v = v + 1 WHERE 6 = id",
+    "UPDATE @ SET v = 1001 WHERE id = '7'",
+    "UPDATE @ SET v = 1002 WHERE id = 7.5",
+    "UPDATE @ SET v = 1003 WHERE id = NULL",
+    "UPDATE @ SET v = 1004 WHERE id = 8 AND id = 9",
+    "UPDATE @ SET v = 1005 WHERE id = 8 OR id = 9",
+    "UPDATE @ SET v = 1006 WHERE a = 3 AND v > 10",
+    "UPDATE @ SET v = 1007 WHERE a = 3 AND b = 'n1'",
+    "UPDATE @ SET v = 1008 WHERE b = 'n2'",
+    "UPDATE @ SET v = 1009 WHERE NOT id = 11",
+    "UPDATE @ SET v = 1010 WHERE id = 100",
+    // The new key is one that the condition finds, too.
+    "UPDATE @ SET a = a + 1 WHERE a = 2",
+    "UPDATE @ SET a = a + 1 WHERE a = 3",
+    "UPDATE @ SET id = id + 1000 WHERE id = 12",
+    "UPDATE @ SET v = -1 WHERE id = 12",
+    "UPDATE @ SET v = -2 WHERE id = 1012",
+    "UPDATE @ SET v = (SELECT max(v) FROM @) WHERE id = 13",
+    "DELETE FROM @ WHERE id = 16",
+    "DELETE FROM @ WHERE id = 16",
+    "DELETE FROM @ WHERE a = 1 AND b = 'n3'",
+    "DELETE FROM @ WHERE a = 4 AND id = 19",
+    "INSERT INTO @ VALUES (16, 16, 4, 'n3', NULL)",
+    "UPDATE @ SET v = 16 WHERE id = 16",
+    "DELETE FROM @ WHERE a = 0",
+};
+
+fn indexedAndPlain() !Session {
+    var session: Session = try .init(&.{
+        "CREATE TABLE indexed (row INTEGER, id INTEGER PRIMARY KEY, a INTEGER, b TEXT, v INTEGER)",
+        "CREATE TABLE plain (row INTEGER, id INTEGER, a INTEGER, b TEXT, v INTEGER)",
+        "CREATE INDEX i_ab ON indexed (a, b)",
+        "CREATE INDEX i_b ON indexed (b)",
+    });
+    errdefer session.deinit();
+    var buffer: [128]u8 = undefined;
+    for (1..61) |i| {
+        try runForBoth(&session, try std.fmt.bufPrint(
+            &buffer,
+            "INSERT INTO @ VALUES ({d}, {d}, {d}, 'n{d}', {d})",
+            .{ i, i, i % 5, i % 7, i * 3 },
+        ));
+    }
+    return session;
+}
+
+test "UPDATE and DELETE change the same rows with an index as without one" {
+    var session = try indexedAndPlain();
+    defer session.deinit();
+    for (changes) |sql| try runForBoth(&session, sql);
+}
+
+test "UPDATE and DELETE change the same rows with an index inside a transaction" {
+    for ([_][]const u8{ "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE" }) |level| {
+        errdefer std.log.err("{s}", .{level});
+        var session = try indexedAndPlain();
+        defer session.deinit();
+        var buffer: [128]u8 = undefined;
+        try session.run(try std.fmt.bufPrint(&buffer, "BEGIN ISOLATION LEVEL {s}", .{level}));
+        for (changes, 0..) |sql, i| {
+            if (i % 5 == 0) try session.run("SAVEPOINT s");
+            try runForBoth(&session, sql);
+            if (i % 5 == 3) try session.run("ROLLBACK TO SAVEPOINT s");
+            if (i % 5 == 4) try session.run("RELEASE SAVEPOINT s");
+        }
+        try session.run("COMMIT");
+        try runForBoth(&session, "UPDATE @ SET v = 0 WHERE id = 20");
+        try runForBoth(&session, "DELETE FROM @ WHERE b = 'n4'");
+    }
+}
+
+test "UPDATE and DELETE by key read no other row" {
+    var session = try indexedAndPlain();
+    defer session.deinit();
+    const db = &session.db;
+    var table = try db.catalog.getTable("indexed");
+    defer table.deinit(allocator);
+    const id: ast.Expr = .{ .column_ref = .{ .name = "id" } };
+    const five: ast.Expr = .{ .integer_literal = 5 };
+    const condition: ast.Expr = .{ .binary_op = .{ .op = .equal, .left = &id, .right = &five } };
+    var scan: Database.RowScan = undefined;
+    try scan.initFor(db, &table, &condition);
+    defer scan.deinit();
+    const stored = (try scan.next()).?;
+    try std.testing.expectEqual(5, stored.values[0].integer);
+    try std.testing.expectEqual(null, try scan.next());
+}
+
+test "UPDATE of a view whose column has the name of another column" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO t VALUES (1, 2), (2, 1), (3, 3)",
+        "CREATE VIEW w AS SELECT a AS id, id AS a FROM t",
+        "UPDATE w SET a = 20 WHERE id = 1",
+        "DELETE FROM w WHERE id = 3",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id, a FROM t ORDER BY id", "1|2;20|1");
 }
