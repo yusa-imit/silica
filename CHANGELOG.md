@@ -199,6 +199,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **Values that share a place have one type**: the arguments of COALESCE, GREATEST and LEAST, the
+  results of a CASE, the rows of VALUES, the elements of ARRAY[...], both sides of a UNION, and the
+  default of `lag` and `lead`. Each row had a type of its own:
+  - `greatest(d, '2024-01-01')` compared a date with a text and took the wrong one, and
+    `ORDER BY coalesce(d, '2024-01-01')` put the dates and the texts apart,
+  - `coalesce(n, 1) / 2` divided integers in the rows where a NUMERIC `n` is NULL, and gave 0.
+  Types that have nothing in common, as in `coalesce(d, 5)`, are an error.
+- `nullif(d, '2023-1-1')` and `nullif(n, '5')` were never NULL, because they compared with a text.
 - **Values that are equal are one value everywhere.** 1.5 and 1.50, '1 day' and '24:00:00', and 0 and
   -0 were equal in `=`, and two values for everything that looks for their bytes:
   - a UNIQUE or PRIMARY KEY column let both in,

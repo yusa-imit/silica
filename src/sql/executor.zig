@@ -3271,11 +3271,14 @@ fn evalBuiltin(
         defer val1.free(allocator);
         const val2 = try evalExpr(io, allocator, fc.args[1], row, catalog);
         defer val2.free(allocator);
-        // Return NULL if values are equal, otherwise return first value
-        const cmp = val1.compare(val2);
-        if (cmp == .eq) {
-            return .null_value;
-        }
+        if (val1 == .null_value or val2 == .null_value) return val1.dupe(allocator);
+        const is_equal = try compareOperands(
+            allocator,
+            .equal,
+            .{ .value = val1, .expr = fc.args[0] },
+            .{ .value = val2, .expr = fc.args[1] },
+        ) orelse false;
+        if (is_equal) return .null_value;
         return val1.dupe(allocator) catch return EvalError.OutOfMemory;
     }
     if (std.ascii.eqlIgnoreCase(fc.name, "greatest")) {
@@ -7515,6 +7518,8 @@ pub const SetOpOp = struct {
     left: RowIterator,
     right: RowIterator,
     op: ast.SetOpType,
+    /// As in `ast.SetOperation`.
+    types: []const ?ast.TypeName = &.{},
     /// Phase: true = reading from left, false = reading from right
     reading_left: bool = true,
     /// For deduplication (UNION, INTERSECT, EXCEPT):
@@ -7544,12 +7549,33 @@ pub const SetOpOp = struct {
         return value_key.ofRow(self.allocator, row.values);
     }
 
+    fn nextLeft(self: *SetOpOp) ExecError!?Row {
+        var row = try self.left.next() orelse return null;
+        errdefer row.deinit();
+        try self.shareTypes(&row);
+        return row;
+    }
+
+    /// Give the values of a row the types that they share with the other side.
+    fn shareTypes(self: *SetOpOp, row: *Row) ExecError!void {
+        if (self.types.len == 0) return;
+        for (row.values, self.types) |*value, maybe_type| {
+            const type_name = maybe_type orelse continue;
+            const target: cast.Target = .fromAst(type_name.data_type, type_name.modifier);
+            if (value.* == .null_value or cast.isOfType(value.*, target.column_type)) continue;
+            const converted = try cast.cast(row.allocator, value.*, target, .assignment);
+            value.free(row.allocator);
+            value.* = converted;
+        }
+    }
+
     /// Materialize all rows from the right side into a hash set.
     fn materializeRight(self: *SetOpOp) !void {
         var right_set = std.StringHashMapUnmanaged(void).empty;
-        while (try self.right.next()) |*r| {
-            var row = r.*;
+        while (try self.right.next()) |right| {
+            var row = right;
             defer row.deinit();
+            try self.shareTypes(&row);
             const key = try self.rowKey(&row);
             self.allocated_keys.append(self.allocator, key) catch return ExecError.OutOfMemory;
             right_set.put(self.allocator, key, {}) catch return ExecError.OutOfMemory;
@@ -7576,7 +7602,7 @@ pub const SetOpOp = struct {
 
     fn nextUnionAll(self: *SetOpOp) ExecError!?Row {
         if (self.reading_left) {
-            if (try self.left.next()) |row| return row;
+            if (try self.nextLeft()) |row| return row;
             self.reading_left = false;
         }
         return self.nextRight();
@@ -7591,13 +7617,15 @@ pub const SetOpOp = struct {
         };
         row.allocator.free(row.columns);
         row.columns = names;
+        errdefer row.deinit();
+        try self.shareTypes(&row);
         return row;
     }
 
     fn nextUnion(self: *SetOpOp) ExecError!?Row {
         // Read from left, then right, skipping duplicates
         while (self.reading_left) {
-            var row = try self.left.next() orelse {
+            var row = try self.nextLeft() orelse {
                 self.reading_left = false;
                 break;
             };
@@ -7650,7 +7678,7 @@ pub const SetOpOp = struct {
     fn nextIntersect(self: *SetOpOp) ExecError!?Row {
         const rs = self.right_set orelse return null;
         while (true) {
-            var row = try self.left.next() orelse return null;
+            var row = try self.nextLeft() orelse return null;
             const key = self.rowKey(&row) catch {
                 row.deinit();
                 return ExecError.OutOfMemory;
@@ -7684,7 +7712,7 @@ pub const SetOpOp = struct {
     fn nextExcept(self: *SetOpOp) ExecError!?Row {
         const rs = self.right_set orelse return null;
         while (true) {
-            var row = try self.left.next() orelse return null;
+            var row = try self.nextLeft() orelse return null;
             const key = self.rowKey(&row) catch {
                 row.deinit();
                 return ExecError.OutOfMemory;

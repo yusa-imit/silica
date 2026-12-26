@@ -1762,7 +1762,12 @@ pub const Database = struct {
 
         // 4. Plan → Logical plan
         var planner = Planner.init(arena, schema_provider);
-        const logical_plan = planner.plan(stmt) catch |err| {
+        const typed = self.withSharedTypes(arena, stmt) catch |err| {
+            arena.deinit();
+            allocator.destroy(arena);
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
+        };
+        const logical_plan = planner.plan(typed) catch |err| {
             arena.deinit();
             allocator.destroy(arena);
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
@@ -1853,12 +1858,8 @@ pub const Database = struct {
         @memset(parameters, .{ .column_type = .untyped });
         @memcpy(parameters[0..given.len], given);
         const schema = self.schemaProvider();
-        return typing.describe(arena, &self.catalog, schema, stmt, parameters) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.StatementTooComplex => error.AnalysisError,
-            };
-        };
+        return typing.describe(arena, &self.catalog, schema, stmt, parameters) catch |err|
+            return typingError(err);
     }
 
     /// Count parameter placeholders (?, $N) in an AST using max index approach.
@@ -2480,7 +2481,8 @@ pub const Database = struct {
         _ = try self.advanceStatementCid();
         const gpa = arena.allocator();
         var planner = Planner.init(arena, self.schemaProvider());
-        const plan = planner.plan(query) catch return EngineError.PlanError;
+        const typed = try self.withSharedTypes(arena, query);
+        const plan = planner.plan(typed) catch return EngineError.PlanError;
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
         const found = try self.readQuery(arena, optimized);
@@ -3640,7 +3642,8 @@ pub const Database = struct {
         };
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
-        const view_plan = plnr.plan(.{ .select = view_select }) catch return EngineError.PlanError;
+        const typed = try self.withSharedTypes(&view_arena, .{ .select = view_select });
+        const view_plan = plnr.plan(typed) catch return EngineError.PlanError;
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
 
@@ -4979,6 +4982,7 @@ pub const Database = struct {
         const right = try self.buildIterator(set_op.right, try self.childChain(ops));
         const set_op_op = self.allocator.create(SetOpOp) catch return EngineError.OutOfMemory;
         set_op_op.* = SetOpOp.init(self.allocator, left, right, set_op.op);
+        set_op_op.types = set_op.types;
         ops.set_op = set_op_op;
         return set_op_op.iterator();
     }
@@ -5070,14 +5074,14 @@ pub const Database = struct {
         var generated: std.ArrayList(GeneratedColumn) = .empty;
         if (command.kind != .delete) for (table.columns, 0..) |column, i| {
             if (column.default_expr.len > 0) {
-                defaults[i] = try parseStoredExpr(arena, column.default_expr);
+                defaults[i] = try self.storedExpr(arena, &table, &.{}, column.default_expr);
             }
             if (column.flags.has_check and column.check_expr.len > 0) {
-                const expr = try parseStoredExpr(arena, column.check_expr);
+                const expr = try self.storedExpr(arena, &table, &.{}, column.check_expr);
                 try checks.append(arena.allocator(), expr);
             }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
-                const expr = try parseStoredExpr(arena, column.generated_expr);
+                const expr = try self.storedExpr(arena, &table, &.{}, column.generated_expr);
                 try generated.append(arena.allocator(), .{ .index = @intCast(i), .expr = expr });
             }
         };
@@ -5407,6 +5411,35 @@ pub const Database = struct {
             return EngineError.ParseError;
         defer parser.deinit();
         return parser.parseExpr(0) catch EngineError.ParseError;
+    }
+
+    /// As `parseStoredExpr`, for an expression that reads the columns of `table`, also as those of
+    /// `row_names`.
+    pub fn storedExpr(
+        self: *Database,
+        arena: *AstArena,
+        table: *const catalog_mod.TableInfo,
+        row_names: []const []const u8,
+        sql: []const u8,
+    ) EngineError!*const ast_mod.Expr {
+        const expr = try parseStoredExpr(arena, sql);
+        var columns: std.ArrayList(typing.Column) = .empty;
+        for (table.columns) |*column| {
+            const target: cast.Target = .ofColumn(column);
+            try columns.append(arena.allocator(), .{
+                .table = table.name,
+                .name = column.name,
+                .type = target,
+            });
+            for (row_names) |name| try columns.append(arena.allocator(), .{
+                .table = name,
+                .name = column.name,
+                .type = target,
+            });
+        }
+        const schema = self.schemaProvider();
+        return typing.shareTypesIn(arena, &self.catalog, schema, expr, columns.items) catch |err|
+            return typingError(err);
     }
 
     /// The start of the bytes of a row that this statement writes.
@@ -6828,22 +6861,24 @@ pub const Database = struct {
         const flags = column.flags;
         if (flags.primary_key) return EngineError.AnalysisError; // Not supported.
         const index: u16 = @intCast(table.columns.len);
-        const added: AddedColumn = .{
-            .index = index,
-            .default = try self.checkedDefault(arena, definition),
-            .generated = if (flags.is_generated)
-                try parseStoredExpr(arena, column.generated_expr)
-            else
-                null,
-            .check = if (flags.has_check) try parseStoredExpr(arena, column.check_expr) else null,
-        };
-
         var altered = table.*;
         altered.columns = try std.mem.concat(
             gpa,
             catalog_mod.ColumnInfo,
             &.{ table.columns, &.{column} },
         );
+        const added: AddedColumn = .{
+            .index = index,
+            .default = try self.checkedDefault(arena, definition),
+            .generated = if (flags.is_generated)
+                try self.storedExpr(arena, table, &.{}, column.generated_expr)
+            else
+                null,
+            .check = if (flags.has_check)
+                try self.storedExpr(arena, &altered, &.{}, column.check_expr)
+            else
+                null,
+        };
         if (flags.unique) {
             const unique: catalog_mod.IndexInfo = .{
                 .column_name = column.name,
@@ -7448,7 +7483,16 @@ pub const Database = struct {
         outer_row: *const Row,
         count: executor_mod.SubqueryEvaluator.Rows,
     ) executor_mod.EvalError!Value {
-        var subquery: Subquery = try .open(ptr, stmt.*, outer_row);
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        var arena: AstArena = .init(gpa);
+        defer arena.deinit();
+        // The statement around a subquery has given it its types already.
+        const is_function = count == .any_number;
+        const query = if (is_function)
+            db.bodyWithSharedTypes(&arena, stmt, outer_row) catch |err| return subqueryError(err)
+        else
+            stmt.*;
+        var subquery: Subquery = try .open(ptr, query, outer_row);
         defer subquery.close();
         const value: Value = value: {
             var row = try subquery.next() orelse return .null_value;
@@ -8180,7 +8224,8 @@ pub const Database = struct {
                 if (an.hasErrors()) return EngineError.AnalysisError;
 
                 var plnr = Planner.init(arena.?, provider);
-                const plan = plnr.plan(ex.stmt.*) catch return EngineError.PlanError;
+                const typed = try self.withSharedTypes(arena.?, ex.stmt.*);
+                const plan = plnr.plan(typed) catch return EngineError.PlanError;
 
                 var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
                 const optimized = opt.optimize(plan) catch return EngineError.PlanError;
@@ -8288,9 +8333,54 @@ pub const Database = struct {
     fn planOf(self: *Database, arena: *AstArena, stmt: ast_mod.Stmt) EngineError!LogicalPlan {
         try self.checkStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
-        const plan = planner.plan(stmt) catch return EngineError.PlanError;
+        const typed = try self.withSharedTypes(arena, stmt);
+        const plan = planner.plan(typed) catch return EngineError.PlanError;
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         return optimizer.optimize(plan) catch EngineError.PlanError;
+    }
+
+    fn withSharedTypes(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+    ) EngineError!ast_mod.Stmt {
+        const schema = self.schemaProvider();
+        return typing.shareTypes(arena, &self.catalog, schema, stmt, &.{}) catch |err|
+            return typingError(err);
+    }
+
+    /// As `withSharedTypes`, for the body of a function, which reads its parameters from a row.
+    fn bodyWithSharedTypes(
+        self: *Database,
+        arena: *AstArena,
+        body: *const ast_mod.SelectStmt,
+        parameters: *const Row,
+    ) EngineError!ast_mod.SelectStmt {
+        const columns = try arena.allocator().alloc(typing.Column, parameters.values.len);
+        for (columns, parameters.columns, parameters.values) |*column, name, value| {
+            const dot = std.mem.findScalar(u8, name, '.');
+            column.* = .{
+                .table = if (dot) |at| name[0..at] else "",
+                .name = if (dot) |at| name[at + 1 ..] else name,
+                .type = if (value == .null_value)
+                    .{ .column_type = .untyped }
+                else
+                    .ofValue(value),
+            };
+        }
+        const schema = self.schemaProvider();
+        const stmt: ast_mod.Stmt = .{ .select = body.* };
+        const typed = typing.shareTypes(arena, &self.catalog, schema, stmt, columns) catch |err|
+            return typingError(err);
+        return typed.select;
+    }
+
+    fn typingError(err: typing.Error) EngineError {
+        return switch (err) {
+            error.OutOfMemory => EngineError.OutOfMemory,
+            error.StatementTooComplex => EngineError.AnalysisError,
+            error.TypesDiffer => EngineError.TypeMismatch,
+        };
     }
 
     /// Runs a query, or a statement that changes rows, as a part of the statement that is running.

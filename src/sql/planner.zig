@@ -241,6 +241,8 @@ pub const PlanNode = union(enum) {
         op: ast.SetOpType,
         left: *const PlanNode,
         right: *const PlanNode,
+        /// As in `ast.SetOperation`.
+        types: []const ?ast.TypeName = &.{},
     };
 
     pub const Scan = struct {

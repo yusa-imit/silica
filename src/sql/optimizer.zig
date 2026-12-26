@@ -651,6 +651,7 @@ pub const Optimizer = struct {
             .op = set_op.op,
             .left = opt_left,
             .right = opt_right,
+            .types = set_op.types,
         } });
     }
 

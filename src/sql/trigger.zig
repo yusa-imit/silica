@@ -113,7 +113,7 @@ pub const Triggers = struct {
         for (stored) |*info| {
             if (!info.enabled or !events.has(info)) continue;
             const condition: ?*const Expr = if (info.when_condition) |sql|
-                try Database.parseStoredExpr(arena, sql)
+                try conditionOf(db, arena, table, sql)
             else
                 null;
             try items.append(gpa, .{
@@ -125,6 +125,21 @@ pub const Triggers = struct {
             });
         }
         return .{ .db = db, .names = names, .items = items.items };
+    }
+
+    /// WHEN of a trigger. The triggers of a view do not run, and its columns are not needed.
+    fn conditionOf(
+        db: *Database,
+        arena: *ast.AstArena,
+        table: []const u8,
+        sql: []const u8,
+    ) EngineError!*const Expr {
+        const info = db.catalog.getTable(table) catch |err| switch (err) {
+            error.TableNotFound => return Database.parseStoredExpr(arena, sql),
+            else => return EngineError.StorageError,
+        };
+        defer info.deinit(db.allocator);
+        return db.storedExpr(arena, &info, &.{ "new", "old" }, sql);
     }
 
     /// Before the statement looks for its rows.
