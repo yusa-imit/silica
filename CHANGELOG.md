@@ -206,6 +206,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
+- **A port belongs to one server.** `silica server` started without an error on a port that another
+  server already had. The system then gave each client to one of the two, so that what a client wrote
+  went to one database or the other. Now the second one says so and ends.
 - **Constraints are kept.** v1.0.x took these and then did nothing:
   - `UNIQUE` after a column, `UNIQUE (a, b)` and `PRIMARY KEY (a, b)`, also with one column,
   - `CHECK` after the columns, and the second `CHECK` of a column,

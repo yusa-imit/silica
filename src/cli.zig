@@ -91,6 +91,9 @@ fn runServer(
     }) catch |err| {
         printError(stderr, switch (err) {
             error.FileLocked => describeOpenError(err),
+            error.AddressInUse => "Another server listens on this port",
+            error.AddressUnavailable => "This machine does not have the address",
+            error.AccessDenied => "Access to the port or to the database is denied",
             else => "Failed to initialize server",
         });
         stderr.flush() catch {};
