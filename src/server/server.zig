@@ -27,7 +27,9 @@ pub const Server = struct {
     allocator: Allocator,
     address: net.IpAddress,
     listener: net.Server,
+    /// Each connection has a session of its own on it.
     database: *Database,
+    environ_map: ?*const std.process.Environ.Map,
     running: bool,
     max_connections: usize,
     active_connections: std.atomic.Value(usize),
@@ -43,7 +45,7 @@ pub const Server = struct {
         max_connections: usize = 100,
         database_path: []const u8,
         auth_method: auth.AuthMethod = .trust, // Default to trust for development
-        /// Passed to `Database.open` to find the per-user config file.
+        /// To find the per-user config file. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
     };
 
@@ -84,6 +86,7 @@ pub const Server = struct {
             .address = listener.socket.address,
             .listener = listener,
             .database = database,
+            .environ_map = config.environ_map,
             .running = false,
             .max_connections = config.max_connections,
             .active_connections = std.atomic.Value(usize).init(0),
@@ -204,10 +207,18 @@ pub const Server = struct {
         defer self.allocator.free(startup_info.user);
         defer self.allocator.free(startup_info.database);
 
+        var session = self.database.openSession(self.allocator, .{
+            .environ_map = self.environ_map,
+        }) catch |err| {
+            log.warn("cannot open a session: {t}", .{err});
+            return;
+        };
+        defer session.close();
+
         // Create a connection handler with authenticated user
         var conn = Connection.init(
             self.allocator,
-            self.database,
+            &session,
             startup_info.user,
             startup_info.database,
         ) catch |err| {

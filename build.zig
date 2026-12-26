@@ -199,6 +199,14 @@ pub fn build(b: *std.Build) void {
     const postgres_test_step = b.step("test-postgres", "Compare random statements with PostgreSQL");
     postgres_test_step.dependOn(&compare_postgres.step);
 
+    // The server as psql and the drivers use it. Needs Python 3, and psql and libpq of PostgreSQL.
+    const run_clients = b.addSystemCommand(&.{"python3"});
+    run_clients.addFileArg(b.path("tests/server/clients.py"));
+    run_clients.addArtifactArg(cli_exe);
+    run_clients.addPassthruArgs();
+    const clients_test_step = b.step("test-clients", "Use the server through libpq and psql");
+    clients_test_step.dependOn(&run_clients.step);
+
     // Statements of SQLite's collection, with their answers. Needs Python 3 and the network.
     const run_sqllogictest = b.addSystemCommand(&.{"python3"});
     run_sqllogictest.addFileArg(b.path("tests/postgres/sqllogictest.py"));

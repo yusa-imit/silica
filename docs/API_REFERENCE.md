@@ -104,6 +104,28 @@ defer db.close();
 
 ---
 
+### Database.openSession()
+
+Opens one more session on the same database, for example for another thread.
+
+```zig
+pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database
+```
+
+The new `Database` has transactions and settings of its own. It sees what the others have committed, and
+none of them waits to read. This also works for `:memory:` and with `exclusive = true`. Of the options,
+only `lock_timeout_ms` and `environ_map` have an effect. Each session has to be closed, in any order.
+
+The allocator of the first session has to be safe for all threads that have one.
+
+**Example:**
+```zig
+var other = try db.openSession(allocator, .{});
+defer other.close();
+```
+
+---
+
 ### Database.close()
 
 Closes the database, flushing pending writes and releasing resources.
@@ -558,25 +580,24 @@ switch (value) {
 
 ```zig
 pub const IsolationLevel = enum {
-    read_uncommitted,  // No isolation (dirty reads allowed)
-    read_committed,    // Per-statement snapshot (prevents dirty reads)
-    repeatable_read,   // Per-transaction snapshot (prevents non-repeatable reads)
-    serializable,      // SSI conflict detection (prevents all anomalies)
+    read_committed,    // Each statement reads the last commit
+    repeatable_read,   // All statements read the commit that was the last one at BEGIN
+    serializable,      // The same as repeatable_read
 };
 ```
 
-**Guarantees:**
+**What each level does:**
 
-| Level | Dirty Read | Non-Repeatable Read | Phantom Read | Write Skew | Lost Update |
-|-------|-----------|---------------------|--------------|------------|-------------|
-| READ UNCOMMITTED | ❌ Allowed | ❌ Allowed | ❌ Allowed | ❌ Allowed | ❌ Allowed |
-| READ COMMITTED | ✅ Prevented | ❌ Allowed | ❌ Allowed | ❌ Allowed | ⚠️ Use SELECT FOR UPDATE |
-| REPEATABLE READ | ✅ Prevented | ✅ Prevented | ❌ Allowed | ❌ Allowed | ⚠️ Use SELECT FOR UPDATE |
-| SERIALIZABLE | ✅ Prevented | ✅ Prevented | ✅ Prevented | ✅ Prevented | ✅ Prevented |
+| | READ COMMITTED | REPEATABLE READ, SERIALIZABLE |
+|---|---|---|
+| Sees changes that are not committed | Never | Never |
+| Two SELECTs can see different commits | Yes, until the transaction changes something | No |
+| `UPDATE t SET n = n + 1` can lose the change of another session | No | No |
+| A number that the program reads, changes and writes back can lose one | Yes, without SELECT ... FOR UPDATE | No |
+| Fails with `SerializationFailure` | Never | At its first change, if anybody has committed a change since BEGIN |
 
-**Known Issues:**
-- **Issue #16**: Lost Update in READ COMMITTED — `UPDATE SET col = col + 1` may lose concurrent updates (workaround: use REPEATABLE READ or SELECT FOR UPDATE)
-- **Issue #15**: SSI not fully implemented — SERIALIZABLE may miss some write skew anomalies
+From its first change or SELECT ... FOR UPDATE on, a transaction is the only one that can change
+something, and it reads the newest state. The others go on reading what is committed.
 
 ---
 

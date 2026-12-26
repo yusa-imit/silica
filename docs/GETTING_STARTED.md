@@ -262,11 +262,11 @@ too.
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
 always text. A parameter of the type `timestamptz` is taken in UTC.
 
-**Transactions.** INSERT, UPDATE, DELETE and MERGE between two Sync messages are one transaction, as
-are the statements of one simple query, so an error undoes all of them. Without a BEGIN, CREATE, ALTER
-and DROP are saved at once in the extended protocol. After one, ROLLBACK takes them back too. While a
-client has a transaction open, the statements of the others wait up to five seconds and then fail with
-SQLSTATE 55P03.
+**Transactions.** Each connection is a session with transactions and settings of its own. It reads what
+is committed and never waits for that. Only one transaction at a time can change something: while it is
+open, the changes of the other clients wait up to five seconds and then fail with SQLSTATE 55P03. The
+statements between two Sync messages are one transaction, as are those of one simple query, so an error
+undoes all of them.
 
 **Not there yet:**
 - The tables of `pg_catalog` and `information_schema`. `\d` in psql and tools that look up tables do
@@ -291,8 +291,10 @@ open the database in the shell and use `.backup`.
 
 - **`error.FileLocked`**, or "Another process has the database open": a file can be open once at a time.
   To use a database from several programs, run the server and connect to it.
-- **A statement waits and then fails with 55P03**: another client of the server has a transaction open.
-  Try again, and keep transactions short.
+- **A statement waits and then fails with 55P03**: another client has changed something and not ended
+  its transaction. Try again, and keep transactions short.
+- **40001**: a transaction of the level REPEATABLE READ or SERIALIZABLE has read something, and then
+  another one has committed a change. Run the transaction again from BEGIN on.
 - **`UnsupportedVersion`**: a newer version of Silica has written the file. Version 1 says `InvalidMagic`.
 - **`Corrupted`** or `InvalidMagic`: the file is not a Silica database, or it is damaged.
 - **`PathAlreadyExists`**: a file of version 1 is kept as `mydb.db-v1` when it gets the new format, but

@@ -78,6 +78,9 @@ jobs:
       - name: Compare random statements with PostgreSQL
         run: timeout 1200 zig build test-postgres -Doptimize=ReleaseSafe -- --seeds 1-400
 
+      - name: Use the server through libpq and psql
+        run: timeout 600 zig build test-clients -Doptimize=ReleaseSafe
+
       - name: Run files of sqllogictest
         run: timeout 600 zig build test-sqllogictest -Doptimize=ReleaseSafe
 

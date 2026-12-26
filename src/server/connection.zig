@@ -87,6 +87,8 @@ const Command = enum {
     begin,
     commit,
     rollback,
+    /// SAVEPOINT and RELEASE, which need a transaction that the client has begun.
+    savepoint,
     /// Forgets prepared statements, which only the connection knows.
     deallocate,
     other,
@@ -114,14 +116,8 @@ const Command = enum {
             .kw_begin => .begin,
             .kw_commit => .commit,
             .kw_rollback => .rollback,
+            .kw_savepoint, .kw_release => .savepoint,
             else => .other,
-        };
-    }
-
-    fn changesRows(self: Command) bool {
-        return switch (self) {
-            .insert, .update, .delete, .merge => true,
-            else => false,
         };
     }
 
@@ -141,7 +137,7 @@ const Command = enum {
             .commit => "COMMIT",
             .rollback => "ROLLBACK",
             .deallocate => "DEALLOCATE",
-            .other => message,
+            .savepoint, .other => message,
         };
         try (wire.CommandComplete{ .tag = tag }).write(writer);
     }
@@ -149,16 +145,12 @@ const Command = enum {
 
 pub const Connection = struct {
     allocator: Allocator,
+    /// The session of this connection. No other connection uses it.
     db: *Database,
-    /// See `endStatement`. If this is not `idle`, the open transaction of `db` is the one of this
-    /// connection.
-    transaction_status: wire.TransactionStatus = .idle,
     /// Whether the open transaction ends with the next Sync, because the client did not begin it.
     is_implicit: bool = false,
     /// Whether an error has put all messages up to the next Sync out of effect.
     awaits_sync: bool = false,
-    /// How long a statement waits for the transaction of another connection to end.
-    transaction_wait_ms: u32 = 5000,
     statements: std.StringHashMapUnmanaged(Statement) = .empty,
     portals: std.StringHashMapUnmanaged(Portal) = .empty,
     session: SessionState,
@@ -204,8 +196,8 @@ pub const Connection = struct {
 
     /// Answers a message. Returns false if the client ends the connection with it.
     ///
-    /// `writer` must collect the response in memory. The database is held while rows are
-    /// written to it, so a socket would make every connection wait for the slowest client.
+    /// `writer` must collect the response in memory. A transaction can be open while rows are
+    /// written to it, so with a socket the other connections could wait for a slow client.
     pub fn handleMessage(
         self: *Connection,
         message_type: u8,
@@ -261,13 +253,12 @@ pub const Connection = struct {
     pub fn handleSimpleQuery(self: *Connection, message: wire.Query, writer: *Writer) !void {
         self.close(&self.statements, "");
         self.endImplicit() catch |err| try writeError(writer, err);
-        const is_block = self.transaction_status == .idle and isTransactionBlock(message.query);
+        const is_block = self.db.current_txn == null and isTransactionBlock(message.query);
         self.runSimpleQuery(message.query, is_block, writer) catch |err| {
             if (is_block) self.rollBackOpenTransaction();
             try writeError(writer, err);
         };
-        if (self.transaction_status == .idle) self.closeAll(&self.portals);
-        try (wire.ReadyForQuery{ .status = self.transaction_status }).write(writer);
+        try self.writeReady(writer);
     }
 
     pub fn handleParse(self: *Connection, message: wire.Parse, writer: *Writer) !void {
@@ -317,8 +308,13 @@ pub const Connection = struct {
     pub fn handleSync(self: *Connection, writer: *Writer) !void {
         self.awaits_sync = false;
         self.endImplicit() catch |err| try writeError(writer, err);
-        if (self.transaction_status == .idle) self.closeAll(&self.portals);
-        try (wire.ReadyForQuery{ .status = self.transaction_status }).write(writer);
+        try self.writeReady(writer);
+    }
+
+    fn writeReady(self: *Connection, writer: *Writer) !void {
+        const status = self.transactionStatus();
+        if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
+        try (wire.ReadyForQuery{ .status = status }).write(writer);
     }
 
     /// Tells the client about an error in the extended protocol.
@@ -330,40 +326,14 @@ pub const Connection = struct {
 
     // ── Transactions ──
 
-    /// Take the database for one statement. Its rows are read from the buffer pool that all
-    /// connections share, so the caller holds the database until the result is closed.
-    ///
-    /// The connections also share the only transaction that a `Database` can have. While another
-    /// one has it, a statement of this one would become a part of it: it would report success, and
-    /// go away if the other client rolls back or disconnects. So it waits.
-    fn beginStatement(self: *Connection) !Database.Exclusive {
-        const io = self.db.io;
-        const start = Io.Clock.awake.now(io);
-        while (true) {
-            const db = self.db.acquire();
-            if (self.transaction_status != .idle or self.db.current_txn == null) return db;
-            db.release();
-            const waited_ms = start.untilNow(io, .awake).toMilliseconds();
-            if (waited_ms >= self.transaction_wait_ms) return error.TransactionInProgress;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-    }
-
-    /// Note whether the statement has begun or ended a transaction. Call it before the client gets
-    /// the answer, which tells it too.
-    fn endStatement(self: *Connection) void {
-        self.transaction_status = if (self.db.current_txn == null)
-            .idle
-        else if (self.db.isTransactionFailed())
-            .failed_transaction
-        else
-            .in_transaction;
-        if (self.transaction_status == .idle) self.is_implicit = false;
+    fn transactionStatus(self: *const Connection) wire.TransactionStatus {
+        if (self.db.current_txn == null) return .idle;
+        return if (self.db.isTransactionFailed()) .failed_transaction else .in_transaction;
     }
 
     /// Roll back what nobody can commit any more, such as the transaction of a client that is gone.
     fn rollBackOpenTransaction(self: *Connection) void {
-        if (self.transaction_status == .idle) return;
+        if (self.db.current_txn == null) return;
         self.runWithoutAnswer("ROLLBACK") catch |err| {
             log.warn("cannot roll back a transaction: {t}", .{err});
         };
@@ -378,11 +348,7 @@ pub const Connection = struct {
     }
 
     fn runWithoutAnswer(self: *Connection, sql: []const u8) !void {
-        const db = try self.beginStatement();
-        defer db.release();
-        const outcome = db.execSQL(sql);
-        self.endStatement();
-        var result = try outcome;
+        var result = try self.db.execSQL(sql);
         result.close(self.allocator);
     }
 
@@ -444,11 +410,7 @@ pub const Connection = struct {
             try self.deallocate(sql);
             return command.writeTag(writer, 0, "");
         }
-        const db = try self.beginStatement();
-        defer db.release();
-        const outcome = db.execSQL(sql);
-        self.endStatement();
-        var result = try outcome;
+        var result = try self.db.execSQL(sql);
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
 
@@ -458,7 +420,7 @@ pub const Connection = struct {
         if (command == .explain) {
             row_count = try writeExplanation(arena.allocator(), result.message, writer);
         } else if (result.rows != null) {
-            const description = try db.describe(&arena, sql, &.{});
+            const description = try self.db.describe(&arena, sql, &.{});
             row_count = try self.writeTextRows(
                 arena.allocator(),
                 description.columns orelse return error.UnexpectedRows,
@@ -535,9 +497,7 @@ pub const Connection = struct {
         const given = try arena.alloc(Target, given_oids.len);
         for (given, given_oids) |*target, given_oid| target.* = value_format.typeOf(given_oid);
 
-        const db = try self.beginStatement();
-        defer db.release();
-        const description = try db.describe(&statement.arena, statement.query, given);
+        const description = try self.db.describe(&statement.arena, statement.query, given);
         const parameter_oids = try arena.alloc(i32, description.parameters.len);
         for (parameter_oids, description.parameters, 0..) |*to, target, i| {
             const is_given = i < given_oids.len and given_oids[i] != 0;
@@ -655,23 +615,19 @@ pub const Connection = struct {
             try self.deallocate(portal.query);
             return nothing;
         }
-        // Only the statements that change rows are known to be able to share a transaction.
-        const can_share = command.changesRows() or command == .select or command == .show or
-            command == .commit or command == .rollback;
-        if (!can_share) try self.endImplicit();
-
-        const db = try self.beginStatement();
-        defer db.release();
-        if (command.changesRows() and self.transaction_status == .idle) {
-            var begun = try db.execSQL("BEGIN");
-            begun.close(self.allocator);
+        const is_in_block = self.db.current_txn != null and !self.is_implicit;
+        if (command == .savepoint and !is_in_block) return error.NoActiveTransaction;
+        // The statements up to the next Sync are one transaction.
+        const is_about_one = command == .begin or command == .commit or command == .rollback;
+        if (self.db.current_txn == null and !is_about_one) {
+            try self.runWithoutAnswer("BEGIN");
             self.is_implicit = true;
         }
 
         var prepared: ?silica.engine.PreparedStatement = null;
         defer if (prepared) |*statement| statement.close();
-        const outcome = self.runBound(db, portal, &prepared);
-        self.endStatement();
+        const outcome = self.runBound(portal, &prepared);
+        if (self.db.current_txn == null) self.is_implicit = false; // COMMIT ends either kind.
         var result = try outcome;
         defer result.close(self.allocator);
 
@@ -698,18 +654,18 @@ pub const Connection = struct {
     /// `prepared` has to outlive the result: reading rows evaluates the WHERE of its plan.
     fn runBound(
         self: *Connection,
-        db: Database.Exclusive,
         portal: *const Portal,
         prepared: *?silica.engine.PreparedStatement,
     ) !QueryResult {
-        if (portal.parameters.len == 0) return db.execSQL(portal.query);
-        prepared.* = db.prepare(self.allocator, portal.query) catch |err| return switch (err) {
+        if (portal.parameters.len == 0) return self.db.execSQL(portal.query);
+        const query = portal.query;
+        prepared.* = self.db.prepare(self.allocator, query) catch |err| return switch (err) {
             error.InvalidSql => error.AnalysisError,
             else => err,
         };
         const statement = &prepared.*.?;
         for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
-        return db.execute(statement);
+        return statement.execute();
     }
 
     fn encodeRows(

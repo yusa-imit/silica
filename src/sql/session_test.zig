@@ -368,3 +368,88 @@ test "many sessions add to a counter and none of it is lost" {
     for (workers) |worker| try worker.outcome;
     try pair.a.expect("SELECT n FROM t", "200"); // 4 times 20 + 30
 }
+
+test "FOR UPDATE keeps everybody else from changing anything until COMMIT" {
+    var pair = try Pair.init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+    });
+    defer pair.deinit();
+    // One finds its row through an index, and one reads the table.
+    for ([_][]const u8{ "id = 1", "n = 10", "id = 1 AND n < 50" }) |condition| {
+        try pair.a.run("BEGIN");
+        const locking = try std.fmt.allocPrint(
+            allocator,
+            "SELECT n FROM t WHERE {s} FOR UPDATE",
+            .{condition},
+        );
+        defer allocator.free(locking);
+        try pair.a.expect(locking, "10");
+        try pair.b.expectError(error.LockConflict, "UPDATE t SET n = 11 WHERE id = 1");
+        try pair.b.expect("SELECT n FROM t WHERE id = 1", "10");
+        try pair.a.run("COMMIT");
+        try pair.b.run("UPDATE t SET n = 11 WHERE id = 1");
+        try pair.b.run("UPDATE t SET n = 10 WHERE id = 1");
+    }
+}
+
+test "NOWAIT fails at once, and SKIP LOCKED finds nothing" {
+    var pair = try Pair.init(&.{ "CREATE TABLE t (n INTEGER)", "INSERT INTO t VALUES (1), (2)" });
+    defer pair.deinit();
+    pair.b.db.lock_timeout_ms = 60_000; // The test would not end if NOWAIT did not work.
+    try pair.a.run("BEGIN");
+    try pair.a.run("UPDATE t SET n = 3 WHERE n = 1");
+    try pair.b.run("BEGIN");
+    try pair.b.expectError(error.LockConflict, "SELECT n FROM t FOR UPDATE NOWAIT");
+    try pair.b.expectError(error.LockConflict, "SELECT n FROM t FOR SHARE NOWAIT");
+    pair.b.db.lock_timeout_ms = 20;
+    try pair.b.expect("SELECT n FROM t FOR UPDATE SKIP LOCKED", "");
+    try pair.b.expect("SELECT n FROM t ORDER BY n", "1;2"); // The transaction goes on.
+
+    try pair.a.run("COMMIT");
+    try pair.b.expect("SELECT n FROM t ORDER BY n FOR UPDATE SKIP LOCKED", "2;3");
+    try pair.b.expect("SELECT n FROM t ORDER BY n FOR UPDATE NOWAIT", "2;3");
+    try pair.b.run("COMMIT");
+}
+
+test "a session of a database in memory" {
+    var a: Session = .{ .db = try Database.open(io, allocator, ":memory:", .{}) };
+    var b: Session = .{
+        .db = try a.db.openSession(allocator, .{ .lock_timeout_ms = 20 }),
+    };
+    {
+        defer a.deinit();
+        try a.run("CREATE TABLE t (n INTEGER)");
+        try a.run("BEGIN");
+        try a.run("INSERT INTO t VALUES (1)");
+        try b.expect("SELECT count(*) FROM t", "0");
+        try b.expectError(error.LockConflict, "INSERT INTO t VALUES (2)");
+        try a.run("COMMIT");
+        try b.expect("SELECT n FROM t", "1");
+        try b.run("SET work_mem = '1MB'");
+        try a.expect("SHOW work_mem", "work_mem|4194304");
+    }
+    // The first one is gone, and the database is still there.
+    defer b.deinit();
+    try b.run("INSERT INTO t VALUES (2)");
+    try b.expect("SELECT count(*) FROM t", "2");
+}
+
+test "a session of a file that is open exclusively" {
+    var pair = try Pair.init(&.{});
+    defer pair.deinit();
+    const path = try std.fmt.allocPrint(allocator, "{s}-2", .{pair.path});
+    defer allocator.free(path);
+    var a: Session = .{ .db = try Database.open(io, allocator, path, .{ .wal_mode = false }) };
+    var b: Session = .{ .db = try a.db.openSession(allocator, .{}) };
+    {
+        defer b.deinit();
+        try a.run("CREATE TABLE t (n INTEGER)");
+        a.deinit();
+        try b.run("INSERT INTO t VALUES (1)");
+        try std.testing.expectError(error.FileLocked, Database.open(io, allocator, path, .{}));
+    }
+    var c: Session = .{ .db = try Database.open(io, allocator, path, .{ .wal_mode = false }) };
+    defer c.deinit();
+    try c.expect("SELECT n FROM t", "1");
+}

@@ -840,6 +840,8 @@ const OpenRows = struct {
     pages: *Pages,
     rows: RowIterator,
     source: Pages.Source,
+    /// See `Database.Scope`.
+    skips_all: bool = false,
 
     fn init(pages: *Pages, rows: RowIterator) OpenRows {
         const source = pages.source;
@@ -851,7 +853,7 @@ const OpenRows = struct {
         const outer = self.enter();
         defer self.pages.source = outer;
         if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
-        return self.rows.next();
+        return if (self.skips_all) null else self.rows.next();
     }
 
     pub fn close(self: *OpenRows) void {
@@ -1088,11 +1090,56 @@ pub const Database = struct {
             .write_back_pages = opts.write_back_pages,
         });
         errdefer storage.close(io);
+        return ofStorage(io, allocator, storage, opts);
+    }
+
+    /// Open one more session on the database of this one: it sees what others have committed, and
+    /// has transactions of its own. It works like one that `open` gives, but also in memory and
+    /// where the file is open exclusively. Each thread can have one.
+    ///
+    /// The allocator of the first session has to work for all threads. This one stays open during
+    /// the call and can be closed before the new one. Of the options, only those of a session have
+    /// an effect: `lock_timeout_ms`, `standby_mode` and `environ_map`.
+    pub fn openSession(self: *Database, allocator: Allocator, opts: OpenOptions) !Database {
+        const guard: Uncancelable = .begin(self.io);
+        defer guard.end();
+        const storage = self.storage.share(self.io);
+        errdefer storage.close(self.io);
+        return ofStorage(self.io, allocator, storage, opts);
+    }
+
+    /// The caller closes the storage if this fails.
+    fn ofStorage(
+        io: Io,
+        allocator: Allocator,
+        storage: *Storage,
+        opts: OpenOptions,
+    ) !Database {
         const pages = try allocator.create(Pages);
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
+        var config = try sessionParameters(io, allocator, opts.environ_map);
+        errdefer config.deinit();
+        return .{
+            .io = io,
+            .allocator = allocator,
+            .storage = storage,
+            .pages = pages,
+            .catalog = .open(allocator, pages),
+            .schema_arena = std.heap.ArenaAllocator.init(allocator),
+            .lock_manager = LockManager.init(io, allocator),
+            .lock_timeout_ms = opts.lock_timeout_ms,
+            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
+            .config = config,
+        };
+    }
 
-        // Initialize ConfigManager with default parameters
+    /// The parameters that SET changes, with the values of the config file if there is one.
+    fn sessionParameters(
+        io: Io,
+        allocator: Allocator,
+        environ_map: ?*const std.process.Environ.Map,
+    ) !ConfigManager {
         var config = ConfigManager.init(allocator);
         errdefer config.deinit();
 
@@ -1137,7 +1184,7 @@ pub const Database = struct {
         // Load configuration from silica.conf if present
         // Search standard locations: ./silica.conf, ~/.config/silica/silica.conf,
         // /etc/silica/silica.conf
-        if (findConfigFile(io, allocator, opts.environ_map) catch null) |config_path| {
+        if (findConfigFile(io, allocator, environ_map) catch null) |config_path| {
             defer allocator.free(config_path);
 
             var loader = ConfigLoader.init(allocator, config_path);
@@ -1155,19 +1202,7 @@ pub const Database = struct {
                 log.warn("Failed to apply config from {s}: {}", .{ config_path, err });
             };
         }
-
-        return .{
-            .io = io,
-            .allocator = allocator,
-            .storage = storage,
-            .pages = pages,
-            .catalog = .open(allocator, pages),
-            .schema_arena = std.heap.ArenaAllocator.init(allocator),
-            .lock_manager = LockManager.init(io, allocator),
-            .lock_timeout_ms = opts.lock_timeout_ms,
-            .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
-            .config = config,
-        };
+        return config;
     }
 
     /// Close the database. A transaction that is still open is taken back.
@@ -1552,10 +1587,14 @@ pub const Database = struct {
     /// Lets the current transaction change pages. Only one session can at a time, so this waits
     /// for the transaction of another one to end. The caller sets the source of the pages.
     pub fn startWriting(self: *Database) EngineError!void {
+        return self.startWritingWithin(self.lock_timeout_ms);
+    }
+
+    fn startWritingWithin(self: *Database, wait_ms: u32) EngineError!void {
         const txn = &self.current_txn.?;
         assert(txn.xid == 0);
         self.pages.source = .idle; // That is the new transaction, once it has begun.
-        const timeout: Io.Duration = .fromMilliseconds(self.lock_timeout_ms);
+        const timeout: Io.Duration = .fromMilliseconds(wait_ms);
         self.pages.begin(.{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err|
             return if (err == error.Timeout) EngineError.LockConflict else storageError(err);
         errdefer self.pages.rollback();
@@ -1664,7 +1703,30 @@ pub const Database = struct {
         /// SELECT ... FOR UPDATE: nobody else may change anything until the transaction ends. The
         /// transaction gets its ID as well.
         lock,
+        /// With NOWAIT, a transaction of somebody else is an error at once.
+        lock_now,
+        /// With SKIP LOCKED it is none. Whoever has a transaction that changes something has locked
+        /// all rows, so none are left. That is worth a wait: most transactions are short, and
+        /// somebody who is told that a queue is empty may not come back.
+        lock_or_skip,
         write,
+
+        fn onlyLocks(self: Access) bool {
+            return switch (self) {
+                .lock, .lock_now, .lock_or_skip => true,
+                .none, .read, .write => false,
+            };
+        }
+
+        fn ofClauses(clauses: []const ast_mod.LockingClause) Access {
+            var access: Access = .lock;
+            for (clauses) |clause| switch (clause.wait_policy) {
+                .wait => {},
+                .nowait => return .lock_now,
+                .skip_locked => access = .lock_or_skip,
+            };
+            return access;
+        }
     };
 
     /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
@@ -1680,6 +1742,8 @@ pub const Database = struct {
         is_transaction: bool = false,
         /// To take back the statement alone.
         savepoint: ?u32 = null,
+        /// Others have locked all rows that the statement may have.
+        skips_all: bool = false,
     };
 
     fn enter(self: *Database) Scope {
@@ -1698,18 +1762,23 @@ pub const Database = struct {
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
         // Outside of a transaction, the locks would be gone with the statement.
-        scope.access = if (access == .lock and self.current_txn == null) .read else access;
+        scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
         switch (scope.access) {
             .none => return,
             .read => if (!self.pages.is_writing) return self.startReading(scope),
-            .lock, .write => if (!self.pages.is_writing) {
+            .lock, .lock_now, .lock_or_skip, .write => if (!self.pages.is_writing) {
                 if (self.current_txn == null) {
                     try self.beginTransaction(.read_committed);
                     self.current_txn.?.is_implicit = true;
                     scope.is_transaction = true;
                 }
                 errdefer if (scope.is_transaction) self.finishTransaction();
-                try self.startWriting();
+                const wait_ms = if (scope.access == .lock_now) 0 else self.lock_timeout_ms;
+                self.startWritingWithin(wait_ms) catch |err| {
+                    if (err != error.LockConflict or scope.access != .lock_or_skip) return err;
+                    scope.skips_all = true;
+                    return self.startReading(scope);
+                };
             },
         }
         if (scope.access == .write and !scope.is_transaction) {
@@ -1742,7 +1811,7 @@ pub const Database = struct {
         };
         errdefer result.close(self.allocator);
         if (scope.access != .write) {
-            if (result.rows != null) try self.keepReading(&result);
+            if (result.rows != null) try self.keepReading(&result, scope.skips_all);
             return result;
         }
         if (self.pages.failure_count != scope.failure_count) {
@@ -1768,11 +1837,12 @@ pub const Database = struct {
 
     /// The rows of a result are read when the caller asks for them. They come from the pages that
     /// the statement had.
-    fn keepReading(self: *Database, result: *QueryResult) EngineError!void {
+    fn keepReading(self: *Database, result: *QueryResult, skips_all: bool) EngineError!void {
         const ops = result._ops.?;
         assert(ops.open_rows == null);
         const open_rows = try self.allocator.create(OpenRows);
         open_rows.* = .init(self.pages, result.rows.?);
+        open_rows.skips_all = skips_all;
         ops.open_rows = open_rows;
         result.rows = .from(open_rows);
     }
@@ -1782,8 +1852,9 @@ pub const Database = struct {
             .transaction, .set, .show, .reset => .none,
             .explain, .vacuum => .read,
             .select => |*select| access: {
-                const locks = select.locking_clauses.len > 0 or needsId(stmt);
-                break :access if (locks) .lock else .read;
+                const clauses = select.locking_clauses;
+                if (clauses.len > 0) break :access .ofClauses(clauses);
+                break :access if (needsId(stmt)) .lock else .read;
             },
             .copy => |*copy| if (copy.direction == .from) .write else .read,
             else => .write,

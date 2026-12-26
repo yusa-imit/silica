@@ -40,8 +40,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **No passwords, no TLS, no privileges.** Everyone who can reach the port of the server can read and
   write everything. It listens on 127.0.0.1 unless `--host` says otherwise. CREATE ROLE, GRANT and
   REVOKE are read and change nothing.
-- **One transaction at a time.** While a client of the server has one open, the statements of the
-  others wait up to five seconds and then fail.
+- **One writer at a time.** Reading never waits. But while a transaction that has changed something is
+  open, the changes of all others wait up to five seconds and then fail.
 - **No replication, no failover, no recovery to a point in time.** There is code for parts of it that
   nothing uses.
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
@@ -112,9 +112,9 @@ fn run(db: *silica.Database, sql: []const u8) !void {
 ```
 
 Threads can share a `Database`, but then they share its transaction too. For transactions of its own,
-a thread opens the file again: with `.exclusive = false` in all of them, every `Database` of the same
-process is a session. Sessions read at the same time, and none of them waits for one that writes. Two
-that write take turns: the second one waits until the first has ended its transaction.
+a thread gets a session: `db.openSession(allocator, .{})` gives a `Database` like the first one. Sessions
+read at the same time, and none of them waits for one that writes. Two that write take turns: the second
+one waits until the first has ended its transaction.
 
 ## The Program
 
@@ -198,6 +198,7 @@ not want to go back.
 | `zig build test-postgres` | Runs random statements here and in the PostgreSQL of this machine, and compares every answer |
 | `zig build test-sqllogictest` | Runs files of SQLite's collection of queries. Syntax that Silica does not have counts as refused, not as wrong |
 | `zig build test-sqlite` | Compares random sessions with SQLite, with reopened files between them |
+| `zig build test-clients` | Uses the server through psql and libpq, also with many clients that move money at the same time |
 | `zig build test-kill` | Kills processes at 200 random moments and compares what is left with SQLite |
 | `zig build bench` | Measures single operations. `tpcc` and `tpch` are small versions of these benchmarks |
 
