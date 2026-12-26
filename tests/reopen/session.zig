@@ -72,19 +72,23 @@ fn execute(
         is_first = false;
         for (row.values, 0..) |value, i| {
             if (i > 0) try output.writeByte('|');
-            try printValue(value, output);
+            try printValue(allocator, value, output);
         }
     }
     try output.writeByte('\n');
 }
 
-fn printValue(value: silica.executor.Value, output: *Io.Writer) !void {
-    switch (value) {
-        .null_value => try output.writeAll("NULL"),
-        .integer => |n| try output.print("{d}", .{n}),
-        .real => |n| try output.print("{d}", .{n}),
-        .boolean => |b| try output.print("{}", .{b}),
-        .text => |text| try output.writeAll(text),
-        else => return error.UnsupportedType,
-    }
+fn printValue(
+    allocator: std.mem.Allocator,
+    value: silica.executor.Value,
+    output: *Io.Writer,
+) !void {
+    const text = switch (value) {
+        .null_value => return output.writeAll("NULL"),
+        // As in PostgreSQL.
+        .boolean => |is_true| return output.writeByte(if (is_true) 't' else 'f'),
+        else => try silica.cast.format(allocator, value),
+    };
+    defer allocator.free(text);
+    try output.writeAll(text);
 }

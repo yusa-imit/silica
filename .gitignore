@@ -20,6 +20,9 @@ test_*
 /test
 verify_*
 
+# Python
+__pycache__/
+
 # IDE
 .vscode/
 .idea/

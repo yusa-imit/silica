@@ -52,6 +52,25 @@ jobs:
         run: zig build bench
         continue-on-error: true  # Don't fail CI on benchmark failures
 
+  compare-with-postgres:
+    name: Compare with PostgreSQL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig (version from build.zig.zon)
+        uses: mlugg/setup-zig@v2
+        with:
+          cache-key: compare-with-postgres
+
+      # The runner has PostgreSQL. The seeds are fixed, so that a change of the code is the only
+      # reason for another result.
+      - name: Compare random statements with PostgreSQL
+        run: timeout 1200 zig build test-postgres -Doptimize=ReleaseSafe -- --seeds 1-400
+
+      - name: Run files of sqllogictest
+        run: timeout 600 zig build test-sqllogictest -Doptimize=ReleaseSafe
+
   cross-compile:
     needs: build-and-test
     runs-on: ubuntu-latest
