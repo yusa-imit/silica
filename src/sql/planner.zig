@@ -384,6 +384,8 @@ pub const PlanNode = union(enum) {
         table: []const u8,
         columns: ?[]const []const u8 = null,
         rows: []const []const *const ast.Expr,
+        /// Gives the rows in the place of `rows`. It is planned when the statement runs.
+        query: ?*const ast.SelectStmt = null,
         on_conflict: ?*const ast.OnConflictClause = null,
         returning: ?[]const ast.ResultColumn = null,
     };
@@ -1143,6 +1145,7 @@ pub const Planner = struct {
             .table = stmt.table,
             .columns = stmt.columns,
             .rows = stmt.values,
+            .query = stmt.query,
             .on_conflict = stmt.on_conflict,
             .returning = stmt.returning,
         } });

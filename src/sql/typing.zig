@@ -367,12 +367,16 @@ const Typing = struct {
         const columns = try self.tableColumns(insert.table, null);
         const scope: Scope = .{ .columns = columns };
         for (insert.values) |row| for (row, 0..) |value, i| {
-            const target = if (insert.columns) |names|
-                if (i < names.len) scope.find(.{ .name = names[i] }) else untyped
-            else if (i < columns.len) columns[i].type else untyped;
             _ = try self.typeOf(value, &.{});
-            self.give(value, target);
+            self.give(value, insertedType(columns, insert.columns, i));
         };
+        if (insert.query) |stmt| {
+            _ = try self.query(stmt, &self.outer);
+            for (stmt.columns, 0..) |item, i| {
+                if (item != .expr) break; // The place of those behind a star is not known here.
+                self.give(item.expr.value, insertedType(columns, insert.columns, i));
+            }
+        }
         if (insert.on_conflict) |clause| {
             const arena = self.arena.allocator();
             const excluded = try self.tableColumns(insert.table, "excluded");
@@ -384,13 +388,20 @@ const Typing = struct {
         return self.returning(insert.returning, &scope);
     }
 
+    /// The type of the column that gets the value in place `i` of a new row.
+    fn insertedType(columns: []const Column, names: ?[]const []const u8, i: usize) Target {
+        const own_names = names orelse return if (i < columns.len) columns[i].type else untyped;
+        if (i >= own_names.len) return untyped;
+        const scope: Scope = .{ .columns = columns };
+        return scope.find(.{ .name = own_names[i] });
+    }
+
     fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
         const target = try self.tableColumns(merge.target, merge.target_alias);
         const source = try self.fromColumns(merge.source, &.{});
         const both: Scope = .{
             .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
         };
-        const target_scope: Scope = .{ .columns = target };
         try self.want(merge.on, &both, .boolean);
         for (merge.when_clauses) |clause| {
             if (clause.extra_cond) |condition| try self.want(condition, &both, .boolean);
@@ -399,9 +410,7 @@ const Typing = struct {
                 .update => |update| try self.assign(update.assignments, &both),
                 .insert => |insert| for (insert.values, 0..) |value, i| {
                     _ = try self.typeOf(value, &both);
-                    self.give(value, if (insert.columns) |names|
-                        if (i < names.len) target_scope.find(.{ .name = names[i] }) else untyped
-                    else if (i < target.len) target[i].type else untyped);
+                    self.give(value, insertedType(target, insert.columns, i));
                 },
             }
         }

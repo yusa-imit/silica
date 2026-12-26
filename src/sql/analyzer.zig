@@ -819,6 +819,12 @@ pub const Analyzer = struct {
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
         self.analyzeNewRows(stmt.table, &table_info, stmt.columns, stmt.values);
+        if (stmt.query) |query| {
+            if (!self.openScope()) return;
+            defer self.closeScope();
+            const columns = self.analyzeSelect(query);
+            if (columns.len > 0) self.checkValueCount(&table_info, stmt.columns, columns.len);
+        }
         if (!self.addTableToScope(stmt.table, null)) return;
         self.analyzeReturning(stmt.returning);
     }
@@ -853,44 +859,34 @@ pub const Analyzer = struct {
                     );
                 }
             }
-
-            // Validate value row lengths match column count
-            for (rows) |row| {
-                if (row.len != cols.len) {
-                    self.addError(
-                        .column_count_mismatch,
-                        "expected {d} values, got {d}",
-                        .{ cols.len, row.len },
-                    );
-                }
-            }
-        } else {
-            // No column list — value count must match table column count
-            // OR the count of non-autoincrement columns (SERIAL values are auto-generated)
-            const non_auto_count: usize = blk: {
-                var n: usize = 0;
-                for (table.columns) |tc| {
-                    if (!tc.flags.autoincrement and !tc.flags.is_generated) n += 1;
-                }
-                break :blk n;
-            };
-            for (rows) |row| {
-                if (row.len != table.columns.len and row.len != non_auto_count) {
-                    self.addError(
-                        .column_count_mismatch,
-                        "expected {d} values, got {d}",
-                        .{ table.columns.len, row.len },
-                    );
-                }
-            }
         }
 
-        // Analyze value expressions
         for (rows) |row| {
-            for (row) |val| {
-                self.analyzeExpr(val);
-            }
+            self.checkValueCount(table, columns, row.len);
+            for (row) |value| self.analyzeExpr(value);
         }
+    }
+
+    /// A new row has a value for each column that is named. Without names, the columns that fill
+    /// themselves can be left out.
+    fn checkValueCount(
+        self: *Analyzer,
+        table: *const TableInfo,
+        columns: ?[]const []const u8,
+        count: usize,
+    ) void {
+        const wanted = if (columns) |names| names.len else table.columns.len;
+        if (count == wanted) return;
+        if (columns == null) {
+            var own_count: usize = 0;
+            for (table.columns) |column| {
+                const fills_itself = column.flags.autoincrement or column.flags.is_generated;
+                own_count += @intFromBool(!fills_itself);
+            }
+            if (count == own_count) return;
+        }
+        const text = "expected {d} values, got {d}";
+        self.addError(.column_count_mismatch, text, .{ wanted, count });
     }
 
     /// The names in RETURNING. The table that changes is in scope.

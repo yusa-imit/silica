@@ -754,6 +754,8 @@ pub const InsertStmt = struct {
     table: []const u8,
     columns: ?[]const []const u8 = null,
     values: []const []const *const Expr = &.{},
+    /// Gives the rows in the place of `values`.
+    query: ?*const SelectStmt = null,
     on_conflict: ?*const OnConflictClause = null,
     returning: ?[]const ResultColumn = null,
 };

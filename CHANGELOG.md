@@ -196,6 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   baseline to zero in batches.
 
 ### Added
+- `INSERT INTO t [(columns)] SELECT ...`, with `ON CONFLICT` and `RETURNING`. The documentation had it, and
+  the parser refused it.
+- PostgreSQL's names of the types: `BIGINT`, `SMALLINT`, `INT2`, `INT4`, `INT8`, `DOUBLE PRECISION`,
+  `FLOAT`, `FLOAT8`, `CHARACTER VARYING(n)`, `BOOL`, `BYTEA` and `TIMESTAMP WITHOUT TIME ZONE`. An
+  INTEGER has 64 bits by each of its names.
 - `Database.backup(path)` writes a copy of the database to a new file, also of one in memory.
 - **WAL checkpoint retention callback** (`Wal.setRetentionCallback`/`clearRetentionCallback`,
   plan 001 item 1) — `checkpoint()` now flushes committed pages to the main DB file

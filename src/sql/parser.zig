@@ -1360,9 +1360,14 @@ pub const Parser = struct {
 
         const table = try self.expectIdentifier();
 
-        var columns = try self.parseColumnNames();
+        var columns = if (self.peekIsQuery()) null else try self.parseColumnNames();
         var rows = std.ArrayListUnmanaged([]const *const ast.Expr).empty;
-        if (columns == null and self.match(.kw_default)) {
+        var query: ?*const ast.SelectStmt = null;
+        if (self.peekIsQuery()) {
+            const is_in_parentheses = self.match(.left_paren);
+            query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+            if (is_in_parentheses) _ = try self.expect(.right_paren);
+        } else if (columns == null and self.match(.kw_default)) {
             // One row without any value of its own.
             _ = try self.expect(.kw_values);
             columns = &.{};
@@ -1426,12 +1431,19 @@ pub const Parser = struct {
             .table = table,
             .columns = columns,
             .values = rows.toOwnedSlice(a) catch return error.OutOfMemory,
+            .query = query,
             .on_conflict = on_conflict,
             .returning = returning,
         };
     }
 
     /// `(a, b)`, or null if there is no parenthesis.
+    /// Whether a SELECT comes, also one in parentheses.
+    fn peekIsQuery(self: *Parser) bool {
+        const place: u32 = @intFromBool(self.check(.left_paren));
+        return self.checkAhead(.kw_select, place) or self.checkAhead(.kw_with, place);
+    }
+
     fn parseColumnNames(self: *Parser) Error!?[]const []const u8 {
         if (!self.match(.left_paren)) return null;
         var names: std.ArrayList([]const u8) = .empty;
@@ -1824,8 +1836,7 @@ pub const Parser = struct {
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
     /// none.
     fn parseTypeName(self: *Parser) Error!?ast.TypeName {
-        const data_type = dataTypeOf(self.peek().type) orelse return null;
-        _ = self.advance();
+        const data_type = self.matchDataType() orelse return null;
         if (data_type == .type_array) return .{ .data_type = .type_array };
 
         var modifier: ast.TypeModifier = .{};
@@ -1837,6 +1848,47 @@ pub const Parser = struct {
         }
         modifier.element = data_type;
         return .{ .data_type = .type_array, .modifier = modifier };
+    }
+
+    /// The names that PostgreSQL has for the same types.
+    const other_type_names = std.StaticStringMapWithEql(
+        ast.DataType,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(.{
+        .{ "bigint", .type_integer },
+        .{ "smallint", .type_integer },
+        .{ "int2", .type_integer },
+        .{ "int4", .type_integer },
+        .{ "int8", .type_integer },
+        .{ "float", .type_real },
+        .{ "float8", .type_real },
+        .{ "bool", .type_boolean },
+        .{ "bytea", .type_blob },
+    });
+
+    fn matchDataType(self: *Parser) ?ast.DataType {
+        if (dataTypeOf(self.peek().type)) |data_type| {
+            _ = self.advance();
+            const has_time = data_type == .type_time or data_type == .type_timestamp;
+            if (has_time) _ = self.matchWords(&.{ "without", "time", "zone" });
+            return data_type;
+        }
+        if (self.matchWords(&.{ "double", "precision" })) return .type_real;
+        if (self.matchWords(&.{ "character", "varying" })) return .type_varchar;
+        if (self.peek().type != .identifier) return null;
+        const data_type = other_type_names.get(self.lexeme(self.peek())) orelse return null;
+        _ = self.advance();
+        return data_type;
+    }
+
+    /// Takes words that are no keywords, if all of them come.
+    fn matchWords(self: *Parser, words: []const []const u8) bool {
+        if (self.tokens.len - self.pos < words.len) return false;
+        for (words, self.tokens[self.pos..][0..words.len]) |word, token| {
+            if (!std.ascii.eqlIgnoreCase(self.lexeme(token), word)) return false;
+        }
+        self.pos += @intCast(words.len);
+        return true;
     }
 
     fn dataTypeOf(token_type: TokenType) ?ast.DataType {

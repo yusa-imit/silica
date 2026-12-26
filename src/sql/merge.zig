@@ -136,11 +136,12 @@ const Merge = struct {
                 .delete => .delete,
                 .update => |update| try self.readUpdate(gpa, update.assignments),
                 .insert => |insert| .{ .insert = .{
-                    .columns = try Database.insertTargets(gpa, self.target, .{
-                        .table = self.stmt.target,
-                        .columns = insert.columns,
-                        .rows = &.{insert.values},
-                    }),
+                    .columns = try Database.insertTargets(
+                        gpa,
+                        self.target,
+                        insert.columns,
+                        insert.values.len,
+                    ),
                     .values = insert.values,
                 } },
             },

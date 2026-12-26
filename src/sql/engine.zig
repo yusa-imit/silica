@@ -2614,12 +2614,8 @@ pub const Database = struct {
         // The query sees what the statements before it in the transaction have done.
         _ = try self.advanceStatementCid();
         const gpa = arena.allocator();
-        var planner = Planner.init(arena, self.schemaProvider());
         const typed = try self.withSharedTypes(arena, query);
-        const plan = planner.plan(typed) catch return EngineError.PlanError;
-        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
-        const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
-        const found = try self.readQuery(arena, optimized);
+        const found = try self.readSelect(arena, &typed.select);
         const rows = try gpa.alloc(ChangedRow, found.rows.len);
         for (rows, found.rows) |*row, from| {
             const values = try gpa.alloc(Value, columns.len);
@@ -2865,6 +2861,19 @@ pub const Database = struct {
             try rows.append(gpa, values);
         }
         return .{ .columns = columns, .rows = rows.items };
+    }
+
+    /// All rows of a query that has its types already.
+    fn readSelect(
+        self: *Database,
+        arena: *AstArena,
+        query: *const ast_mod.SelectStmt,
+    ) EngineError!QueryRows {
+        var planner = Planner.init(arena, self.schemaProvider());
+        const plan = planner.plan(.{ .select = query.* }) catch return EngineError.PlanError;
+        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
+        const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
+        return self.readQuery(arena, optimized);
     }
 
     /// Recursively translate a PlanNode tree into an executor RowIterator chain.
@@ -4486,10 +4495,10 @@ pub const Database = struct {
     pub fn insertTargets(
         arena: Allocator,
         target: *const WriteTarget,
-        insert: PlanNode.Values,
+        columns: ?[]const []const u8,
+        values_count: usize,
     ) EngineError![]const u16 {
-        if (insert.columns) |names| return assignedColumns(arena, target, names);
-        const values_count = if (insert.rows.len > 0) insert.rows[0].len else 0;
+        if (columns) |names| return assignedColumns(arena, target, names);
         return insertTargetsByPosition(arena, &target.table, target.columns, values_count);
     }
 
@@ -4623,23 +4632,68 @@ pub const Database = struct {
         /// What the expressions can read.
         row: *const Row,
     ) EngineError![]Value {
-        const table = &target.table;
         if (exprs.len != targets.len) return EngineError.AnalysisError;
-
-        const values = try arena.alloc(Value, table.columns.len);
-        const sources = try arena.dupe(?*const ast_mod.Expr, target.defaults);
+        const given = try arena.alloc(?Value, target.table.columns.len);
+        @memset(given, null);
         for (exprs, targets) |expr, index| {
-            if (expr.* != .column_default) sources[index] = expr;
+            if (expr.* != .column_default) given[index] = try self.valueOf(arena, expr, row);
         }
-        for (table.columns, values, sources) |*column, *value, source| {
-            value.* = if (source) |expr|
-                try self.columnValueOf(arena, column, expr, row)
+        return self.wholeRow(arena, target, given);
+    }
+
+    /// A new row of a table. The columns that are not given get their default.
+    fn wholeRow(
+        self: *Database,
+        arena: Allocator,
+        target: *const WriteTarget,
+        given: []const ?Value,
+    ) EngineError![]Value {
+        const table = &target.table;
+        const values = try arena.alloc(Value, table.columns.len);
+        for (table.columns, values, given, target.defaults) |*column, *value, own, default| {
+            const source = own orelse if (default) |expr|
+                try self.valueOf(arena, expr, &no_columns)
             else
                 .null_value;
+            value.* = cast.cast(arena, source, .ofColumn(column), .assignment) catch |err|
+                return evalError(err);
             if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
         }
         try self.generateColumns(arena, target, values);
         return values;
+    }
+
+    /// The rows that INSERT writes. All are there before the first is written: a query in them
+    /// does not see the rows of this statement.
+    fn newRows(
+        self: *Database,
+        arena: *AstArena,
+        target: *const WriteTarget,
+        insert: PlanNode.Values,
+    ) EngineError![]ChangedRow {
+        const gpa = arena.allocator();
+        const found: QueryRows = if (insert.query) |query|
+            try self.readSelect(arena, query)
+        else
+            .{ .columns = &.{}, .rows = &.{} };
+        const rows = try gpa.alloc(ChangedRow, insert.rows.len + found.rows.len);
+        if (rows.len == 0) return rows;
+
+        const width = if (found.rows.len > 0) found.rows[0].len else insert.rows[0].len;
+        const targets = try insertTargets(gpa, target, insert.columns, width);
+        for (rows[0..insert.rows.len], insert.rows) |*row, exprs| {
+            const values = try self.evalInsertRow(gpa, target, targets, exprs, &no_columns);
+            row.* = .{ .old = null, .new = values };
+        }
+        for (rows[insert.rows.len..], found.rows) |*row, own| {
+            if (own.len != targets.len) return EngineError.AnalysisError;
+            const given = try gpa.alloc(?Value, target.table.columns.len);
+            @memset(given, null);
+            for (own, targets) |value, index| given[index] = value;
+            row.* = .{ .old = null, .new = try self.wholeRow(gpa, target, given) };
+        }
+        for (rows) |row| try self.checkNewRow(gpa, target, row.new.?);
+        return rows;
     }
 
     /// The whole row that SET makes of a row. Each expression reads `row`, which has the values as
@@ -4952,16 +5006,8 @@ pub const Database = struct {
         });
         try triggers.beforeStatement();
 
-        // All rows are evaluated before the first is written: a subquery in them does not see the
-        // rows of this statement.
-        const targets = try insertTargets(arena.allocator(), &target, insert);
         const gpa = arena.allocator();
-        const rows = try gpa.alloc(ChangedRow, insert.rows.len);
-        for (rows, insert.rows) |*row, exprs| {
-            const values = try self.evalInsertRow(gpa, &target, targets, exprs, &no_columns);
-            try self.checkNewRow(gpa, &target, values);
-            row.* = .{ .old = null, .new = values };
-        }
+        const rows = try self.newRows(arena, &target, insert);
         _ = try triggers.beforeRows(rows);
 
         const changes = try self.insertRows(arena, &target, rows, insert.on_conflict, &triggers);
