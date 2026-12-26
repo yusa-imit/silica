@@ -3858,22 +3858,13 @@ pub const Parser = struct {
             },
             .kw_not => {
                 _ = self.advance();
-                // Check for NOT EXISTS
-                if (self.check(.kw_exists)) {
-                    _ = self.advance(); // consume EXISTS
-                    _ = try self.expect(.left_paren);
-                    const sel = try self.parseSelect();
-                    _ = try self.expect(.right_paren);
-                    const sel_ptr = self.arena.create(
-                        ast.SelectStmt,
-                        sel,
-                    ) catch return error.OutOfMemory;
+                const operand = try self.parseExpr(precedence.not);
+                if (operand.* == .exists) {
                     return self.arena.create(ast.Expr, .{ .exists = .{
-                        .subquery = sel_ptr,
-                        .negated = true,
+                        .subquery = operand.exists.subquery,
+                        .negated = !operand.exists.negated,
                     } }) catch return error.OutOfMemory;
                 }
-                const operand = try self.parseExpr(precedence.not);
                 return self.arena.create(ast.Expr, .{ .unary_op = .{
                     .op = .not,
                     .operand = operand,
@@ -4368,11 +4359,42 @@ pub const Parser = struct {
                 .json_type = json_type,
             } }) catch return error.OutOfMemory;
         }
+        if (self.check(.kw_true) or self.check(.kw_false)) return self.parseIsTruth(left, negated);
+        if (self.check(.identifier) and
+            std.ascii.eqlIgnoreCase(self.lexeme(self.peek()), "unknown"))
+        {
+            _ = self.advance();
+            // NOT refuses all but a truth value, and is NULL for the same ones.
+            const truth = self.arena.create(ast.Expr, .{ .unary_op = .{
+                .op = .not,
+                .operand = left,
+            } }) catch return error.OutOfMemory;
+            return self.arena.create(ast.Expr, .{ .is_null = .{
+                .expr = truth,
+                .negated = negated,
+            } }) catch return error.OutOfMemory;
+        }
         // IS [NOT] NULL (original behavior)
         _ = try self.expect(.kw_null);
         return self.arena.create(ast.Expr, .{ .is_null = .{
             .expr = left,
             .negated = negated,
+        } }) catch return error.OutOfMemory;
+    }
+
+    /// `left IS [NOT] TRUE` is `left IS [NOT] DISTINCT FROM TRUE` with the other sign.
+    fn parseIsTruth(
+        self: *Parser,
+        left: *const ast.Expr,
+        negated: bool,
+    ) Error!*const ast.Expr {
+        const truth = self.arena.create(ast.Expr, .{
+            .boolean_literal = self.advance().type == .kw_true,
+        }) catch return error.OutOfMemory;
+        return self.arena.create(ast.Expr, .{ .is_distinct_from = .{
+            .left = left,
+            .right = truth,
+            .negated = !negated,
         } }) catch return error.OutOfMemory;
     }
 

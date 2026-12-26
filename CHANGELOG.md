@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
 - `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
   INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
+- `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
+  of large numbers was wrong in the last ones.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
 - **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
   `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
@@ -233,6 +235,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   When a file of v1.0.x is opened, the values of its JSON and JSONB columns get their types. A text that is
   no JSON stays as it is, with a warning, and so does a JSONB that would be there twice in a UNIQUE column.
+- **Six differences from PostgreSQL that random statements found.** 120,000 of them went to both:
+  - `NOT EXISTS (...) = x`, and the same with `IN`, `IS` and all other comparisons, compared the
+    result of NOT. It is `NOT (EXISTS (...) = x)`.
+  - `array || column` was an error for a row with a NULL. It is an element or an array, by the type of
+    the column: `ARRAY[1] || n` is `{1,NULL}`.
+  - `CAST(2.5 AS INTEGER)` of a REAL is 2, the even neighbour. It was 3, as for a NUMERIC.
+  - A year before the year 1 has BC: `0001-12-31 BC` was `0000-12-31`, which no DATE could be read
+    from, so that a dump with one failed. `make_date(-44, 3, 15)` and `date_trunc` take them too.
+  - A DATE after the year 294246 as a TIMESTAMP was another year. It is `ValueOutOfRange`.
+  - `IS [NOT] TRUE`, `FALSE` and `UNKNOWN` are there.
+  - `coalesce(a, 1.5)` and the like can be in GROUPING SETS, ROLLUP, CUBE and WINDOW. The names in SELECT
+    did not find them there.
 - **Foreign keys hold.** `CREATE TABLE` took `REFERENCES` and `FOREIGN KEY` and forgot them. So a row
   could name one that is not there, `ON DELETE CASCADE` deleted nothing, and a dump did not have them.
   Now:

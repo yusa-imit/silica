@@ -293,7 +293,7 @@ test "joining texts, bytes and arrays" {
         .{ "ARRAY[1,2] || ARRAY[CAST(0.5 AS REAL)]", "{1,2,0.5}" },
         .{ "ARRAY[1,2] || NULL", "{1,2}" },
         .{ "ARRAY[1,2] || 'a'", error.InvalidValue },
-        .{ "ARRAY[1,2] || CAST('3' AS TEXT)", error.TypeError },
+        .{ "ARRAY[1,2] || CAST('3' AS TEXT)", error.TypeMismatch },
         .{ "ARRAY['a'] || CAST('b' AS TEXT)", "{a,b}" },
         .{ "CAST('{}' AS INTEGER[]) || 1", "{1}" },
     });

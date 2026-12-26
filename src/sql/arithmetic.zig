@@ -127,7 +127,7 @@ fn sum(a: Value, b: Value) Error!?Value {
     switch (a) {
         .date => |days| switch (b) {
             .integer => |count| return try dateOf(@as(i128, days) + count),
-            .time, .interval => return try moved(midnight(days), asInterval(b).?),
+            .time, .interval => return try moved(try cast.midnight(days), asInterval(b).?),
             else => return null,
         },
         .timestamp => |micros| return try moved(micros, asInterval(b) orelse return null),
@@ -144,10 +144,10 @@ fn difference(a: Value, b: Value) Error!Value {
     if (a == .date) switch (b) {
         .date => |days| return .{ .integer = @as(i64, a.date) - days },
         .integer => |count| return dateOf(@as(i128, a.date) - count),
-        else => return difference(.{ .timestamp = midnight(a.date) }, b),
+        else => return difference(.{ .timestamp = try cast.midnight(a.date) }, b),
     };
     switch (b) {
-        .date => |days| return difference(a, .{ .timestamp = midnight(days) }),
+        .date => |days| return difference(a, .{ .timestamp = try cast.midnight(days) }),
         .timestamp => |micros| {
             if (a != .timestamp) return error.TypeError;
             return .{ .interval = try between(a.timestamp, micros) };
@@ -170,18 +170,10 @@ fn asInterval(value: Value) ?Interval {
     };
 }
 
-fn midnight(days: i32) i64 {
-    return days * micros_per_day;
-}
-
 fn dateOf(days: i128) Error!Value {
-    if (days < days_min or days > days_max) return error.ValueOutOfRange;
+    if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
     return .{ .date = @intCast(days) };
 }
-
-/// The first and the last day of PostgreSQL: 4714-11-24 BC and 5874897-12-31.
-const days_min = -2_440_588;
-const days_max = 2_145_031_948;
 
 /// The time of day does not leave the day. It has no months and days either.
 fn timeOf(micros: i64, moved_by: i64) Value {
@@ -194,9 +186,9 @@ fn moved(micros: i64, by: Interval) Error!Value {
     const time = @mod(micros, micros_per_day);
     if (by.months != 0) days = try addMonths(@intCast(days), by.months);
     days += by.days;
-    if (days < days_min or days > days_max) return error.ValueOutOfRange;
+    if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
     const result = @as(i128, days) * micros_per_day + time + by.micros;
-    if (result < midnight(days_min)) return error.ValueOutOfRange;
+    if (result < cast.day_first * micros_per_day) return error.ValueOutOfRange;
     return .{ .timestamp = std.math.cast(i64, result) orelse return error.ValueOutOfRange };
 }
 
@@ -205,7 +197,7 @@ fn addMonths(days: i32, count: i32) Error!i32 {
     const date = cast.daysToDate(days);
     const months = @as(i64, date.year) * 12 + (date.month - 1) + count;
     const year = @divFloor(months, 12);
-    if (year < -4713 or year > 5_874_897) return error.ValueOutOfRange;
+    if (year < -4713 or year > cast.year_last) return error.ValueOutOfRange;
     const month: u8 = @intCast(@mod(months, 12) + 1);
     const day = @min(date.day, cast.daysInMonth(month, @intCast(year)));
     return cast.dateToDays(@intCast(year), month, day);

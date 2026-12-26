@@ -172,8 +172,8 @@ pub const Accumulator = struct {
     }
 };
 
-/// The sum of the values of sum and avg. Integers and decimals are added exactly. The average of
-/// integers is REAL, where PostgreSQL has NUMERIC.
+/// The sum of the values of sum and avg. Integers and decimals are added exactly, and their average
+/// is a NUMERIC.
 const Sum = struct {
     has_number: bool = false,
     integers: i128 = 0,
@@ -224,9 +224,11 @@ const Sum = struct {
 
     fn average(self: Sum, count: i64) Error!Value {
         assert(count > 0);
-        const is_exact = self.interval != null or (self.decimals != null and self.reals == null);
-        if (is_exact) return arithmetic.apply(.divide, try self.total(), .{ .integer = count });
-        return .{ .real = self.toReal() / @as(f64, @floatFromInt(count)) };
+        if (self.reals != null) return .{ .real = self.toReal() / @as(f64, @floatFromInt(count)) };
+        const sum = try self.total();
+        if (sum == .interval) return arithmetic.apply(.divide, sum, .{ .integer = count });
+        const dividend = if (sum == .integer) numeric.ofInteger(sum.integer) else sum.numeric;
+        return .{ .numeric = try numeric.divide(dividend, numeric.ofInteger(count)) };
     }
 
     fn toReal(self: Sum) f64 {
@@ -728,7 +730,12 @@ test "functions of one number" {
         .{ .sum, integers(&.{null}), .null_value },
         .{ .sum, &.{}, .null_value },
         .{ .sum, reals(&.{ 0.5, null, 2 }), .{ .real = 2.5 } },
-        .{ .avg, integers(&.{ 1, null, 4 }), .{ .real = 2.5 } },
+        .{
+            .avg,
+            integers(&.{ 1, null, 4 }),
+            .{ .numeric = .{ .value = 25_000_000_000_000_000, .scale = 16 } },
+        },
+        .{ .avg, reals(&.{ 1, null, 4 }), .{ .real = 2.5 } },
         .{ .avg, reals(&.{}), .null_value },
         .{ .min, integers(&.{ 3, null, 2, 7 }), .{ .integer = 2 } },
         .{ .max, integers(&.{ 3, null, 2, 7 }), .{ .integer = 7 } },

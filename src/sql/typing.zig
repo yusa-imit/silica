@@ -143,6 +143,7 @@ const SharedPlaces = struct {
     pub fn holds(_: SharedPlaces, expr: *const Expr) ?bool {
         switch (expr.*) {
             .case_expr, .array_constructor => return true,
+            .binary_op => |binary| if (binary.op == .concat) return true,
             .function_call => |call| if (isShared(call.name)) return true,
             .window_function => |call| if (takesDefault(call.name)) return true,
             else => {},
@@ -171,6 +172,8 @@ const SharedPlaces = struct {
 const Shared = struct {
     arena: Allocator,
     exprs: std.AutoHashMapUnmanaged(*const Expr, ast.TypeName) = .empty,
+    /// The function for each `||` with an array. A NULL is an element or an array, by its type.
+    joins: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     sets: std.AutoHashMapUnmanaged(*const ast.SetOperation, []const ?ast.TypeName) = .empty,
 
     pub const Error = Allocator.Error;
@@ -216,6 +219,31 @@ const Shared = struct {
         return from.column_type != target.column_type;
     }
 
+    /// `left` and `right` are the types beside a `||`, and one of them is an array.
+    fn addJoin(
+        self: *Shared,
+        join: *const Expr,
+        left: Target,
+        right: Target,
+    ) error{ OutOfMemory, TypesDiffer }!void {
+        // A text or a NULL of the statement is an array beside one. The operator does that.
+        if (!isTyped(left) or !isTyped(right)) return;
+        const element_left = if (left.column_type == .array) elementOf(left) else left;
+        const element_right = if (right.column_type == .array) elementOf(right) else right;
+        // In a list of lists, the elements are arrays.
+        const has_list = element_left.column_type == .array or element_right.column_type == .array;
+        if (!has_list and !element_left.column_type.canShareWith(element_right.column_type)) {
+            return error.TypesDiffer;
+        }
+        const name = if (left.column_type != .array)
+            "array_prepend"
+        else if (right.column_type != .array)
+            "array_append"
+        else
+            "array_cat";
+        try self.joins.put(self.arena, join, name);
+    }
+
     fn addSet(
         self: *Shared,
         operation: *const ast.SetOperation,
@@ -233,9 +261,20 @@ const Shared = struct {
         try self.sets.put(self.arena, operation, types);
     }
 
-    /// Puts a CAST around the values that change.
+    /// Puts a CAST around the values that change, and a function in the place of a `||`.
     pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
         const copy = try rewrite.children(self.arena, self, from);
+        if (self.joins.get(from)) |name| {
+            const sides = [_]*const Expr{ copy.binary_op.left, copy.binary_op.right };
+            const call = try self.arena.create(Expr);
+            const arguments = try self.arena.dupe(*const Expr, &sides);
+            call.* = .{ .function_call = .{
+                .name = name,
+                .args = arguments,
+                .is_operator = true,
+            } };
+            return call;
+        }
         const target = self.exprs.get(from) orelse return copy;
         const conversion = try self.arena.create(Expr);
         conversion.* = .{ .cast = .{
@@ -404,7 +443,17 @@ const Typing = struct {
             try self.want(condition orelse continue, &scope, .boolean);
         }
         for (stmt.distinct_on) |key| _ = try self.typeOf(key, &scope);
-        for (stmt.group_by) |key| _ = try self.typeOf(key, &scope);
+        _ = try self.typesOf(stmt.group_by, &scope);
+        if (stmt.group_by_spec) |spec| switch (spec.*) {
+            .regular, .rollup, .cube => |keys| _ = try self.typesOf(keys, &scope),
+            .grouping_sets => |sets| for (sets) |keys| {
+                _ = try self.typesOf(keys, &scope);
+            },
+        };
+        for (stmt.window_defs) |window| {
+            _ = try self.typesOf(window.partition_by, &scope);
+            for (window.order_by) |item| _ = try self.typeOf(item.expr, &scope);
+        }
         for (stmt.order_by) |item| _ = try self.typeOf(item.expr, &scope);
         for ([_]?*const Expr{ stmt.limit, stmt.offset }) |count| {
             try self.want(count orelse continue, &scope, .integer);
@@ -795,6 +844,7 @@ const Typing = struct {
                 },
             },
             .binary_op => |binary| {
+                if (binary.op == .concat) return self.joinType(expr, scope);
                 return self.operatorType(binary.op, binary.left, binary.right, scope);
             },
             .cast => |conversion| {
@@ -893,6 +943,24 @@ const Typing = struct {
         return self.sharedType(results.items, scope);
     }
 
+    /// The type of `left || right`.
+    fn joinType(self: *Typing, join: *const Expr, scope: *const Scope) Error!Target {
+        const left = join.binary_op.left;
+        const right = join.binary_op.right;
+        const a = try self.typeOf(left, scope);
+        const b = try self.typeOf(right, scope);
+        if (a.column_type == .array or b.column_type == .array) {
+            if (self.shared) |shared| try shared.addJoin(join, a, b);
+            return joinedArray(a, b);
+        }
+        const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
+        const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
+        const joined = if ((own == .blob or own == .jsonb) and is_same) own else .text;
+        self.give(left, plain(joined));
+        self.give(right, plain(joined));
+        return plain(joined);
+    }
+
     fn operatorType(
         self: *Typing,
         op: ast.BinaryOp,
@@ -926,19 +994,7 @@ const Typing = struct {
                 self.give(right, plain(.boolean));
                 return plain(.boolean);
             },
-            .concat => {
-                if (a.column_type == .array or b.column_type == .array) return joinedArray(a, b);
-                const own: ColumnType = if (isTyped(a)) a.column_type else b.column_type;
-                const is_same = a.column_type == b.column_type or !isTyped(a) or !isTyped(b);
-                if ((own == .blob or own == .jsonb) and is_same) {
-                    self.give(left, plain(own));
-                    self.give(right, plain(own));
-                    return plain(own);
-                }
-                self.give(left, plain(.text));
-                self.give(right, plain(.text));
-                return plain(.text);
-            },
+            .concat => unreachable, // `joinType` has it.
             .bitwise_and, .bitwise_or, .left_shift, .right_shift => {
                 self.give(left, plain(.integer));
                 self.give(right, plain(.integer));
@@ -990,8 +1046,8 @@ const Typing = struct {
             else
                 first,
             .average => switch (first.column_type) {
-                .numeric, .interval => withoutLimits(first),
-                else => plain(.real),
+                .real, .interval, .untyped => withoutLimits(first),
+                else => plain(.numeric),
             },
             .second => if (types.len > 1) types[1] else untyped,
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
@@ -1142,7 +1198,7 @@ const Result = union(enum) {
     second,
     /// The type of the first argument, but REAL for an INTEGER. NUMERIC with a number of digits.
     rounded,
-    /// NUMERIC and INTERVAL have an average of their own type. The one of other numbers is REAL.
+    /// REAL and INTERVAL have an average of their own type. The one of other numbers is NUMERIC.
     average,
     /// The type that all arguments get.
     common,

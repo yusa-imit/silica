@@ -141,3 +141,42 @@ test "arrays are compared element by element" {
         .{ "ARRAY[1,2] @> ARRAY['a']", error.TypeError },
     });
 }
+
+test "|| takes a NULL for an element or for an array, by its type" {
+    try expectCases(&.{
+        .{ "ARRAY[1,2] || CAST(NULL AS INTEGER)", "{1,2,NULL}" },
+        .{ "CAST(NULL AS INTEGER) || ARRAY[1,2]", "{NULL,1,2}" },
+        .{ "ARRAY[1,2] || CAST(NULL AS INTEGER[])", "{1,2}" },
+        .{ "CAST(NULL AS INTEGER[]) || ARRAY[1,2]", "{1,2}" },
+        .{ "CAST(NULL AS INTEGER[]) || 3", "{3}" },
+        .{ "3 || CAST(NULL AS INTEGER[])", "{3}" },
+        .{ "CAST(NULL AS INTEGER[]) || CAST(NULL AS INTEGER)", "{NULL}" },
+        .{ "CAST(NULL AS INTEGER[]) || CAST(NULL AS INTEGER[])", "NULL" },
+        .{ "ARRAY[1,2] || NULL", "{1,2}" },
+        .{ "NULL || ARRAY[1,2]", "{1,2}" },
+        .{ "ARRAY['a'] || CAST(NULL AS TEXT)", "{a,NULL}" },
+        .{ "CAST('b' AS TEXT) || ARRAY['a']", "{b,a}" },
+        .{ "CAST(NULL AS TEXT[]) || CAST('x' AS TEXT)", "{x}" },
+        .{ "ARRAY[1,2] || 2.5", "{1,2,2.5}" },
+        .{ "ARRAY[1,2] || '{3,4}'", "{1,2,3,4}" },
+        .{ "ARRAY[1,2] || CAST('a' AS TEXT)", error.TypeMismatch },
+        .{ "ARRAY[1,2] || CAST(NULL AS TEXT)", error.TypeMismatch },
+        .{ "ARRAY[1] || CAST(NULL AS INTEGER) || 2", "{1,NULL,2}" },
+    });
+
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, a INTEGER[], n INTEGER, b INTEGER[])",
+        "INSERT INTO t VALUES (1, ARRAY[1], 2, ARRAY[3]), (2, ARRAY[1], NULL, NULL)",
+        "INSERT INTO t VALUES (3, NULL, 2, ARRAY[3]), (4, NULL, NULL, NULL)",
+        "CREATE VIEW v AS SELECT id, a || n AS c FROM t",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT a || n, n || a, a || b FROM t ORDER BY id",
+        "{1,2}|{2,1}|{1,3};{1,NULL}|{NULL,1}|{1};{2}|{2}|{3};{NULL}|{NULL}|NULL",
+    );
+    try session.expect("SELECT c FROM v ORDER BY id", "{1,2};{1,NULL};{2};{NULL}");
+    try session.expect("SELECT id FROM t WHERE a || n = ARRAY[1, NULL]", "2");
+    try session.run("UPDATE t SET a = a || n");
+    try session.expect("SELECT a FROM t ORDER BY id", "{1,2};{1,NULL};{2};{NULL}");
+}

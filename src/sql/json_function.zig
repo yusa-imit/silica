@@ -163,7 +163,7 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         else => false,
     };
     if (is_bare) return writer.writeAll(text);
-    if (value == .timestamp) std.mem.replaceScalar(u8, text, ' ', 'T');
+    if (value == .timestamp) text[std.mem.findScalar(u8, text, ' ').?] = 'T';
     try json.writeString(writer, text);
 }
 

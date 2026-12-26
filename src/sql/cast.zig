@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
+const halfToEven = @import("arithmetic.zig").halfToEven;
 const json = @import("json.zig");
 const Value = @import("executor.zig").Value;
 
@@ -139,7 +140,7 @@ fn keepsText(text: []const u8, value: Value) bool {
     switch (value) {
         .date => |days| {
             const micros = toTimestamp(.{ .text = text }) catch return false;
-            return micros == days * micros_per_day and !hasTimeZone(text);
+            return micros == @as(i128, days) * micros_per_day and !hasTimeZone(text);
         },
         .time, .timestamp => return !hasTimeZone(text),
         .integer, .numeric => return !startsWithZeros(text),
@@ -216,7 +217,7 @@ fn toInteger(value: Value, context: Context) Error!i64 {
     switch (value) {
         .integer => |v| return v,
         .real => |v| {
-            const rounded = @round(v);
+            const rounded = halfToEven(v); // A NUMERIC goes away from 0, as in PostgreSQL.
             const is_in_range = rounded >= -0x1p63 and rounded < 0x1p63; // False for NaN.
             return if (is_in_range) @intFromFloat(rounded) else Error.ValueOutOfRange;
         },
@@ -547,10 +548,11 @@ fn toTime(value: Value) Error!i64 {
 pub fn toTimestamp(value: Value) Error!i64 {
     return switch (value) {
         .timestamp => |micros| micros,
-        .date => |days| @as(i64, days) * micros_per_day,
+        .date => |days| try midnight(days),
         .text => |text| {
             const parsed = try parseDateTime(text);
-            return parsed.days * micros_per_day + parsed.micros;
+            return std.math.add(i64, try midnight(parsed.days), parsed.micros) catch
+                Error.ValueOutOfRange;
         },
         else => Error.TypeError,
     };
@@ -565,6 +567,16 @@ fn toInterval(value: Value) Error!Value.Interval {
     };
 }
 
+/// The first and the last DATE, as in PostgreSQL: 4714-11-24 BC and 5874897-12-31.
+pub const day_first = -2_440_588;
+pub const day_last = 2_145_042_905;
+pub const year_last = 5_874_897;
+
+/// The TIMESTAMP at the beginning of a day. After the year 294246 there is none.
+pub fn midnight(days: i32) error{ValueOutOfRange}!i64 {
+    return std.math.mul(i64, days, micros_per_day) catch error.ValueOutOfRange;
+}
+
 /// The day of a timestamp, as days since 1970-01-01.
 pub fn daysOf(micros: i64) i32 {
     // An i64 of microseconds has about 107 million days on each side.
@@ -573,16 +585,24 @@ pub fn daysOf(micros: i64) i32 {
 
 const DateTime = struct { days: i32, micros: i64 };
 
-/// `YYYY-MM-DD`, with or without a time and a time zone. As in PostgreSQL, a time zone does not
-/// change a value of a type that has none.
+/// `YYYY-MM-DD`, with or without a time and a time zone. AD or BC can be behind each of the three.
+/// As in PostgreSQL, a time zone does not change a value of a type that has none.
 fn parseDateTime(text: []const u8) Error!DateTime {
     var scanner: Scanner = .{ .text = trimmed(text) };
-    const days = try scanner.date();
-    if (scanner.isAtEnd()) return .{ .days = days, .micros = 0 };
-    if (!scanner.take('T') and !scanner.skipBlanks()) return Error.InvalidValue;
-    const micros = try scanner.timeOfDay();
-    if (!scanner.skipTimeZone() or !scanner.isAtEnd()) return Error.InvalidValue;
-    return .{ .days = days, .micros = micros };
+    var date = try scanner.date();
+    if (date.year == 0) return Error.ValueOutOfRange;
+    var era = scanner.era();
+    var micros: i64 = 0;
+    if (!scanner.isAtEnd()) {
+        if (!scanner.take('T') and !scanner.skipBlanks()) return Error.InvalidValue;
+        micros = try scanner.timeOfDay();
+        era = era orelse scanner.era();
+        if (!scanner.skipTimeZone()) return Error.InvalidValue;
+        era = era orelse scanner.era();
+        if (!scanner.isAtEnd()) return Error.InvalidValue;
+    }
+    if (era == .bc) date.year = 1 - date.year;
+    return .{ .days = try dayOf(date.year, date.month, date.day), .micros = micros };
 }
 
 fn parseTime(text: []const u8) Error!i64 {
@@ -713,6 +733,16 @@ pub fn daysInMonth(month: u8, year: i32) u8 {
     return ([_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[month - 1];
 }
 
+/// The days from 1970-01-01 to a date, if there is such a DATE. The year 0 is 1 BC.
+pub fn dayOf(year: i64, month: i64, day: i64) error{ValueOutOfRange}!i32 {
+    if (year < -4713 or year > year_last) return error.ValueOutOfRange;
+    if (month < 1 or month > 12) return error.ValueOutOfRange;
+    if (day < 1 or day > daysInMonth(@intCast(month), @intCast(year))) return error.ValueOutOfRange;
+    const days = dateToDays(@intCast(year), @intCast(month), @intCast(day));
+    assert(days <= day_last);
+    return if (days < day_first) error.ValueOutOfRange else days;
+}
+
 /// The days from 1970-01-01 to a date. Years begin in March here, so that a leap day is the last
 /// day of a year.
 pub fn dateToDays(year: i32, month: u8, day: u8) i32 {
@@ -822,17 +852,24 @@ const Scanner = struct {
         return number;
     }
 
-    /// Days since 1970-01-01.
-    fn date(scanner: *Scanner) Error!i32 {
-        const year = scanner.digits(4, 6) orelse return Error.InvalidValue;
+    fn date(scanner: *Scanner) Error!struct { year: i64, month: i64, day: i64 } {
+        const year = scanner.digits(4, 7) orelse return Error.InvalidValue;
         if (!scanner.take('-')) return Error.InvalidValue;
         const month = scanner.digits(1, 2) orelse return Error.InvalidValue;
         if (!scanner.take('-')) return Error.InvalidValue;
         const day = scanner.digits(1, 2) orelse return Error.InvalidValue;
-        if (year == 0 or month < 1 or month > 12 or day < 1) return Error.ValueOutOfRange;
-        if (year > 200_000) return Error.ValueOutOfRange; // Its microseconds fit into an i64.
-        if (day > daysInMonth(@intCast(month), @intCast(year))) return Error.ValueOutOfRange;
-        return dateToDays(@intCast(year), @intCast(month), @intCast(day));
+        return .{ .year = year, .month = month, .day = day };
+    }
+
+    /// AD or BC, if it is next.
+    fn era(scanner: *Scanner) ?enum { ad, bc } {
+        var ahead = scanner.*;
+        _ = ahead.skipBlanks();
+        const name = ahead.word();
+        const is_ad = std.ascii.eqlIgnoreCase(name, "ad");
+        if (!is_ad and !std.ascii.eqlIgnoreCase(name, "bc")) return null;
+        scanner.* = ahead;
+        return if (is_ad) .ad else .bc;
     }
 
     /// Microseconds since midnight. 24:00 is the end of the day.
@@ -1044,13 +1081,23 @@ fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
 }
 
 pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {
+    return formatDay(gpa, days, "", "");
+}
+
+/// A date with a time behind it. The year before the year 1 is `0001 BC`, and the BC is the last.
+fn formatDay(
+    gpa: Allocator,
+    days: i32,
+    separator: []const u8,
+    time: []const u8,
+) error{OutOfMemory}![]u8 {
     const date = daysToDate(days);
-    const sign = if (date.year < 0) "-" else "";
-    const year = @abs(date.year);
+    const is_ad = date.year > 0;
+    const year: u32 = @intCast(if (is_ad) date.year else 1 - date.year);
     return std.fmt.allocPrint(
         gpa,
-        "{s}{d:0>4}-{d:0>2}-{d:0>2}",
-        .{ sign, year, date.month, date.day },
+        "{d:0>4}-{d:0>2}-{d:0>2}{s}{s}{s}",
+        .{ year, date.month, date.day, separator, time, if (is_ad) "" else " BC" },
     );
 }
 
@@ -1076,11 +1123,9 @@ pub fn formatTime(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
 }
 
 pub fn formatTimestamp(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
-    const date = try formatDate(gpa, daysOf(micros));
-    defer gpa.free(date);
     const time = try formatTime(gpa, @mod(micros, micros_per_day));
     defer gpa.free(time);
-    return std.fmt.allocPrint(gpa, "{s} {s}", .{ date, time });
+    return formatDay(gpa, daysOf(micros), " ", time);
 }
 
 /// Such as `1 year 2 mons 3 days 04:05:06`.

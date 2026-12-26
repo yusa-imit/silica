@@ -19,7 +19,8 @@ const Token = time_template.Token;
 pub fn timestampOf(text: []const u8, template: []const u8) Error!i64 {
     const found = try scan(text, template);
     const parts = try found.toParts();
-    return try parts.toTimestamp() - found.zoneMicros();
+    return std.math.sub(i64, try parts.toTimestamp(), found.zoneMicros()) catch
+        error.ValueOutOfRange;
 }
 
 pub fn dateOf(text: []const u8, template: []const u8) Error!i32 {
@@ -90,7 +91,7 @@ const Found = struct {
             return self.withMonthAndDay(partsOfDay(days));
         }
         var parts: Parts = .{ .year = self.fullYear(), .month = 1, .day = 1 };
-        if (parts.year < 1 or parts.year > 200_000) return error.ValueOutOfRange;
+        if (parts.year < 1 or parts.year > cast.year_last) return error.ValueOutOfRange;
         const year: i32 = @intCast(parts.year);
         if (self.calendar_kind == .iso_week) {
             if (self.week != 0) {

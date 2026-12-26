@@ -234,7 +234,7 @@ pub const ResultColumn = union(enum) {
 pub fn outputName(expr: *const Expr) []const u8 {
     return switch (expr.*) {
         .column_ref => |name| name.name,
-        .function_call => |call| call.name,
+        .function_call => |call| if (call.is_operator) "?column?" else call.name,
         .window_function => |call| call.name,
         else => "?column?",
     };
@@ -299,6 +299,8 @@ pub const Expr = union(enum) {
         filter_clause: ?*const Expr = null,
         /// ORDER BY inside an aggregate: string_agg(col, ',' ORDER BY col)
         order_by: []const OrderByItem = &.{},
+        /// The statement has an operator here, such as `array || element`.
+        is_operator: bool = false,
     },
     /// expr BETWEEN low AND high
     between: struct {

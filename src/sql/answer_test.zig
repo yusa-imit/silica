@@ -356,6 +356,37 @@ test "AND, OR and NOT of true, false and NULL" {
     try session.expectTruth("b", "p IS NOT DISTINCT FROM q", "tffftffft");
 }
 
+test "IS TRUE, IS FALSE and IS UNKNOWN are never unknown themselves" {
+    var session = try Session.init(&.{
+        "CREATE TABLE b (id INTEGER, p BOOLEAN)",
+        "INSERT INTO b VALUES (1, TRUE), (2, FALSE), (3, NULL)",
+    });
+    defer session.deinit();
+    try session.expectTruth("b", "p IS TRUE", "tff");
+    try session.expectTruth("b", "p IS NOT TRUE", "ftt");
+    try session.expectTruth("b", "p IS FALSE", "ftf");
+    try session.expectTruth("b", "p IS NOT FALSE", "tft");
+    try session.expectTruth("b", "p IS UNKNOWN", "fft");
+    try session.expectTruth("b", "p IS NOT UNKNOWN", "ttf");
+    try session.expectTruth("b", "NOT p IS TRUE", "ftt");
+    try session.expectTruth("b", "id = 1 IS TRUE", "tff");
+    try session.expectTruth("b", "p IS NOT TRUE AND id > 2", "fft");
+    try session.expect("SELECT 't' IS TRUE, NULL IS TRUE, NULL IS UNKNOWN", "t|f|t");
+    try session.expect("SELECT id FROM b WHERE p IS NOT TRUE ORDER BY id", "2;3");
+    try session.expectError(error.AnalysisError, "SELECT 1 IS TRUE");
+}
+
+test "NOT in front of EXISTS takes the comparison behind it" {
+    var session = try Session.init(&.{});
+    defer session.deinit();
+    try session.expect("SELECT NOT EXISTS (SELECT 1), NOT NOT EXISTS (SELECT 1)", "f|t");
+    try session.expect("SELECT NOT EXISTS (SELECT 1) IN (true)", "f");
+    try session.expect("SELECT NOT EXISTS (SELECT 1) IS NULL", "t");
+    try session.expect("SELECT NOT EXISTS (SELECT 1) IS NOT DISTINCT FROM NULL", "t");
+    try session.expect("SELECT NOT EXISTS (SELECT 1) = true, NOT EXISTS (SELECT 1) > true", "f|t");
+    try session.expect("SELECT NOT EXISTS (SELECT 1 WHERE false) AND false", "f");
+}
+
 test "comparisons with NULL are unknown" {
     var session = try Session.init(&.{
         "CREATE TABLE n (id INTEGER, g INTEGER, h INTEGER, t TEXT)",
@@ -2357,6 +2388,18 @@ test "sums and averages are exact, and too large ones are errors" {
     try session.expect(
         "SELECT n, avg(n) OVER (ORDER BY n) FROM m WHERE g = 1 ORDER BY n",
         "0.01|0.01000000000000000000;1.10|0.55500000000000000000;2.20|1.10333333333333333333",
+    );
+    try session.expect(
+        "SELECT avg(i), avg(i * 0), avg(CAST(i AS REAL)) FROM m",
+        "2.3333333333333333|0.00000000000000000000|2.3333333333333335",
+    );
+    try session.expect(
+        "SELECT i, avg(i) OVER (ORDER BY i) FROM m WHERE i > 0 ORDER BY i",
+        "1|1.00000000000000000000;2|1.5000000000000000;4|2.3333333333333333",
+    );
+    try session.expect(
+        "SELECT avg(x) FROM (VALUES (9223372036854775807), (9223372036854775805)) t(x)",
+        "9223372036854775806",
     );
     try session.expectError(error.ValueOutOfRange, "SELECT sum(i * 9223372036854775807) FROM m");
     try session.expectError(error.DivisionByZero, "SELECT sum(1 / (i - 1)) FROM m");

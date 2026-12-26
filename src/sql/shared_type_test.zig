@@ -151,6 +151,20 @@ test "numbers beside each other get the widest type" {
         },
         .{ "SELECT 3 EXCEPT SELECT CAST(3 AS REAL)", "" },
         .{ "SELECT DISTINCT coalesce(n, 5.0) FROM t ORDER BY 1", "5;10" },
+        .{
+            "SELECT coalesce(n, 0.5) FROM t GROUP BY GROUPING SETS ((coalesce(n, 0.5)), ()) " ++
+                "ORDER BY 1",
+            "0.5;5;10;NULL",
+        },
+        .{
+            "SELECT count(*), a || n FROM t GROUP BY ROLLUP (a || n) ORDER BY 2",
+            "1|{1,2,5};1|{10};1|{NULL};3|NULL",
+        },
+        .{
+            "SELECT id, rank() OVER w FROM t WINDOW w AS (ORDER BY greatest(d, '2023-6-1')) " ++
+                "ORDER BY id",
+            "1|3;2|1;3|1",
+        },
     });
 }
 
