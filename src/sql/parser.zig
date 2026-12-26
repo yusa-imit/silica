@@ -1665,8 +1665,13 @@ pub const Parser = struct {
         if (self.check(.kw_index)) {
             return .{ .create_index = try self.parseCreateIndex(false) };
         }
-        if (self.check(.kw_table) or self.check(.kw_temp) or self.check(.kw_temporary)) {
+        if (self.check(.kw_table)) {
             return .{ .create_table = try self.parseCreateTable() };
+        }
+        if (self.check(.kw_temp) or self.check(.kw_temporary)) {
+            // A table that stays would be a surprise
+            try self.addError(self.peek(), "temporary tables are not supported");
+            return error.ParseFailed;
         }
         if (self.check(.kw_type)) {
             return .{ .create_type = try self.parseCreateType() };
@@ -1694,9 +1699,6 @@ pub const Parser = struct {
 
     fn parseCreateTable(self: *Parser) Error!ast.CreateTableStmt {
         const a = self.alloc();
-        _ = self.match(.kw_temp);
-        _ = self.match(.kw_temporary);
-
         _ = try self.expect(.kw_table);
 
         var if_not_exists = false;
