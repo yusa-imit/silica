@@ -4358,6 +4358,11 @@ pub const Database = struct {
         generated: []const GeneratedColumn,
         /// What the policies of the table ask of a new row.
         row_policies: []const *const ast_mod.Expr,
+
+        /// `condition`, if its names are those of the table's columns.
+        fn onTable(self: *const WriteTarget, condition: ?*const ast_mod.Expr) ?*const ast_mod.Expr {
+            return if (self.view == null) condition else null;
+        }
     };
 
     pub const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
@@ -5747,7 +5752,7 @@ pub const Database = struct {
         const gpa = arena.allocator();
         var updates: std.ArrayList(RowUpdate) = .empty;
         var scan: RowScan = undefined;
-        try scan.init(self, &target.table);
+        try scan.initFor(self, &target.table, target.onTable(predicate));
         defer scan.deinit();
         while (try scan.next()) |stored| {
             const scratch = scan.scratch.allocator();
@@ -5787,7 +5792,7 @@ pub const Database = struct {
     }
 
     /// Reads the rows of a table that an UPDATE or a DELETE can change: all that the statement
-    /// sees. Row security does not hide any.
+    /// sees, or those of them that an index finds for a condition. Row security does not hide any.
     pub const RowScan = struct {
         db: *Database,
         table: *const catalog_mod.TableInfo,
@@ -5796,6 +5801,11 @@ pub const Database = struct {
         mvcc: ?MvccContext,
         /// Owns the row that `next` gave last.
         scratch: std.heap.ArenaAllocator,
+        /// The rows to read. Null for the whole table.
+        row_keys: ?[][]u8,
+        /// How many of them `next` has read.
+        seen_count: usize,
+        is_started: bool,
 
         pub const StoredEntry = struct {
             key: []const u8,
@@ -5827,13 +5837,31 @@ pub const Database = struct {
                 .cursor = undefined,
                 .mvcc = try db.getMvccContext(),
                 .scratch = .init(db.allocator),
+                .row_keys = null,
+                .seen_count = 0,
+                .is_started = false,
             };
             self.cursor = Cursor.init(db.allocator, &self.tree);
+        }
+
+        /// Like `init`, but rows that do not fulfil `condition` can be left out. It has the names
+        /// of the columns of the table.
+        pub fn initFor(
+            self: *RowScan,
+            db: *Database,
+            table: *const catalog_mod.TableInfo,
+            condition: ?*const ast_mod.Expr,
+        ) EngineError!void {
+            try self.init(db, table);
             errdefer self.deinit();
-            self.cursor.seekFirst() catch return EngineError.StorageError;
+            self.row_keys = try db.indexedRowKeys(table, condition orelse return);
         }
 
         pub fn deinit(self: *RowScan) void {
+            if (self.row_keys) |row_keys| {
+                for (row_keys) |row_key| self.db.allocator.free(row_key);
+                self.db.allocator.free(row_keys);
+            }
             self.cursor.deinit();
             self.scratch.deinit();
             const txn = self.db.current_txn orelse return;
@@ -5844,7 +5872,16 @@ pub const Database = struct {
 
         /// The result is valid until the next call.
         pub fn next(self: *RowScan) EngineError!?StoredEntry {
+            if (self.row_keys) |row_keys| {
+                while (self.seen_count < row_keys.len) {
+                    self.seen_count += 1;
+                    if (try self.find(row_keys[self.seen_count - 1])) |stored| return stored;
+                }
+                return null;
+            }
             const gpa = self.db.allocator;
+            if (!self.is_started) self.cursor.seekFirst() catch return EngineError.StorageError;
+            self.is_started = true;
             while (self.cursor.next() catch return EngineError.StorageError) |entry| {
                 defer {
                     gpa.free(entry.key);
@@ -5916,6 +5953,41 @@ pub const Database = struct {
             return true;
         }
     };
+
+    /// The rows that a condition can be true for, if an index of the table finds them. The caller
+    /// owns the keys.
+    fn indexedRowKeys(
+        self: *Database,
+        table: *const catalog_mod.TableInfo,
+        condition: *const ast_mod.Expr,
+    ) EngineError!?[][]u8 {
+        // An older snapshot can see rows that are no longer in the index, and a change of one of
+        // them has to be refused.
+        if (self.current_txn) |txn| if (txn.isolation != .read_committed) return null;
+
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const equalities = try arena.allocator().alloc(?Value, table.columns.len);
+        @memset(equalities, null);
+        collectEqualities(table, condition, equalities);
+        const best = bestIndex(table, equalities);
+        const index = best.index orelse return null;
+        const values = try arena.allocator().alloc(Value, best.column_count);
+        for (values, 0..) |*value, place| value.* = equalities[index.columnAt(place)].?;
+        const key = table_index.keyOf(
+            arena.allocator(),
+            self.pages,
+            values,
+            index.columnCount(),
+        ) catch |err| return rowWriteError(err);
+        return table_index.findRows(
+            self.allocator,
+            self.pages,
+            index.root_page_id,
+            key,
+            std.math.maxInt(usize),
+        ) catch |err| return rowWriteError(err);
+    }
 
     // ── DELETE execution ───────────────────────
 
@@ -5995,7 +6067,7 @@ pub const Database = struct {
     ) EngineError![]const RowScan.StoredEntry {
         var deletes: std.ArrayList(RowScan.StoredEntry) = .empty;
         var scan: RowScan = undefined;
-        try scan.init(self, &target.table);
+        try scan.initFor(self, &target.table, target.onTable(predicate));
         defer scan.deinit();
         while (try scan.next()) |stored| {
             const scratch = scan.scratch.allocator();
