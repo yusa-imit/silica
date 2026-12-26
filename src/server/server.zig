@@ -9,12 +9,16 @@ const silica = @import("silica");
 const Database = silica.engine.Database;
 const Uncancelable = silica.uncancelable.Uncancelable;
 const Connection = @import("connection.zig").Connection;
+const listener_mod = @import("listener.zig");
 const wire = @import("wire.zig");
 const auth = @import("auth.zig");
 const log = std.log.scoped(.server);
 
 /// Read buffer of one connection. Larger messages are read straight into their payload.
 const read_buffer_size = 8192;
+
+/// How many clients may wait at the same moment until the server takes them.
+const connections_waiting_max = 128;
 
 /// Server represents a TCP server that accepts PostgreSQL wire protocol connections
 pub const Server = struct {
@@ -54,11 +58,11 @@ pub const Server = struct {
         database.* = try Database.open(io, allocator, config.database_path, .{
             .environ_map = config.environ_map,
         });
+        errdefer database.close();
 
         // Create the TCP listener
-        const listener = try address.listen(io, .{
-            .reuse_address = true,
-        });
+        var listener = try listener_mod.listen(address, connections_waiting_max);
+        errdefer listener.deinit(io);
 
         // Initialize credential store
         var credentials = auth.CredentialStore.init(allocator);
@@ -77,7 +81,7 @@ pub const Server = struct {
         return Self{
             .io = io,
             .allocator = allocator,
-            .address = address,
+            .address = listener.socket.address,
             .listener = listener,
             .database = database,
             .running = false,
@@ -442,7 +446,7 @@ test "Server.init and deinit" {
     // Initialize server
     var server = try Server.init(std.testing.io, allocator, .{
         .host = "127.0.0.1",
-        .port = 15433, // Use a non-standard port for testing
+        .port = 0,
         .database_path = db_path,
     });
     defer server.deinit();
@@ -466,14 +470,38 @@ test "Server.init with custom config" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .host = "127.0.0.1",
-        .port = 15434,
+        .port = 0,
         .max_connections = 50,
         .database_path = db_path,
     });
     defer server.deinit();
 
     try std.testing.expectEqual(@as(usize, 50), server.max_connections);
-    try std.testing.expectEqual(@as(u16, 15434), server.address.getPort());
+    try std.testing.expect(server.address.getPort() != 0);
+}
+
+test "a second server does not get the port, and leaves its database alone" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+    var path_bufs: [2][512]u8 = undefined;
+    var paths: [2][]const u8 = undefined;
+    for (&path_bufs, &paths, 0..) |*buf, *path, index| {
+        path.* = try std.fmt.bufPrint(buf, "{s}/{d}.db", .{ dir_path, index });
+    }
+
+    var server = try Server.init(io, allocator, .{ .database_path = paths[0], .port = 0 });
+    defer server.deinit();
+    const port = server.address.getPort();
+    const second = Server.init(io, allocator, .{ .database_path = paths[1], .port = port });
+    try std.testing.expectError(error.AddressInUse, second);
+
+    var third = try Server.init(io, allocator, .{ .database_path = paths[1], .port = 0 });
+    defer third.deinit();
+    try std.testing.expect(third.address.getPort() != port);
 }
 
 test "Server.stop sets running flag" {
@@ -490,6 +518,7 @@ test "Server.stop sets running flag" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -512,6 +541,7 @@ test "Server.waitForConnections returns immediately when no active connections" 
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -534,6 +564,7 @@ test "Server.waitForConnections waits for active connections" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -569,6 +600,7 @@ test "Server.waitForConnections times out when connections don't finish" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -598,6 +630,7 @@ test "Server.shutdown with no active connections" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -625,6 +658,7 @@ test "Server.shutdown with timeout on active connections" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -654,6 +688,7 @@ test "Server.active_connections - atomicity of increment/decrement" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
     });
     defer server.deinit();
 
@@ -696,6 +731,7 @@ test "Server.max_connections - enforce connection limit" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
         .max_connections = 5,
     });
     defer server.deinit();
@@ -740,6 +776,7 @@ test "Server.active_connections - stress test with many concurrent threads" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
         .max_connections = 1000, // High limit for stress test
     });
     defer server.deinit();
@@ -794,6 +831,7 @@ test "Server.shutdown - stress test with rapid connections" {
 
     var server = try Server.init(std.testing.io, allocator, .{
         .database_path = db_path,
+        .port = 0,
         .max_connections = 500,
     });
     defer server.deinit();
