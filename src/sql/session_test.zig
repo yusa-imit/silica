@@ -453,3 +453,37 @@ test "a session of a file that is open exclusively" {
     defer c.deinit();
     try c.expect("SELECT n FROM t", "1");
 }
+
+test "the rows of a result in a transaction do not change with later statements" {
+    const later = [_][]const u8{
+        "DELETE FROM t",
+        "UPDATE t SET v = 'new'",
+        "UPDATE t SET id = id + 1000",
+        "INSERT INTO t SELECT id + 5000, v FROM t",
+        "TRUNCATE t",
+        "ALTER TABLE t DROP COLUMN v",
+        "DROP TABLE t",
+        "ROLLBACK TO a",
+    };
+    for (later) |sql| {
+        errdefer std.log.err("{s}", .{sql});
+        var a: Session = try .init(&.{"CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"});
+        defer a.deinit();
+        try a.run("BEGIN");
+        try a.run("SAVEPOINT a");
+        try a.run("INSERT INTO t SELECT generate_series, 'old' FROM generate_series(1, 1000)");
+        var result = try a.db.exec("SELECT id, v FROM t");
+        defer result.close(allocator);
+        for (1..3) |expected| try expectNext(&result, @intCast(expected));
+        try a.run(sql);
+        for (3..1001) |expected| {
+            errdefer std.log.err("row {d}", .{expected});
+            var row = (try result.rows.?.next()) orelse return error.NoRow;
+            defer row.deinit();
+            try std.testing.expectEqual(@as(i64, @intCast(expected)), row.values[0].integer);
+            try std.testing.expectEqualStrings("old", row.values[1].text);
+        }
+        try std.testing.expectEqual(null, try result.rows.?.next());
+        try a.run("ROLLBACK");
+    }
+}
