@@ -1989,7 +1989,7 @@ fn valueToString(allocator: std.mem.Allocator, val: Value) ![]const u8 {
         .uuid => |v| try executor.formatUuid(allocator, v),
         .array => |v| try executor.formatArray(allocator, v),
         .tsvector => |v| try allocator.dupe(u8, v),
-        .tsquery => |v| try allocator.dupe(u8, v),
+        .tsquery, .json, .jsonb => |v| try allocator.dupe(u8, v),
         .null_value => try allocator.dupe(u8, "NULL"),
     };
 }

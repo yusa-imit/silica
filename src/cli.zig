@@ -697,7 +697,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
         .array => |v| executor.formatArray(allocator, v) catch null,
         .tsvector => |v| allocator.dupe(u8, v) catch null,
-        .tsquery => |v| allocator.dupe(u8, v) catch null,
+        .tsquery, .json, .jsonb => |v| allocator.dupe(u8, v) catch null,
         .null_value => allocator.dupe(u8, null_display) catch null,
     };
 }
@@ -917,7 +917,7 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             obj.addString(key, s) catch {};
         },
         .tsvector => |v| obj.addString(key, v) catch {},
-        .tsquery => |v| obj.addString(key, v) catch {},
+        .tsquery, .json, .jsonb => |v| obj.addString(key, v) catch {},
         .blob => |v| {
             // Format blob as hex string
             const hex = allocator.alloc(u8, v.len * 2) catch return;

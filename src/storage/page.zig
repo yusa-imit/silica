@@ -108,8 +108,11 @@ pub const DatabaseHeader = struct {
     /// 0 = unknown: v1.0.x and older write zeros here.
     next_xid: u32 = 0,
     /// Every value in the file has the type of its column, or has none that fits. v1.0.x and older
-    /// write zero here, and stored what a statement gave.
+    /// write zero here, and stored what a statement gave. One stands for the files of a time when
+    /// a value in a JSON or JSONB column was a text.
     has_typed_values: bool = false,
+
+    const typed_values: u8 = 2;
 
     pub fn serialize(self: DatabaseHeader, buf: []u8) void {
         std.debug.assert(buf.len >= DB_HEADER_SIZE);
@@ -122,7 +125,7 @@ pub const DatabaseHeader = struct {
         buf[24] = self.wal_mode;
         @memcpy(buf[25..56], &self.reserved);
         std.mem.writeInt(u32, buf[56..60], self.next_xid, .little);
-        buf[60] = @intFromBool(self.has_typed_values);
+        buf[60] = if (self.has_typed_values) typed_values else 0;
         // Bytes 61-63 reserved for future use, zero-filled
         @memset(buf[61..64], 0);
     }
@@ -148,7 +151,7 @@ pub const DatabaseHeader = struct {
             .wal_mode = buf[24],
             .reserved = reserved,
             .next_xid = std.mem.readInt(u32, buf[56..60], .little),
-            .has_typed_values = buf[60] == 1,
+            .has_typed_values = buf[60] == typed_values,
         };
     }
 };

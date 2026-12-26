@@ -192,8 +192,9 @@ fn writeBinary(
         .integer => |integer| try writer.writeInt(i64, integer, .big),
         .real => |real| try writer.writeInt(u64, @bitCast(real), .big),
         .boolean => |is_true| try writer.writeByte(@intFromBool(is_true)),
-        .text => |text| {
-            if (target.column_type == .jsonb) try writer.writeByte(jsonb_version);
+        .text, .json => |text| try writer.writeAll(text),
+        .jsonb => |text| {
+            try writer.writeByte(jsonb_version);
             try writer.writeAll(text);
         },
         .blob => |bytes| try writer.writeAll(bytes),

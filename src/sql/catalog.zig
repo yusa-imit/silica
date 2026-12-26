@@ -79,8 +79,15 @@ pub const ColumnType = enum(u8) {
     untyped = 0x00,
 
     /// Whether values of the two types can be compared, as in PostgreSQL. True if one of the types
-    /// is not known.
+    /// is not known. JSON has no order, and equal values can have other texts.
     pub fn isComparableWith(left: ColumnType, right: ColumnType) bool {
+        if (left == .json or right == .json) return false;
+        return left.canShareWith(right);
+    }
+
+    /// Whether values of the two types can share a place, such as the results of a CASE. True if
+    /// one of the types is not known.
+    pub fn canShareWith(left: ColumnType, right: ColumnType) bool {
         if (left == .untyped or right == .untyped) return true;
         return left.comparisonClass() == right.comparisonClass();
     }
@@ -89,7 +96,6 @@ pub const ColumnType = enum(u8) {
         return switch (column_type) {
             .integer, .real, .numeric => .numeric,
             .date, .timestamp => .timestamp,
-            .text, .json, .jsonb => .text,
             else => column_type,
         };
     }

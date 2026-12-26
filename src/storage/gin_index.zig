@@ -31,6 +31,7 @@
 //!   - Concurrent tree modifications
 
 const std = @import("std");
+const json = @import("../sql/json.zig");
 const page_mod = @import("page.zig");
 const buffer_pool_mod = @import("buffer_pool.zig");
 const varint = @import("../util/varint.zig");
@@ -382,11 +383,8 @@ pub const ArrayOpsOpClass = struct {
 /// JsonbOpsOpClass — operator class for `jsonb_ops`: GIN support for the
 /// `@>` (containment) operator on JSON/JSONB columns.
 ///
-/// Silica stores JSON/JSONB column values as raw JSON text (`Value.text`,
-/// see src/sql/executor.zig's `type_json`/`type_jsonb` handling) — there is
-/// no dedicated json/jsonb tag in the tag+payload wire scheme, so
-/// `column_value`/`query_value` here must be tag 0x03 (text): `[0x03][u32
-/// len LE][json text bytes]`.
+/// `column_value` and `query_value` are JSONB, JSON or a TEXT that holds JSON, in the form of
+/// `serializeValueBytes`: `[tag][u32 len LE][json text bytes]`.
 ///
 /// Indexed entries are produced by a recursive walk shared by extractValue
 /// AND extractQuery — this is required for soundness: `@>` GIN-accelerated
@@ -396,7 +394,7 @@ pub const ArrayOpsOpClass = struct {
 /// containment implies the same entries appear somewhere in the row's own
 /// flattened entry set, just not necessarily at the same nesting depth —
 /// that's why this opclass is lossy and a downstream recheck against the
-/// real `jsonContains` is mandatory, never optional).
+/// real containment is mandatory, never optional).
 ///
 /// Entry shapes (each is its own GIN key):
 ///   - object key existence, any depth:      0x01 ++ u32 keylen ++ key
@@ -406,168 +404,134 @@ pub const ArrayOpsOpClass = struct {
 /// — the "this scalar exists" query is identical either way)
 ///
 /// `scalarEncode` is a local tag+payload scheme (independent of executor.zig's):
-///   0x00 null, 0x01 bool (1B), 0x02 integer i64 LE (8B), 0x03 float f64-bits LE (8B),
-///   0x04 string (u32 len + bytes), 0x05 number_string (u32 len + bytes, overflow literals).
+///   0x00 null, 0x01 bool (1B), 0x02 integer i64 LE (8B), 0x03 any other number as f64-bits LE
+///   (8B), 0x04 string (u32 len + bytes). Equal numbers, such as 1 and 1.0, have the same bytes.
 pub const JsonbOpsOpClass = struct {
     pub fn compare(_: std.mem.Allocator, a: []const u8, b: []const u8) OpClassError!i8 {
         return lexCompareKeys(a, b);
     }
 
-    fn isScalarJson(node: std.json.Value) bool {
-        return switch (node) {
-            .object, .array => false,
-            else => true,
-        };
+    fn appendString(
+        gpa: std.mem.Allocator,
+        entry: *std.ArrayList(u8),
+        string: []const u8,
+    ) OpClassError!void {
+        const bytes = json.stringBytes(gpa, string) catch |err| return keyError(err);
+        defer gpa.free(bytes);
+        std.mem.writeInt(u32, try entry.addManyAsArray(gpa, 4), @intCast(bytes.len), .little);
+        try entry.appendSlice(gpa, bytes);
     }
 
-    /// Encode a scalar std.json.Value as tag+payload bytes. Caller owns the
-    /// returned slice.
-    fn scalarEncode(allocator: std.mem.Allocator, node: std.json.Value) OpClassError![]u8 {
-        return switch (node) {
-            .null => blk: {
-                const buf = try allocator.alloc(u8, 1);
-                buf[0] = 0x00;
-                break :blk buf;
-            },
-            .bool => |b| blk: {
-                const buf = try allocator.alloc(u8, 2);
-                buf[0] = 0x01;
-                buf[1] = if (b) 1 else 0;
-                break :blk buf;
-            },
-            .integer => |i| blk: {
-                const buf = try allocator.alloc(u8, 9);
-                buf[0] = 0x02;
-                std.mem.writeInt(i64, buf[1..9], i, .little);
-                break :blk buf;
-            },
-            .float => |f| blk: {
-                const buf = try allocator.alloc(u8, 9);
-                buf[0] = 0x03;
-                std.mem.writeInt(u64, buf[1..9], @bitCast(f), .little);
-                break :blk buf;
-            },
-            .string => |s| blk: {
-                const buf = try allocator.alloc(u8, 5 + s.len);
-                buf[0] = 0x04;
-                std.mem.writeInt(u32, buf[1..5], @intCast(s.len), .little);
-                @memcpy(buf[5..], s);
-                break :blk buf;
-            },
-            .number_string => |s| blk: {
-                const buf = try allocator.alloc(u8, 5 + s.len);
-                buf[0] = 0x05;
-                std.mem.writeInt(u32, buf[1..5], @intCast(s.len), .little);
-                @memcpy(buf[5..], s);
-                break :blk buf;
-            },
-            .object, .array => error.InvalidKey, // scalarEncode is for leaf values only
-        };
+    fn keyError(err: json.Error) OpClassError {
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidKey;
     }
 
-    /// Recursively walk a parsed JSON node, appending GIN entries for every
-    /// object key/kv-pair and array scalar element at every nesting depth.
-    /// Scalar leaves are a no-op here (the parent object/array branch, or
-    /// the top-level extractValue/extractQuery caller for a bare-scalar
-    /// root, is responsible for emitting the leaf's own entry — this keeps
-    /// each entry emitted exactly once).
+    fn scalarEncode(
+        gpa: std.mem.Allocator,
+        entry: *std.ArrayList(u8),
+        text: []const u8,
+    ) OpClassError!void {
+        switch (json.kindOf(text)) {
+            .null => try entry.append(gpa, 0x00),
+            .boolean => try entry.appendSlice(gpa, &.{ 0x01, @intFromBool(text[0] == 't') }),
+            .number => {
+                const point = std.mem.findScalar(u8, text, '.') orelse text.len;
+                const is_whole = std.mem.findNone(u8, text[point..], ".0") == null;
+                const integer = std.fmt.parseInt(i64, text[0..point], 10) catch null;
+                if (is_whole and integer != null) {
+                    try entry.append(gpa, 0x02);
+                    std.mem.writeInt(i64, try entry.addManyAsArray(gpa, 8), integer.?, .little);
+                    return;
+                }
+                const real = std.fmt.parseFloat(f64, text) catch return error.InvalidKey;
+                try entry.append(gpa, 0x03);
+                const bits: u64 = @bitCast(real);
+                std.mem.writeInt(u64, try entry.addManyAsArray(gpa, 8), bits, .little);
+            },
+            .string => {
+                try entry.append(gpa, 0x04);
+                try appendString(gpa, entry, text);
+            },
+            .object, .array => return error.InvalidKey, // scalarEncode is for leaf values only.
+        }
+    }
+
+    fn isScalar(text: []const u8) bool {
+        const kind = json.kindOf(text);
+        return kind != .object and kind != .array;
+    }
+
+    /// Append an entry: its shape, a key if it has one, and a scalar if it has one.
+    fn addEntry(
+        gpa: std.mem.Allocator,
+        entries: *std.ArrayList([]const u8),
+        shape: u8,
+        key: ?[]const u8,
+        scalar: ?[]const u8,
+    ) OpClassError!void {
+        var entry: std.ArrayList(u8) = .empty;
+        defer entry.deinit(gpa);
+        try entry.append(gpa, shape);
+        if (key) |string| try appendString(gpa, &entry, string);
+        if (scalar) |text| try scalarEncode(gpa, &entry, text);
+        const bytes = try entry.toOwnedSlice(gpa);
+        errdefer gpa.free(bytes);
+        try entries.append(gpa, bytes);
+    }
+
+    /// Append the entries for every key, member and array element at every depth. A scalar alone
+    /// has none here, because the array or the object that has it makes the entry.
     fn walk(
-        allocator: std.mem.Allocator,
-        node: std.json.Value,
+        gpa: std.mem.Allocator,
+        text: []const u8,
         entries: *std.ArrayList([]const u8),
     ) OpClassError!void {
-        switch (node) {
-            .object => |obj| {
-                var it = obj.iterator();
-                while (it.next()) |entry| {
-                    const key = entry.key_ptr.*;
-                    const kbuf = try allocator.alloc(u8, 5 + key.len);
-                    kbuf[0] = 0x01;
-                    std.mem.writeInt(u32, kbuf[1..5], @intCast(key.len), .little);
-                    @memcpy(kbuf[5..], key);
-                    entries.append(allocator, kbuf) catch |err| {
-                        allocator.free(kbuf);
-                        return err;
-                    };
-
-                    if (isScalarJson(entry.value_ptr.*)) {
-                        const sval = try scalarEncode(allocator, entry.value_ptr.*);
-                        defer allocator.free(sval);
-                        const kvbuf = try allocator.alloc(u8, 5 + key.len + sval.len);
-                        kvbuf[0] = 0x02;
-                        std.mem.writeInt(u32, kvbuf[1..5], @intCast(key.len), .little);
-                        @memcpy(kvbuf[5 .. 5 + key.len], key);
-                        @memcpy(kvbuf[5 + key.len ..], sval);
-                        entries.append(allocator, kvbuf) catch |err| {
-                            allocator.free(kvbuf);
-                            return err;
-                        };
-                    }
-
-                    try walk(allocator, entry.value_ptr.*, entries);
+        switch (json.kindOf(text)) {
+            .object => {
+                var members: json.Members = .init(text);
+                while (members.next()) |member| {
+                    try addEntry(gpa, entries, 0x01, member.key, null);
+                    if (isScalar(member.value)) {
+                        try addEntry(gpa, entries, 0x02, member.key, member.value);
+                    } else try walk(gpa, member.value, entries);
                 }
             },
-            .array => |arr| {
-                for (arr.items) |elem| {
-                    if (isScalarJson(elem)) {
-                        const sval = try scalarEncode(allocator, elem);
-                        defer allocator.free(sval);
-                        const ebuf = try allocator.alloc(u8, 1 + sval.len);
-                        ebuf[0] = 0x03;
-                        @memcpy(ebuf[1..], sval);
-                        entries.append(allocator, ebuf) catch |err| {
-                            allocator.free(ebuf);
-                            return err;
-                        };
-                    }
-                    try walk(allocator, elem, entries);
+            .array => {
+                var items: json.Items = .init(text);
+                while (items.next()) |item| {
+                    if (isScalar(item)) {
+                        try addEntry(gpa, entries, 0x03, null, item);
+                    } else try walk(gpa, item, entries);
                 }
             },
             else => {},
         }
     }
 
-    /// Parse the tag-0x03 wire format and walk the JSON document, producing
-    /// one GIN key per entry (see the type doc comment for entry shapes).
+    /// The entries of a document, one GIN key for each (see the type doc comment for the shapes).
     pub fn extractValue(
         allocator: std.mem.Allocator,
         column_value: []const u8,
     ) OpClassError![][]const u8 {
-        if (column_value.len < 5 or column_value[0] != 0x03) return error.InvalidKey;
+        if (column_value.len < 5) return error.InvalidKey;
+        switch (column_value[0]) {
+            0x03, 0x11, 0x12 => {},
+            else => return error.InvalidKey,
+        }
         const len = std.mem.readInt(u32, column_value[1..5], .little);
         if (column_value.len < 5 + @as(usize, len)) return error.InvalidKey;
-        const json_text = column_value[5..][0..len];
+        const text = json.normalized(allocator, column_value[5..][0..len]) catch |err|
+            return keyError(err);
+        defer allocator.free(text);
 
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            arena.allocator(),
-            json_text,
-            .{},
-        ) catch return error.InvalidKey;
-
-        var entries = std.ArrayList([]const u8).empty;
+        var entries: std.ArrayList([]const u8) = .empty;
         errdefer {
-            for (entries.items) |e| allocator.free(e);
+            for (entries.items) |entry| allocator.free(entry);
             entries.deinit(allocator);
         }
-
-        switch (parsed.value) {
-            .object, .array => try walk(allocator, parsed.value, &entries),
-            else => {
-                const sval = try scalarEncode(allocator, parsed.value);
-                defer allocator.free(sval);
-                const ebuf = try allocator.alloc(u8, 1 + sval.len);
-                ebuf[0] = 0x03;
-                @memcpy(ebuf[1..], sval);
-                entries.append(allocator, ebuf) catch |err| {
-                    allocator.free(ebuf);
-                    return err;
-                };
-            },
-        }
-
+        if (isScalar(text)) {
+            try addEntry(allocator, &entries, 0x03, null, text);
+        } else try walk(allocator, text, &entries);
         return try entries.toOwnedSlice(allocator);
     }
 

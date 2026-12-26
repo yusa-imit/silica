@@ -1,15 +1,16 @@
-//! `||`: two texts, a text and any other value but an array, two lists of bytes, two arrays, or an
-//! array and an element. The other pairs of types are errors, as in PostgreSQL.
+//! `||`: two texts, a text and any other value but an array, two lists of bytes, two arrays, an
+//! array and an element, or two JSONB. The other pairs of types are errors, as in PostgreSQL.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
+const json_function = @import("json_function.zig");
 const Value = @import("executor.zig").Value;
 const ColumnType = @FieldType(cast.Target, "column_type");
 
-pub const Error = cast.Error;
+pub const Error = json_function.Error;
 
 /// `left || right`. The caller frees the result.
 pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
@@ -18,6 +19,9 @@ pub fn join(gpa: Allocator, left: Value, right: Value) Error!Value {
     if (left == .array or right == .array) return joinArrays(gpa, left, right);
     if (left == .text and right == .text) {
         return .{ .text = try std.mem.concat(gpa, u8, &.{ left.text, right.text }) };
+    }
+    if (left == .jsonb and right == .jsonb) {
+        return json_function.join(gpa, left.jsonb, right.jsonb);
     }
     if (left == .blob and right == .blob) {
         return .{ .blob = try std.mem.concat(gpa, u8, &.{ left.blob, right.blob }) };

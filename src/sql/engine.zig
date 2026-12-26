@@ -39,6 +39,7 @@ const csv = @import("csv.zig");
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
+const json_function = @import("json_function.zig");
 const sql_function = @import("sql_function.zig");
 const trigger_mod = @import("trigger.zig");
 const typing = @import("typing.zig");
@@ -349,9 +350,9 @@ fn extractEqualityPredicate(expr: *const ast_mod.Expr) ?EqualityPredicate {
 fn indexLookupValue(column: *const catalog_mod.ColumnInfo, constant: Value) ?Value {
     switch (column.column_type) {
         .untyped => return constant,
-        .text, .json, .jsonb => return if (constant == .text) constant else null,
+        .text => return if (constant == .text) constant else null,
         // These need memory for their value.
-        .blob, .array, .tsvector, .tsquery => return null,
+        .json, .jsonb, .blob, .array, .tsvector, .tsquery => return null,
         else => {},
     }
     // No type that is left allocates memory.
@@ -3080,279 +3081,9 @@ pub const Database = struct {
             return self.buildSeries(tfs, &context_row, ops);
         }
 
-        // For other functions (json_each, json_array_elements, etc.), handle with context row
-        // by using standard JSON parsing like buildTableFunctionScan does.
-        // Handle json_each() and jsonb_each() — expand JSON object into (key, value) rows
-        if (std.mem.eql(u8, tfs.function_name, "json_each") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_each") or
-            std.mem.eql(u8, tfs.function_name, "json_each_text") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_each_text"))
-        {
-            const as_text = std.mem.endsWith(u8, tfs.function_name, "_text");
-
-            if (tfs.args.len != 1) return EngineError.ExecutionError;
-
-            // Evaluate with context row instead of empty row
-            const json_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &context_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer json_val.free(self.allocator);
-
-            // Build column names (2 or 3 if WITH ORDINALITY)
-            const je_ctx_n_cols: usize = if (tfs.with_ordinality) 3 else 2;
-
-            // NULL → empty result
-            if (json_val == .null_value) {
-                const col_names = try tfsColumns(self.allocator, tfs);
-                assert(col_names.len == je_ctx_n_cols);
-                const mat_op = try self.allocator.create(MaterializedOp);
-                mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
-                ops.materialized = mat_op;
-                return mat_op.iterator();
-            }
-
-            const json_text = switch (json_val) {
-                .text => |t| t,
-                .blob => |b| b,
-                else => return EngineError.ExecutionError,
-            };
-
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == je_ctx_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
-
-            // Parse and iterate JSON object entries
-            if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
-                defer parsed.deinit();
-
-                switch (parsed.value) {
-                    .object => |obj| {
-                        var iter = obj.iterator();
-                        var ord: i64 = 1;
-                        while (iter.next()) |entry| {
-                            const vals = try self.allocator.alloc(
-                                executor_mod.Value,
-                                je_ctx_n_cols,
-                            );
-                            vals[0] = .{ .text = try self.allocator.dupe(u8, entry.key_ptr.*) };
-                            vals[1] = blk: {
-                                const v = entry.value_ptr.*;
-                                if (as_text) {
-                                    // _text variant: return bare text, null for null
-                                    switch (v) {
-                                        .null => break :blk executor_mod.Value.null_value,
-                                        .string => |s| break :blk executor_mod.Value{
-                                            .text = try self.allocator.dupe(u8, s),
-                                        },
-                                        .integer => |i| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{i},
-                                            ),
-                                        },
-                                        .float => |f| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{f},
-                                            ),
-                                        },
-                                        .bool => |b| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{s}",
-                                                .{if (b) "true" else "false"},
-                                            ),
-                                        },
-                                        else => {
-                                            var buf = std.ArrayListUnmanaged(u8).empty;
-                                            defer buf.deinit(self.allocator);
-                                            try buf.print(
-                                                self.allocator,
-                                                "{f}",
-                                                .{std.json.fmt(v, .{})},
-                                            );
-                                            break :blk executor_mod.Value{
-                                                .text = try self.allocator.dupe(u8, buf.items),
-                                            };
-                                        },
-                                    }
-                                } else {
-                                    // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8).empty;
-                                    defer buf.deinit(self.allocator);
-                                    try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
-                                    break :blk executor_mod.Value{
-                                        .text = try self.allocator.dupe(u8, buf.items),
-                                    };
-                                }
-                            };
-                            if (tfs.with_ordinality) {
-                                vals[2] = .{ .integer = ord };
-                                ord += 1;
-                            }
-                            try rows.append(self.allocator, vals);
-                        }
-                    },
-                    else => {}, // Not an object → empty result
-                }
-            } else |_| {
-                // Parse error → empty result
-            }
-
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-
-            ops.materialized = mat_op;
-            return mat_op.iterator();
+        if (json_function.TableFunction.find(tfs.function_name)) |function| {
+            return self.buildJsonRows(function, tfs, &context_row, ops);
         }
-
-        // Handle json_array_elements() function with context
-        if (std.mem.eql(u8, tfs.function_name, "json_array_elements") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_array_elements") or
-            std.mem.eql(u8, tfs.function_name, "json_array_elements_text") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_array_elements_text"))
-        {
-            const as_text = std.mem.endsWith(u8, tfs.function_name, "_text");
-
-            if (tfs.args.len != 1) return EngineError.ExecutionError;
-
-            // Evaluate with context row
-            const json_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &context_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer json_val.free(self.allocator);
-
-            // Build column names (1 or 2 if WITH ORDINALITY)
-            const jae_ctx_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-
-            // NULL → empty result
-            if (json_val == .null_value) {
-                const col_names = try tfsColumns(self.allocator, tfs);
-                assert(col_names.len == jae_ctx_n_cols);
-                const mat_op = try self.allocator.create(MaterializedOp);
-                mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
-                ops.materialized = mat_op;
-                return mat_op.iterator();
-            }
-
-            const json_text = switch (json_val) {
-                .text => |t| t,
-                .blob => |b| b,
-                else => return EngineError.ExecutionError,
-            };
-
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == jae_ctx_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]executor_mod.Value).empty;
-
-            // Parse and iterate JSON array elements
-            if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
-                defer parsed.deinit();
-
-                switch (parsed.value) {
-                    .array => |arr| {
-                        var ord: i64 = 1;
-                        for (arr.items) |elem| {
-                            const vals = try self.allocator.alloc(
-                                executor_mod.Value,
-                                jae_ctx_n_cols,
-                            );
-                            vals[0] = blk: {
-                                if (as_text) {
-                                    switch (elem) {
-                                        .null => break :blk executor_mod.Value.null_value,
-                                        .string => |s| break :blk executor_mod.Value{
-                                            .text = try self.allocator.dupe(u8, s),
-                                        },
-                                        .integer => |i| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{i},
-                                            ),
-                                        },
-                                        .float => |f| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{f},
-                                            ),
-                                        },
-                                        .bool => |b| break :blk executor_mod.Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{s}",
-                                                .{if (b) "true" else "false"},
-                                            ),
-                                        },
-                                        else => {
-                                            var buf = std.ArrayListUnmanaged(u8).empty;
-                                            defer buf.deinit(self.allocator);
-                                            try buf.print(
-                                                self.allocator,
-                                                "{f}",
-                                                .{std.json.fmt(elem, .{})},
-                                            );
-                                            break :blk executor_mod.Value{
-                                                .text = try self.allocator.dupe(u8, buf.items),
-                                            };
-                                        },
-                                    }
-                                } else {
-                                    var buf = std.ArrayListUnmanaged(u8).empty;
-                                    defer buf.deinit(self.allocator);
-                                    try buf.print(
-                                        self.allocator,
-                                        "{f}",
-                                        .{std.json.fmt(elem, .{})},
-                                    );
-                                    break :blk executor_mod.Value{
-                                        .text = try self.allocator.dupe(u8, buf.items),
-                                    };
-                                }
-                            };
-                            if (tfs.with_ordinality) {
-                                vals[1] = .{ .integer = ord };
-                                ord += 1;
-                            }
-                            try rows.append(self.allocator, vals);
-                        }
-                    },
-                    else => {}, // Not an array → empty result
-                }
-            } else |_| {
-                // Parse error → empty result
-            }
-
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-
-            ops.materialized = mat_op;
-            return mat_op.iterator();
-        }
-
         return EngineError.ExecutionError;
     }
 
@@ -3426,272 +3157,60 @@ pub const Database = struct {
             return self.buildSeries(tfs, &no_row, ops);
         }
 
-        // Handle json_each() and jsonb_each() — expand JSON object into (key, value) rows
-        if (std.mem.eql(u8, tfs.function_name, "json_each") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_each") or
-            std.mem.eql(u8, tfs.function_name, "json_each_text") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_each_text"))
-        {
-            const as_text = std.mem.endsWith(u8, tfs.function_name, "_text");
-
-            if (tfs.args.len != 1) return EngineError.ExecutionError;
-
-            var empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-            const json_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &empty_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer json_val.free(self.allocator);
-
-            // Build column names (2 or 3 if WITH ORDINALITY)
-            const je_n_cols: usize = if (tfs.with_ordinality) 3 else 2;
-
-            // NULL → empty result
-            if (json_val == .null_value) {
-                const col_names = try tfsColumns(self.allocator, tfs);
-                assert(col_names.len == je_n_cols);
-                const mat_op = try self.allocator.create(MaterializedOp);
-                mat_op.* = MaterializedOp.init(self.allocator, col_names, &.{});
-                ops.materialized = mat_op;
-                return mat_op.iterator();
-            }
-
-            const json_text = switch (json_val) {
-                .text => |t| t,
-                .blob => |b| b,
-                else => return EngineError.ExecutionError,
-            };
-
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == je_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]Value).empty;
-
-            // Parse and iterate JSON object entries
-            if (std.json.parseFromSlice(std.json.Value, self.allocator, json_text, .{})) |parsed| {
-                defer parsed.deinit();
-
-                switch (parsed.value) {
-                    .object => |obj| {
-                        var iter = obj.iterator();
-                        var ord: i64 = 1;
-                        while (iter.next()) |entry| {
-                            const vals = try self.allocator.alloc(Value, je_n_cols);
-                            vals[0] = .{ .text = try self.allocator.dupe(u8, entry.key_ptr.*) };
-                            vals[1] = blk: {
-                                const v = entry.value_ptr.*;
-                                if (as_text) {
-                                    // _text variant: return bare text, null for null
-                                    switch (v) {
-                                        .null => break :blk Value.null_value,
-                                        .string => |s| break :blk Value{
-                                            .text = try self.allocator.dupe(u8, s),
-                                        },
-                                        .integer => |i| break :blk Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{i},
-                                            ),
-                                        },
-                                        .float => |f| break :blk Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{d}",
-                                                .{f},
-                                            ),
-                                        },
-                                        .bool => |b| break :blk Value{
-                                            .text = try std.fmt.allocPrint(
-                                                self.allocator,
-                                                "{s}",
-                                                .{if (b) "true" else "false"},
-                                            ),
-                                        },
-                                        else => {
-                                            var buf = std.ArrayListUnmanaged(u8).empty;
-                                            defer buf.deinit(self.allocator);
-                                            try buf.print(
-                                                self.allocator,
-                                                "{f}",
-                                                .{std.json.fmt(v, .{})},
-                                            );
-                                            break :blk Value{
-                                                .text = try self.allocator.dupe(u8, buf.items),
-                                            };
-                                        },
-                                    }
-                                } else {
-                                    // json_each: serialize value back to JSON text
-                                    var buf = std.ArrayListUnmanaged(u8).empty;
-                                    defer buf.deinit(self.allocator);
-                                    try buf.print(self.allocator, "{f}", .{std.json.fmt(v, .{})});
-                                    break :blk Value{
-                                        .text = try self.allocator.dupe(u8, buf.items),
-                                    };
-                                }
-                            };
-                            if (tfs.with_ordinality) {
-                                vals[2] = .{ .integer = ord };
-                                ord += 1;
-                            }
-                            try rows.append(self.allocator, vals);
-                        }
-                    },
-                    else => {}, // Not an object → empty result
-                }
-            } else |_| {
-                // Parse error → empty result
-            }
-
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-            ops.materialized = mat_op;
-            return mat_op.iterator();
+        if (json_function.TableFunction.find(tfs.function_name)) |function| {
+            const no_row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
+            return self.buildJsonRows(function, tfs, &no_row, ops);
         }
-
-        // Handle json_array_elements() and jsonb_array_elements() — expand JSON array into value
-        // rows
-        if (std.mem.eql(u8, tfs.function_name, "json_array_elements") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_array_elements") or
-            std.mem.eql(u8, tfs.function_name, "json_array_elements_text") or
-            std.mem.eql(u8, tfs.function_name, "jsonb_array_elements_text"))
-        {
-            const as_text = std.mem.endsWith(u8, tfs.function_name, "_text");
-
-            if (tfs.args.len != 1) return EngineError.ExecutionError;
-
-            var empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-            const json_val = executor_mod.evalExpr(
-                self.io,
-                self.allocator,
-                tfs.args[0],
-                &empty_row,
-                null,
-            ) catch
-                return EngineError.ExecutionError;
-            defer json_val.free(self.allocator);
-
-            // Build column names (1 or 2 if WITH ORDINALITY)
-            const jae_n_cols: usize = if (tfs.with_ordinality) 2 else 1;
-            const col_names = try tfsColumns(self.allocator, tfs);
-            assert(col_names.len == jae_n_cols);
-
-            var rows = std.ArrayListUnmanaged([]Value).empty;
-
-            // NULL → empty result
-            if (json_val != .null_value) {
-                const json_text = switch (json_val) {
-                    .text => |t| t,
-                    .blob => |b| b,
-                    else => {
-                        for (col_names) |cn| self.allocator.free(cn);
-                        self.allocator.free(col_names);
-                        return EngineError.ExecutionError;
-                    },
-                };
-
-                if (std.json.parseFromSlice(
-                    std.json.Value,
-                    self.allocator,
-                    json_text,
-                    .{},
-                )) |parsed| {
-                    defer parsed.deinit();
-
-                    switch (parsed.value) {
-                        .array => |arr| {
-                            var ord: i64 = 1;
-                            for (arr.items) |item| {
-                                const vals = try self.allocator.alloc(Value, jae_n_cols);
-                                vals[0] = blk: {
-                                    if (as_text) {
-                                        switch (item) {
-                                            .null => break :blk Value.null_value,
-                                            .string => |s| break :blk Value{
-                                                .text = try self.allocator.dupe(u8, s),
-                                            },
-                                            .integer => |i| break :blk Value{
-                                                .text = try std.fmt.allocPrint(
-                                                    self.allocator,
-                                                    "{d}",
-                                                    .{i},
-                                                ),
-                                            },
-                                            .float => |f| break :blk Value{
-                                                .text = try std.fmt.allocPrint(
-                                                    self.allocator,
-                                                    "{d}",
-                                                    .{f},
-                                                ),
-                                            },
-                                            .bool => |b| break :blk Value{
-                                                .text = try std.fmt.allocPrint(
-                                                    self.allocator,
-                                                    "{s}",
-                                                    .{if (b) "true" else "false"},
-                                                ),
-                                            },
-                                            else => {
-                                                var buf = std.ArrayListUnmanaged(u8).empty;
-                                                defer buf.deinit(self.allocator);
-                                                try buf.print(
-                                                    self.allocator,
-                                                    "{f}",
-                                                    .{std.json.fmt(item, .{})},
-                                                );
-                                                break :blk Value{
-                                                    .text = try self.allocator.dupe(u8, buf.items),
-                                                };
-                                            },
-                                        }
-                                    } else {
-                                        var buf = std.ArrayListUnmanaged(u8).empty;
-                                        defer buf.deinit(self.allocator);
-                                        try buf.print(
-                                            self.allocator,
-                                            "{f}",
-                                            .{std.json.fmt(item, .{})},
-                                        );
-                                        break :blk Value{
-                                            .text = try self.allocator.dupe(u8, buf.items),
-                                        };
-                                    }
-                                };
-                                if (tfs.with_ordinality) {
-                                    vals[1] = .{ .integer = ord };
-                                    ord += 1;
-                                }
-                                try rows.append(self.allocator, vals);
-                            }
-                        },
-                        else => {}, // Not an array → empty result
-                    }
-                } else |_| {
-                    // Parse error → empty result
-                }
-            }
-
-            const mat_op = try self.allocator.create(MaterializedOp);
-            mat_op.* = MaterializedOp.init(
-                self.allocator,
-                col_names,
-                try rows.toOwnedSlice(self.allocator),
-            );
-            ops.materialized = mat_op;
-            return mat_op.iterator();
-        }
-
-        // Unknown table function
         return EngineError.ExecutionError;
+    }
+
+    /// The rows of `json_each` and `json_array_elements`. The argument can read `row`.
+    fn buildJsonRows(
+        self: *Database,
+        function: json_function.TableFunction,
+        tfs: PlanNode.TableFunctionScan,
+        row: *const Row,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        if (tfs.args.len != 1) return EngineError.TypeMismatch;
+        const catalog = &self.catalog;
+        const argument = executor_mod.evalExpr(self.io, gpa, tfs.args[0], row, catalog) catch |err|
+            return evalError(err);
+        defer argument.free(gpa);
+        const document = json_function.documentFor(gpa, function, argument) catch |err|
+            return evalError(err);
+        defer document.free(gpa);
+        var rows: std.ArrayList([]Value) = .empty;
+        errdefer {
+            for (rows.items) |values| freeValues(gpa, values);
+            rows.deinit(gpa);
+        }
+        if (document != .null_value) {
+            var json_rows = json_function.TableRows.init(function, document) catch |err|
+                return evalError(err);
+            const own_count = function.columnCount();
+            const columns_count = own_count + @intFromBool(tfs.with_ordinality);
+            var number: i64 = 1;
+            while (true) : (number += 1) {
+                const values = try gpa.alloc(Value, columns_count);
+                @memset(values, .null_value);
+                errdefer freeValues(gpa, values);
+                const has_row = json_rows.next(gpa, values[0..own_count]) catch |err|
+                    return evalError(err);
+                if (!has_row) {
+                    gpa.free(values);
+                    break;
+                }
+                if (tfs.with_ordinality) values[own_count] = .{ .integer = number };
+                try rows.append(gpa, values);
+            }
+        }
+        const columns = try tfsColumns(gpa, tfs);
+        const materialized = try gpa.create(MaterializedOp);
+        materialized.* = .init(gpa, columns, try rows.toOwnedSlice(gpa));
+        ops.materialized = materialized;
+        return materialized.iterator();
     }
 
     fn buildValuesTableScan(
@@ -4275,9 +3794,7 @@ pub const Database = struct {
     ///
     /// Wires operators whose FilterOp recheck (applied by the caller, mandatory
     /// since `consistent` can be lossy) is known to evaluate correctly: jsonb_ops `@>`,
-    /// array_ops `@>`, and tsvector_ops `@@`. evalJsonContains supports Value.array
-    /// directly (set-containment, not JSON-text round-tripping), so array_ops recheck
-    /// is safe.
+    /// array_ops `@>`, and tsvector_ops `@@`.
     fn tryBuildGinIndexScan(
         self: *Database,
         scan: PlanNode.Scan,
@@ -4312,10 +3829,19 @@ pub const Database = struct {
             return null;
         defer rhs_val.free(self.allocator);
         if (rhs_val == .null_value) return null;
-        const query_value = executor_mod.serializeValueBytes(
-            self.allocator,
-            rhs_val,
-        ) catch return null;
+        // The keys of the index are those of the type of the column: 1.0 is no key in INTEGER[].
+        const target: cast.Target = if (idx_info.gin_opclass == .tsvector_ops)
+            .{ .column_type = .tsquery }
+        else
+            .ofColumn(&table_info.columns[place]);
+        const wanted = cast.cast(self.allocator, rhs_val, target, .assignment) catch return null;
+        defer wanted.free(self.allocator);
+        const query_value = executor_mod.serializeValueBytes(self.allocator, wanted) catch
+            return null;
+        if (!hasGinKeys(self.allocator, opclass_impl, query_value)) {
+            self.allocator.free(query_value);
+            return null;
+        }
 
         // Build column names for the scan
         const col_names = self.allocator.alloc(
@@ -4345,6 +3871,17 @@ pub const Database = struct {
         gin_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
         ops.gin_index_scan = gin_op;
         return gin_op.iterator();
+    }
+
+    /// Whether an index can find the rows for a query. All of them can contain `{}`, and none has a
+    /// key for it.
+    fn hasGinKeys(gpa: Allocator, class: gin_index_mod.OpClass, query_value: []const u8) bool {
+        const keys = class.extractQuery(gpa, query_value) catch return false;
+        defer {
+            for (keys) |key| gpa.free(key);
+            gpa.free(keys);
+        }
+        return keys.len > 0;
     }
 
     /// Try to use bitmap index scan for an AND/OR predicate on a scan.
@@ -24166,12 +23703,12 @@ test "JSON type: CREATE TABLE, INSERT, SELECT" {
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqual(@as(i64, 1), row1.values[0].integer);
-    try testing.expectEqualStrings("{\"key\": \"value\"}", row1.values[1].text);
+    try testing.expectEqualStrings("{\"key\": \"value\"}", row1.values[1].json);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqual(@as(i64, 2), row2.values[0].integer);
-    try testing.expectEqualStrings("[1, 2, 3]", row2.values[1].text);
+    try testing.expectEqualStrings("[1, 2, 3]", row2.values[1].json);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -24199,12 +23736,12 @@ test "JSONB type: CREATE TABLE, INSERT, SELECT" {
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
     try testing.expectEqual(@as(i64, 1), row1.values[0].integer);
-    try testing.expectEqualStrings("{\"enabled\": true}", row1.values[1].text);
+    try testing.expectEqualStrings("{\"enabled\": true}", row1.values[1].jsonb);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqual(@as(i64, 2), row2.values[0].integer);
-    try testing.expectEqualStrings("null", row2.values[1].text);
+    try testing.expectEqualStrings("null", row2.values[1].jsonb);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -24227,14 +23764,14 @@ test "JSON type: CAST from various types" {
     defer r1.close(testing.allocator);
     var row1 = (try r1.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("42", row1.values[0].text);
+    try testing.expectEqualStrings("42", row1.values[0].json);
 
     // CAST boolean to JSON
     var r2 = try db.exec("SELECT CAST(true AS JSON)");
     defer r2.close(testing.allocator);
     var row2 = (try r2.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("true", row2.values[0].text);
+    try testing.expectEqualStrings("true", row2.values[0].json);
 
     // CAST NULL to JSON
     var r3 = try db.exec("SELECT CAST(NULL AS JSON)");
@@ -24273,8 +23810,8 @@ test "JSON/JSONB type: NULL handling" {
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
     try testing.expectEqual(@as(i64, 2), row2.values[0].integer);
-    try testing.expectEqualStrings("{}", row2.values[1].text);
-    try testing.expectEqualStrings("[]", row2.values[2].text);
+    try testing.expectEqualStrings("{}", row2.values[1].json);
+    try testing.expectEqualStrings("[]", row2.values[2].jsonb);
 }
 
 test "TIMESTAMP type: microsecond precision" {
@@ -32760,7 +32297,7 @@ test "json_each — basic object returns key-value rows" {
         try testing.expectEqual(@as(usize, 2), row.values.len);
 
         const key = try testing.allocator.dupe(u8, row.values[0].text);
-        const value = try testing.allocator.dupe(u8, row.values[1].text);
+        const value = try testing.allocator.dupe(u8, row.values[1].json);
         try rows_collected.append(testing.allocator, .{ .key = key, .value = value });
     }
 
@@ -32817,7 +32354,7 @@ test "json_each — nested object value stays as JSON text" {
     defer row.deinit();
 
     try testing.expectEqualStrings("obj", row.values[0].text);
-    try testing.expectEqualStrings("{\"x\":1}", row.values[1].text);
+    try testing.expectEqualStrings("{\"x\":1}", row.values[1].json);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -32894,15 +32431,15 @@ test "json_array_elements — basic array returns element rows" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("1", row1.values[0].text);
+    try testing.expectEqualStrings("1", row1.values[0].json);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("2", row2.values[0].text);
+    try testing.expectEqualStrings("2", row2.values[0].json);
 
     var row3 = (try r.rows.?.next()).?;
     defer row3.deinit();
-    try testing.expectEqualStrings("3", row3.values[0].text);
+    try testing.expectEqualStrings("3", row3.values[0].json);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -32917,11 +32454,11 @@ test "json_array_elements — array of objects" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("{\"x\":1}", row1.values[0].text);
+    try testing.expectEqualStrings("{\"x\":1}", row1.values[0].json);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("{\"x\":2}", row2.values[0].text);
+    try testing.expectEqualStrings("{\"x\":2}", row2.values[0].json);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -32947,11 +32484,11 @@ test "json_array_elements — with LIMIT" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("10", row1.values[0].text);
+    try testing.expectEqualStrings("10", row1.values[0].json);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("20", row2.values[0].text);
+    try testing.expectEqualStrings("20", row2.values[0].json);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -33006,7 +32543,7 @@ test "jsonb_each — works like json_each" {
     defer row.deinit();
 
     try testing.expectEqualStrings("z", row.values[0].text);
-    try testing.expectEqualStrings("99", row.values[1].text);
+    try testing.expectEqualStrings("99", row.values[1].jsonb);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -33021,11 +32558,11 @@ test "jsonb_array_elements — works like json_array_elements" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expectEqualStrings("true", row1.values[0].text);
+    try testing.expectEqualStrings("true", row1.values[0].jsonb);
 
     var row2 = (try r.rows.?.next()).?;
     defer row2.deinit();
-    try testing.expectEqualStrings("false", row2.values[0].text);
+    try testing.expectEqualStrings("false", row2.values[0].jsonb);
 
     try testing.expect((try r.rows.?.next()) == null);
 }
@@ -33102,7 +32639,7 @@ test "LATERAL — json_each expands column from table" {
         var row = row_ptr.*;
         defer row.deinit();
         const key = try testing.allocator.dupe(u8, row.values[0].text);
-        const value = try testing.allocator.dupe(u8, row.values[1].text);
+        const value = try testing.allocator.dupe(u8, row.values[1].json);
         try rows.append(testing.allocator, .{ key, value });
     }
 
@@ -33267,7 +32804,7 @@ test "LATERAL — json_array_elements expands column" {
     while (try r3.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        const val = try testing.allocator.dupe(u8, row.values[1].text);
+        const val = try testing.allocator.dupe(u8, row.values[1].json);
         try values.append(testing.allocator, val);
     }
 
@@ -33362,9 +32899,9 @@ test "row_to_json integration: basic row from table" {
         try testing.expectEqual(@as(usize, 1), row.values.len);
 
         // Check that result is text
-        try testing.expect(row.values[0] == .text);
+        try testing.expect(row.values[0] == .json);
 
-        const json_text = row.values[0].text;
+        const json_text = row.values[0].json;
 
         // First row should contain Alice's data
         if (std.mem.find(u8, json_text, "Alice") != null) {
@@ -33423,9 +32960,9 @@ test "row_to_json integration: filtered single row with WHERE" {
         row_count += 1;
 
         try testing.expectEqual(@as(usize, 1), row.values.len);
-        try testing.expect(row.values[0] == .text);
+        try testing.expect(row.values[0] == .json);
 
-        const json_text = row.values[0].text;
+        const json_text = row.values[0].json;
 
         // Should contain Bob (id=2) but not Alice or Charlie
         if (std.mem.find(u8, json_text, "Bob") != null) {
@@ -40339,8 +39876,8 @@ test "json_object_agg: basic aggregation of text key and integer value" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        const obj = row.values[0].text;
+        try testing.expect(row.values[0] == .json);
+        const obj = row.values[0].json;
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"alpha\" : 1"));
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"beta\" : 2"));
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"gamma\" : 3"));
@@ -40362,10 +39899,10 @@ test "json_object_agg: jsonb_object_agg alias produces same result" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        const obj = row.values[0].text;
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"x\" : 10"));
-        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"y\" : 20"));
+        try testing.expect(row.values[0] == .jsonb);
+        const obj = row.values[0].jsonb;
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"x\": 10"));
+        try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"y\": 20"));
     } else return error.TestUnexpectedResult;
 }
 
@@ -40384,8 +39921,8 @@ test "json_object_agg: text value is JSON-escaped" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        const obj = row.values[0].text;
+        try testing.expect(row.values[0] == .json);
+        const obj = row.values[0].json;
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"key\" : \"hello world\""));
     } else return error.TestUnexpectedResult;
 }
@@ -40428,12 +39965,12 @@ test "json_object_agg: with GROUP BY produces per-group objects" {
         defer row.deinit();
         count += 1;
         try testing.expect(row.values[0] == .text);
-        try testing.expect(row.values[1] == .text);
+        try testing.expect(row.values[1] == .json);
         if (std.mem.eql(u8, row.values[0].text, "A")) {
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"x\" : 1"));
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"y\" : 2"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].json, 1, "\"x\" : 1"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].json, 1, "\"y\" : 2"));
         } else if (std.mem.eql(u8, row.values[0].text, "B")) {
-            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].text, 1, "\"p\" : 9"));
+            try testing.expect(std.mem.containsAtLeast(u8, row.values[1].json, 1, "\"p\" : 9"));
         }
     }
     try testing.expectEqual(@as(usize, 2), count);
@@ -40454,8 +39991,8 @@ test "JSON_OBJECTAGG SQL:2016 spelling alias produces same result" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        const obj = row.values[0].text;
+        try testing.expect(row.values[0] == .json);
+        const obj = row.values[0].json;
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"foo\" : 42"));
         try testing.expect(std.mem.containsAtLeast(u8, obj, 1, "\"bar\" : 99"));
     } else return error.TestUnexpectedResult;
@@ -40476,8 +40013,8 @@ test "JSON_ARRAYAGG SQL:2016 spelling alias produces same result" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
-        try testing.expectEqualStrings("[10, 20, 30]", row.values[0].text);
+        try testing.expect(row.values[0] == .json);
+        try testing.expectEqualStrings("[10, 20, 30]", row.values[0].json);
     } else return error.TestUnexpectedResult;
 }
 
@@ -40617,9 +40154,9 @@ test "json_agg ORDER BY different column returns array in specified order" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .text);
+        try testing.expect(row.values[0] == .json);
         // Sorted by id: alice(1), bob(2), charlie(3)
-        const arr = row.values[0].text;
+        const arr = row.values[0].json;
         try testing.expectEqualStrings("[\"alice\", \"bob\", \"charlie\"]", arr);
     } else return error.TestUnexpectedResult;
 }
@@ -40756,9 +40293,9 @@ test "json_agg ORDER BY with GROUP BY: per-group ordered arrays" {
         defer row.deinit();
         count += 1;
         try testing.expect(row.values[0] == .text);
-        try testing.expect(row.values[1] == .text);
+        try testing.expect(row.values[1] == .json);
         const cat = row.values[0].text;
-        const arr = row.values[1].text;
+        const arr = row.values[1].json;
         if (std.mem.eql(u8, cat, "X")) {
             // X values: 30, 10 -> sorted: [10, 30]
             try testing.expectEqualStrings("[10, 30]", arr);
@@ -47634,6 +47171,38 @@ test "the values of an old file get the types of their columns" {
     _ = try db.exec("UPDATE t SET b = CAST(b AS BOOLEAN) WHERE typeof(b) = 'integer'");
     try expectRows(&db, &.{ "1", "4", "1" }, "SELECT id FROM t WHERE b = TRUE " ++
         "ORDER BY typeof(id), id");
+}
+
+test "the JSON of an old file, which was text, gets its type and its keys" {
+    var fixture: ReindexFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const db = &fixture.db;
+    for ([_][]const u8{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, b JSONB UNIQUE, j JSON)",
+        "CREATE INDEX t_g ON t USING GIN (b)",
+    }) |sql| try fixture.exec(sql);
+    const rows = [_][3]Value{
+        .{ .{ .integer = 1 }, .{ .text = "{\"b\":1,\"a\":[1.0]}" }, .{ .text = "{\"b\":1}" } },
+        .{ .{ .integer = 2 }, .{ .text = "[10, 2]" }, .{ .text = " 1 " } },
+        .{ .{ .integer = 3 }, .{ .text = "[10.0,2]" }, .null_value },
+        .{ .{ .integer = 4 }, .null_value, .null_value },
+    };
+    for (&rows) |*row| try insertUntyped(db, "t", row);
+    db.pager.has_typed_values = false;
+    try forgetIndexes(db, "t");
+
+    for (0..2) |_| {
+        try fixture.reopen();
+        try expectRows(db, &.{ "jsonb", "jsonb", "text", "null" }, "SELECT typeof(b) FROM t " ++
+            "ORDER BY id");
+        try expectRows(db, &.{"{\"a\": [1.0], \"b\": 1}"}, "SELECT b FROM t WHERE id = 1");
+        try expectRows(db, &.{ "{\"b\":1}", " 1 " }, "SELECT j FROM t WHERE id < 3 ORDER BY id");
+        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE b = '{\"a\":[1],\"b\":1}'");
+        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE b @> '{\"b\":1}'");
+        const insert = "INSERT INTO t VALUES (5, '[10,2.0]', NULL)";
+        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(insert));
+    }
 }
 
 test "the values of an old file are converted in small transactions" {

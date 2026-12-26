@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
   INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
+- **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
+  `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
+  `=` for JSON, as in PostgreSQL.
 - **`length` counts characters** and not bytes, as in PostgreSQL: `length('가나다')` is 3 and was 9.
   `CHECK (length(name) <= 20)` lets longer names in now. `octet_length` counts bytes.
 - `decode` gives a BLOB, and `encode` takes one. Both were a text.
@@ -216,6 +219,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     differ only in the others,
   - `NOT NULL` for the columns of a `PRIMARY KEY (...)`,
   - `REFERENCES` and `FOREIGN KEY`, see "Foreign keys hold" below.
+- **JSONB is compared by its value.** It was a text, so `{"a":1}` and `{"a": 1}` were two values for `=`,
+  `DISTINCT`, `GROUP BY`, joins and `UNIQUE`, and `ORDER BY` put 10 before 9. Now all of them, and the
+  functions and operators of JSON, answer as PostgreSQL 16 does. Among what was wrong:
+  - a JSONB kept doubled keys, escapes such as `\u0041` and the exponent of a number,
+  - `||` wrote one text after the other, so that `{"a":1}` and `{"b":2}` became `{"a":1}{"b":2}`,
+  - `#-` and `jsonb_insert` changed nothing in an array, `#>` knew no `-1`, `-` was an error,
+  - `->>` gave 1.5 for 1.50, and `[1,2] @> 1` was false,
+  - `jsonb_set` with the path `{}` replaced the whole document, and took a new value that is no JSON,
+  - `to_json` and the functions that build JSON put a JSON into it as a string,
+  - `jsonb_object` gave NULL, `jsonb_agg` was missing,
+  - with a GIN index, `@> '{}'` and `@> '[]'` found no rows, though all objects and arrays match.
+
+  When a file of v1.0.x is opened, the values of its JSON and JSONB columns get their types. A text that is
+  no JSON stays as it is, with a warning, and so does a JSONB that would be there twice in a UNIQUE column.
 - **Foreign keys hold.** `CREATE TABLE` took `REFERENCES` and `FOREIGN KEY` and forgot them. So a row
   could name one that is not there, `ON DELETE CASCADE` deleted nothing, and a dump did not have them.
   Now:

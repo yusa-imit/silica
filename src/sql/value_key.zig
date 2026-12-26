@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const executor = @import("executor.zig");
+const json = @import("json.zig");
 const numeric = @import("numeric.zig");
 const Value = executor.Value;
 
@@ -35,7 +36,8 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
         .time, .timestamp => |micros| try appendInteger(gpa, key, micros),
         .interval => |duration| try appendInteger(gpa, key, executor.intervalMicros(duration)),
         .uuid => |uuid| try key.appendSlice(gpa, &uuid),
-        .text, .blob, .tsvector, .tsquery => |bytes| try appendBytes(gpa, key, bytes),
+        .text, .blob, .tsvector, .tsquery, .json => |bytes| try appendBytes(gpa, key, bytes),
+        .jsonb => |text| try json.appendKey(gpa, key, text),
         .array => |elements| {
             for (elements) |element| try append(gpa, key, element);
             try key.append(gpa, @backingInt(Mark.end));

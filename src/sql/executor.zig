@@ -31,6 +31,8 @@ const array_function = @import("array_function.zig");
 const function_mod = @import("function.zig");
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
+const json = @import("json.zig");
+const json_function = @import("json_function.zig");
 const numeric_math = @import("numeric.zig");
 const select_plan = @import("select_plan.zig");
 const sql_function = @import("sql_function.zig");
@@ -620,6 +622,8 @@ pub const Value = union(enum) {
     array: []const Value, // variable-length typed array
     tsvector: []const u8, // serialized text search vector
     tsquery: []const u8, // serialized text search query
+    json: []const u8, // the text that a statement gave
+    jsonb: []const u8, // as `json.normalized` writes it
     null_value,
 
     pub const Interval = struct {
@@ -727,6 +731,14 @@ pub const Value = union(enum) {
                 .tsquery => |bv| std.mem.order(u8, av, bv),
                 else => .gt,
             },
+            .json => |av| switch (b) {
+                .json => |bv| std.mem.order(u8, av, bv),
+                else => .gt,
+            },
+            .jsonb => |av| switch (b) {
+                .jsonb => |bv| json.order(av, bv),
+                else => .gt,
+            },
             .null_value => unreachable,
         };
     }
@@ -750,6 +762,7 @@ pub const Value = union(enum) {
             .array => |v| v.len > 0,
             .tsvector => |v| v.len > 0, // non-empty tsvector is truthy
             .tsquery => |v| v.len > 0, // non-empty tsquery is truthy
+            .json, .jsonb => |v| v.len > 0,
             .null_value => false,
         };
     }
@@ -801,6 +814,8 @@ pub const Value = union(enum) {
             },
             .tsvector => |v| .{ .tsvector = try allocator.dupe(u8, v) },
             .tsquery => |v| .{ .tsquery = try allocator.dupe(u8, v) },
+            .json => |v| .{ .json = try allocator.dupe(u8, v) },
+            .jsonb => |v| .{ .jsonb = try allocator.dupe(u8, v) },
             else => self,
         };
     }
@@ -816,6 +831,7 @@ pub const Value = union(enum) {
             },
             .tsvector => |v| allocator.free(v),
             .tsquery => |v| allocator.free(v),
+            .json, .jsonb => |v| allocator.free(v),
             else => {},
         }
     }
@@ -974,9 +990,23 @@ fn serializedValueSize(v: Value) usize {
         },
         .tsvector => |t| s += 4 + t.len,
         .tsquery => |t| s += 4 + t.len,
+        .json, .jsonb => |t| s += 4 + t.len,
         .null_value => {},
     }
     return s;
+}
+
+/// The byte in front of a value that is stored as its length and its bytes.
+fn bytesTag(value: Value) u8 {
+    return switch (value) {
+        .text => 0x03,
+        .blob => 0x04,
+        .tsvector => 0x0F,
+        .tsquery => 0x10,
+        .json => 0x11,
+        .jsonb => 0x12,
+        else => unreachable, // The other values are not stored that way.
+    };
 }
 
 fn serializeValue(buf: []u8, start: usize, v: Value) usize {
@@ -993,22 +1023,6 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             pos += 1;
             std.mem.writeInt(u64, buf[pos..][0..8], @bitCast(r), .little);
             pos += 8;
-        },
-        .text => |t| {
-            buf[pos] = 0x03;
-            pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(t.len), .little);
-            pos += 4;
-            @memcpy(buf[pos..][0..t.len], t);
-            pos += t.len;
-        },
-        .blob => |b| {
-            buf[pos] = 0x04;
-            pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(b.len), .little);
-            pos += 4;
-            @memcpy(buf[pos..][0..b.len], b);
-            pos += b.len;
         },
         .boolean => |b| {
             buf[pos] = 0x05;
@@ -1067,21 +1081,13 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
                 pos = serializeValue(buf, pos, elem);
             }
         },
-        .tsvector => |t| {
-            buf[pos] = 0x0F;
+        .text, .blob, .tsvector, .tsquery, .json, .jsonb => |bytes| {
+            buf[pos] = bytesTag(v);
             pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(t.len), .little);
+            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(bytes.len), .little);
             pos += 4;
-            @memcpy(buf[pos..][0..t.len], t);
-            pos += t.len;
-        },
-        .tsquery => |t| {
-            buf[pos] = 0x10;
-            pos += 1;
-            std.mem.writeInt(u32, buf[pos..][0..4], @intCast(t.len), .little);
-            pos += 4;
-            @memcpy(buf[pos..][0..t.len], t);
-            pos += t.len;
+            @memcpy(buf[pos..][0..bytes.len], bytes);
+            pos += bytes.len;
         },
         .null_value => {
             buf[pos] = 0x00;
@@ -1162,14 +1168,6 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
             const val: f64 = @bitCast(std.mem.readInt(u64, data[pos..][0..8], .little));
             return .{ .value = .{ .real = val }, .bytes_read = pos + 8 - start };
         },
-        0x03 => { // text
-            const lp = try readLenPrefixed(allocator, data, pos);
-            return .{ .value = .{ .text = lp.bytes }, .bytes_read = lp.end - start };
-        },
-        0x04 => { // blob
-            const lp = try readLenPrefixed(allocator, data, pos);
-            return .{ .value = .{ .blob = lp.bytes }, .bytes_read = lp.end - start };
-        },
         0x05 => { // boolean
             if (pos >= data.len) return error.InvalidRowData;
             return .{ .value = .{ .boolean = data[pos] != 0 }, .bytes_read = pos + 1 - start };
@@ -1237,13 +1235,19 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
             }
             return .{ .value = .{ .array = elems }, .bytes_read = pos - start };
         },
-        0x0F => { // tsvector
-            const lp = try readLenPrefixed(allocator, data, pos);
-            return .{ .value = .{ .tsvector = lp.bytes }, .bytes_read = lp.end - start };
-        },
-        0x10 => { // tsquery
-            const lp = try readLenPrefixed(allocator, data, pos);
-            return .{ .value = .{ .tsquery = lp.bytes }, .bytes_read = lp.end - start };
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => {
+            const stored = try readLenPrefixed(allocator, data, pos);
+            const bytes = stored.bytes;
+            const value: Value = switch (tag) {
+                0x03 => .{ .text = bytes },
+                0x04 => .{ .blob = bytes },
+                0x0F => .{ .tsvector = bytes },
+                0x10 => .{ .tsquery = bytes },
+                0x11 => .{ .json = bytes },
+                else => .{ .jsonb = bytes },
+            };
+            std.debug.assert(bytesTag(value) == tag);
+            return .{ .value = value, .bytes_read = stored.end - start };
         },
         0x00 => { // null
             return .{ .value = .null_value, .bytes_read = 1 };
@@ -1493,6 +1497,9 @@ fn evalOperands(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand)
         defer b.free(gpa);
         return evalBinaryOp(gpa, op, a, b);
     }
+    if (op == .subtract and left.value == .jsonb and right.value != .null_value) {
+        return json_function.without(gpa, left.value.jsonb, right.value);
+    }
     const operator = arithmeticOperator(op) orelse {
         return evalBinaryOp(gpa, op, left.value, right.value);
     };
@@ -1514,8 +1521,10 @@ fn joinOperands(gpa: Allocator, left: Operand, right: Operand) EvalError!Value {
         return if (expr.* == .null_literal) array.value.dupe(gpa) else EvalError.TypeError;
     }
     // A text of the statement is a list of bytes beside one, and `'{3,4}'` an array beside one.
+    // So is a text of the statement a JSONB beside one.
     const has_blob = left.value == .blob or right.value == .blob;
-    if (!has_array and !has_blob) return joining.join(gpa, left.value, right.value);
+    const has_jsonb = left.value == .jsonb or right.value == .jsonb;
+    if (!has_array and !has_blob and !has_jsonb) return joining.join(gpa, left.value, right.value);
     const a = try left.valueBeside(gpa, right.value);
     defer a.free(gpa);
     const b = try right.valueBeside(gpa, left.value);
@@ -1747,15 +1756,7 @@ pub fn evalExpr(
             // Per SQL:2016 / PostgreSQL: a NULL operand makes the predicate unknown (NULL),
             // not false — even under IS NOT JSON.
             if (val == .null_value) return .null_value;
-            const text = switch (val) {
-                .text => |t| t,
-                .blob => |b| b,
-                else => {
-                    // Non-string operands are never valid JSON text.
-                    return .{ .boolean = ij.negated };
-                },
-            };
-            const result = evalIsJsonType(text, ij.json_type);
+            const result = json_function.isJson(val, ij.json_type);
             return .{ .boolean = if (ij.negated) !result else result };
         },
 
@@ -1968,167 +1969,14 @@ fn evalUnaryOp(op: ast.UnaryOp, operand: Value) EvalError!Value {
     };
 }
 
-// ── JSON operators ─────────────────────────
+// ── Arrays ─────────────────────────
 
-/// Formats `args` with the comptime `fmt` into a fresh allocation; failure maps to OOM.
-fn printAlloc(allocator: Allocator, comptime fmt: []const u8, args: anytype) EvalError![]u8 {
-    std.debug.assert(fmt.len > 0);
-    std.debug.assert(@typeInfo(@TypeOf(args)) == .@"struct");
-    return std.fmt.allocPrint(allocator, fmt, args) catch return EvalError.OutOfMemory;
-}
-
-/// Duplicates `bytes` into a fresh allocation; failure maps to OOM.
-fn dupeOom(allocator: Allocator, bytes: []const u8) EvalError![]u8 {
-    std.debug.assert(bytes.len < std.math.maxInt(u32));
-    return allocator.dupe(u8, bytes) catch return EvalError.OutOfMemory;
-}
-
-/// Serializes `value` as compact JSON text into a fresh allocation.
-fn jsonToOwned(allocator: Allocator, value: std.json.Value) EvalError![]u8 {
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(allocator);
-
-    buf.print(
-        allocator,
-        "{f}",
-        .{std.json.fmt(value, .{})},
-    ) catch return EvalError.OutOfMemory;
-    std.debug.assert(buf.items.len > 0);
-    return dupeOom(allocator, buf.items);
-}
-
-/// Parses a brace-delimited text path (e.g. "{a}") into a single-element path array.
-fn parseBracedTextPath(allocator: Allocator, t: []const u8) EvalError![]Value {
-    if (t.len < 2 or t[0] != '{' or t[t.len - 1] != '}') {
-        return EvalError.TypeError;
-    }
-    // For simplicity, create a single-element path
-    var arr = std.ArrayListUnmanaged(Value).empty;
-    const inner = t[1 .. t.len - 1];
-    arr.append(allocator, Value{ .text = try dupeOom(allocator, inner) }) catch {
-        return EvalError.OutOfMemory;
-    };
-    std.debug.assert(arr.items.len == 1);
-    std.debug.assert(arr.items[0] == .text);
-    return arr.items;
-}
-
-/// Extract JSON field by key: json -> 'key'
-fn evalJsonExtract(
-    allocator: Allocator,
-    json_val: Value,
-    key: Value,
-    as_text: bool,
-) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or key == .null_value) return Value.null_value;
-
-    // Get JSON text (JSON/JSONB are stored as text or blob for now)
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get key as text
-    const key_text = switch (key) {
-        .text => |t| t,
-        .integer => |v| {
-            // For array index access - convert to string
-            _ = v; // will use directly as index below
-            return EvalError.TypeError; // For now, require text keys
-        },
-        else => return EvalError.TypeError,
-    };
-
-    // Parse JSON
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-    defer parsed.deinit();
-
-    // Extract value
-    const result_json = switch (parsed.value) {
-        .object => |obj| blk: {
-            if (obj.get(key_text)) |v| {
-                break :blk v;
-            }
-            return Value.null_value;
-        },
-        .array => |arr| blk: {
-            // Try to parse key as integer for array index
-            const idx = std.fmt.parseInt(usize, key_text, 10) catch {
-                return Value.null_value;
-            };
-            if (idx >= arr.items.len) return Value.null_value;
-            break :blk arr.items[idx];
-        },
-        else => return Value.null_value,
-    };
-
-    // Convert result to Value
-    if (as_text) return jsonScalarToTextValue(allocator, result_json);
-    // Return as text (JSON stored as text)
-    return Value{ .text = try jsonToOwned(allocator, result_json) };
-}
-
-/// Render a JSON value for the ->> operator: scalars as bare text, null as SQL NULL,
-/// containers re-serialized as JSON.
-fn jsonScalarToTextValue(allocator: Allocator, json: std.json.Value) EvalError!Value {
-    const text_result = switch (json) {
-        .string => |s| try dupeOom(allocator, s),
-        .integer => |v| try printAlloc(allocator, "{d}", .{v}),
-        .float => |v| try printAlloc(allocator, "{d}", .{v}),
-        .bool => |b| try dupeOom(allocator, if (b) "true" else "false"),
-        .null => return Value.null_value,
-        .number_string => |s| try dupeOom(allocator, s),
-        // For objects/arrays, serialize back to JSON
-        .object, .array => try jsonToOwned(allocator, json),
-    };
-    return Value{ .text = text_result };
-}
-
-/// Check if left JSON contains right JSON: left @> right
-fn evalJsonContains(left: Value, right: Value) EvalError!Value {
-    // NULL propagation
-    if (left == .null_value or right == .null_value) return Value.null_value;
-
-    // SQL ARRAY containment (array_ops @>): operate on Value directly rather
-    // than round-tripping through JSON text, since arrays aren't JSON-serialized.
-    if (left == .array or right == .array) {
-        if (left != .array or right != .array) return EvalError.TypeError;
-        const element = try joining.commonType(null, left);
-        _ = try joining.commonType(element, right); // Refuse arrays of different types.
-        return Value{ .boolean = valueArrayContains(left.array, right.array) };
-    }
-
-    // Get JSON text for both values
-    const left_text = switch (left) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-    const right_text = switch (right) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Parse both JSON values
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    const left_parsed = std.json.parseFromSlice(std.json.Value, allocator, left_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-    const right_parsed = std.json.parseFromSlice(std.json.Value, allocator, right_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Check containment
-    const contains = jsonContains(left_parsed.value, right_parsed.value);
-    return Value{ .boolean = contains };
+/// Whether the left array has all elements of the right one, for `@>`.
+fn evalArrayContains(left: Value, right: Value) EvalError!Value {
+    if (left != .array or right != .array) return EvalError.TypeError;
+    const element = try joining.commonType(null, left);
+    _ = try joining.commonType(element, right); // Refuse arrays of different types.
+    return Value{ .boolean = valueArrayContains(left.array, right.array) };
 }
 
 /// Helper: check if left array contains every element of right array (set
@@ -2153,858 +2001,6 @@ fn valueContainsElement(left: Value, right: Value) bool {
         return valueArrayContains(left.array, right.array);
     }
     return left != .null_value and right != .null_value and left.eql(right);
-}
-
-/// Helper: recursively check if left JSON contains right JSON
-fn jsonContains(left: std.json.Value, right: std.json.Value) bool {
-    switch (right) {
-        .null, .bool, .integer, .float, .number_string, .string => {
-            // For primitives, they must be equal
-            return jsonEquals(left, right);
-        },
-        .object => |right_obj| {
-            // Left must be an object containing all right's key-value pairs
-            const left_obj = switch (left) {
-                .object => |o| o,
-                else => return false,
-            };
-
-            var it = right_obj.iterator();
-            while (it.next()) |entry| {
-                if (left_obj.get(entry.key_ptr.*)) |left_val| {
-                    if (!jsonContains(left_val, entry.value_ptr.*)) return false;
-                } else {
-                    return false;
-                }
-            }
-            return true;
-        },
-        .array => |right_arr| {
-            // Left must be an array containing all right's elements
-            const left_arr = switch (left) {
-                .array => |a| a,
-                else => return false,
-            };
-
-            // Check if all right elements are in left
-            for (right_arr.items) |right_item| {
-                var found = false;
-                for (left_arr.items) |left_item| {
-                    if (jsonContains(left_item, right_item)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) return false;
-            }
-            return true;
-        },
-    }
-}
-
-/// Helper: check JSON value equality
-fn jsonEquals(left: std.json.Value, right: std.json.Value) bool {
-    return switch (left) {
-        .null => right == .null,
-        .bool => |l| switch (right) {
-            .bool => |r| l == r,
-            else => false,
-        },
-        .integer => |l| switch (right) {
-            .integer => |r| l == r,
-            .float => |r| @as(f64, @floatFromInt(l)) == r,
-            .number_string => false, // Don't compare with string representations
-            else => false,
-        },
-        .float => |l| switch (right) {
-            .float => |r| l == r,
-            .integer => |r| l == @as(f64, @floatFromInt(r)),
-            .number_string => false,
-            else => false,
-        },
-        .number_string => |l| switch (right) {
-            .number_string => |r| std.mem.eql(u8, l, r),
-            else => false,
-        },
-        .string => |l| switch (right) {
-            .string => |r| std.mem.eql(u8, l, r),
-            else => false,
-        },
-        .array => false, // Arrays are not primitive, should use jsonContains
-        .object => false, // Objects are not primitive, should use jsonContains
-    };
-}
-
-/// Check if JSON has key: json ? 'key'
-fn evalJsonKeyExists(json_val: Value, key: Value) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or key == .null_value) return Value.null_value;
-
-    // Get JSON text
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get key as text
-    const key_text = switch (key) {
-        .text => |t| t,
-        else => return EvalError.TypeError,
-    };
-
-    // Parse JSON
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Check if key exists
-    const exists = switch (parsed.value) {
-        .object => |obj| obj.contains(key_text),
-        .array => |arr| blk: {
-            // For arrays, check if any element equals the key (as string)
-            for (arr.items) |item| {
-                if (item == .string and std.mem.eql(u8, item.string, key_text)) {
-                    break :blk true;
-                }
-            }
-            break :blk false;
-        },
-        else => false,
-    };
-
-    return Value{ .boolean = exists };
-}
-
-/// Check if JSON has any of the keys: json ?| ARRAY['a','b']
-fn evalJsonAnyKeyExists(json_val: Value, keys: Value) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or keys == .null_value) return Value.null_value;
-
-    // Get JSON text
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get keys array
-    const keys_arr = switch (keys) {
-        .array => |a| a,
-        else => return EvalError.TypeError,
-    };
-
-    // Parse JSON
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Check if any key exists
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => return Value{ .boolean = false },
-    };
-
-    for (keys_arr) |key_val| {
-        const key_text = switch (key_val) {
-            .text => |t| t,
-            else => continue,
-        };
-        if (obj.contains(key_text)) {
-            return Value{ .boolean = true };
-        }
-    }
-
-    return Value{ .boolean = false };
-}
-
-/// Check if JSON has all of the keys: json ?& ARRAY['a','b']
-fn evalJsonAllKeysExist(json_val: Value, keys: Value) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or keys == .null_value) return Value.null_value;
-
-    // Get JSON text
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get keys array
-    const keys_arr = switch (keys) {
-        .array => |a| a,
-        else => return EvalError.TypeError,
-    };
-
-    // Parse JSON
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Check if all keys exist
-    const obj = switch (parsed.value) {
-        .object => |o| o,
-        else => return Value{ .boolean = false },
-    };
-
-    for (keys_arr) |key_val| {
-        const key_text = switch (key_val) {
-            .text => |t| t,
-            else => return Value{ .boolean = false },
-        };
-        if (!obj.contains(key_text)) {
-            return Value{ .boolean = false };
-        }
-    }
-
-    return Value{ .boolean = true };
-}
-
-/// Extract JSON by path array: json #> '{a,b}'
-fn evalJsonPathExtract(
-    allocator: Allocator,
-    json_val: Value,
-    path: Value,
-    as_text: bool,
-) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or path == .null_value) return Value.null_value;
-
-    // Get JSON text
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get path array
-    const path_arr = switch (path) {
-        .array => |a| a,
-        .text => |t| try parseBracedTextPath(allocator, t),
-        else => return EvalError.TypeError,
-    };
-
-    // Parse JSON
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const parse_allocator = arena.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, parse_allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Navigate the path
-    var current = parsed.value;
-    for (path_arr) |path_elem| {
-        current = (try jsonPathStep(current, path_elem)) orelse return Value.null_value;
-    }
-
-    return jsonNodeToValue(allocator, current, as_text);
-}
-
-/// One step of a `#>` path walk. A missing key or index yields null (SQL NULL for the caller),
-/// a path element that is neither text nor integer is a type error.
-fn jsonPathStep(current: std.json.Value, path_elem: Value) EvalError!?std.json.Value {
-    switch (path_elem) {
-        .integer => |v| {
-            if (v < 0) return null;
-            const idx: usize = @intCast(v);
-            return switch (current) {
-                .array => |arr| if (idx < arr.items.len) arr.items[idx] else null,
-                else => null,
-            };
-        },
-        .text => |key| return switch (current) {
-            .object => |obj| obj.get(key),
-            .array => |arr| blk: {
-                // When the current node is an array, try parsing the text key as an integer index
-                // (0-based)
-                const idx = std.fmt.parseInt(usize, key, 10) catch break :blk null;
-                break :blk if (idx < arr.items.len) arr.items[idx] else null;
-            },
-            else => null,
-        },
-        else => return EvalError.TypeError,
-    }
-}
-
-/// Render a JSON node as the result of `#>` (JSON text) or `#>>` (unwrapped scalar text, with a
-/// JSON null becoming SQL NULL). The returned text is owned by `allocator`.
-fn jsonNodeToValue(allocator: Allocator, node: std.json.Value, as_text: bool) EvalError!Value {
-    if (!as_text) return Value{ .text = try jsonToOwned(allocator, node) };
-
-    const text_result = switch (node) {
-        .string => |s| try dupeOom(allocator, s),
-        .integer => |v| try printAlloc(allocator, "{d}", .{v}),
-        .float => |v| try printAlloc(allocator, "{d}", .{v}),
-        .bool => |b| try dupeOom(allocator, if (b) "true" else "false"),
-        .null => return Value.null_value,
-        else => try jsonToOwned(allocator, node),
-    };
-    return Value{ .text = text_result };
-}
-
-/// Delete path from JSON: json #- '{a}'
-fn evalJsonDeletePath(allocator: Allocator, json_val: Value, path: Value) EvalError!Value {
-    // NULL propagation
-    if (json_val == .null_value or path == .null_value) return Value.null_value;
-
-    // Get JSON text
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    // Get path array
-    const path_arr = switch (path) {
-        .array => |a| a,
-        .text => |t| try parseBracedTextPath(allocator, t),
-        else => return EvalError.TypeError,
-    };
-
-    if (path_arr.len == 0) {
-        // Empty path - return original JSON
-        return Value{ .text = try dupeOom(allocator, json_text) };
-    }
-
-    // Parse JSON
-    var parse_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer parse_arena.deinit();
-    const parse_allocator = parse_arena.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, parse_allocator, json_text, .{}) catch {
-        return EvalError.TypeError;
-    };
-
-    // Delete from path - for simplicity, only support single-level deletion
-    // Full recursive path deletion would require mutable JSON tree manipulation
-    if (path_arr.len == 1) {
-        const key = switch (path_arr[0]) {
-            .text => |t| t,
-            else => return EvalError.TypeError,
-        };
-
-        // Clone the object without the specified key
-        const obj = switch (parsed.value) {
-            .object => |o| o,
-            else => return Value{ .text = try dupeOom(allocator, json_text) },
-        };
-
-        // Build new object without the key
-        var new_obj: std.json.ObjectMap = .empty;
-        var it = obj.iterator();
-        while (it.next()) |entry| {
-            if (!std.mem.eql(u8, entry.key_ptr.*, key)) {
-                new_obj.put(
-                    parse_allocator,
-                    entry.key_ptr.*,
-                    entry.value_ptr.*,
-                ) catch return EvalError.OutOfMemory;
-            }
-        }
-
-        // Serialize result
-        const new_value = std.json.Value{ .object = new_obj };
-        return Value{ .text = try jsonToOwned(allocator, new_value) };
-    } else {
-        // Multi-level path deletion not yet implemented
-        // For now, return original JSON unchanged
-        return Value{ .text = try dupeOom(allocator, json_text) };
-    }
-}
-
-/// Get array length from JSON array
-fn evalJsonArrayLength(json_val: Value) EvalError!Value {
-    if (json_val == .null_value) return Value.null_value;
-
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return .null_value,
-    };
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-
-    const parsed =
-        std.json.parseFromSlice(std.json.Value, arena.allocator(), json_text, .{}) catch {
-            return .null_value;
-        };
-
-    if (parsed.value == .array) {
-        return Value{ .integer = @intCast(parsed.value.array.items.len) };
-    }
-
-    return .null_value;
-}
-
-/// The JSON text of a value.
-fn valueToJsonString(allocator: Allocator, value: Value) EvalError![]const u8 {
-    var json: std.ArrayList(u8) = .empty;
-    errdefer json.deinit(allocator);
-    try aggregate.appendJson(allocator, &json, value);
-    return json.toOwnedSlice(allocator);
-}
-
-/// Appends a newline followed by `indent` levels of four spaces.
-fn appendNewlineIndent(
-    allocator: Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    indent: usize,
-) Allocator.Error!void {
-    std.debug.assert(indent < 1024);
-    try out.append(allocator, '\n');
-    var k: usize = 0;
-    while (k < indent * 4) : (k += 1) try out.append(allocator, ' ');
-    std.debug.assert(out.items.len >= indent * 4 + 1);
-}
-
-/// Pretty-print a compact JSON string: adds newlines and 4-space indentation.
-/// Caller owns the returned string. String content inside quotes is preserved verbatim.
-fn prettyPrintJsonCompact(allocator: Allocator, compact: []const u8) EvalError!Value {
-    var result = std.ArrayListUnmanaged(u8).empty;
-    errdefer result.deinit(allocator);
-
-    var indent: usize = 0;
-    var in_string = false;
-    var i: usize = 0;
-    while (i < compact.len) : (i += 1) {
-        const c = compact[i];
-        if (in_string) {
-            try result.append(allocator, c);
-            if (c == '\\' and i + 1 < compact.len) {
-                i += 1;
-                try result.append(allocator, compact[i]);
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => {
-                in_string = true;
-                try result.append(allocator, c);
-            },
-            '{', '[' => {
-                try result.append(allocator, c);
-                // Peek: if next non-space char is closing bracket, keep inline
-                var j = i + 1;
-                while (j < compact.len and (compact[j] == ' ' or compact[j] == '\n')) j += 1;
-                if (j < compact.len and (compact[j] == '}' or compact[j] == ']')) {
-                    // Empty container — keep on same line
-                } else {
-                    indent += 1;
-                    try appendNewlineIndent(allocator, &result, indent);
-                }
-            },
-            '}', ']' => {
-                // Check if we just opened (empty container)
-                var j: usize = result.items.len;
-                while (j > 0 and
-                    (result.items[j - 1] == ' ' or result.items[j - 1] == '\n')) j -= 1;
-                const last = if (j > 0) result.items[j - 1] else 0;
-                if (last != '{' and last != '[') {
-                    if (indent > 0) indent -= 1;
-                    try appendNewlineIndent(allocator, &result, indent);
-                } else {
-                    if (indent > 0) indent -= 1;
-                }
-                try result.append(allocator, c);
-            },
-            ':' => {
-                try result.append(allocator, ':');
-                try result.append(allocator, ' ');
-            },
-            ',' => {
-                try result.append(allocator, ',');
-                try appendNewlineIndent(allocator, &result, indent);
-            },
-            ' ', '\t', '\n', '\r' => {},
-            else => try result.append(allocator, c),
-        }
-    }
-
-    return Value{ .text = try result.toOwnedSlice(allocator) };
-}
-
-/// Recursively strip null fields from JSON objects, preserving array nulls
-fn stripJsonNulls(arena_alloc: Allocator, val: std.json.Value) Allocator.Error!std.json.Value {
-    return switch (val) {
-        .object => |obj| blk: {
-            var new_obj: std.json.ObjectMap = .empty;
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                if (entry.value_ptr.* != .null) {
-                    const stripped = try stripJsonNulls(arena_alloc, entry.value_ptr.*);
-                    const key_dup = try arena_alloc.dupe(u8, entry.key_ptr.*);
-                    try new_obj.put(arena_alloc, key_dup, stripped);
-                }
-            }
-            break :blk .{ .object = new_obj };
-        },
-        .array => |arr| blk: {
-            var new_array = std.json.Array.init(arena_alloc);
-            for (arr.items) |item| {
-                const stripped = try stripJsonNulls(arena_alloc, item);
-                try new_array.append(stripped);
-            }
-            break :blk .{ .array = new_array };
-        },
-        else => val,
-    };
-}
-
-/// Parse a PostgreSQL-style text array path "{a,b,c}" into path elements.
-/// Splits on commas, strips whitespace. Caller owns the returned slice.
-fn parseTextArrayPath(arena: Allocator, t: []const u8) Allocator.Error![]Value {
-    if (t.len < 2 or t[0] != '{' or t[t.len - 1] != '}') return &[_]Value{};
-    const inner = std.mem.trim(u8, t[1 .. t.len - 1], " \t");
-    if (inner.len == 0) return &[_]Value{};
-
-    var elems = std.ArrayListUnmanaged(Value).empty;
-    var it = std.mem.splitScalar(u8, inner, ',');
-    while (it.next()) |raw| {
-        const seg = std.mem.trim(u8, raw, " \t");
-        // Try integer index first
-        if (std.fmt.parseInt(i64, seg, 10)) |idx| {
-            try elems.append(arena, Value{ .integer = idx });
-        } else |_| {
-            try elems.append(arena, Value{ .text = try arena.dupe(u8, seg) });
-        }
-    }
-    return elems.items;
-}
-
-/// Convert a SQL Value to std.json.Value within an arena.
-/// Text values are attempted as JSON first; falls back to JSON string.
-fn sqlValueToJsonValue(arena: Allocator, v: Value) Allocator.Error!std.json.Value {
-    return switch (v) {
-        .integer => |i| .{ .integer = i },
-        .real => |r| .{ .float = r },
-        .boolean => |b| .{ .bool = b },
-        .null_value => .null,
-        .text => |t| blk: {
-            if (std.json.parseFromSlice(std.json.Value, arena, t, .{})) |parsed| {
-                break :blk parsed.value;
-            } else |_| {
-                break :blk .{ .string = t };
-            }
-        },
-        .blob => |b| blk: {
-            if (std.json.parseFromSlice(std.json.Value, arena, b, .{})) |parsed| {
-                break :blk parsed.value;
-            } else |_| {
-                break :blk .{ .string = b };
-            }
-        },
-        else => std.json.parseFromSliceLeaky(
-            std.json.Value,
-            arena,
-            valueToJsonString(arena, v) catch return error.OutOfMemory,
-            .{},
-        ) catch return error.OutOfMemory, // Nothing else can fail, because the text is JSON.
-    };
-}
-
-/// Copies `obj` with the value at `key` replaced by the recursive set of `new_json` along `rest`.
-/// A missing key is created (as a nested path) only when `create_missing` is set.
-fn jsonObjSet(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
-    key: []const u8,
-    rest: []const Value,
-    new_json: std.json.Value,
-    create_missing: bool,
-) Allocator.Error!std.json.Value {
-    var new_obj: std.json.ObjectMap = .empty;
-    var found = false;
-    var it = obj.iterator();
-    while (it.next()) |entry| {
-        const key_dup = try arena.dupe(u8, entry.key_ptr.*);
-        if (std.mem.eql(u8, entry.key_ptr.*, key)) {
-            found = true;
-            const sub = try jsonSetAtPath(arena, entry.value_ptr.*, rest, new_json, create_missing);
-            try new_obj.put(arena, key_dup, sub);
-        } else {
-            try new_obj.put(arena, key_dup, entry.value_ptr.*);
-        }
-    }
-    if (!found and create_missing) {
-        const key_dup = try arena.dupe(u8, key);
-        const sub = try jsonSetAtPath(arena, .null, rest, new_json, create_missing);
-        try new_obj.put(arena, key_dup, sub);
-    }
-    std.debug.assert(new_obj.count() >= obj.count());
-    std.debug.assert(new_obj.count() <= obj.count() + 1);
-    return .{ .object = new_obj };
-}
-
-/// Recursively set new_json at the given path within a JSON tree.
-/// create_missing: if true, create intermediate objects for missing keys.
-fn jsonSetAtPath(
-    arena: Allocator,
-    value: std.json.Value,
-    path: []const Value,
-    new_json: std.json.Value,
-    create_missing: bool,
-) Allocator.Error!std.json.Value {
-    if (path.len == 0) return new_json;
-
-    switch (path[0]) {
-        .text => |k| {
-            const rest = path[1..];
-            switch (value) {
-                .object => |obj| return jsonObjSet(arena, obj, k, rest, new_json, create_missing),
-                else => {
-                    if (!create_missing) return value;
-                    var new_obj: std.json.ObjectMap = .empty;
-                    const key_dup = try arena.dupe(u8, k);
-                    try new_obj.put(
-                        arena,
-                        key_dup,
-                        try jsonSetAtPath(arena, .null, path[1..], new_json, create_missing),
-                    );
-                    return .{ .object = new_obj };
-                },
-            }
-        },
-        .integer => |raw_idx| {
-            const rest = path[1..];
-            switch (value) {
-                .array => |arr| {
-                    const idx: usize = if (raw_idx < 0)
-                        @intCast(@as(i64, @intCast(arr.items.len)) + raw_idx)
-                    else
-                        @intCast(raw_idx);
-                    var new_arr = std.json.Array.init(arena);
-                    for (arr.items, 0..) |item, i| {
-                        if (i == idx) {
-                            try new_arr.append(try jsonSetAtPath(
-                                arena,
-                                item,
-                                rest,
-                                new_json,
-                                create_missing,
-                            ));
-                        } else {
-                            try new_arr.append(item);
-                        }
-                    }
-                    return .{ .array = new_arr };
-                },
-                else => return value,
-            }
-        },
-        else => return value,
-    }
-}
-
-/// Copies `obj` and adds `path[0]` (= `k`, absent from `obj`): the leaf value is `new_json`,
-/// deeper paths recurse into a fresh null value.
-fn jsonObjInsert(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
-    k: []const u8,
-    path: []const Value,
-    new_json: std.json.Value,
-    insert_after: bool,
-) Allocator.Error!std.json.Value {
-    std.debug.assert(path.len >= 1);
-    std.debug.assert(obj.get(k) == null);
-    var new_obj: std.json.ObjectMap = .empty;
-    var it = obj.iterator();
-    while (it.next()) |entry| {
-        const key_dup = try arena.dupe(u8, entry.key_ptr.*);
-        try new_obj.put(arena, key_dup, entry.value_ptr.*);
-    }
-    const key_dup = try arena.dupe(u8, k);
-    // Leaf: insert new_json directly; deeper path: recurse
-    const nested_val = if (path.len == 1)
-        new_json
-    else
-        try jsonInsertAtPath(arena, .null, path[1..], new_json, insert_after);
-    try new_obj.put(arena, key_dup, nested_val);
-    return .{ .object = new_obj };
-}
-
-/// Recursively insert new_json at the given path in a JSON tree.
-/// insert_after: insert after (true) or before (false) the target index for arrays.
-fn jsonInsertAtPath(
-    arena: Allocator,
-    value: std.json.Value,
-    path: []const Value,
-    new_json: std.json.Value,
-    insert_after: bool,
-) Allocator.Error!std.json.Value {
-    if (path.len == 0) return value;
-
-    switch (path[0]) {
-        .text => |k| {
-            switch (value) {
-                .object => |obj| {
-                    // For objects, only insert if key does not exist
-                    if (obj.get(k) != null) return value; // key exists, no-op
-                    return jsonObjInsert(arena, obj, k, path, new_json, insert_after);
-                },
-                else => return value,
-            }
-        },
-        .integer => |raw_idx| {
-            switch (value) {
-                .array => |arr| {
-                    const len: i64 = @intCast(arr.items.len);
-                    var insert_pos: usize = if (raw_idx < 0)
-                        @intCast(len + raw_idx + if (insert_after) @as(i64, 1) else 0)
-                    else
-                        @intCast(raw_idx + if (insert_after) @as(i64, 1) else 0);
-                    // Clamp to valid range
-                    if (insert_pos > arr.items.len) insert_pos = arr.items.len;
-
-                    if (path.len == 1) {
-                        // Leaf: insert new_json at insert_pos
-                        var new_arr = std.json.Array.init(arena);
-                        for (arr.items, 0..) |item, i| {
-                            if (i == insert_pos) try new_arr.append(new_json);
-                            try new_arr.append(item);
-                        }
-                        if (insert_pos >= arr.items.len) try new_arr.append(new_json);
-                        return .{ .array = new_arr };
-                    } else {
-                        // Navigate deeper
-                        const idx: usize = @intCast(if (raw_idx < 0) len + raw_idx else raw_idx);
-                        var new_arr = std.json.Array.init(arena);
-                        for (arr.items, 0..) |item, i| {
-                            if (i == idx) {
-                                try new_arr.append(try jsonInsertAtPath(
-                                    arena,
-                                    item,
-                                    path[1..],
-                                    new_json,
-                                    insert_after,
-                                ));
-                            } else {
-                                try new_arr.append(item);
-                            }
-                        }
-                        return .{ .array = new_arr };
-                    }
-                },
-                else => return value,
-            }
-        },
-        else => return value,
-    }
-}
-
-/// Set value in JSON at path: json_set(target, path_array, new_value [, create_missing])
-fn evalJsonSet(
-    allocator: Allocator,
-    json_val: Value,
-    path_val: Value,
-    new_val: Value,
-) EvalError!Value {
-    if (json_val == .null_value or path_val == .null_value) return Value.null_value;
-
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    const path: []const Value = switch (path_val) {
-        .array => |a| a,
-        .text => |t| parseTextArrayPath(aa, t) catch return EvalError.OutOfMemory,
-        else => return EvalError.TypeError,
-    };
-
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        aa,
-        json_text,
-        .{},
-    ) catch return EvalError.TypeError;
-    const new_json = sqlValueToJsonValue(aa, new_val) catch return EvalError.OutOfMemory;
-    const result_json =
-        jsonSetAtPath(aa, parsed.value, path, new_json, true) catch return EvalError.OutOfMemory;
-
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(aa);
-    buf.print(
-        aa,
-        "{f}",
-        .{std.json.fmt(result_json, .{})},
-    ) catch return EvalError.OutOfMemory;
-    const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-    return Value{ .text = result };
-}
-
-/// Insert value in JSON at path: json_insert(target, path_array, new_value [, insert_after])
-fn evalJsonInsert(
-    allocator: Allocator,
-    json_val: Value,
-    path_val: Value,
-    new_val: Value,
-    insert_after: bool,
-) EvalError!Value {
-    if (json_val == .null_value or path_val == .null_value) return Value.null_value;
-
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
-
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    const path: []const Value = switch (path_val) {
-        .array => |a| a,
-        .text => |t| parseTextArrayPath(aa, t) catch return EvalError.OutOfMemory,
-        else => return EvalError.TypeError,
-    };
-
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        aa,
-        json_text,
-        .{},
-    ) catch return EvalError.TypeError;
-    const new_json = sqlValueToJsonValue(aa, new_val) catch return EvalError.OutOfMemory;
-    const result_json = jsonInsertAtPath(
-        aa,
-        parsed.value,
-        path,
-        new_json,
-        insert_after,
-    ) catch return EvalError.OutOfMemory;
-
-    var buf = std.ArrayListUnmanaged(u8).empty;
-    defer buf.deinit(aa);
-    buf.print(
-        aa,
-        "{f}",
-        .{std.json.fmt(result_json, .{})},
-    ) catch return EvalError.OutOfMemory;
-    const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-    return Value{ .text = result };
 }
 
 /// Evaluate @@ match operator: tsvector @@ tsquery
@@ -3109,17 +2105,22 @@ fn evalValueOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Value
             return .{ .integer = evalBitwise(op, left.integer, right.integer) };
         },
 
-        // JSON operators (basic implementations)
-        .json_extract => evalJsonExtract(allocator, left, right, false),
-        .json_extract_text => evalJsonExtract(allocator, left, right, true),
-        .json_contains => evalJsonContains(left, right),
-        .json_contained_by => evalJsonContains(right, left), // swap operands
-        .json_key_exists => evalJsonKeyExists(left, right),
-        .json_any_key_exists => evalJsonAnyKeyExists(left, right),
-        .json_all_keys_exist => evalJsonAllKeysExist(left, right),
-        .json_path_extract => evalJsonPathExtract(allocator, left, right, false),
-        .json_path_extract_text => evalJsonPathExtract(allocator, left, right, true),
-        .json_delete_path => evalJsonDeletePath(allocator, left, right),
+        .json_contains, .json_contained_by => {
+            if (left == .array or right == .array) return switch (op) {
+                .json_contains => evalArrayContains(left, right),
+                else => evalArrayContains(right, left),
+            };
+            return (try json_function.apply(allocator, op, left, right)).?;
+        },
+        .json_extract,
+        .json_extract_text,
+        .json_key_exists,
+        .json_any_key_exists,
+        .json_all_keys_exist,
+        .json_path_extract,
+        .json_path_extract_text,
+        .json_delete_path,
+        => (try json_function.apply(allocator, op, left, right)).?,
 
         // Full-text search
         .ts_match => evalTsMatch(left, right),
@@ -3215,11 +2216,15 @@ fn evalNamed(
         if (operand.value == .null_value) {
             has_null = true;
         } else {
-            if (operand.isUntyped()) if (argument.typeOfText(element)) |target| {
-                const typed = try cast.cast(gpa, operand.value, target, .assignment);
+            const target = if (operand.isUntyped())
+                argument.typeOfText(element)
+            else
+                argument.typeOfValue(operand.value);
+            if (target) |wanted| {
+                const typed = try cast.cast(gpa, operand.value, wanted, .assignment);
                 operand.value.free(gpa);
                 operand.value = typed;
-            };
+            }
             if (!argument.takes(operand.value)) return EvalError.TypeError;
         }
         value.* = operand.value;
@@ -3358,6 +2363,8 @@ fn evalBuiltin(
             .array => "array",
             .tsvector => "tsvector",
             .tsquery => "tsquery",
+            .json => "json",
+            .jsonb => "jsonb",
             .null_value => "null",
         };
         return Value{ .text = allocator.dupe(u8, type_name) catch return EvalError.OutOfMemory };
@@ -3664,584 +2671,10 @@ fn evalBuiltin(
         return Value{ .text = headline };
     }
 
-    // JSON built-in functions
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_key_exists") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_exists"))
-    {
-        if (fc.args.len != 2) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const key_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer key_val.free(allocator);
-        return evalJsonKeyExists(json_val, key_val);
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_typeof") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_typeof"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const json_text = switch (arg) {
-            .text => |t| t,
-            .blob => |b| b,
-            else => return .null_value,
-        };
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const parsed =
-            std.json.parseFromSlice(std.json.Value, arena.allocator(), json_text, .{}) catch {
-                return .null_value;
-            };
-        const type_name: []const u8 = switch (parsed.value) {
-            .object => "object",
-            .array => "array",
-            .string => "string",
-            .integer, .float, .number_string => "number",
-            .bool => "boolean",
-            .null => "null",
-        };
-        const result = allocator.dupe(u8, type_name) catch return EvalError.OutOfMemory;
-        return Value{ .text = result };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_object_keys") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_object_keys"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const json_text = switch (arg) {
-            .text => |t| t,
-            .blob => |b| b,
-            else => return .null_value,
-        };
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const parsed =
-            std.json.parseFromSlice(std.json.Value, arena.allocator(), json_text, .{}) catch {
-                return .null_value;
-            };
-        const obj = switch (parsed.value) {
-            .object => |o| o,
-            else => return .null_value,
-        };
-        const keys = allocator.alloc(Value, obj.count()) catch return EvalError.OutOfMemory;
-        var i: usize = 0;
-        var it = obj.iterator();
-        while (it.next()) |entry| {
-            const key_copy = allocator.dupe(u8, entry.key_ptr.*) catch return EvalError.OutOfMemory;
-            keys[i] = Value{ .text = key_copy };
-            i += 1;
-        }
-        return Value{ .array = keys };
-    }
-
-    // json_array_length(json) / jsonb_array_length(json)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_array_length") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_array_length"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        return try evalJsonArrayLength(arg);
-    }
-
-    // json_build_object(key1, val1, ...) / jsonb_build_object(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_build_object") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_build_object"))
-    {
-        if (fc.args.len % 2 != 0) return EvalError.TypeError;
-
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
-
-        buf.append(allocator, '\x7b') catch return EvalError.OutOfMemory;
-
-        var first = true;
-        var i: usize = 0;
-        while (i < fc.args.len) : (i += 2) {
-            const key_val = try evalExpr(io, allocator, fc.args[i], row, catalog);
-            defer key_val.free(allocator);
-            const val_val = try evalExpr(io, allocator, fc.args[i + 1], row, catalog);
-            defer val_val.free(allocator);
-
-            const key = switch (key_val) {
-                .text => |t| t,
-                else => return EvalError.TypeError,
-            };
-
-            if (!first) buf.append(allocator, ',') catch return EvalError.OutOfMemory;
-
-            // Append "key":value
-            buf.append(allocator, '"') catch return EvalError.OutOfMemory;
-            for (key) |c| {
-                if (c == '"' or c == '\\') {
-                    buf.append(allocator, '\\') catch return EvalError.OutOfMemory;
-                }
-                buf.append(allocator, c) catch return EvalError.OutOfMemory;
-            }
-            buf.append(allocator, '"') catch return EvalError.OutOfMemory;
-            buf.append(allocator, ':') catch return EvalError.OutOfMemory;
-
-            const val_json = try valueToJsonString(allocator, val_val);
-            defer allocator.free(val_json);
-            buf.appendSlice(allocator, val_json) catch return EvalError.OutOfMemory;
-
-            first = false;
-        }
-
-        buf.append(allocator, '\x7d') catch return EvalError.OutOfMemory;
-        const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-        return Value{ .text = result };
-    }
-
-    // json_build_array(elem1, ...) / jsonb_build_array(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_build_array") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_build_array"))
-    {
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(allocator);
-
-        buf.append(allocator, '[') catch return EvalError.OutOfMemory;
-
-        var first = true;
-        for (fc.args) |arg_expr| {
-            const arg_val = try evalExpr(io, allocator, arg_expr, row, catalog);
-            defer arg_val.free(allocator);
-
-            if (!first) buf.append(allocator, ',') catch return EvalError.OutOfMemory;
-
-            const json_val = try valueToJsonString(allocator, arg_val);
-            defer allocator.free(json_val);
-            buf.appendSlice(allocator, json_val) catch return EvalError.OutOfMemory;
-
-            first = false;
-        }
-
-        buf.append(allocator, ']') catch return EvalError.OutOfMemory;
-        const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-        return Value{ .text = result };
-    }
-
-    // json_strip_nulls(json) / jsonb_strip_nulls(json)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_strip_nulls") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_strip_nulls"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-
-        if (arg == .null_value) return Value.null_value;
-
-        const json_text = switch (arg) {
-            .text => |t| t,
-            .blob => |b| b,
-            else => return .null_value,
-        };
-
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-
-        const parsed =
-            std.json.parseFromSlice(std.json.Value, arena.allocator(), json_text, .{}) catch {
-                return .null_value;
-            };
-
-        const stripped = try stripJsonNulls(arena.allocator(), parsed.value);
-
-        // Serialize within the arena scope
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        defer buf.deinit(arena.allocator());
-        buf.print(arena.allocator(), "{f}", .{std.json.fmt(stripped, .{})}) catch
-            return EvalError.OutOfMemory;
-
-        // Copy result to main allocator before arena deinit
-        const result = allocator.dupe(u8, buf.items) catch return EvalError.OutOfMemory;
-        return Value{ .text = result };
-    }
-
-    // json_set(json, path, new_value) / jsonb_set(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_set") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_set"))
-    {
-        if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer path_val.free(allocator);
-        const new_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer new_val.free(allocator);
-
-        return try evalJsonSet(allocator, json_val, path_val, new_val);
-    }
-
-    // json_insert(json, path, new_value) / jsonb_insert(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_insert") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_insert"))
-    {
-        if (fc.args.len < 3 or fc.args.len > 4) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer path_val.free(allocator);
-        const new_val = try evalExpr(io, allocator, fc.args[2], row, catalog);
-        defer new_val.free(allocator);
-
-        const insert_after = if (fc.args.len == 4) blk: {
-            const insert_after_val = try evalExpr(io, allocator, fc.args[3], row, catalog);
-            defer insert_after_val.free(allocator);
-            break :blk insert_after_val == .boolean and insert_after_val.boolean;
-        } else false;
-
-        return try evalJsonInsert(allocator, json_val, path_val, new_val, insert_after);
-    }
-
-    // json_extract_path(json, key1, key2, ...) / jsonb_extract_path(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_extract_path") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_extract_path"))
-    {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-
-        var path_items = std.ArrayListUnmanaged(Value).empty;
-        defer {
-            for (path_items.items) |item| item.free(allocator);
-            path_items.deinit(allocator);
-        }
-        for (fc.args[1..]) |arg_expr| {
-            const pval = try evalExpr(io, allocator, arg_expr, row, catalog);
-            path_items.append(allocator, pval) catch return EvalError.OutOfMemory;
-        }
-        const path_val = Value{ .array = path_items.items };
-        return try evalJsonPathExtract(allocator, json_val, path_val, false);
-    }
-
-    // json_extract_path_text(json, key1, key2, ...) / jsonb_extract_path_text(...)
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_extract_path_text") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_extract_path_text"))
-    {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-
-        var path_items = std.ArrayListUnmanaged(Value).empty;
-        defer {
-            for (path_items.items) |item| item.free(allocator);
-            path_items.deinit(allocator);
-        }
-        for (fc.args[1..]) |arg_expr| {
-            const pval = try evalExpr(io, allocator, arg_expr, row, catalog);
-            path_items.append(allocator, pval) catch return EvalError.OutOfMemory;
-        }
-        const path_val = Value{ .array = path_items.items };
-        return try evalJsonPathExtract(allocator, json_val, path_val, true);
-    }
-
-    // to_json(val) / to_jsonb(val)
-    if (std.ascii.eqlIgnoreCase(fc.name, "to_json") or
-        std.ascii.eqlIgnoreCase(fc.name, "to_jsonb"))
-    {
-        if (fc.args.len != 1) return EvalError.TypeError;
-        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer val.free(allocator);
-        const json_str = try valueToJsonString(allocator, val);
-        return Value{ .text = json_str };
-    }
-
-    // row_to_json(record [, pretty_bool]) / row_to_jsonb(...)
-    // Converts all columns matching the table alias prefix to a JSON object.
-    // Usage: SELECT row_to_json(t) FROM some_table t
     if (std.ascii.eqlIgnoreCase(fc.name, "row_to_json") or
         std.ascii.eqlIgnoreCase(fc.name, "row_to_jsonb"))
     {
-        if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
-
-        const pretty = if (fc.args.len == 2) blk: {
-            const pv = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer pv.free(allocator);
-            break :blk pv == .boolean and pv.boolean;
-        } else false;
-
-        // When the argument is a bare table alias (column_ref with no prefix),
-        // collect all row columns with matching "alias." prefix.
-        if (fc.args[0].* == .column_ref and fc.args[0].column_ref.prefix == null) {
-            const alias = fc.args[0].column_ref.name;
-
-            // Build the dot-prefix to match: "alias."
-            const dot_prefix = try std.fmt.allocPrint(allocator, "{s}.", .{alias});
-            defer allocator.free(dot_prefix);
-
-            var buf = std.ArrayListUnmanaged(u8).empty;
-            defer buf.deinit(allocator);
-
-            try buf.append(allocator, '\x7b');
-            var found_any = false;
-            var first_field = true;
-
-            for (row.columns, row.values) |col_name, col_val| {
-                if (col_name.len <= dot_prefix.len) continue;
-                if (!std.ascii.eqlIgnoreCase(col_name[0..dot_prefix.len], dot_prefix)) continue;
-
-                found_any = true;
-                const unqual = col_name[dot_prefix.len..];
-
-                if (!first_field) try buf.append(allocator, ',');
-                first_field = false;
-
-                // Append JSON key
-                try buf.append(allocator, '"');
-                for (unqual) |c| {
-                    if (c == '"' or c == '\\') try buf.append(allocator, '\\');
-                    try buf.append(allocator, c);
-                }
-                try buf.append(allocator, '"');
-                try buf.append(allocator, ':');
-
-                // Append JSON value
-                const val_json = try valueToJsonString(allocator, col_val);
-                defer allocator.free(val_json);
-                try buf.appendSlice(allocator, val_json);
-            }
-
-            try buf.append(allocator, '\x7d');
-
-            if (!found_any) return Value.null_value;
-
-            if (pretty) {
-                const compact = try allocator.dupe(u8, buf.items);
-                defer allocator.free(compact);
-                return prettyPrintJsonCompact(allocator, compact);
-            }
-
-            return Value{ .text = try allocator.dupe(u8, buf.items) };
-        }
-
-        // Fallback: evaluate the expression normally (scalar → wrap in JSON)
-        const val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer val.free(allocator);
-        if (val == .null_value) return Value.null_value;
-        const json_str = try valueToJsonString(allocator, val);
-        return Value{ .text = json_str };
-    }
-
-    // jsonb_pretty(json) / json_pretty(json) — format JSON with indentation
-    if (std.ascii.eqlIgnoreCase(fc.name, "jsonb_pretty") or
-        std.ascii.eqlIgnoreCase(fc.name, "json_pretty"))
-    {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const arg = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer arg.free(allocator);
-        if (arg == .null_value) return Value.null_value;
-        const json_text = switch (arg) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-
-        // Validate JSON by parsing
-        const is_valid_json = blk: {
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
-            const parsed = std.json.parseFromSlice(
-                std.json.Value,
-                arena.allocator(),
-                json_text,
-                .{},
-            ) catch break :blk false;
-            _ = parsed;
-            break :blk true;
-        };
-        if (!is_valid_json) return Value.null_value;
-
-        // Pretty print by adding newlines
-        var result = std.ArrayListUnmanaged(u8).empty;
-        errdefer result.deinit(allocator);
-        var indent_level: usize = 0;
-
-        for (json_text) |c| {
-            switch (c) {
-                '\x7b', '[' => {
-                    try result.append(allocator, c);
-                    try result.append(allocator, '\n');
-                    indent_level += 1;
-                    var i: usize = 0;
-                    while (i < indent_level * 4) : (i += 1) {
-                        try result.append(allocator, ' ');
-                    }
-                },
-                '\x7d', ']' => {
-                    if (indent_level > 0) indent_level -= 1;
-                    try result.append(allocator, '\n');
-                    var i: usize = 0;
-                    while (i < indent_level * 4) : (i += 1) {
-                        try result.append(allocator, ' ');
-                    }
-                    try result.append(allocator, c);
-                },
-                ',' => {
-                    try result.append(allocator, c);
-                    try result.append(allocator, '\n');
-                    var i: usize = 0;
-                    while (i < indent_level * 4) : (i += 1) {
-                        try result.append(allocator, ' ');
-                    }
-                },
-                ':' => {
-                    try result.append(allocator, c);
-                    try result.append(allocator, ' ');
-                },
-                ' ', '\t', '\n', '\r' => {}, // Skip whitespace
-                else => try result.append(allocator, c),
-            }
-        }
-        return Value{ .text = try result.toOwnedSlice(allocator) };
-    }
-
-    // json_object(text[]) / jsonb_object(text[]) or json_object(text[], text[])
-    // Single array: alternating keys and values
-    // Two arrays: first is keys, second is values
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_object") or
-        std.ascii.eqlIgnoreCase(fc.name, "jsonb_object"))
-    {
-        if (fc.args.len < 1) return EvalError.TypeError;
-        const first = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer first.free(allocator);
-        if (first == .null_value) return Value.null_value;
-
-        const first_text = switch (first) {
-            .text => |t| t,
-            else => return Value.null_value,
-        };
-
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        errdefer buf.deinit(allocator);
-
-        if (fc.args.len == 1) {
-            // Single array: alternating keys and values
-            const parsed =
-                std.json.parseFromSlice(std.json.Value, arena.allocator(), first_text, .{}) catch {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                };
-            const arr = switch (parsed.value) {
-                .array => |a| a,
-                else => {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                },
-            };
-            if (arr.items.len % 2 != 0) {
-                buf.deinit(allocator);
-                return Value.null_value;
-            } // odd length = error
-
-            try buf.append(allocator, '\x7b');
-            var i: usize = 0;
-            while (i < arr.items.len) : (i += 2) {
-                if (i > 0) try buf.appendSlice(allocator, ",");
-                const key = switch (arr.items[i]) {
-                    .string => |s| s,
-                    else => {
-                        buf.deinit(allocator);
-                        return Value.null_value;
-                    },
-                };
-                const val = switch (arr.items[i + 1]) {
-                    .string => |s| s,
-                    else => {
-                        buf.deinit(allocator);
-                        return Value.null_value;
-                    },
-                };
-                // Escape and quote key
-                try buf.append(allocator, '"');
-                try buf.appendSlice(allocator, key);
-                try buf.appendSlice(allocator, "\":");
-                // Escape and quote value
-                try buf.append(allocator, '"');
-                try buf.appendSlice(allocator, val);
-                try buf.append(allocator, '"');
-            }
-        } else {
-            // Two-array form: keys array, values array
-            const second = try evalExpr(io, allocator, fc.args[1], row, catalog);
-            defer second.free(allocator);
-            if (second == .null_value) {
-                buf.deinit(allocator);
-                return Value.null_value;
-            }
-            const second_text = switch (second) {
-                .text => |t| t,
-                else => {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                },
-            };
-
-            const pk =
-                std.json.parseFromSlice(std.json.Value, arena.allocator(), first_text, .{}) catch {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                };
-            const pv =
-                std.json.parseFromSlice(std.json.Value, arena.allocator(), second_text, .{}) catch {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                };
-            const keys = switch (pk.value) {
-                .array => |a| a,
-                else => {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                },
-            };
-            const vals = switch (pv.value) {
-                .array => |a| a,
-                else => {
-                    buf.deinit(allocator);
-                    return Value.null_value;
-                },
-            };
-            if (keys.items.len != vals.items.len) {
-                buf.deinit(allocator);
-                return Value.null_value;
-            }
-
-            try buf.append(allocator, '\x7b');
-            for (keys.items, vals.items, 0..) |k, v, idx| {
-                if (idx > 0) try buf.appendSlice(allocator, ",");
-                const key_str = switch (k) {
-                    .string => |s| s,
-                    else => {
-                        buf.deinit(allocator);
-                        return Value.null_value;
-                    },
-                };
-                const val_str = switch (v) {
-                    .string => |s| s,
-                    else => {
-                        buf.deinit(allocator);
-                        return Value.null_value;
-                    },
-                };
-                // Escape and quote key
-                try buf.append(allocator, '"');
-                try buf.appendSlice(allocator, key_str);
-                try buf.appendSlice(allocator, "\":");
-                // Escape and quote value
-                try buf.append(allocator, '"');
-                try buf.appendSlice(allocator, val_str);
-                try buf.append(allocator, '"');
-            }
-        }
-        try buf.append(allocator, '\x7d');
-        return Value{ .text = try buf.toOwnedSlice(allocator) };
+        return evalRowToJson(io, allocator, fc, row, catalog);
     }
 
     // ── Date functions ───────────────────────
@@ -4252,181 +2685,52 @@ fn evalBuiltin(
         return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };
     }
 
-    // JSON_VALUE(json_expr, path) — SQL:2016 JSON path scalar extraction
-    // Returns a scalar value from JSON using SQL/JSON path (e.g. '$.key', '$.a[0].b').
-    // Returns NULL when the path doesn't exist or the value is JSON null.
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_value")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer path_val.free(allocator);
-        if (json_val == .null_value or path_val == .null_value) return Value.null_value;
-        const path_str = switch (path_val) {
-            .text => |t| t,
-            else => return EvalError.TypeError,
-        };
-        return evalSqlJsonValue(allocator, json_val, path_str, false);
-    }
-
-    // JSON_QUERY(json_expr, path) — SQL:2016 JSON path fragment extraction
-    // Returns a JSON fragment (object or array) at the given path.
-    // Returns NULL when the path doesn't exist.
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_query")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer path_val.free(allocator);
-        if (json_val == .null_value or path_val == .null_value) return Value.null_value;
-        const path_str = switch (path_val) {
-            .text => |t| t,
-            else => return EvalError.TypeError,
-        };
-        return evalSqlJsonValue(allocator, json_val, path_str, true);
-    }
-
-    // JSON_EXISTS(json_expr, path) — SQL:2016 JSON path existence check
-    // Returns true/false whether the path exists in the JSON value.
-    if (std.ascii.eqlIgnoreCase(fc.name, "json_exists")) {
-        if (fc.args.len < 2) return EvalError.TypeError;
-        const json_val = try evalExpr(io, allocator, fc.args[0], row, catalog);
-        defer json_val.free(allocator);
-        const path_val = try evalExpr(io, allocator, fc.args[1], row, catalog);
-        defer path_val.free(allocator);
-        if (json_val == .null_value or path_val == .null_value) return Value{ .boolean = false };
-        const path_str = switch (path_val) {
-            .text => |t| t,
-            else => return EvalError.TypeError,
-        };
-        const result = evalSqlJsonValue(
-            allocator,
-            json_val,
-            path_str,
-            false,
-        ) catch return Value{ .boolean = false };
-        defer result.free(allocator);
-        return Value{ .boolean = result != .null_value };
-    }
-
     return error.UnknownFunction;
 }
 
-/// Navigate a SQL/JSON path (e.g. '$.key', '$.a[0].b') within a JSON value.
-/// `as_json` = true → return a JSON text fragment (for JSON_QUERY);
-/// `as_json` = false → return a scalar value (for JSON_VALUE).
-/// Check whether `text` is valid JSON matching the requested shape, for the
-/// `IS [NOT] JSON [VALUE|OBJECT|ARRAY|SCALAR]` predicate (SQL:2016).
-fn evalIsJsonType(text: []const u8, json_type: ast.JsonTypeCheck) bool {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const parsed =
-        std.json.parseFromSlice(std.json.Value, arena.allocator(), text, .{}) catch return false;
-    return switch (json_type) {
-        .value => true,
-        .object => parsed.value == .object,
-        .array => parsed.value == .array,
-        .scalar => switch (parsed.value) {
-            .object, .array => false,
-            else => true,
-        },
-    };
-}
-
-fn evalSqlJsonValue(
-    allocator: Allocator,
-    json_val: Value,
-    path_str: []const u8,
-    as_json: bool,
+/// `row_to_json(t)` and `row_to_json(t, pretty)`: the columns of a row of `t` as an object.
+fn evalRowToJson(
+    io: Io,
+    gpa: Allocator,
+    fc: anytype,
+    row: *const Row,
+    catalog: ?*Catalog,
 ) EvalError!Value {
-    // Get JSON text from Value
-    const json_text = switch (json_val) {
-        .text => |t| t,
-        .blob => |b| b,
-        else => return EvalError.TypeError,
-    };
+    if (fc.args.len < 1 or fc.args.len > 2) return EvalError.TypeError;
+    const is_binary = std.ascii.eqlIgnoreCase(fc.name, "row_to_jsonb");
+    const pretty = if (fc.args.len == 2)
+        try evalExpr(io, gpa, fc.args[1], row, catalog)
+    else
+        Value{ .boolean = false };
+    defer pretty.free(gpa);
+    if (pretty != .boolean) return if (pretty == .null_value) .null_value else EvalError.TypeError;
 
-    // Parse JSON
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
-
-    const parsed = std.json.parseFromSlice(
-        std.json.Value,
-        aa,
-        json_text,
-        .{},
-    ) catch return EvalError.TypeError;
-
-    // Navigate the SQL/JSON path
-    const current = sqlJsonNavigate(parsed.value, path_str) orelse return Value.null_value;
-
-    // Convert result to Value
-    if (as_json) {
-        // JSON_QUERY: return JSON text representation
-        switch (current) {
-            .object, .array => return Value{ .text = try jsonToOwned(allocator, current) },
-            // JSON_QUERY requires an array or object; scalar paths return NULL
-            else => return Value.null_value,
-        }
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    const argument = fc.args[0];
+    if (argument.* == .column_ref and argument.column_ref.prefix == null) {
+        const table = argument.column_ref.name;
+        const is_pretty = pretty.boolean;
+        const writer = &output.writer;
+        const has_columns = json_function.writeRow(gpa, writer, table, row, is_pretty) catch |err|
+            return jsonError(err);
+        if (!has_columns) return .null_value;
     } else {
-        // JSON_VALUE: return scalar as text (SQL:2016 default RETURNING type is text/nvarchar).
-        // Numeric types are formatted as text; booleans as "true"/"false".
-        return switch (current) {
-            .string => |s| Value{ .text = try dupeOom(allocator, s) },
-            .integer => |v| Value{ .text = try printAlloc(allocator, "{d}", .{v}) },
-            .float => |v| Value{ .text = try printAlloc(allocator, "{d}", .{v}) },
-            .bool => |b| Value{ .text = try dupeOom(allocator, if (b) "true" else "false") },
-            .null => Value.null_value,
-            // JSON_VALUE on an object/array returns NULL (use JSON_QUERY for those)
-            else => Value.null_value,
-        };
+        const value = try evalExpr(io, gpa, argument, row, catalog);
+        defer value.free(gpa);
+        if (value == .null_value) return .null_value;
+        json_function.writeValue(gpa, &output.writer, value) catch |err| return jsonError(err);
     }
+    if (is_binary) return .{ .jsonb = try json.normalized(gpa, output.written()) };
+    return .{ .json = try output.toOwnedSlice() };
 }
 
-/// Walk a SQL/JSON path string (e.g. '$.a.b[0].c') over a std.json.Value.
-/// Returns null when any step along the path fails to navigate.
-fn sqlJsonNavigate(root: std.json.Value, path: []const u8) ?std.json.Value {
-    // Path must start with '$'
-    if (path.len == 0 or path[0] != '$') return null;
-    var pos: usize = 1;
-    var current = root;
-
-    while (pos < path.len) {
-        switch (path[pos]) {
-            '.' => {
-                pos += 1;
-                if (pos >= path.len) return null;
-                // Collect the key name (up to next '.' or '[')
-                var end = pos;
-                while (end < path.len and path[end] != '.' and path[end] != '[') end += 1;
-                if (end == pos) return null; // Empty key
-                const key = path[pos..end];
-                pos = end;
-                current = switch (current) {
-                    .object => |obj| obj.get(key) orelse return null,
-                    else => return null,
-                };
-            },
-            '[' => {
-                pos += 1;
-                // Collect digits up to ']'
-                var end = pos;
-                while (end < path.len and path[end] != ']') end += 1;
-                if (end >= path.len) return null;
-                const idx_str = path[pos..end];
-                pos = end + 1; // skip ']'
-                const idx = std.fmt.parseInt(usize, idx_str, 10) catch return null;
-                current = switch (current) {
-                    .array => |arr| if (idx < arr.items.len) arr.items[idx] else return null,
-                    else => return null,
-                };
-            },
-            else => return null,
-        }
-    }
-
-    return current;
+/// The memory of a writer is all that it can run out of.
+fn jsonError(err: (std.Io.Writer.Error || function_mod.Error)) EvalError {
+    return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => |other| other,
+    };
 }
 
 /// xorshift64 PRNG step. Accepts percent in [0, 100]; returns true if this row should be included.
@@ -6955,7 +5259,8 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             const micros = intervalMicros(interval); // '1 day' is equal to '24:00:00'.
             hasher.update(std.mem.asBytes(&micros));
         },
-        .text, .blob, .tsvector, .tsquery => |bytes| hasher.update(bytes),
+        .text, .blob, .tsvector, .tsquery, .json => |bytes| hasher.update(bytes),
+        .jsonb => |text| json.hash(hasher, text),
         .boolean => |b| hasher.update(&.{@intFromBool(b)}),
         .uuid => |uuid| hasher.update(&uuid),
         .array => |items| for (items) |item| hashValue(hasher, item),
@@ -9305,7 +7610,7 @@ test "evalExpr CAST to JSON/JSONB" {
         const cast_expr = ast.Expr{ .cast = .{ .expr = &text_val, .target_type = .type_json } };
         const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
-        try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.text);
+        try std.testing.expectEqualStrings("{\"key\": \"value\"}", v.json);
     }
 
     // CAST integer to JSON (converts to numeric string)
@@ -9314,7 +7619,7 @@ test "evalExpr CAST to JSON/JSONB" {
         const cast_expr = ast.Expr{ .cast = .{ .expr = &int_val, .target_type = .type_json } };
         const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
-        try std.testing.expectEqualStrings("42", v.text);
+        try std.testing.expectEqualStrings("42", v.json);
     }
 
     // CAST real to JSON
@@ -9324,7 +7629,7 @@ test "evalExpr CAST to JSON/JSONB" {
         const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
         // Should produce "3.14" or "3.14e0" format
-        try std.testing.expect(v == .text);
+        try std.testing.expect(v == .json);
     }
 
     // CAST boolean to JSON
@@ -9333,7 +7638,7 @@ test "evalExpr CAST to JSON/JSONB" {
         const cast_expr = ast.Expr{ .cast = .{ .expr = &bool_val, .target_type = .type_json } };
         const v = try evalExpr(std.testing.io, allocator, &cast_expr, &empty_row, null);
         defer v.free(allocator);
-        try std.testing.expectEqualStrings("true", v.text);
+        try std.testing.expectEqualStrings("true", v.json);
     }
 
     // CAST NULL to JSON (should return NULL)
@@ -11604,149 +9909,58 @@ test "evalExpr ALL with empty array returns true" {
 
 // ── JSON Operator Tests ───────────────────────
 
-test "JSON extract -> operator" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"name\":\"John\",\"age\":30}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "name" };
-
-    const result = try evalJsonExtract(allocator, json_val, key_val, false);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("\"John\"", result.text);
-}
-
-test "JSON extract ->> operator (as text)" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"name\":\"John\",\"age\":30}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "name" };
-
-    const result = try evalJsonExtract(allocator, json_val, key_val, true);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("John", result.text);
-}
-
-test "JSON extract array element" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "[10,20,30]";
-    const json_val = Value{ .text = json_text };
-    const idx_val = Value{ .text = "1" };
-
-    const result = try evalJsonExtract(allocator, json_val, idx_val, true);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("20", result.text);
-}
-
-test "JSON extract missing key returns null" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"name\":\"John\"}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "missing" };
-
-    const result = try evalJsonExtract(allocator, json_val, key_val, false);
-
-    try std.testing.expect(result == .null_value);
-}
-
-test "JSON contains @> operator" {
-    const left_text = "{\"a\":1,\"b\":2,\"c\":3}";
-    const right_text = "{\"a\":1,\"b\":2}";
-    const left_val = Value{ .text = left_text };
-    const right_val = Value{ .text = right_text };
-
-    const result = try evalJsonContains(left_val, right_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "JSON contains with non-matching object" {
-    const left_text = "{\"a\":1,\"b\":2}";
-    const right_text = "{\"a\":1,\"c\":3}";
-    const left_val = Value{ .text = left_text };
-    const right_val = Value{ .text = right_text };
-
-    const result = try evalJsonContains(left_val, right_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "JSON contains array" {
-    const left_text = "[1,2,3,4]";
-    const right_text = "[2,3]";
-    const left_val = Value{ .text = left_text };
-    const right_val = Value{ .text = right_text };
-
-    const result = try evalJsonContains(left_val, right_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "evalJsonContains supports Value.array — SQL ARRAY containment (array_ops @>)" {
+test "evalArrayContains — SQL ARRAY containment (array_ops @>)" {
     var left_items = [_]Value{ .{ .integer = 10 }, .{ .integer = 20 }, .{ .integer = 30 } };
     var right_items = [_]Value{ .{ .integer = 20 }, .{ .integer = 10 } };
     const left_val = Value{ .array = &left_items };
     const right_val = Value{ .array = &right_items };
 
-    const result = try evalJsonContains(left_val, right_val);
+    const result = try evalArrayContains(left_val, right_val);
 
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
 }
 
-test "evalJsonContains Value.array — missing element returns false" {
+test "evalArrayContains — missing element returns false" {
     var left_items = [_]Value{ .{ .integer = 10 }, .{ .integer = 20 } };
     var right_items = [_]Value{ .{ .integer = 10 }, .{ .integer = 99 } };
     const left_val = Value{ .array = &left_items };
     const right_val = Value{ .array = &right_items };
 
-    const result = try evalJsonContains(left_val, right_val);
+    const result = try evalArrayContains(left_val, right_val);
 
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == false);
 }
 
-test "evalJsonContains Value.array — empty right array is always contained" {
+test "evalArrayContains — empty right array is always contained" {
     var left_items = [_]Value{.{ .integer = 1 }};
     const left_val = Value{ .array = &left_items };
     const right_val = Value{ .array = &[_]Value{} };
 
-    const result = try evalJsonContains(left_val, right_val);
+    const result = try evalArrayContains(left_val, right_val);
 
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
 }
 
-test "evalJsonContains Value.array — mismatched types (array vs scalar) is a TypeError" {
+test "evalArrayContains — mismatched types (array vs scalar) is a TypeError" {
     var left_items = [_]Value{.{ .integer = 1 }};
     const left_val = Value{ .array = &left_items };
     const right_val = Value{ .integer = 1 };
 
-    try std.testing.expectError(EvalError.TypeError, evalJsonContains(left_val, right_val));
+    try std.testing.expectError(EvalError.TypeError, evalArrayContains(left_val, right_val));
 }
 
-test "evalJsonContains Value.array — NULL propagates to NULL" {
+test "evalArrayContains — NULL propagates to NULL" {
     var left_items = [_]Value{.{ .integer = 1 }};
     const left_val = Value{ .array = &left_items };
-    const right_val = Value.null_value;
-
-    const result = try evalJsonContains(left_val, right_val);
+    const result =
+        try evalBinaryOp(std.testing.allocator, .json_contains, left_val, .null_value);
     try std.testing.expect(result == .null_value);
 }
 
-test "evalJsonContains Value.array — nested array containment succeeds" {
+test "evalArrayContains — nested array containment succeeds" {
     // left: [[1,2],[3,4]], right: [[1,2]] => true
     // The nested array [1,2] from right matches left's first element
     var inner_left_1 = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 } };
@@ -11758,13 +9972,13 @@ test "evalJsonContains Value.array — nested array containment succeeds" {
     var right_items = [_]Value{.{ .array = &inner_right_1 }};
     const right_val = Value{ .array = &right_items };
 
-    const result = try evalJsonContains(left_val, right_val);
+    const result = try evalArrayContains(left_val, right_val);
 
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == true);
 }
 
-test "evalJsonContains Value.array — nested array containment fails when not matching" {
+test "evalArrayContains — nested array containment fails when not matching" {
     // left: [[1,2],[3,4]], right: [[9,9]] => false
     // No nested array in left contains the element set [9,9]
     var inner_left_1 = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 } };
@@ -11776,328 +9990,10 @@ test "evalJsonContains Value.array — nested array containment fails when not m
     var right_items = [_]Value{.{ .array = &inner_right_1 }};
     const right_val = Value{ .array = &right_items };
 
-    const result = try evalJsonContains(left_val, right_val);
+    const result = try evalArrayContains(left_val, right_val);
 
     try std.testing.expect(result == .boolean);
     try std.testing.expect(result.boolean == false);
-}
-
-test "JSON key exists ? operator" {
-    const json_text = "{\"name\":\"John\",\"age\":30}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "name" };
-
-    const result = try evalJsonKeyExists(json_val, key_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "JSON key exists with missing key" {
-    const json_text = "{\"name\":\"John\"}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "missing" };
-
-    const result = try evalJsonKeyExists(json_val, key_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "JSON any key exists ?| operator" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
-    const json_val = Value{ .text = json_text };
-
-    var keys_arr = std.ArrayListUnmanaged(Value).empty;
-    defer keys_arr.deinit(allocator);
-    try keys_arr.append(allocator, Value{ .text = "x" });
-    try keys_arr.append(allocator, Value{ .text = "b" });
-
-    const keys_val = Value{ .array = keys_arr.items };
-
-    const result = try evalJsonAnyKeyExists(json_val, keys_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "JSON any key exists with no matches" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":1,\"b\":2}";
-    const json_val = Value{ .text = json_text };
-
-    var keys_arr = std.ArrayListUnmanaged(Value).empty;
-    defer keys_arr.deinit(allocator);
-    try keys_arr.append(allocator, Value{ .text = "x" });
-    try keys_arr.append(allocator, Value{ .text = "y" });
-
-    const keys_val = Value{ .array = keys_arr.items };
-
-    const result = try evalJsonAnyKeyExists(json_val, keys_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "JSON all keys exist ?& operator" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
-    const json_val = Value{ .text = json_text };
-
-    var keys_arr = std.ArrayListUnmanaged(Value).empty;
-    defer keys_arr.deinit(allocator);
-    try keys_arr.append(allocator, Value{ .text = "a" });
-    try keys_arr.append(allocator, Value{ .text = "b" });
-
-    const keys_val = Value{ .array = keys_arr.items };
-
-    const result = try evalJsonAllKeysExist(json_val, keys_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "JSON all keys exist with one missing" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":1,\"b\":2}";
-    const json_val = Value{ .text = json_text };
-
-    var keys_arr = std.ArrayListUnmanaged(Value).empty;
-    defer keys_arr.deinit(allocator);
-    try keys_arr.append(allocator, Value{ .text = "a" });
-    try keys_arr.append(allocator, Value{ .text = "c" });
-
-    const keys_val = Value{ .array = keys_arr.items };
-
-    const result = try evalJsonAllKeysExist(json_val, keys_val);
-
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "JSON path extract #> operator" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":{\"b\":{\"c\":42}}}";
-    const json_val = Value{ .text = json_text };
-
-    var path_arr = std.ArrayListUnmanaged(Value).empty;
-    defer {
-        for (path_arr.items) |item| item.free(allocator);
-        path_arr.deinit(allocator);
-    }
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "a") });
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "b") });
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "c") });
-
-    const path_val = Value{ .array = path_arr.items };
-
-    const result = try evalJsonPathExtract(allocator, json_val, path_val, true);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("42", result.text);
-}
-
-test "JSON path extract with array index" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"items\":[{\"id\":1},{\"id\":2}]}";
-    const json_val = Value{ .text = json_text };
-
-    var path_arr = std.ArrayListUnmanaged(Value).empty;
-    defer {
-        for (path_arr.items) |item| item.free(allocator);
-        path_arr.deinit(allocator);
-    }
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "items") });
-    try path_arr.append(allocator, Value{ .integer = 1 });
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "id") });
-
-    const path_val = Value{ .array = path_arr.items };
-
-    const result = try evalJsonPathExtract(allocator, json_val, path_val, true);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("2", result.text);
-}
-
-test "jsonPathStep: object key, array index, text index, misses, type error" {
-    const allocator = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
-        "{\"a\":[10,20],\"b\":1}",
-        .{},
-    );
-    defer parsed.deinit();
-
-    const arr = (try jsonPathStep(parsed.value, Value{ .text = "a" })).?;
-    try std.testing.expectEqual(@as(usize, 2), arr.array.items.len);
-    const second = (try jsonPathStep(arr, Value{ .integer = 1 })).?;
-    try std.testing.expectEqual(@as(i64, 20), second.integer);
-    const by_text = (try jsonPathStep(arr, Value{ .text = "0" })).?;
-    try std.testing.expectEqual(@as(i64, 10), by_text.integer);
-
-    // Misses are SQL NULL (null result), not errors.
-    try std.testing.expect((try jsonPathStep(parsed.value, Value{ .text = "zz" })) == null);
-    try std.testing.expect((try jsonPathStep(arr, Value{ .integer = 2 })) == null);
-    try std.testing.expect((try jsonPathStep(arr, Value{ .integer = -1 })) == null);
-    try std.testing.expect((try jsonPathStep(arr, Value{ .text = "x" })) == null);
-    try std.testing.expect((try jsonPathStep(second, Value{ .text = "a" })) == null);
-    try std.testing.expect((try jsonPathStep(second, Value{ .integer = 0 })) == null);
-
-    try std.testing.expectError(
-        EvalError.TypeError,
-        jsonPathStep(parsed.value, Value{ .boolean = true }),
-    );
-}
-
-test "jsonNodeToValue: text mode unwraps scalars, json mode keeps JSON text" {
-    const allocator = std.testing.allocator;
-    const parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        allocator,
-        "{\"s\":\"hi\",\"n\":7,\"t\":true,\"z\":null}",
-        .{},
-    );
-    defer parsed.deinit();
-    const obj = parsed.value.object;
-
-    const as_text = try jsonNodeToValue(allocator, obj.get("s").?, true);
-    defer as_text.free(allocator);
-    try std.testing.expectEqualStrings("hi", as_text.text);
-
-    const as_json = try jsonNodeToValue(allocator, obj.get("s").?, false);
-    defer as_json.free(allocator);
-    try std.testing.expectEqualStrings("\"hi\"", as_json.text);
-
-    const num = try jsonNodeToValue(allocator, obj.get("n").?, true);
-    defer num.free(allocator);
-    try std.testing.expectEqualStrings("7", num.text);
-
-    const flag = try jsonNodeToValue(allocator, obj.get("t").?, true);
-    defer flag.free(allocator);
-    try std.testing.expectEqualStrings("true", flag.text);
-
-    const null_text = try jsonNodeToValue(allocator, obj.get("z").?, true);
-    try std.testing.expect(null_text == .null_value);
-}
-
-test "JSON delete path #- operator" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"a\":1,\"b\":2,\"c\":3}";
-    const json_val = Value{ .text = json_text };
-
-    var path_arr = std.ArrayListUnmanaged(Value).empty;
-    defer {
-        for (path_arr.items) |item| item.free(allocator);
-        path_arr.deinit(allocator);
-    }
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "b") });
-
-    const path_val = Value{ .array = path_arr.items };
-
-    const result = try evalJsonDeletePath(allocator, json_val, path_val);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-
-    // Parse result to verify "b" was deleted
-    var parse_arena = std.heap.ArenaAllocator.init(allocator);
-    defer parse_arena.deinit();
-    const parsed =
-        try std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), result.text, .{});
-    const obj = parsed.value.object;
-    try std.testing.expect(!obj.contains("b"));
-    try std.testing.expect(obj.contains("a"));
-    try std.testing.expect(obj.contains("c"));
-}
-
-test "JSON path extract #> with as_text=false returns valid JSON for object" {
-    const allocator = std.testing.allocator;
-    // '{"a":{"b":1}}' #> '{a}' → '{"b":1}' (JSON string, not text repr)
-    const json_val = Value{ .text = "{\"a\":{\"b\":1}}" };
-    var path_arr = std.ArrayListUnmanaged(Value).empty;
-    defer {
-        for (path_arr.items) |item| item.free(allocator);
-        path_arr.deinit(allocator);
-    }
-    try path_arr.append(allocator, Value{ .text = try allocator.dupe(u8, "a") });
-    const path_val = Value{ .array = path_arr.items };
-
-    const result = try evalJsonPathExtract(allocator, json_val, path_val, false);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    // Result must be valid JSON parseable as an object
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), result.text, .{});
-    try std.testing.expect(parsed.value == .object);
-    const b_val = parsed.value.object.get("b") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 1), b_val.integer);
-}
-
-test "JSON extract on invalid JSON returns error" {
-    const allocator = std.testing.allocator;
-
-    const invalid_json = Value{ .text = "{invalid json}" };
-    const key_val = Value{ .text = "name" };
-
-    const result = evalJsonExtract(allocator, invalid_json, key_val, false);
-    try std.testing.expectError(EvalError.TypeError, result);
-}
-
-test "JSON contains on invalid JSON returns error" {
-    const invalid_json = Value{ .text = "not json" };
-    const valid_json = Value{ .text = "{\"a\":1}" };
-
-    const result = evalJsonContains(invalid_json, valid_json);
-    try std.testing.expectError(EvalError.TypeError, result);
-}
-
-test "JSON extract with empty string key" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"\":\"empty key value\",\"normal\":\"value\"}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "" };
-
-    const result = try evalJsonExtract(allocator, json_val, key_val, true);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("empty key value", result.text);
-}
-
-test "JSON extract nested object returns JSON" {
-    const allocator = std.testing.allocator;
-
-    const json_text = "{\"user\":{\"name\":\"John\",\"age\":30}}";
-    const json_val = Value{ .text = json_text };
-    const key_val = Value{ .text = "user" };
-
-    const result = try evalJsonExtract(allocator, json_val, key_val, false);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-
-    // Verify it's valid JSON
-    var parse_arena = std.heap.ArenaAllocator.init(allocator);
-    defer parse_arena.deinit();
-    const parsed =
-        try std.json.parseFromSlice(std.json.Value, parse_arena.allocator(), result.text, .{});
-    const obj = parsed.value.object;
-    try std.testing.expect(obj.contains("name"));
-    try std.testing.expect(obj.contains("age"));
 }
 
 test "TSVECTOR value creation and comparison" {
@@ -15137,1240 +13033,6 @@ test "RESET ALL clears all custom settings" {
 // ============================================================================
 // JSON Built-in SQL Functions — TDD Tests
 // ============================================================================
-
-test "json_key_exists function returns true when key exists in object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_key_exists('{"a": 1, "b": 2}', 'a') → true
-    const json_expr = ast.Expr{ .string_literal = "{\"a\": 1, \"b\": 2}" };
-    const key_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "json_key_exists function returns false when key does not exist" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_key_exists('{"a": 1, "b": 2}', 'c') → false
-    const json_expr = ast.Expr{ .string_literal = "{\"a\": 1, \"b\": 2}" };
-    const key_expr = ast.Expr{ .string_literal = "c" };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "json_key_exists function returns false for empty object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_key_exists('{}', 'a') → false
-    const json_expr = ast.Expr{ .string_literal = "{}" };
-    const key_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == false);
-}
-
-test "json_key_exists function returns NULL when json is NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_key_exists(NULL, 'a') → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const key_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_key_exists function returns NULL when key is NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_key_exists('{"a": 1}', NULL) → NULL
-    const json_expr = ast.Expr{ .string_literal = "{\"a\": 1}" };
-    const key_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "json_key_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_exists function (alias) returns true when key exists" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_exists('{"x": true}', 'x') → true
-    const json_expr = ast.Expr{ .string_literal = "{\"x\": true}" };
-    const key_expr = ast.Expr{ .string_literal = "x" };
-    const args = [_]*const ast.Expr{ &json_expr, &key_expr };
-    const fc = .{ .name = "jsonb_exists", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .boolean);
-    try std.testing.expect(result.boolean == true);
-}
-
-test "json_typeof function returns 'object' for JSON object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('{"a": 1}') → 'object'
-    const json_expr = ast.Expr{ .string_literal = "{\"a\": 1}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("object", result.text);
-}
-
-test "json_typeof function returns 'array' for JSON array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('[1,2,3]') → 'array'
-    const json_expr = ast.Expr{ .string_literal = "[1,2,3]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("array", result.text);
-}
-
-test "json_typeof function returns 'string' for JSON string" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('"hello"') → 'string'
-    const json_expr = ast.Expr{ .string_literal = "\"hello\"" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("string", result.text);
-}
-
-test "json_typeof function returns 'number' for JSON number" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('42') → 'number'
-    const json_expr = ast.Expr{ .string_literal = "42" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("number", result.text);
-}
-
-test "json_typeof function returns 'boolean' for JSON true" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('true') → 'boolean'
-    const json_expr = ast.Expr{ .string_literal = "true" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("boolean", result.text);
-}
-
-test "json_typeof function returns 'null' for JSON null" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof('null') → 'null'
-    const json_expr = ast.Expr{ .string_literal = "null" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("null", result.text);
-}
-
-test "json_typeof function returns NULL when input is NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_typeof(NULL) → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_typeof", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_object_keys function returns array of keys from object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object_keys('{"a": 1, "b": 2, "c": 3}') → array containing 'a', 'b', 'c'
-    const json_expr = ast.Expr{ .string_literal = "{\"a\": 1, \"b\": 2, \"c\": 3}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .array);
-    try std.testing.expectEqual(@as(usize, 3), result.array.len);
-    // Check that each element is text
-    for (result.array) |elem| {
-        try std.testing.expect(elem == .text);
-    }
-}
-
-test "json_object_keys function returns empty array for empty object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object_keys('{}') → empty array
-    const json_expr = ast.Expr{ .string_literal = "{}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .array);
-    try std.testing.expectEqual(@as(usize, 0), result.array.len);
-}
-
-test "json_object_keys function returns NULL when input is NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object_keys(NULL) → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_object_keys", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_object_keys function (alias) returns array of keys" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_object_keys('{"x": 1, "y": 2}') → array containing 'x', 'y'
-    const json_expr = ast.Expr{ .string_literal = "{\"x\": 1, \"y\": 2}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "jsonb_object_keys", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .array);
-    try std.testing.expectEqual(@as(usize, 2), result.array.len);
-}
-
-// ============================================================================
-// NEW JSON Functions — json_array_length, json_build_object, json_build_array,
-//                      json_strip_nulls, json_set, json_insert
-// ============================================================================
-
-test "json_array_length returns 3 for array with three elements" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_array_length('[1,2,3]') → 3
-    const json_expr = ast.Expr{ .string_literal = "[1,2,3]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 3), result.integer);
-}
-
-test "json_array_length returns 0 for empty array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_array_length('[]') → 0
-    const json_expr = ast.Expr{ .string_literal = "[]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 0), result.integer);
-}
-
-test "json_array_length returns NULL for NULL input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_array_length(NULL) → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_array_length returns NULL for object input (not array)" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_array_length('{"a":1}') → NULL (not an array)
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_array_length", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_array_length alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_array_length('[1,2]') → 2
-    const json_expr = ast.Expr{ .string_literal = "[1,2]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "jsonb_array_length", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .integer);
-    try std.testing.expectEqual(@as(i64, 2), result.integer);
-}
-
-test "json_build_object with two args builds single-key object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_object('a', 1) → {"a":1}
-    const key_expr = ast.Expr{ .string_literal = "a" };
-    const val_expr = ast.Expr{ .integer_literal = 1 };
-    const args = [_]*const ast.Expr{ &key_expr, &val_expr };
-    const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_build_object with four args builds two-key object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_object('a', 1, 'b', 'hello')
-    const key1_expr = ast.Expr{ .string_literal = "a" };
-    const val1_expr = ast.Expr{ .integer_literal = 1 };
-    const key2_expr = ast.Expr{ .string_literal = "b" };
-    const val2_expr = ast.Expr{ .string_literal = "hello" };
-    const args = [_]*const ast.Expr{ &key1_expr, &val1_expr, &key2_expr, &val2_expr };
-    const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_build_object with zero args builds empty object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_object() → {}
-    const args = [_]*const ast.Expr{};
-    const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("{}", result.text);
-}
-
-test "json_build_object with NULL value includes null in result" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_object('a', NULL)
-    const key_expr = ast.Expr{ .string_literal = "a" };
-    const val_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{ &key_expr, &val_expr };
-    const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "jsonb_build_object alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_build_object('x', 42)
-    const key_expr = ast.Expr{ .string_literal = "x" };
-    const val_expr = ast.Expr{ .integer_literal = 42 };
-    const args = [_]*const ast.Expr{ &key_expr, &val_expr };
-    const fc = .{ .name = "jsonb_build_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_build_object with odd args returns error" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_object('a', 1, 'b') — missing value for 'b'
-    const key1_expr = ast.Expr{ .string_literal = "a" };
-    const val1_expr = ast.Expr{ .integer_literal = 1 };
-    const key2_expr = ast.Expr{ .string_literal = "b" };
-    const args = [_]*const ast.Expr{ &key1_expr, &val1_expr, &key2_expr };
-    const fc = .{ .name = "json_build_object", .args = &args, .distinct = false };
-
-    const result = evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    try std.testing.expectError(EvalError.TypeError, result);
-}
-
-test "json_build_array with no args builds empty array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_array() → []
-    const args = [_]*const ast.Expr{};
-    const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("[]", result.text);
-}
-
-test "json_build_array with one integer arg builds single-element array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_array(42) → [42]
-    const elem_expr = ast.Expr{ .integer_literal = 42 };
-    const args = [_]*const ast.Expr{&elem_expr};
-    const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_build_array with mixed type args builds array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_build_array(1, 'hello', true)
-    const elem1_expr = ast.Expr{ .integer_literal = 1 };
-    const elem2_expr = ast.Expr{ .string_literal = "hello" };
-    const elem3_expr = ast.Expr{ .boolean_literal = true };
-    const args = [_]*const ast.Expr{ &elem1_expr, &elem2_expr, &elem3_expr };
-    const fc = .{ .name = "json_build_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "jsonb_build_array alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_build_array(1, 2, 3)
-    const elem1_expr = ast.Expr{ .integer_literal = 1 };
-    const elem2_expr = ast.Expr{ .integer_literal = 2 };
-    const elem3_expr = ast.Expr{ .integer_literal = 3 };
-    const args = [_]*const ast.Expr{ &elem1_expr, &elem2_expr, &elem3_expr };
-    const fc = .{ .name = "jsonb_build_array", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_strip_nulls removes object fields with null value" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_strip_nulls('{"a":1,"b":null}')
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1,\"b\":null}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_strip_nulls leaves non-null object unchanged" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_strip_nulls('{"a":1,"b":2}')
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1,\"b\":2}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_strip_nulls leaves null elements in array unchanged" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_strip_nulls('[1,null,2]') → [1,null,2] (array nulls kept)
-    const json_expr = ast.Expr{ .string_literal = "[1,null,2]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_strip_nulls returns NULL for NULL input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_strip_nulls(NULL) → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_strip_nulls", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_strip_nulls alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_strip_nulls('{"x":1,"y":null}')
-    const json_expr = ast.Expr{ .string_literal = "{\"x\":1,\"y\":null}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "jsonb_strip_nulls", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_set returns NULL for NULL json input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_set(NULL, '["a"]', '1')
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "[\"a\"]" };
-    const val_expr = ast.Expr{ .string_literal = "1" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "json_set", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_set returns NULL for NULL path" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_set('{"a":1}', NULL, '2')
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1}" };
-    const path_expr = ast.Expr{ .null_literal = {} };
-    const val_expr = ast.Expr{ .string_literal = "2" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "json_set", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_set alias accepts NULL json" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_set(NULL, '["x"]', '1')
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "[\"x\"]" };
-    const val_expr = ast.Expr{ .string_literal = "1" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "jsonb_set", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_insert returns NULL for NULL json input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_insert(NULL, '["a"]', '1')
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "[\"a\"]" };
-    const val_expr = ast.Expr{ .string_literal = "1" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "json_insert", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_insert returns NULL for NULL path" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_insert('{"a":1}', NULL, '2')
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1}" };
-    const path_expr = ast.Expr{ .null_literal = {} };
-    const val_expr = ast.Expr{ .string_literal = "2" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "json_insert", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_insert alias accepts NULL json" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_insert(NULL, '["x"]', '1')
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "[\"x\"]" };
-    const val_expr = ast.Expr{ .string_literal = "1" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr, &val_expr };
-    const fc = .{ .name = "jsonb_insert", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_set sets value at single object key" {
-    const allocator = std.testing.allocator;
-    // json_set('{"a":1}', array_path_a, 2) → {"a":2}
-    var path_items = [_]Value{Value{ .text = "a" }};
-    const path_val = Value{ .array = &path_items };
-    const result =
-        try evalJsonSet(allocator, Value{ .text = "{\"a\":1}" }, path_val, Value{ .integer = 2 });
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const a_val = parsed.value.object.get("a") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 2), a_val.integer);
-}
-
-test "json_set creates missing key" {
-    const allocator = std.testing.allocator;
-    // json_set('{"a":1}', '{b}', 99) → {"a":1,"b":99}
-    var path_items = [_]Value{Value{ .text = "b" }};
-    const path_val = Value{ .array = &path_items };
-    const result =
-        try evalJsonSet(allocator, Value{ .text = "{\"a\":1}" }, path_val, Value{ .integer = 99 });
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const b_val = parsed.value.object.get("b") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 99), b_val.integer);
-}
-
-test "json_set navigates nested two-level path" {
-    const allocator = std.testing.allocator;
-    // json_set('{"a":{"b":1}}', '{a,b}', 42) → {"a":{"b":42}}
-    var path_items = [_]Value{ Value{ .text = "a" }, Value{ .text = "b" } };
-    const path_val = Value{ .array = &path_items };
-    const result = try evalJsonSet(
-        allocator,
-        Value{ .text = "{\"a\":{\"b\":1}}" },
-        path_val,
-        Value{ .integer = 42 },
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const a_obj = parsed.value.object.get("a") orelse return error.MissingOuterKey;
-    const b_val = a_obj.object.get("b") orelse return error.MissingInnerKey;
-    try std.testing.expectEqual(@as(i64, 42), b_val.integer);
-}
-
-test "json_set with text array path syntax {x}" {
-    const allocator = std.testing.allocator;
-    // json_set('{"x":5}', '{x}', 99) via text path
-    const result = try evalJsonSet(
-        allocator,
-        Value{ .text = "{\"x\":5}" },
-        Value{ .text = "{x}" },
-        Value{ .integer = 99 },
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const x_val = parsed.value.object.get("x") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 99), x_val.integer);
-}
-
-test "json_insert inserts before index 1 in array" {
-    const allocator = std.testing.allocator;
-    // json_insert('[1,2,3]', idx=1, 99, insert_after=false) → [1,99,2,3]
-    var path_items = [_]Value{Value{ .integer = 1 }};
-    const path_val = Value{ .array = &path_items };
-    const result = try evalJsonInsert(
-        allocator,
-        Value{ .text = "[1,2,3]" },
-        path_val,
-        Value{ .integer = 99 },
-        false,
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 4), parsed.value.array.items.len);
-    try std.testing.expectEqual(@as(i64, 99), parsed.value.array.items[1].integer);
-}
-
-test "json_insert inserts after index 1 in array" {
-    const allocator = std.testing.allocator;
-    // json_insert('[1,2,3]', idx=1, 99, insert_after=true) → [1,2,99,3]
-    var path_items = [_]Value{Value{ .integer = 1 }};
-    const path_val = Value{ .array = &path_items };
-    const result = try evalJsonInsert(
-        allocator,
-        Value{ .text = "[1,2,3]" },
-        path_val,
-        Value{ .integer = 99 },
-        true,
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 4), parsed.value.array.items.len);
-    try std.testing.expectEqual(@as(i64, 99), parsed.value.array.items[2].integer);
-}
-
-test "json_insert adds missing key to object" {
-    const allocator = std.testing.allocator;
-    // json_insert('{"a":1}', '{b}', 2) → {"a":1,"b":2}
-    var path_items = [_]Value{Value{ .text = "b" }};
-    const path_val = Value{ .array = &path_items };
-    const result = try evalJsonInsert(
-        allocator,
-        Value{ .text = "{\"a\":1}" },
-        path_val,
-        Value{ .integer = 2 },
-        false,
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const b_val = parsed.value.object.get("b") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 2), b_val.integer);
-}
-
-test "json_insert is no-op for object when key exists" {
-    const allocator = std.testing.allocator;
-    // json_insert('{"a":1}', '{a}', 99) → {"a":1} (key exists, no change)
-    var path_items = [_]Value{Value{ .text = "a" }};
-    const path_val = Value{ .array = &path_items };
-    const result = try evalJsonInsert(
-        allocator,
-        Value{ .text = "{\"a\":1}" },
-        path_val,
-        Value{ .integer = 99 },
-        false,
-    );
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.text, .{});
-    defer parsed.deinit();
-    const a_val = parsed.value.object.get("a") orelse return error.MissingKey;
-    try std.testing.expectEqual(@as(i64, 1), a_val.integer);
-}
-
-// ============================================================================
-// json_extract_path, json_extract_path_text, to_json/to_jsonb tests
-// ============================================================================
-
-test "json_extract_path single key" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path('{"a":1}', 'a') → 1
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1}" };
-    const path_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path nested two-level" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path('{"a":{"b":42}}', 'a', 'b') → 42
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":{\"b\":42}}" };
-    const path1_expr = ast.Expr{ .string_literal = "a" };
-    const path2_expr = ast.Expr{ .string_literal = "b" };
-    const args = [_]*const ast.Expr{ &json_expr, &path1_expr, &path2_expr };
-    const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path array index" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path('[10,20,30]', '1') → 10 (1-based indexing)
-    const json_expr = ast.Expr{ .string_literal = "[10,20,30]" };
-    const path_expr = ast.Expr{ .string_literal = "1" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path missing key returns null" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path('{"a":1}', 'nonexistent') → NULL
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1}" };
-    const path_expr = ast.Expr{ .string_literal = "nonexistent" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_extract_path null json returns null" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path(NULL, 'a') → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "jsonb_extract_path alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_extract_path('{"x":99}', 'x') → 99
-    const json_expr = ast.Expr{ .string_literal = "{\"x\":99}" };
-    const path_expr = ast.Expr{ .string_literal = "x" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "jsonb_extract_path", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path_text returns unquoted string" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path_text('{"name":"Alice"}', 'name') → "Alice" (unquoted)
-    const json_expr = ast.Expr{ .string_literal = "{\"name\":\"Alice\"}" };
-    const path_expr = ast.Expr{ .string_literal = "name" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path_text returns number as text" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path_text('{"count":42}', 'count') → "42"
-    const json_expr = ast.Expr{ .string_literal = "{\"count\":42}" };
-    const path_expr = ast.Expr{ .string_literal = "count" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "json_extract_path_text null propagation" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_extract_path_text(NULL, 'a') → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const path_expr = ast.Expr{ .string_literal = "a" };
-    const args = [_]*const ast.Expr{ &json_expr, &path_expr };
-    const fc = .{ .name = "json_extract_path_text", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "to_json integer" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json(42) → "42"
-    const arg_expr = ast.Expr{ .integer_literal = 42 };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("42", result.text);
-}
-
-test "to_json real" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json(3.14) → "3.14"
-    const arg_expr = ast.Expr{ .float_literal = 3.14 };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "to_json boolean true" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json(true) → "true"
-    const arg_expr = ast.Expr{ .boolean_literal = true };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("true", result.text);
-}
-
-test "to_json boolean false" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json(false) → "false"
-    const arg_expr = ast.Expr{ .boolean_literal = false };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("false", result.text);
-}
-
-test "to_json text" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json('hello') → "\"hello\""
-    const arg_expr = ast.Expr{ .string_literal = "hello" };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-}
-
-test "to_json null" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_json(NULL) → "null"
-    const arg_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_json", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("null", result.text);
-}
-
-test "to_jsonb alias works" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // to_jsonb(100) → "100"
-    const arg_expr = ast.Expr{ .integer_literal = 100 };
-    const args = [_]*const ast.Expr{&arg_expr};
-    const fc = .{ .name = "to_jsonb", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("100", result.text);
-}
-
-// ============================================================================
-// NEW JSON Functions — jsonb_pretty, json_pretty, json_object
-// ============================================================================
-
-test "jsonb_pretty formats simple object with indentation" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_pretty('{"a":1,"b":2}') → pretty-printed JSON with newlines and spaces
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":1,\"b\":2}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "jsonb_pretty", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    // Pretty-printed JSON should contain newline characters
-    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
-    // Should contain indentation (spaces)
-    try std.testing.expect(std.mem.find(u8, result.text, "  ") != null or
-        std.mem.find(u8, result.text, "    ") != null);
-}
-
-test "json_pretty formats array with indentation" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_pretty('[1,2,3]') → pretty-printed JSON array
-    const json_expr = ast.Expr{ .string_literal = "[1,2,3]" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    // Pretty-printed array should contain newline
-    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
-}
-
-test "jsonb_pretty returns NULL for NULL input" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // jsonb_pretty(NULL) → NULL
-    const json_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "jsonb_pretty", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_pretty returns NULL for invalid JSON" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_pretty('not valid json') → NULL
-    const json_expr = ast.Expr{ .string_literal = "not valid json" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_pretty formats nested object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_pretty('{"a":{"b":1}}') → pretty-printed with nested indentation
-    const json_expr = ast.Expr{ .string_literal = "{\"a\":{\"b\":1}}" };
-    const args = [_]*const ast.Expr{&json_expr};
-    const fc = .{ .name = "json_pretty", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.find(u8, result.text, "\n") != null);
-}
-
-test "json_object with single array creates object from alternating keys/values" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('["a","1","b","2"]') → {"a":"1","b":"2"}
-    const arr_expr = ast.Expr{ .string_literal = "[\"a\",\"1\",\"b\",\"2\"]" };
-    const args = [_]*const ast.Expr{&arr_expr};
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    // Result should be valid JSON containing both keys and values
-    try std.testing.expect(std.mem.find(u8, result.text, "\"a\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"1\"") != null);
-}
-
-test "json_object with two arrays creates object from key and value arrays" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('["x","y"]', '["10","20"]') → {"x":"10","y":"20"}
-    const keys_expr = ast.Expr{ .string_literal = "[\"x\",\"y\"]" };
-    const vals_expr = ast.Expr{ .string_literal = "[\"10\",\"20\"]" };
-    const args = [_]*const ast.Expr{ &keys_expr, &vals_expr };
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"x\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"10\"") != null);
-}
-
-test "json_object returns NULL when first argument is NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object(NULL) → NULL
-    const arr_expr = ast.Expr{ .null_literal = {} };
-    const args = [_]*const ast.Expr{&arr_expr};
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_object returns NULL for odd-length single array" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('["a","b","c"]') → NULL (odd number of elements)
-    const arr_expr = ast.Expr{ .string_literal = "[\"a\",\"b\",\"c\"]" };
-    const args = [_]*const ast.Expr{&arr_expr};
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_object with empty single array creates empty object" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('[]') → {}
-    const arr_expr = ast.Expr{ .string_literal = "[]" };
-    const args = [_]*const ast.Expr{&arr_expr};
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("{}", result.text);
-}
-
-test "json_object with mismatched array lengths returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('["a","b"]', '["1"]') → NULL (different lengths)
-    const keys_expr = ast.Expr{ .string_literal = "[\"a\",\"b\"]" };
-    const vals_expr = ast.Expr{ .string_literal = "[\"1\"]" };
-    const args = [_]*const ast.Expr{ &keys_expr, &vals_expr };
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
-
-test "json_object with invalid array JSON returns NULL" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    // json_object('not an array') → NULL
-    const arr_expr = ast.Expr{ .string_literal = "not an array" };
-    const args = [_]*const ast.Expr{&arr_expr};
-    const fc = .{ .name = "json_object", .args = &args, .distinct = false };
-
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-    try std.testing.expect(result == .null_value);
-}
 
 // ────────────────────────────────
 // STRING FUNCTIONS
@@ -21187,13 +17849,13 @@ test "row_to_json basic two columns converts to JSON object" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
-    // Should return text (JSON string)
-    try std.testing.expect(result == .text);
+    // Should return JSON
+    try std.testing.expect(result == .json);
 
     // JSON should contain "id":1 and "name":"Alice"
     // Expected: {"id":1,"name":"Alice"} or similar
-    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"name\"") != null);
 }
 
 test "row_to_json with NULL value converts to null in JSON" {
@@ -21216,12 +17878,12 @@ test "row_to_json with NULL value converts to null in JSON" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
-    // Should return text
-    try std.testing.expect(result == .text);
+    // Should return JSON
+    try std.testing.expect(result == .json);
 
     // JSON should contain "x":null
-    try std.testing.expect(std.mem.find(u8, result.text, "\"x\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "null") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"x\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "null") != null);
 }
 
 test "row_to_json with no matching prefix returns NULL" {
@@ -21269,11 +17931,11 @@ test "row_to_json with single real-valued column" {
     defer result.free(allocator);
 
     // Should return text (JSON)
-    try std.testing.expect(result == .text);
+    try std.testing.expect(result == .json);
 
     // Should contain "score":3.14... (unquoted real number)
-    try std.testing.expect(std.mem.find(u8, result.text, "\"score\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "3.14") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"score\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "3.14") != null);
 }
 
 test "row_to_json with pretty=false produces compact JSON" {
@@ -21301,14 +17963,14 @@ test "row_to_json with pretty=false produces compact JSON" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
-    // Should return text
-    try std.testing.expect(result == .text);
+    // Should return JSON
+    try std.testing.expect(result == .json);
 
     // Compact JSON should NOT have newlines (or should be minimal)
     // For now, just verify it contains the field names
-    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"active\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"active\"") != null);
 }
 
 test "row_to_json with pretty=true produces formatted JSON" {
@@ -21335,13 +17997,13 @@ test "row_to_json with pretty=true produces formatted JSON" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &row, null);
     defer result.free(allocator);
 
-    // Should return text
-    try std.testing.expect(result == .text);
+    // Should return JSON
+    try std.testing.expect(result == .json);
 
     // Pretty JSON should contain newlines or indentation
     // At minimum, should be valid JSON with the fields
-    try std.testing.expect(std.mem.find(u8, result.text, "\"id\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"name\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"id\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"name\"") != null);
 }
 
 test "row_to_json with NULL argument returns NULL" {
@@ -21413,12 +18075,12 @@ test "row_to_json with mixed data types" {
     defer result.free(allocator);
 
     // Should return valid JSON with all fields
-    try std.testing.expect(result == .text);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"a\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"b\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"c\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"d\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.text, "\"e\"") != null);
+    try std.testing.expect(result == .json);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"a\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"b\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"c\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"d\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.json, "\"e\"") != null);
 }
 
 // ────────────────────────────────
@@ -21812,10 +18474,10 @@ test "JSON_QUERY extract JSON array $.tags" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
+    try std.testing.expect(result == .json);
     // JSON_QUERY returns the array as a JSON text string
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.text, 1, "["));
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.text, 1, "]"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "["));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "]"));
 }
 
 test "JSON_QUERY extract JSON object $.address" {
@@ -21832,10 +18494,10 @@ test "JSON_QUERY extract JSON object $.address" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .text);
+    try std.testing.expect(result == .json);
     // JSON_QUERY returns the object as a JSON text string
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.text, 1, "{"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.text, 1, "}"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "{"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.json, 1, "}"));
 }
 
 test "JSON_EXISTS returns true when path exists" {

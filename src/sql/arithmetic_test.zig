@@ -407,7 +407,7 @@ test "functions that make a text take values of all types" {
         .{
             "json_build_array(1.50, CAST('2024-02-29' AS DATE), CAST('2024-02-29 10:30' " ++
                 "AS TIMESTAMP), true, NULL)",
-            "[1.50,\"2024-02-29\",\"2024-02-29T10:30:00\",true,null]",
+            "[1.50, \"2024-02-29\", \"2024-02-29T10:30:00\", true, null]",
         },
         .{ "to_json(CAST('1 day' AS INTERVAL))", "\"1 day\"" },
         .{ "to_json(1.50)", "1.50" },

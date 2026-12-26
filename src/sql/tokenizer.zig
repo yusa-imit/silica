@@ -69,7 +69,6 @@ pub const TokenType = enum {
     json_extract_text, // ->>
     json_contains, // @>
     json_contained_by, // <@
-    json_key_exists, // ?
     json_any_key_exists, // ?|
     json_all_keys_exist, // ?&
     json_path_extract, // #>
@@ -1852,19 +1851,11 @@ test "JSON containment operators" {
 }
 
 test "JSON existence operators" {
-    // NOTE: Standalone ? is currently .placeholder (for bind parameters).
-    // When PostgreSQL-style $1 parameters are implemented, ? will become .json_key_exists.
-    // For now, test the multi-character JSON operators:
-
+    // A `?` alone is a .placeholder. The parser knows whether it is a parameter or an operator.
     // ?| operator
     try expectSingleToken("?|", .json_any_key_exists, "?|");
     // ?& operator
     try expectSingleToken("?&", .json_all_keys_exist, "?&");
-
-    // TODO: Re-enable when $1-style parameters are implemented
-    // try expectSingleToken("?", .json_key_exists, "?");
-    // const sql = "data ? 'key'";
-    // try expectTokens(sql, &.{ .identifier, .json_key_exists, .string_literal });
 
     const sql2 = "data ?| ARRAY['a','b']";
     try expectTokens(sql2, &.{

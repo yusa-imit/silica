@@ -766,8 +766,16 @@ CREATE TABLE sessions (
 
 | Type | Storage | Description |
 |------|---------|-------------|
-| `JSON` | Text | JSON text storage |
-| `JSONB` | Binary | Binary JSON (faster, indexed) |
+| `JSON` | The text as it was given | Keeps blanks, the order of the keys and doubled keys |
+| `JSONB` | The text of its value | Has an order, can be compared and indexed |
+
+A text that is no JSON is refused with `InvalidValue`. A JSONB has every key once, the last one that
+was given, and its keys are in order: shorter ones first. Two JSONB are equal if their values are, so
+`{"a": 1, "b": 2}` is equal to `{"b":2.0,"a":1}`. A JSONB can be in a `UNIQUE` or `PRIMARY KEY` column,
+in `ORDER BY`, `GROUP BY` and `DISTINCT`. The order is that of PostgreSQL: null, strings, numbers, false,
+true, arrays, objects.
+
+There is no `=` for JSON. `CAST(j AS JSONB)` compares the values, `CAST(j AS TEXT)` the texts.
 
 **Example:**
 ```sql
@@ -778,6 +786,8 @@ CREATE TABLE users (
 
 INSERT INTO users VALUES (1, '{"name": "Alice", "age": 30, "tags": ["developer"]}');
 SELECT profile->>'name' FROM users WHERE id = 1;  -- 'Alice'
+SELECT profile FROM users;  -- {"age": 30, "name": "Alice", "tags": ["developer"]}
+SELECT CAST(profile->'age' AS INTEGER) + 1 FROM users;  -- 31
 ```
 
 ### Array Types
@@ -933,19 +943,27 @@ SELECT 'day ' || 5;                -- 'day 5'
 
 | Operator | Description |
 |----------|-------------|
-| `->` | Extract JSON field (returns JSON) |
-| `->>` | Extract JSON field as text |
-| `@>` | Contains (JSONB only) |
-| `?` | Key exists (JSONB only) |
-| `?|` | Any key exists |
-| `?&` | All keys exist |
+| `->` | The field with this name, or the element with this number: 0 is the first, -1 the last one |
+| `->>` | The same as text: a string without its quotes, and `NULL` for null |
+| `#>`, `#>>` | The part at a path, such as `'{tags,0}'` |
+| `@>`, `<@` | Contains, is contained (JSONB only) |
+| `?` | Is there such a key, or such a string in an array (JSONB only) |
+| `?\|`, `?&` | Is there one of these keys, are there all of them (JSONB only) |
+| `\|\|` | Joins two objects or arrays (JSONB only). For a key in both, the right value counts |
+| `-` | Without a key, without the keys of an array, or without an element (JSONB only) |
+| `#-` | Without the part at a path (JSONB only) |
+
+A part that is not there is `NULL`. `?` stands for a parameter where a value can be, and for the
+operator after a value.
 
 **Examples:**
 ```sql
-SELECT '{"a": {"b": "c"}}'::jsonb -> 'a';           -- {"b": "c"}
-SELECT '{"a": {"b": "c"}}'::jsonb -> 'a' ->> 'b';   -- 'c'
-SELECT '{"a": [1,2,3]}'::jsonb @> '{"a": [1]}';     -- true
-SELECT '{"a": 1, "b": 2}'::jsonb ? 'a';             -- true
+SELECT CAST('{"a": {"b": "c"}}' AS JSONB) -> 'a';          -- {"b": "c"}
+SELECT CAST('{"a": {"b": "c"}}' AS JSONB) -> 'a' ->> 'b';  -- 'c'
+SELECT CAST('{"a": [1,2,3]}' AS JSONB) @> '{"a": [1]}';    -- true
+SELECT CAST('{"a": 1, "b": 2}' AS JSONB) ? 'a';            -- true
+SELECT CAST('{"a": 1}' AS JSONB) || CAST('{"b": 2}' AS JSONB);  -- {"a": 1, "b": 2}
+SELECT CAST('{"a": 1, "b": 2}' AS JSONB) - 'a';            -- {"b": 2}
 ```
 
 ### Array Operators
@@ -1105,6 +1123,36 @@ and `array_cat`.
 | `array_to_string(array, sep, null)` | As a text | `array_to_string(ARRAY[1,2], '-')` → '1-2' |
 | `string_to_array(text, sep, null)` | From a text | `string_to_array('a,b', ',')` → {a,b} |
 
+### JSON Functions
+
+The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a JSON.
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `to_json(value)`, `to_jsonb(value)` | Any value as JSON | `to_jsonb(ARRAY[1,2])` → `[1, 2]` |
+| `json_build_object(key, value, ...)` | An object | `jsonb_build_object('a', 1)` → `{"a": 1}` |
+| `json_build_array(value, ...)` | An array | `json_build_array(1, 'x')` → `[1, "x"]` |
+| `json_object(texts)`, `json_object(keys, values)` | An object of strings | `jsonb_object('{a,1}')` → `{"a": "1"}` |
+| `row_to_json(table)` | A row as an object | `SELECT row_to_json(t) FROM t` |
+| `json_typeof(json)` | `object`, `array`, `string`, `number`, `boolean` or `null` | `jsonb_typeof('[1]')` → `array` |
+| `json_array_length(json)` | How many elements | `jsonb_array_length('[1,2]')` → `2` |
+| `json_extract_path(json, key, ...)`, `json_extract_path_text` | As `#>` and `#>>` | `jsonb_extract_path('{"a":[5]}', 'a', '0')` → `5` |
+| `jsonb_set(json, path, new, add)` | With another value at the path. `add` is true if left out: a key that is not there is added | `jsonb_set('{"a":1}', '{b}', '2')` → `{"a": 1, "b": 2}` |
+| `jsonb_insert(json, path, new, after)` | With a new element in an array, or a new key | `jsonb_insert('[1,3]', '{1}', '2')` → `[1, 2, 3]` |
+| `json_strip_nulls(json)` | Without the fields that are null | `jsonb_strip_nulls('{"a":null}')` → `{}` |
+| `jsonb_pretty(json)` | With one element in a line | |
+
+These functions give rows. They stand in `FROM`:
+
+| Function | Columns |
+|----------|---------|
+| `json_each(object)`, `json_each_text(object)` | `key`, `value` |
+| `json_array_elements(array)`, `json_array_elements_text(array)` | `value` |
+
+```sql
+SELECT id, value FROM users, LATERAL jsonb_array_elements_text(profile->'tags') AS tag;
+```
+
 ### Number Templates
 
 | Function | Description | Example |
@@ -1129,8 +1177,8 @@ too many digits for the template is shown as `#`.
 | `max(expr)` | Maximum | `SELECT max(score) FROM games` |
 | `string_agg(expr, delim)` | Concat strings | `SELECT string_agg(name, ', ') FROM users` |
 | `array_agg(expr)` | Collect array | `SELECT array_agg(tag) FROM tags` |
-| `json_agg(expr)` | JSON array | `SELECT json_agg(tag) FROM tags` |
-| `json_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
+| `json_agg(expr)`, `jsonb_agg(expr)` | JSON array | `SELECT json_agg(tag) FROM tags` |
+| `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
 
@@ -1164,7 +1212,8 @@ There are no partial indexes (`WHERE`) and no indexes of expressions.
 **Index methods:**
 - `BTREE` (default) — B+Tree index
 - `HASH`, `GIST` — The same as `BTREE`
-- `GIN` — Generalized Inverted Index (arrays, JSON, full-text)
+- `GIN` — Generalized Inverted Index for `@>` and `?` of arrays and JSONB, and for full-text search. It
+  has room for a few dozen different elements. An INSERT after that fails with `StorageError`
 
 **Examples:**
 ```sql
@@ -1180,7 +1229,7 @@ CREATE INDEX idx_posts_user_status ON posts(user_id, status);
 -- With the values of another column
 CREATE INDEX idx_posts_slug ON posts(slug) INCLUDE (title);
 
--- GIN index (JSON)
+-- GIN index (JSONB)
 CREATE INDEX idx_users_profile ON users USING GIN (profile);
 
 -- Concurrent creation (no table locks)
