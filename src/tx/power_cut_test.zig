@@ -1,8 +1,8 @@
 //! What a power cut leaves of a database.
 //!
-//! The disk of these tests knows, for every file, what the last fsync has put on the disk and what
-//! was written since. A power cut can leave any of the latter: of each write, some sectors and not
-//! others. The entry of a file in its directory can be missing until the directory is flushed.
+//! `strata.testing.power_cut` knows, for every file, what the last fsync has put on the disk and
+//! what was written since. A power cut can leave any of the latter: some sectors and not others,
+//! and a new file with or without its name.
 //!
 //! At the calls that change a file, the tests make files as a power cut can leave them at that
 //! moment and open them. Every statement that has reported success has to be there, and the one
@@ -11,25 +11,31 @@
 //! This is about disks that keep what an fsync has reported as written.
 
 const std = @import("std");
-const engine_mod = @import("../sql/engine.zig");
+const strata = @import("strata");
+const database_files = @import("../storage/database_files.zig");
+const engine = @import("../sql/engine.zig");
 const disk_fault_test = @import("disk_fault_test.zig");
+const Database = engine.Database;
+const FaultIo = strata.testing.fault_io.FaultIo;
 const Fixture = disk_fault_test.Fixture;
+const Io = std.Io;
 const contents = disk_fault_test.contents;
 const exec = disk_fault_test.exec;
-const Database = engine_mod.Database;
-const Io = std.Io;
+const power_cut = strata.testing.power_cut;
 const allocator = std.testing.allocator;
 const real_io = std.testing.io;
 
-/// The small cache makes the database write pages in the middle of a statement.
-const options: engine_mod.OpenOptions = .{ .page_size = 1024, .cache_size = 24 };
-
-/// The most that a disk writes as a whole.
-const sector_size = 512;
+/// The small cache makes a transaction write its pages before it ends, and with few pages in the
+/// log, commits copy them to the file.
+const options: engine.OpenOptions = .{
+    .page_size = 1024,
+    .cache_size = 16,
+    .write_back_pages = 24,
+};
 
 /// Which of the calls that change a file are looked at: the first ones, and then every `stride`-th.
-/// After a change to the commit or the checkpoint, set this to 1 and use ReleaseSafe.
-const stride = 13;
+/// After a change to how transactions are stored, set this to 1 and use ReleaseSafe.
+const stride = 7;
 const always_checked = 60;
 
 const reopen = "reopen";
@@ -43,9 +49,12 @@ const script = [_][]const u8{
     "BEGIN",
     "INSERT INTO t VALUES (20, 'twenty')",
     "UPDATE t SET v = 'a longer text than there was before' WHERE id >= 100 AND id < 160",
-    "DELETE FROM t WHERE id = 2",
+    "ALTER TABLE t RENAME TO other",
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+    "INSERT INTO t SELECT id, v FROM other WHERE id <> 2",
+    "DROP TABLE other",
     "COMMIT",
-    // This one fails when most of its rows are in the WAL.
+    // This one fails when most of its rows are in the log.
     "INSERT INTO t " ++ disk_fault_test.many_rows ++ ", (1, 'duplicate')",
     "INSERT INTO t VALUES (10, 'ten')",
     "BEGIN",
@@ -53,216 +62,112 @@ const script = [_][]const u8{
     "ROLLBACK",
     "DELETE FROM t WHERE id >= 130",
     reopen,
-    "VACUUM",
+    "REINDEX TABLE t",
     "INSERT INTO t VALUES (30, 'thirty')",
     "UPDATE t SET v = 'short'",
 };
 
-/// Which of the changes since the last fsync are there after a power cut.
-const Survivors = enum {
-    none,
-    /// Any sectors of any write.
-    half,
-    most,
-    /// All writes up to a random one, or from there.
-    older,
-    newer,
-    all,
-
-    fn share(self: Survivors) f32 {
-        return switch (self) {
-            .none => 0,
-            .half => 0.5,
-            .most => 0.9,
-            .older, .newer, .all => 1,
-        };
-    }
-};
-
-const Inode = struct {
-    durable: std.ArrayList(u8) = .empty,
-    /// What was done since the last fsync, in order.
-    pending: std.ArrayList(Change) = .empty,
-    /// The contents that a running process sees.
-    current: std.ArrayList(u8) = .empty,
-
-    const Change = union(enum) {
-        write: struct { offset: usize, data: []const u8 },
-        set_length: usize,
-    };
-
-    fn change(self: *Inode, arena: std.mem.Allocator, new: Change) !void {
-        try self.pending.append(arena, new);
-        try apply(arena, &self.current, new);
-    }
-
-    fn sync(self: *Inode, arena: std.mem.Allocator) !void {
-        self.pending.clearRetainingCapacity();
-        self.durable.clearRetainingCapacity();
-        try self.durable.appendSlice(arena, self.current.items);
-    }
-
-    fn apply(arena: std.mem.Allocator, data: *std.ArrayList(u8), new: Change) !void {
-        switch (new) {
-            .write => |write| {
-                const end = write.offset + write.data.len;
-                if (data.items.len < end) try data.appendNTimes(arena, 0, end - data.items.len);
-                @memcpy(data.items[write.offset..end], write.data);
-            },
-            .set_length => |length| {
-                if (data.items.len < length) {
-                    try data.appendNTimes(arena, 0, length - data.items.len);
-                } else data.shrinkRetainingCapacity(length);
-            },
-        }
-    }
-
-    /// The contents after a power cut.
-    fn afterPowerCut(
-        self: *const Inode,
-        gpa: std.mem.Allocator,
-        random: std.Random,
-        survivors: Survivors,
-    ) ![]const u8 {
-        var data: std.ArrayList(u8) = .empty;
-        try data.appendSlice(gpa, self.durable.items);
-        const count = self.pending.items.len;
-        const middle = random.uintAtMost(usize, count);
-        const share = survivors.share();
-        const pending = switch (survivors) {
-            .older => self.pending.items[0..middle],
-            .newer => self.pending.items[middle..],
-            else => self.pending.items,
-        };
-        for (pending) |new| switch (new) {
-            .set_length => if (random.float(f32) < share) try apply(gpa, &data, new),
-            .write => |write| {
-                var start: usize = 0;
-                while (start < write.data.len) {
-                    const offset = write.offset + start;
-                    const sector_end = (offset / sector_size + 1) * sector_size;
-                    const end = @min(write.data.len, sector_end - write.offset);
-                    if (random.float(f32) < share) try apply(gpa, &data, .{
-                        .write = .{ .offset = offset, .data = write.data[start..end] },
-                    });
-                    start = end;
-                }
-            },
-        };
-        return data.items;
-    }
-};
-
-threadlocal var active: ?*Disk = null;
-
-/// An `Io` that goes on to `std.testing.io` and records what is on the disk. See `FaultyDisk` for
-/// why it is a thread-local variable.
+/// A disk that is looked at before every change.
 const Disk = struct {
+    fixture: Fixture,
+    directory: Io.Dir,
+    model: power_cut.Disk,
+    fault_io: FaultIo,
+    /// The functions of `fault_io`, or the ones here, which go on to them.
     vtable: Io.VTable,
-    arena: std.heap.ArenaAllocator,
-    fixture: *const Fixture,
     random: std.Random.DefaultPrng,
-    /// The files in the directory by name, as processes see them and as they are on the disk.
-    entries: Entries = .empty,
-    durable_entries: Entries = .empty,
-    /// Null stands for a directory.
-    open_files: std.AutoHashMapUnmanaged(Io.File.Handle, ?*Inode) = .empty,
     /// What a database may contain after a power cut: before or after the running statement.
     /// Null while there is none.
     expected: ?[2][]const u8 = null,
     call_count: usize = 0,
-    /// All calls before this one are looked at.
-    checked_until: usize = always_checked,
     image_count: usize = 0,
     /// The functions of an `Io` cannot return the errors of a test.
     failure: ?anyerror = null,
 
-    const Entries = std.StringArrayHashMapUnmanaged(*Inode);
-
-    fn init(fixture: *const Fixture, seed: u64) Disk {
-        var vtable = real_io.vtable.*;
-        vtable.dirCreateFile = createFile;
-        vtable.dirOpenFile = openFile;
-        vtable.dirDeleteFile = deleteFile;
-        vtable.dirRename = rename;
-        vtable.fileWritePositional = writePositional;
-        vtable.fileSetLength = setLength;
-        vtable.fileSync = sync;
-        return .{
-            .vtable = vtable,
-            .arena = .init(allocator),
+    /// In place, because its parts point to each other. What is in `fixture` is on the disk.
+    fn init(self: *Disk, fixture: Fixture, seed: u64) !void {
+        self.* = .{
             .fixture = fixture,
+            .directory = try Io.Dir.cwd().openDir(real_io, fixture.directory, .{
+                .iterate = true,
+            }),
+            .model = undefined,
+            .fault_io = undefined,
+            .vtable = undefined,
             .random = .init(seed),
         };
-    }
-
-    fn io(self: *Disk) Io {
-        std.debug.assert(active == null or active == self);
-        active = self;
-        return .{ .userdata = real_io.userdata, .vtable = &self.vtable };
+        self.model.init(allocator);
+        try self.model.adopt_tree(real_io, self.directory, "after");
+        self.fault_io.init(real_io, .{
+            .write = .none,
+            .read = .none,
+            .after_calls = 0,
+            .disk = &self.model,
+        });
+        self.vtable = self.fault_io.vtable;
+        const vtable = &self.vtable;
+        vtable.dirCreateDir = createDir;
+        vtable.dirCreateFile = createFile;
+        vtable.dirDeleteDir = deleteDir;
+        vtable.dirDeleteFile = deleteFile;
+        vtable.fileSetLength = setLength;
+        vtable.fileSync = sync;
+        vtable.fileWritePositional = writePositional;
+        // Silica needs these too, and they change nothing.
+        vtable.dirRealPathFile = realPathFile;
+        vtable.dirStatFile = statFile;
+        vtable.now = now;
+        vtable.random = randomBytes;
     }
 
     fn deinit(self: *Disk) void {
-        if (active == self) active = null;
-        self.arena.deinit();
+        self.model.deinit();
+        self.directory.close(real_io);
+        self.fixture.deinit();
     }
 
-    // ── Power Cuts ─────────────────────────
+    fn open(self: *Disk, open_options: engine.OpenOptions) !Database {
+        const io: Io = .{ .userdata = &self.fault_io, .vtable = &self.vtable };
+        return Database.open(io, allocator, self.fixture.path, open_options);
+    }
+
+    // ── Power cuts ─────────────────────────
 
     /// Called before every change of a file.
     fn cutPower(self: *Disk) void {
         defer self.call_count += 1;
         if (self.failure != null) return;
-        if (self.call_count >= self.checked_until and self.call_count % stride != 0) return;
+        if (self.call_count >= always_checked and self.call_count % stride != 0) return;
         const expected = self.expected orelse return;
-        for (std.enums.values(Survivors)) |survivors| {
-            self.expectAfterPowerCut(expected, survivors) catch |err| {
-                std.debug.print("call {d}, {t}\n", .{ self.call_count, survivors });
+        const random = self.random.random();
+        const losses = [_]power_cut.Loss{
+            .everything,
+            .nothing,
+            .{ .random = .{ .source = random, .stale = false, .only = null } },
+            .{ .random = .{ .source = random, .stale = false, .only = null } },
+            .{ .random = .{ .source = random, .stale = true, .only = null } },
+            .{ .random = .{ .source = random, .stale = true, .only = "after" } },
+            .{ .random = .{ .source = random, .stale = true, .only = "after/test.db-wal" } },
+        };
+        for (losses) |loss| {
+            self.expectAfterPowerCut(expected, loss) catch |err| {
+                std.debug.print("call {d}, {t}\n", .{ self.call_count, loss });
                 self.failure = err;
                 return;
             };
         }
     }
 
-    fn expectAfterPowerCut(
-        self: *Disk,
-        expected: [2][]const u8,
-        survivors: Survivors,
-    ) !void {
-        var arena: std.heap.ArenaAllocator = .init(allocator);
-        defer arena.deinit();
-        const directory = try std.fs.path.join(arena.allocator(), &.{
-            self.fixture.directory,
-            "after",
-        });
-        const cwd = Io.Dir.cwd();
-        try cwd.createDirPath(real_io, directory);
-        defer cwd.deleteTree(real_io, directory) catch {};
-
-        for ([_]*const Entries{ &self.entries, &self.durable_entries }) |entries| {
-            for (entries.keys(), entries.values()) |path, inode| {
-                // A name whose entry is not on the disk yet stands for one or the other.
-                const is_certain = self.entries.get(path) == self.durable_entries.get(path);
-                if (!is_certain and self.random.random().float(f32) >= survivors.share()) continue;
-                try cwd.writeFile(real_io, .{
-                    .sub_path = try std.fs.path.join(arena.allocator(), &.{
-                        directory,
-                        std.fs.path.basename(path),
-                    }),
-                    .data = try inode.afterPowerCut(
-                        arena.allocator(),
-                        self.random.random(),
-                        survivors,
-                    ),
-                });
-            }
-        }
+    fn expectAfterPowerCut(self: *Disk, expected: [2][]const u8, loss: power_cut.Loss) !void {
+        defer self.directory.deleteTree(real_io, "after") catch {};
+        try self.model.survive(real_io, self.directory, loss);
         self.image_count += 1;
 
-        const path = try std.fs.path.join(arena.allocator(), &.{ directory, "test.db" });
-        var new_options = options;
-        new_options.wal_mode = self.random.random().boolean();
-        var db = try Database.open(real_io, allocator, path, new_options);
+        const path = try std.fs.path.join(allocator, &.{
+            self.fixture.directory, "after", "test.db",
+        });
+        defer allocator.free(path);
+        var db = try Database.open(real_io, allocator, path, options);
         defer db.close();
         const found = try contents(&db);
         defer allocator.free(found);
@@ -274,8 +179,20 @@ const Disk = struct {
 
     // ── Functions of the Io ───────────────────
 
-    fn keep(self: *Disk, file: Io.File, inode: ?*Inode) void {
-        self.open_files.put(self.arena.allocator(), file.handle, inode) catch @panic("OOM");
+    fn from(userdata: ?*anyopaque) *Disk {
+        const fault_io: *FaultIo = @ptrCast(@alignCast(userdata.?));
+        return @fieldParentPtr("fault_io", fault_io);
+    }
+
+    fn createDir(
+        userdata: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+        permissions: Io.Dir.Permissions,
+    ) Io.Dir.CreateDirError!void {
+        const self = from(userdata);
+        self.cutPower();
+        return self.fault_io.vtable.dirCreateDir(userdata, dir, path, permissions);
     }
 
     fn createFile(
@@ -284,31 +201,25 @@ const Disk = struct {
         path: []const u8,
         create_options: Io.Dir.CreateFileOptions,
     ) Io.File.OpenError!Io.File {
-        const self = active.?;
+        const self = from(userdata);
         self.cutPower();
-        const file = try real_io.vtable.dirCreateFile(userdata, dir, path, create_options);
-        const arena = self.arena.allocator();
-        const inode = self.entries.get(path) orelse new: {
-            const inode = arena.create(Inode) catch @panic("OOM");
-            inode.* = .{};
-            const name = arena.dupe(u8, path) catch @panic("OOM");
-            self.entries.put(arena, name, inode) catch @panic("OOM");
-            break :new inode;
-        };
-        std.debug.assert(!create_options.truncate or inode.current.items.len == 0);
-        self.keep(file, inode);
-        return file;
+        if (!std.fs.path.isAbsolute(path)) {
+            return self.fault_io.vtable.dirCreateFile(userdata, dir, path, create_options);
+        }
+        // The model knows a file by its directory and its name there.
+        std.debug.assert(std.mem.eql(u8, path, self.fixture.path));
+        const name = std.fs.path.basename(path);
+        return self.fault_io.vtable.dirCreateFile(userdata, self.directory, name, create_options);
     }
 
-    fn openFile(
+    fn deleteDir(
         userdata: ?*anyopaque,
         dir: Io.Dir,
         path: []const u8,
-        open_options: Io.Dir.OpenFileOptions,
-    ) Io.File.OpenError!Io.File {
-        const file = try real_io.vtable.dirOpenFile(userdata, dir, path, open_options);
-        active.?.keep(file, active.?.entries.get(path));
-        return file;
+    ) Io.Dir.DeleteDirError!void {
+        const self = from(userdata);
+        self.cutPower();
+        return self.fault_io.vtable.dirDeleteDir(userdata, dir, path);
     }
 
     fn deleteFile(
@@ -316,19 +227,9 @@ const Disk = struct {
         dir: Io.Dir,
         path: []const u8,
     ) Io.Dir.DeleteFileError!void {
-        active.?.cutPower();
-        try real_io.vtable.dirDeleteFile(userdata, dir, path);
-        std.debug.assert(active.?.entries.swapRemove(path));
-    }
-
-    fn rename(
-        _: ?*anyopaque,
-        _: Io.Dir,
-        _: []const u8,
-        _: Io.Dir,
-        _: []const u8,
-    ) Io.Dir.RenameError!void {
-        @panic("a WAL file was set aside");
+        const self = from(userdata);
+        self.cutPower();
+        return self.fault_io.vtable.dirDeleteFile(userdata, dir, path);
     }
 
     fn writePositional(
@@ -339,17 +240,10 @@ const Disk = struct {
         splat: usize,
         offset: u64,
     ) Io.File.WritePositionalError!usize {
-        std.debug.assert(header.len == 0 and data.len == 1 and splat == 1);
-        const self = active.?;
+        const self = from(userdata);
         self.cutPower();
-        const arena = self.arena.allocator();
-        self.open_files.get(file.handle).?.?.change(arena, .{ .write = .{
-            .offset = @intCast(offset),
-            .data = arena.dupe(u8, data[0]) catch @panic("OOM"),
-        } }) catch @panic("OOM");
-        file.writePositionalAll(real_io, data[0], offset) catch |err| return err;
-        _ = userdata;
-        return data[0].len;
+        const next = self.fault_io.vtable.fileWritePositional;
+        return next(userdata, file, header, data, splat, offset);
     }
 
     fn setLength(
@@ -357,24 +251,41 @@ const Disk = struct {
         file: Io.File,
         length: u64,
     ) Io.File.SetLengthError!void {
-        const self = active.?;
+        const self = from(userdata);
         self.cutPower();
-        self.open_files.get(file.handle).?.?.change(
-            self.arena.allocator(),
-            .{ .set_length = @intCast(length) },
-        ) catch @panic("OOM");
-        return real_io.vtable.fileSetLength(userdata, file, length);
+        return self.fault_io.vtable.fileSetLength(userdata, file, length);
     }
 
-    fn sync(_: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
-        const self = active.?;
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        const self = from(userdata);
         self.cutPower();
-        const arena = self.arena.allocator();
-        if (self.open_files.get(file.handle).?) |inode| {
-            inode.sync(arena) catch @panic("OOM");
-        } else {
-            self.durable_entries = self.entries.clone(arena) catch @panic("OOM");
-        }
+        return self.fault_io.vtable.fileSync(userdata, file);
+    }
+
+    fn realPathFile(
+        _: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+        buffer: []u8,
+    ) Io.Dir.RealPathFileError!usize {
+        return real_io.vtable.dirRealPathFile(real_io.userdata, dir, path, buffer);
+    }
+
+    fn statFile(
+        _: ?*anyopaque,
+        dir: Io.Dir,
+        path: []const u8,
+        stat_options: Io.Dir.StatFileOptions,
+    ) Io.Dir.StatFileError!Io.File.Stat {
+        return real_io.vtable.dirStatFile(real_io.userdata, dir, path, stat_options);
+    }
+
+    fn now(_: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        return real_io.vtable.now(real_io.userdata, clock);
+    }
+
+    fn randomBytes(_: ?*anyopaque, buffer: []u8) void {
+        real_io.vtable.random(real_io.userdata, buffer);
     }
 };
 
@@ -402,30 +313,24 @@ fn committedContents() ![script.len][]u8 {
 }
 
 test "committed statements are there after a power cut at any moment" {
-    var fixture = try Fixture.init();
-    defer fixture.deinit();
+    var disk: Disk = undefined;
+    try disk.init(try Fixture.init(), 1);
+    defer disk.deinit();
     const committed = try committedContents();
     defer for (committed) |text| allocator.free(text);
 
-    var disk: Disk = .init(&fixture, 1);
-    defer disk.deinit();
-    var db = try Database.open(disk.io(), allocator, fixture.path, options);
+    var db = try disk.open(options);
     var is_open = true;
     defer if (is_open) db.close();
-
     for (script, 0..) |sql, i| {
         // Without the table, there is nothing to compare.
         if (i > 0) disk.expected = .{ committed[i - 1], committed[i] };
         if (std.mem.eql(u8, sql, reopen)) {
             db.close();
             is_open = false;
-            db = try Database.open(disk.io(), allocator, fixture.path, options);
+            db = try disk.open(options);
             is_open = true;
-        } else {
-            // With a WAL of any length, a commit can start a checkpoint.
-            if (i % 3 == 2) db.next_checkpoint = 0;
-            try execOrReject(&db, sql);
-        }
+        } else try execOrReject(&db, sql);
         if (disk.failure) |err| {
             std.debug.print("while running: {s}\n", .{sql});
             return err;
@@ -438,98 +343,54 @@ test "committed statements are there after a power cut at any moment" {
     try std.testing.expect(disk.image_count > 200);
 }
 
-test "a WAL file that open applies is there until the main file has everything" {
-    var fixture = try Fixture.init();
-    defer fixture.deinit();
-    var disk: Disk = .init(&fixture, 2);
-    defer disk.deinit();
-    const arena = disk.arena.allocator();
-
-    // The files that a process has left which was killed after its last commit.
+test "a power cut while open reads the log of a killed process loses nothing" {
+    var killed = try Fixture.init();
+    defer killed.deinit();
+    var disk: Disk = undefined;
     const committed = committed: {
-        var db = try Database.open(disk.io(), allocator, fixture.path, options);
+        var fixture = try Fixture.init();
+        errdefer fixture.deinit();
+        var db = try Database.open(real_io, allocator, killed.path, options);
         defer db.close();
         for (script[0..4]) |sql| try exec(&db, sql);
-        for (disk.entries.keys(), disk.entries.values()) |path, inode| {
-            const killed: *Inode = try arena.create(Inode);
-            killed.* = .{};
-            try killed.durable.appendSlice(arena, inode.current.items);
-            try disk.durable_entries.put(arena, path, killed);
-        }
-        break :committed try contents(&db);
+        try database_files.copy(killed.path, fixture.path);
+        const committed = try contents(&db);
+        errdefer allocator.free(committed);
+        try disk.init(fixture, 2);
+        break :committed committed;
     };
     defer allocator.free(committed);
+    defer disk.deinit();
 
-    disk.entries = try disk.durable_entries.clone(arena);
-    for (disk.entries.keys(), disk.entries.values()) |path, inode| {
-        try inode.current.appendSlice(arena, inode.durable.items);
-        try Io.Dir.cwd().writeFile(real_io, .{ .sub_path = path, .data = inode.durable.items });
-    }
     disk.expected = @splat(committed);
-    disk.image_count = 0;
-    var new_options = options;
-    new_options.wal_mode = false;
-    var db = try Database.open(disk.io(), allocator, fixture.path, new_options);
-    if (disk.failure) |err| {
+    for (0..2) |_| {
+        var db = try disk.open(options);
         db.close();
-        return err;
+        if (disk.failure) |err| return err;
     }
-    disk.expected = null;
-    db.close();
-    try std.testing.expect(disk.image_count > 5);
+    try std.testing.expect(disk.image_count > 20);
 }
 
-test "a commit does not rely on what a process without a WAL has written" {
-    var fixture = try Fixture.init();
-    defer fixture.deinit();
-    var disk: Disk = .init(&fixture, 3);
+test "a commit does not rely on what a process that did not wait for the disk has written" {
+    var disk: Disk = undefined;
+    try disk.init(try Fixture.init(), 3);
     defer disk.deinit();
     {
-        var no_wal = options;
-        no_wal.wal_mode = false;
-        var db = try Database.open(disk.io(), allocator, fixture.path, no_wal);
+        var not_durable = options;
+        not_durable.wal_mode = false;
+        var db = try disk.open(not_durable);
         defer db.close();
         for (script[0..4]) |sql| try exec(&db, sql);
     }
-
-    var db = try Database.open(disk.io(), allocator, fixture.path, options);
+    var db = try disk.open(options);
     defer db.close();
     try exec(&db, "INSERT INTO t VALUES (10, 'ten')");
     const after = try contents(&db);
     defer allocator.free(after);
     disk.expected = @splat(after);
-    // Any change of a file makes the disk look at what a power cut would leave.
+    defer disk.expected = null;
+    disk.call_count = 0;
     try exec(&db, "CREATE TABLE u (id INTEGER)");
-    disk.expected = null;
     if (disk.failure) |err| return err;
     try std.testing.expect(disk.image_count > 5);
-}
-
-test "commits from before a checkpoint do not come back one by one" {
-    var fixture = try Fixture.init();
-    defer fixture.deinit();
-    var disk: Disk = .init(&fixture, 4);
-    defer disk.deinit();
-    var db = try Database.open(disk.io(), allocator, fixture.path, options);
-    defer db.close();
-    try exec(&db, script[0]);
-    try exec(&db, "INSERT INTO t VALUES (1, 'one')");
-    try exec(&db, "UPDATE t SET v = 'two' WHERE id = 1");
-    db.next_checkpoint = 0;
-    try exec(&db, "UPDATE t SET v = 'three' WHERE id = 1");
-    const before = try contents(&db);
-    defer allocator.free(before);
-
-    // The next transaction is written over the old frames. If the first of them are still valid
-    // after a power cut, they put old pages into the main file.
-    try exec(&db, "BEGIN");
-    try exec(&db, "INSERT INTO t " ++ disk_fault_test.many_rows);
-    const after = try contents(&db);
-    defer allocator.free(after);
-    disk.expected = .{ before, after };
-    disk.checked_until = std.math.maxInt(usize);
-    try exec(&db, "COMMIT");
-    disk.expected = null;
-    if (disk.failure) |err| return err;
-    try std.testing.expect(disk.image_count > 50);
 }

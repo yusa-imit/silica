@@ -111,8 +111,10 @@ fn run(db: *silica.Database, sql: []const u8) !void {
 }
 ```
 
-Threads can share a `Database`, but the rows of a query are read from the file while you ask for them.
-Use `Database.acquire` around a query and its rows if other threads write at the same time.
+Threads can share a `Database`, but then they share its transaction too. For transactions of its own,
+a thread opens the file again: with `.exclusive = false` in all of them, every `Database` of the same
+process is a session. Sessions read at the same time, and none of them waits for one that writes. Two
+that write take turns: the second one waits until the first has ended its transaction.
 
 ## The Program
 
@@ -141,8 +143,9 @@ psql -h localhost -p 5433 -U me mydb
 
 ## What a Commit Promises
 
-A statement outside a transaction, or a COMMIT, returns when its changes are in `mydb.db-wal` and the
-operating system has reported them as written to the disk. With the default settings:
+A statement outside a transaction, or a COMMIT, returns when its changes are in the log and the operating
+system has reported them as written to the disk. The log is in files of the directory `mydb.db-wal`. With
+the default settings:
 
 | | Statements that reported success | The one that was running |
 |---|---|---|
@@ -154,13 +157,13 @@ operating system has reported them as written to the disk. With the default sett
 - On macOS, `fsync` hands the data to the drive and does not wait until the drive has written it from
   its cache. A power cut can take the last commits and, if the drive has changed the order, damage the
   file. SQLite has the same default there.
-- A disk with errors can also refuse to take a failed statement back out of `mydb.db-wal`. If the
-  process ends before that has worked, the statement can be there after the next `open`.
+- A disk with errors can also refuse to take a failed statement back out of the log. If the process ends
+  before that has worked, the statement can be there after the next `open`.
 - No database can keep more than the disk does. Some disks report data as written that is still in a
   cache without a battery.
-- `mydb.db` and `mydb.db-wal` belong together. After a crash, the second file has the last commits
-  until the next `open`, which puts them into the first. A clean close deletes it. Do not delete or
-  move only one of them, and use `.backup` or `Database.backup` to copy a database that is open.
+- `mydb.db` and `mydb.db-wal` belong together. After a crash, the last commits are in the log until the
+  next `open`, which puts them into the file. A clean close deletes the log. Do not delete or move only
+  one of them, and use `.backup` or `Database.backup` to copy a database that is open.
 - One process can have a file open at a time. Others get `error.FileLocked`.
 
 ### What It Costs
@@ -170,15 +173,22 @@ not. Rows per second, with one INSERT for each row:
 
 | Rows in one commit | Default | `wal_mode = false` |
 |---|---|---|
-| 1 | 3,600 | 78,000 |
-| 100 | 105,000 | 182,000 |
-| 10,000 | 169,000 | 169,000 |
+| 1 | 4,500 | 59,000 |
+| 100 | 88,000 | 165,000 |
+| 10,000 | 163,000 | 161,000 |
 
 Measured with `zig build bench -Doptimize=ReleaseFast` on a cloud machine where an `fsync` takes
-0.2 ms. The first line depends on that time alone: with an `fsync` of 5 ms, it is about 200.
+0.2 ms. The first line depends on that time most of all: with an `fsync` of 5 ms, it is about 200.
 
-`OpenOptions.wal_mode = false` brings the old behaviour back for data that can be made again. A commit
-is then only in memory, and a process that is killed can lose all of it or leave a damaged file.
+`OpenOptions.wal_mode = false` is for data that can be made again. A commit then survives the end of the
+process, also if it is killed, but it does not wait for the disk: a power cut can take the last commits or
+leave a damaged file.
+
+## Files of Older Versions
+
+The first `open` of a file of v1.0.x writes everything in it to a new file and gives that the old name.
+The old file stays as `mydb.db-v1`, and there has to be room on the disk for both. Delete it when you do
+not want to go back.
 
 ## Tests
 

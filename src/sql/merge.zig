@@ -43,8 +43,6 @@ pub fn execute(
     const target = try db.writeTarget(arena, stmt.target, write);
     defer target.table.deinit(db.allocator);
     if (target.view != null) return EngineError.ViewNotUpdatable;
-    try db.ssiRegisterRead(target.table.data_root_page_id);
-    try db.ssiRegisterWrite(target.table.data_root_page_id);
 
     const table_name = target.table.name;
     const readable = try policy.condition(db, arena, table_name, .select, .existing);
@@ -344,12 +342,6 @@ const Merge = struct {
         const inserts = self.inserts.items;
         const inserted =
             try db.insertRows(self.arena, self.insert_target, inserts, null, &self.triggers);
-        db.auto_vacuum.recordModification(
-            self.target.table.name,
-            self.inserts.items.len,
-            self.updates.items.len,
-            self.deletes.items.len,
-        ) catch {};
         const written = try std.mem.concat(gpa, ChangedRow, &.{ deleted, updated, inserted });
         try cascade.finish(table, &self.triggers, written);
     }

@@ -1,6 +1,6 @@
 //! One session of a database in a process of its own, for tests of what a reopen finds.
 //!
-//! Usage: session DATABASE SCRIPT [nowal] [kill] [cache=PAGES] [page=BYTES]
+//! Usage: session DATABASE SCRIPT [nowal] [kill] [cache=PAGES] [log=PAGES] [page=BYTES]
 //!
 //! Runs the statements of the script, one per line, and prints one line for each:
 //! `ok <rows affected>`, `err <error>` or `rows <value>|<value>;<value>|<value>`.
@@ -29,6 +29,8 @@ pub fn main(init: std.process.Init) !void {
             is_killed = true;
         } else if (std.mem.startsWith(u8, arg, "cache=")) {
             options.cache_size = try std.fmt.parseInt(u32, arg["cache=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "log=")) {
+            options.write_back_pages = try std.fmt.parseInt(u32, arg["log=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "page=")) {
             options.page_size = try std.fmt.parseInt(u32, arg["page=".len..], 10);
         } else return error.UnknownArgument;

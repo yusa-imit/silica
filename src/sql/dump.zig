@@ -923,7 +923,9 @@ test "a dump fails for a value that its column does not take" {
     columns[1].column_type = .integer;
     var altered = table;
     altered.columns = &columns;
+    try db.beginWriting();
     try db.catalog.replaceTable(&altered);
+    try db.commitTransaction();
 
     var text: Writer.Allocating = .init(testing.allocator);
     defer text.deinit();

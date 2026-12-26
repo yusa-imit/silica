@@ -33,13 +33,11 @@
 const std = @import("std");
 const json = @import("../sql/json.zig");
 const page_mod = @import("page.zig");
-const buffer_pool_mod = @import("buffer_pool.zig");
 const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 
-const Pager = page_mod.Pager;
-const BufferPool = buffer_pool_mod.BufferPool;
 const Pages = pages_mod.Pages;
+const TestPages = pages_mod.TestPages;
 const PageEdit = pages_mod.PageEdit;
 const PageView = pages_mod.PageView;
 const PageHeader = page_mod.PageHeader;
@@ -2983,24 +2981,14 @@ test "TsvectorOpsOpClass getOpClass returns valid opclass" {
 
 test "GIN init creates valid tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_init.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    var gin = try GIN.init(allocator, &pages, 10, opclass);
+    var gin = try GIN.init(allocator, pages, 10, opclass);
     _ = &gin;
 
     try std.testing.expectEqual(@as(u32, 10), gin.root_page_id);
@@ -3020,25 +3008,15 @@ test "GIN calculateMaxEntries scales with page size" {
 
 test "GIN posting list encode/decode round-trip" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_posting_roundtrip.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3172,25 +3150,15 @@ test "ItemPointer toU64 handles zero values" {
 
 test "appendToPostingList enforces sortedness" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_sortedness.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3220,25 +3188,15 @@ test "appendToPostingList enforces sortedness" {
 
 test "appendToPostingList converts to posting tree at MAX_INLINE_TUPLES capacity" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_capacity.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3270,25 +3228,15 @@ test "appendToPostingList converts to posting tree at MAX_INLINE_TUPLES capacity
 
 test "readInlinePostingList handles empty posting list" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_empty_read.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3307,25 +3255,15 @@ test "readInlinePostingList handles empty posting list" {
 
 test "readInlinePostingList rejects corrupted tuple count" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_corrupted_count.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3343,25 +3281,15 @@ test "readInlinePostingList rejects corrupted tuple count" {
 
 test "insertNewEntry creates valid posting list structure" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_structure.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -3400,25 +3328,15 @@ test "insertNewEntry creates valid posting list structure" {
 
 test "GIN insert single value with single key" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Array with single element: [1, 42]
     var col_value: [8]u8 = undefined;
@@ -3445,25 +3363,15 @@ test "GIN insert single value with single key" {
 
 test "GIN insert single value with multiple keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_insert_multi_key.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Array [3, 1, 2, 3]
     var col_value: [16]u8 = undefined;
@@ -3491,25 +3399,15 @@ test "GIN insert single value with multiple keys" {
 
 test "GIN delete removes tuple from posting list" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
     std.mem.writeInt(u32, col_value[0..4], 1, .little);
@@ -3523,25 +3421,15 @@ test "GIN delete removes tuple from posting list" {
 
 test "GIN search returns matching tuple ids" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_search.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Query: WHERE col @> ARRAY[1]
     var query: [8]u8 = undefined;
@@ -3556,25 +3444,15 @@ test "GIN search returns matching tuple ids" {
 
 test "GIN insert common key in multiple rows" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_common_key.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Row 1: ARRAY[1, 42]
     var col_value1: [12]u8 = undefined;
@@ -3614,25 +3492,15 @@ test "GIN insert common key in multiple rows" {
 
 test "GIN posting list compaction after deletes" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_compaction.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     var col_value: [8]u8 = undefined;
     std.mem.writeInt(u32, col_value[0..4], 1, .little);
@@ -3647,25 +3515,15 @@ test "GIN posting list compaction after deletes" {
 
 test "GIN search handles empty result set" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_empty_search.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     var query: [8]u8 = undefined;
     std.mem.writeInt(u32, query[0..4], 1, .little);
@@ -3683,25 +3541,15 @@ test "GIN search handles empty result set" {
 
 test "GIN handles array with many elements" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_many_elements.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Create array with 10 elements: [0, 100, 200, ..., 900]
     var col_value: [44]u8 = undefined;
@@ -3730,25 +3578,15 @@ test "GIN handles array with many elements" {
 
 test "GIN posting tree split when exceeding inline threshold" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_posting_tree_split.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert the SAME key (42) with 17 different ItemPointers
     // First 16 insertions go to inline list
@@ -3781,25 +3619,15 @@ test "GIN posting tree split when exceeding inline threshold" {
 
 test "GIN search with contains strategy checks all keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_contains_all.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert two rows: [1, 2] and [2, 3]
     var row1: [12]u8 = undefined;
@@ -3837,25 +3665,15 @@ test "GIN search with contains strategy checks all keys" {
 
 test "GIN search with overlaps strategy checks any key" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert two rows: [1, 2] and [3, 4]
     var row1: [12]u8 = undefined;
@@ -3895,25 +3713,15 @@ test "GIN search with overlaps strategy checks any key" {
 
 test "GIN search with overlaps strategy (OR) returns union of posting lists" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps_union.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert three rows with partial overlaps:
     // Row A: [1, 2]
@@ -3968,29 +3776,15 @@ test "GIN search with overlaps strategy (OR) returns union of posting lists" {
 
 test "GIN search with contains strategy (AND) returns intersection (regression guard)" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_gin_contains_regression.db",
-        .{dir_path},
-    );
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Same data setup:
     // Row A: [1, 2]
@@ -4044,25 +3838,15 @@ test "GIN search with contains strategy (AND) returns intersection (regression g
 
 test "GIN search with overlaps strategy deduplicates results" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_overlaps_dedup.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Single row with multiple keys:
     // Row A: [1, 2, 3]
@@ -4105,29 +3889,19 @@ test "GIN ItemPointer encoding round-trip" {
 
 test "GIN readPostingList reads from posting tree" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_tree_read.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Allocate a second page for the posting tree
-    const tree_page_id = try pager.allocPage();
-    const tree_frame = try pool.fetchNewPage(tree_page_id);
+    const tree_frame = try pages.create();
+    const tree_page_id = tree_frame.id;
 
     // Initialize tree page: count at PAGE_HEADER_SIZE(16), tuples at POSTING_TREE_HEADER_SIZE(24)
     std.mem.writeInt(u32, tree_frame.data[PAGE_HEADER_SIZE..][0..4], 2, .little); // count = 2
@@ -4152,7 +3926,7 @@ test "GIN readPostingList reads from posting tree" {
         .little,
     );
 
-    pool.unpinPage(tree_page_id, true);
+    pages.releaseEdit(tree_frame);
 
     // Now set up root page with entry pointing to tree page
     const root_frame = try pages.edit(root_id);
@@ -4186,25 +3960,15 @@ test "GIN readPostingList reads from posting tree" {
 
 test "GIN appendToPostingList converts to posting tree when inline list is full" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_convert_to_tree.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -4223,7 +3987,7 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
     // Set up data offset and write all 16 tuples
     const entry_count = readEntryCount(root_frame.data);
     const data_offset_ptr = GIN_HEADER_SIZE + (entry_count * GIN_ENTRY_HEADER_SIZE);
-    const data_start: u32 = @intCast(pager.page_size - (128)); // 128 = 16*8
+    const data_start: u32 = @intCast(pages.page_size - (128)); // 128 = 16*8
     std.mem.writeInt(u32, root_frame.data[data_offset_ptr..][0..4], data_start, .little);
 
     // Write all 16 sorted tuples (page_id=1..16, tuple_offset=0)
@@ -4248,25 +4012,15 @@ test "GIN appendToPostingList converts to posting tree when inline list is full"
 
 test "GIN appendToPostingList returns InvalidOffset for an entry without a block" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_invalid_posting.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -4287,25 +4041,15 @@ test "GIN appendToPostingList returns InvalidOffset for an entry without a block
 
 test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_tid" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_not_sorted.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -4322,7 +4066,7 @@ test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_
     // Set up data offset
     const entry_count = readEntryCount(root_frame.data);
     const data_offset_ptr = GIN_HEADER_SIZE + (entry_count * GIN_ENTRY_HEADER_SIZE);
-    const data_start: u32 = @intCast(pager.page_size - 100);
+    const data_start: u32 = @intCast(pages.page_size - 100);
     std.mem.writeInt(u32, root_frame.data[data_offset_ptr..][0..4], data_start, .little);
 
     // Write first tuple ID with high value
@@ -4343,25 +4087,15 @@ test "GIN appendToPostingList returns PostingListNotSorted when new_tid <= last_
 
 test "GIN readInlinePostingList handles corrupted tuple_count gracefully" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_corrupt_count.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     const root_frame = try pages.edit(root_id);
     defer pages.releaseEdit(root_frame);
@@ -4386,27 +4120,17 @@ test "GIN readInlinePostingList handles corrupted tuple_count gracefully" {
 
 test "GIN posting tree chains multiple pages for very high-cardinality keys" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_multi_page_posting.db", .{dir_path});
 
     // Use 512-byte pages to keep posting tree page capacity small
     // With new 24-byte header: (512 - 24) / 8 = 61 tuples per page
-    var pager = try Pager.init(std.testing.io, allocator, path, .{ .page_size = 512 });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert the SAME key (99) with 80 different ItemPointers
     // This should exceed the single posting tree page capacity
@@ -4465,25 +4189,15 @@ test "GIN posting tree chains multiple pages for very high-cardinality keys" {
 
 test "GIN delete one tuple from inline posting list with multiple tuples" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete_inline_one.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert 4 different tuples under the same key (42)
     const key_value: u32 = 42;
@@ -4536,29 +4250,15 @@ test "GIN delete one tuple from inline posting list with multiple tuples" {
 
 test "GIN delete then re-insert tuple in inline posting list maintains consistency" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_gin_delete_reinsert_inline.db",
-        .{dir_path},
-    );
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert 3 tuples under the same key
     const key_value: u32 = 999;
@@ -4619,25 +4319,15 @@ test "GIN delete then re-insert tuple in inline posting list maintains consisten
 
 test "GIN delete one tuple from posting tree maintains sortedness" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_delete_tree_one.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert 18 tuples under the same key to force conversion to posting tree
     const key_value: u32 = 777;
@@ -4696,29 +4386,15 @@ test "GIN delete one tuple from posting tree maintains sortedness" {
 
 test "GIN delete non-existent tuple_id within existing key's posting list should error" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_gin_delete_nonexistent_tuple.db",
-        .{dir_path},
-    );
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert 3 tuples under a key
     const key_value: u32 = 555;
@@ -4798,25 +4474,15 @@ test "TsvectorOpsOpClass extractQuery allocation failure on lexeme dupe" {
 
 test "GIN search with zero extracted query keys edge case" {
     const test_allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", test_allocator);
-    defer test_allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_zero_query_keys.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, test_allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(test_allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(test_allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(test_allocator, pages, root_id, opclass);
 
     // Insert some data with key 99
     var row: [8]u8 = undefined;
@@ -4876,25 +4542,15 @@ test "ArrayOpsOpClass extractValue deeply nested array with truncated inner arra
 
 test "GIN search with all empty posting lists for strategy 0" {
     const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
-    defer allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_gin_all_empty_postings.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, path, .{});
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(4096, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     const opclass = ArrayInt32OpClass.getOpClass();
-    const root_id = try GIN.create(&pages);
-    var gin = try GIN.init(allocator, &pages, root_id, opclass);
+    const root_id = try GIN.create(pages);
+    var gin = try GIN.init(allocator, pages, root_id, opclass);
 
     // Insert data with key 1
     var row1: [8]u8 = undefined;
@@ -4920,7 +4576,7 @@ test "GIN search with all empty posting lists for strategy 0" {
 
 test "GIN index keeps its entries when its pages leave the buffer pool" {
     const allocator = std.testing.allocator;
-    var fixture: pages_mod.TestPages = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(4096, 100);
     defer fixture.deinit();
 
@@ -4939,7 +4595,7 @@ test "GIN index keeps its entries when its pages leave the buffer pool" {
 
 test "GIN index lists a row under a key whose rows were all deleted" {
     const allocator = std.testing.allocator;
-    var fixture: pages_mod.TestPages = undefined;
+    var fixture: TestPages = undefined;
     try fixture.init(4096, 100);
     defer fixture.deinit();
 

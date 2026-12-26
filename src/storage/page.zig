@@ -654,7 +654,7 @@ pub fn nextFreePage(data: []const u8) u32 {
 
 // ── Utility ───────────────────────────
 
-fn isValidPageSize(size: u32) bool {
+pub fn isValidPageSize(size: u32) bool {
     if (size < MIN_PAGE_SIZE or size > MAX_PAGE_SIZE) return false;
     // Must be a power of 2
     return (size & (size - 1)) == 0;

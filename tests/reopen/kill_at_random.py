@@ -24,7 +24,11 @@ import time
 from compare_sqlite import ALL_ROWS, Generator, answer_of_silica, answer_of_sqlite, describe
 
 KILLS_PER_DATABASE = 10
-CONFIGURATIONS = [[], ["cache=30", "page=512"]]
+CONFIGURATIONS = [
+    [],
+    ["cache=30", "page=512", "log=20"],
+    ["nowal", "cache=30", "page=512"],
+]
 
 
 class Difference(Exception):
@@ -88,7 +92,7 @@ class Database:
 
     def check(self, running):
         """Read everything in a new process, and find out whether `running` has taken effect."""
-        # Through the indexes too. A process without a WAL has to find the same.
+        # Through the indexes too.
         statements = [ALL_ROWS] + [f"{ALL_ROWS} WHERE k = {k}" for k in range(4)]
         statements += [f"{ALL_ROWS} WHERE id = {id}" for id in range(1, 40, 5)]
         options = self.random.choice([[], ["kill"], ["nowal"]])
@@ -122,9 +126,11 @@ def run_seed(session_exe, seed):
             running = database.run_and_kill()
             shutil.rmtree(copy, ignore_errors=True)
             os.mkdir(copy)
-            for name in ("test.db", "test.db-wal"):
-                if os.path.exists(os.path.join(directory, name)):
-                    shutil.copy(os.path.join(directory, name), copy)
+            if os.path.exists(os.path.join(directory, "test.db")):
+                shutil.copy(os.path.join(directory, "test.db"), copy)
+            log = os.path.join(directory, "test.db-wal")
+            if os.path.exists(log):
+                shutil.copytree(log, os.path.join(copy, "test.db-wal"))
             database.check(running)
     except Difference as difference:
         return f"seed {seed} {database.options}, kill {number}, files in {copy}: {difference}"

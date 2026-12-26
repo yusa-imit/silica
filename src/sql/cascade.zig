@@ -379,8 +379,6 @@ const Cascade = struct {
             .delete => .{ .delete = true },
             else => .{ .update = names },
         });
-        try self.db.ssiRegisterRead(table.data_root_page_id);
-        try self.db.ssiRegisterWrite(table.data_root_page_id);
         return statement;
     }
 
@@ -395,7 +393,6 @@ const Cascade = struct {
         };
         for (rows) |row| try db.lockRow(table, row.key);
         try db.deleteRows(table, rows);
-        db.auto_vacuum.recordModification(table.name, 0, 0, rows.len) catch {};
         try self.wait(child.table, triggers, changes);
         try self.waitForEnd(child.table, triggers, .delete);
         try db.advanceStatement();
@@ -427,7 +424,6 @@ const Cascade = struct {
         };
         for (rows) |row| try db.lockRow(table, row.key);
         try db.updateRows(table, updates);
-        db.auto_vacuum.recordModification(table.name, 0, rows.len, 0) catch {};
         try self.wait(child.table, triggers, changes);
         try self.waitForEnd(child.table, triggers, .update);
         try db.advanceStatement();

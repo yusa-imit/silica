@@ -2,6 +2,7 @@
 //! left, and the copy that `Database.backup` makes.
 
 const std = @import("std");
+const database_files = @import("../storage/database_files.zig");
 const engine_mod = @import("engine.zig");
 const Database = engine_mod.Database;
 const OpenOptions = engine_mod.OpenOptions;
@@ -41,18 +42,13 @@ const Fixture = struct {
     /// Make `name` and its WAL file as a process leaves them that commits two rows and is killed.
     fn killedDatabase(self: *Fixture, name: []const u8) ![]const u8 {
         const running = try self.path("running.db");
+        try database_files.delete(running);
         const killed = try self.path(name);
         var db = try Database.open(io, allocator, running, .{ .wal_mode = true });
         defer db.close();
         try exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
         try exec(&db, "INSERT INTO t VALUES (1), (2)");
-        try cwd.copyFile(running, cwd, killed, io, .{});
-        const suffix = "-wal";
-        try cwd.copyFile(try self.path("running.db" ++ suffix), cwd, try std.mem.concat(
-            self.arena.allocator(),
-            u8,
-            &.{ killed, suffix },
-        ), io, .{});
+        try database_files.copy(running, killed);
         return killed;
     }
 };
@@ -140,7 +136,7 @@ test "a symbolic link to a database finds its WAL file" {
 
 test "the WAL file of a deleted database is kept, but not used" {
     const log_level = std.testing.log_level;
-    std.testing.log_level = .err; // A WAL that is set aside is logged as a warning.
+    std.testing.log_level = .err; // A log that is set aside is logged as a warning.
     defer std.testing.log_level = log_level;
 
     var fixture = try Fixture.init();
@@ -151,15 +147,14 @@ test "the WAL file of a deleted database is kept, but not used" {
         {
             var db = try Database.open(io, allocator, path, .{ .wal_mode = wal_mode });
             defer db.close();
-            try std.testing.expect(fixture.exists("test.db-wal.bak"));
+            try std.testing.expect(fixture.exists("test.db-wal-set-aside-1"));
             try exec(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
             try exec(&db, "INSERT INTO t VALUES (7)");
         }
         var db = try Database.open(io, allocator, path, .{ .wal_mode = wal_mode });
         defer db.close();
         try expectRowCount(1, &db);
-        try fixture.tmp.dir.deleteFile(io, "test.db-wal.bak");
-        try fixture.tmp.dir.deleteFile(io, "running.db");
+        try fixture.tmp.dir.deleteTree(io, "test.db-wal-set-aside-1");
         try cwd.deleteFile(io, path);
     }
 }

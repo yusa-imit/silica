@@ -68,16 +68,16 @@ Silica is a **production-grade relational database** written in Zig, inspired by
 ┌──────────────────────────────────────────────────────────────┐
 │                   Transaction Manager                        │
 │  ┌──────────────┐  ┌──────────────┐  ┌─────────────────┐    │
-│  │     WAL      │  │  Lock Mgr    │  │      MVCC       │    │
-│  │ (Durability) │  │ (Isolation)  │  │ (Visibility)    │    │
+│  │ Transactions │  │  Lock Mgr    │  │   Row Headers   │    │
+│  │ (Savepoints) │  │ (FOR UPDATE) │  │  (Statements)   │    │
 │  └──────────────┘  └──────────────┘  └─────────────────┘    │
 └──────────────────────────────────────────────────────────────┘
                             │
 ┌──────────────────────────────────────────────────────────────┐
 │                      Storage Layer                           │
 │  ┌──────────────┐  ┌──────────────┐  ┌─────────────────┐    │
-│  │  B+Tree      │  │ Buffer Pool  │  │  Page Manager   │    │
-│  │ (Index)      │  │ (LRU Cache)  │  │ (File I/O)      │    │
+│  │  B+Tree      │  │    Pages     │  │ Store of strata │    │
+│  │ (Index)      │  │  (Sessions)  │  │ (Cache and Log) │    │
 │  └──────────────┘  └──────────────┘  └─────────────────┘    │
 └──────────────────────────────────────────────────────────────┘
                             │
@@ -93,164 +93,61 @@ Silica is a **production-grade relational database** written in Zig, inspired by
 
 ### File Format
 
-Silica uses a **single-file database format** with the following structure:
+A database is one file of pages. The pages, their checksums, the list of free ones and the log belong to a
+store of [strata](https://github.com/yusa-imit/strata), a library of its own:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  File Header (Page 0)                                       │
-│  ┌───────────────────────────────────────────────────────┐  │
-│  │ Magic: "SLCA" (4 bytes)                               │  │
-│  │ Version: 1 (4 bytes)                                  │  │
-│  │ Page Size: 4096 (4 bytes)                             │  │
-│  │ Page Count: N (8 bytes)                               │  │
-│  │ Freelist Head: 0 (8 bytes)                            │  │
-│  │ Schema B+Tree Root: 1 (8 bytes)                       │  │
-│  │ Next Transaction ID: N (4 bytes, 0 = unknown)         │  │
-│  │ Reserved: (padding to 4096 bytes)                     │  │
-│  └───────────────────────────────────────────────────────┘  │
-├─────────────────────────────────────────────────────────────┤
-│  Page 1: Schema B+Tree Root (Internal Node)                 │
-├─────────────────────────────────────────────────────────────┤
-│  Page 2: User Table B+Tree Root (Internal Node)             │
-├─────────────────────────────────────────────────────────────┤
-│  Page 3: Leaf Node (Tuple Data)                             │
-├─────────────────────────────────────────────────────────────┤
-│  Page 4: Overflow Page (Large Tuples)                       │
-├─────────────────────────────────────────────────────────────┤
-│  Page 5: Free Page (in Freelist)                            │
-├─────────────────────────────────────────────────────────────┤
-│  ...                                                         │
-└─────────────────────────────────────────────────────────────┘
+| Page | What is in it |
+|---|---|
+| 0 and 1 | strata's: page size, number of pages, first free page, how far the log has been copied |
+| 2 | `SilicaDB`, the version of the format (3), the next transaction ID (`src/storage/file_info.zig`) |
+| 3 | The root of the tree with the schema |
+| from 4 on | Trees of tables and indexes, long values, free pages |
 
-Companion files:
-- mydb.db-wal     : Write-Ahead Log (while the database is open, and after a crash)
-```
+While a database is open, and after a crash, the directory `mydb.db-wal` with the files of the log is next
+to it. The last session that closes the database copies the log to the file and deletes the directory.
+
+Files of v1.0.x start with `SLCA` and have pages and a log of another format. The first `open` builds a new
+file beside the old one, `mydb.db-upgrade`, and gives it the name when it is complete and on the disk. The
+old file stays as `mydb.db-v1` (`src/sql/upgrade.zig`).
 
 ### Page Types
 
-Each page has a **8-byte header**:
-
-```zig
-pub const PageHeader = packed struct {
-    page_type: PageType,      // 1 byte
-    flags: u8,                 // 1 byte (reserved)
-    cell_count: u16,           // 2 bytes (for B+Tree nodes)
-    checksum: u32,             // 4 bytes (CRC32C)
-};
-
-pub const PageType = enum(u8) {
-    header = 0x01,       // File header (page 0)
-    internal = 0x02,     // B+Tree internal node
-    leaf = 0x03,         // B+Tree leaf node
-    overflow = 0x04,     // Overflow page (large values)
-    free = 0x05,         // Free page (in freelist)
-};
-```
+After the bytes of strata, a page from 3 on starts with a header of Silica (`src/storage/page.zig`): the
+type of the page (an inner node or a leaf of a tree, or a part of a long value), how many cells it has, and
+where its free space begins.
 
 ### Isolation & Durability
 
 Silica provides **ACID guarantees** through:
 
-- **Atomicity**: WAL (Write-Ahead Log) ensures all-or-nothing commits
+- **Atomicity**: a commit is one record in the log. It is there as a whole or not at all, with changes of
+  the schema too
 - **Consistency**: Foreign keys, constraints, triggers enforce invariants
-- **Isolation**: MVCC (Multi-Version Concurrency Control) with snapshot isolation
-- **Durability**: fsync after WAL write, checkpoint to main database file
+- **Isolation**: readers have a snapshot of all pages, and one transaction at a time changes something
+- **Durability**: a commit waits until the log is on the disk. The pages are copied to the file later
 
 ---
 
 ## Storage Layer
 
-### Page Manager
+### Pages
 
-**Purpose**: Low-level file I/O, page allocation/deallocation, checksum verification.
+**Purpose**: How a session reads, changes, adds and frees pages, and commits that or takes it back.
 
-**Location**: `src/storage/page.zig` (530 lines)
+**Location**: `src/storage/pages.zig`, on a store of strata that `src/storage/storage.zig` opens
 
-**Key operations:**
+- `Pages.view` holds a page for reading. Its bytes stay the same until `release`.
+- `Pages.edit` holds a page for changing it, `create` adds one, and `free` gives one back.
+- `begin`, `commit` and `rollback` are a transaction, and `savepoint` and `rollbackTo` a part of one.
+- `newestLease` is a snapshot of the last commit. The statements of a session outside its transaction read
+  from one each, and so do the rows of a result while they are read.
 
-```zig
-pub const Pager = struct {
-    file: std.fs.File,
-    page_size: u32,
-    page_count: u64,
-    freelist_head: u64,  // Linked list of free pages
+A transaction never writes over what others read: a changed page is a new version of it, in memory or, if
+there are more than `cache_size` of them, in the log. So no reader waits for a writer, and a rollback only
+forgets the new versions.
 
-    pub fn init(file: std.fs.File, page_size: u32) !Pager;
-    pub fn readPage(self: *Pager, page_num: u64, buf: []u8) !void;
-    pub fn writePage(self: *Pager, page_num: u64, data: []const u8) !void;
-    pub fn allocPage(self: *Pager) !u64;  // Returns new page number
-    pub fn freePage(self: *Pager, page_num: u64) !void;
-    pub fn checkpoint(self: *Pager) !void;  // fsync to disk
-};
-```
-
-**Freelist design:**
-
-Free pages are organized as a **linked list** embedded in the pages themselves:
-
-```
-Free Page Layout:
-┌────────────────────────────────────────┐
-│ PageHeader (8 bytes)                   │
-│   page_type: .free                     │
-├────────────────────────────────────────┤
-│ Next Free Page Number (8 bytes)        │
-│   0 = end of list                      │
-├────────────────────────────────────────┤
-│ Unused space (page_size - 16 bytes)    │
-└────────────────────────────────────────┘
-```
-
-**Allocation:**
-1. If `freelist_head != 0`, pop from freelist
-2. Otherwise, extend file with new page (increment `page_count`)
-
-**Deallocation:**
-1. Set `page_type = .free`
-2. Set `next = freelist_head`
-3. Update `freelist_head = page_num`
-
-### Buffer Pool
-
-**Purpose**: In-memory LRU cache of disk pages, reduces file I/O.
-
-**Location**: `src/storage/buffer_pool.zig` (480 lines)
-
-**Key operations:**
-
-```zig
-pub const BufferPool = struct {
-    capacity: usize,       // Max cached pages (default: 2000)
-    frames: []Frame,       // Page cache
-    lru: LRUCache,         // Eviction policy
-    dirty: HashSet,        // Pages modified in memory
-
-    pub fn init(allocator: Allocator, capacity: usize) !BufferPool;
-    pub fn pin(self: *BufferPool, page_num: u64) !*Frame;
-    pub fn unpin(self: *BufferPool, page_num: u64) void;
-    pub fn markDirty(self: *BufferPool, page_num: u64) void;
-    pub fn flush(self: *BufferPool) !void;  // Write dirty pages to disk
-    pub fn evict(self: *BufferPool) !void;  // Free a frame (LRU)
-};
-
-pub const Frame = struct {
-    page_num: u64,
-    data: [4096]u8,
-    pin_count: u32,     // Reference count (cannot evict if > 0)
-    dirty: bool,
-};
-```
-
-**LRU eviction policy:**
-
-When the buffer pool is full and a new page is needed:
-1. Find a frame with `pin_count == 0` (unpinned)
-2. If dirty, flush to disk (WAL first if in transaction)
-3. Reuse frame for new page
-
-**Concurrency:**
-
-The buffer pool is **NOT thread-safe** by default. In server mode, each connection has its own buffer pool (no shared state). Future versions may add a shared buffer pool with fine-grained locking.
+**Storage** is one open file. All sessions of the process with `exclusive = false` share one. Two sessions
+that change something take turns, and one waits `lock_timeout_ms` for the other at most.
 
 ### B+Tree
 
@@ -818,75 +715,25 @@ pub const NestedLoopJoinOp = struct {
 
 ## Transaction Manager
 
-### Write-Ahead Log (WAL)
+### Transactions
 
-**Purpose**: Crash recovery, durability guarantee.
+**Location**: `src/sql/engine.zig` (`TransactionContext`, `Scope`), `src/sql/stored_row.zig`
 
-**Location**: `src/tx/wal.zig` (900 lines)
+1. **BEGIN** changes nothing. Under READ COMMITTED each statement reads the last commit. Under REPEATABLE
+   READ and SERIALIZABLE, the first statement takes a snapshot for all of them.
+2. **The first change** waits until no other session has a transaction, and gets a transaction ID. If the
+   snapshot is not the last commit any more, it fails with `SerializationFailure`.
+3. **Each statement** that changes something has a savepoint of its own, so one that fails is taken back
+   alone. A row has the ID of its transaction and the number of its statement, so that a statement does not
+   see the rows that it adds.
+4. **COMMIT** writes the changed pages to the log as one record and waits for the disk.
+5. **A commit that finds `write_back_pages` pages in the log** copies them to the file, as they are at the
+   last commit or, if somebody still reads an older one, at that one.
 
-**WAL file format:**
+A deleted row is gone from the tree at once: whoever still reads it has a snapshot with the old page. That
+is why nothing is left for VACUUM to clean up.
 
-```
-WAL File (mydb.db-wal):
-┌─────────────────────────────────────────┐
-│ WAL Header (32 bytes)                   │
-│   Magic: "WLHD" (4 bytes)               │
-│   Version: 1 (4 bytes)                  │
-│   Page Size: 4096 (4 bytes)             │
-│   Checksum: (4 bytes)                   │
-│   Salt-1: (4 bytes, random)             │
-│   Salt-2: (4 bytes, random)             │
-│   Reserved: (8 bytes)                   │
-├─────────────────────────────────────────┤
-│ Frame 0:                                │
-│   Page Number: 5 (8 bytes)              │
-│   DB Size After Commit: 100 (8 bytes)   │
-│   Salt-1: (4 bytes, matches header)     │
-│   Salt-2: (4 bytes, matches header)     │
-│   Frame Checksum: (8 bytes)             │
-│   Page Data: (4096 bytes)               │
-├─────────────────────────────────────────┤
-│ Frame 1: ...                            │
-├─────────────────────────────────────────┤
-│ Commit Frame:                           │
-│   DB Size After Commit: 105 (non-zero)  │
-│   (Marks end of transaction)            │
-└─────────────────────────────────────────┘
-```
-
-**WAL write protocol:**
-
-1. **Begin transaction**: Allocate transaction ID
-2. **Modify pages**: Write modified pages to WAL (not main DB yet)
-3. **Commit**:
-   - Append commit frame (db_size != 0)
-   - fsync WAL file
-   - Return success
-4. **Checkpoint** (by a commit that finds 1000 frames in the WAL, and by close):
-   - Copy WAL frames to main database file
-   - fsync main database file
-   - Write a WAL header with new salts, so that the old frames do not count any more, and fsync it
-   - Truncate WAL file
-
-A commit that fails is taken back: the WAL file is cut to the last commit, and the changed pages in
-the buffer pool are read again.
-
-**Crash recovery:**
-
-On database open:
-1. Check if WAL file exists, also without `wal_mode`
-2. Read WAL header, validate checksum and salts
-3. Scan frames, validate checksums
-4. Find last complete transaction (last commit frame)
-5. Replay frames up to last commit
-6. Discard frames after last commit (incomplete transaction)
-7. Checkpoint (copy frames to main DB)
-
-**WAL index:**
-
-`Wal.page_index` maps a page number to its latest committed frame. It is in the memory of the process
-that has the database open, which is one reason why there can be only one: a lock on the main file
-keeps others out.
+**After a crash**, `open` reads the log up to the last record that is complete, and goes on from there.
 
 ### Lock Manager
 
@@ -971,146 +818,30 @@ If a transaction holds a lock and requests a stronger lock:
 
 ## Concurrency Control
 
-### MVCC (Multi-Version Concurrency Control)
+### Isolation
 
-**Purpose**: Allow concurrent reads without blocking writes, and vice versa.
+Old versions of pages, and not of rows, are what lets a reader go on while others change the table
+(see [Pages](#pages)). `src/tx/mvcc.zig` has versions of rows, which only files of v1.0.x still need.
 
-**Location**: `src/tx/mvcc.zig` (600 lines)
-
-**Tuple versioning:**
-
-Every row (tuple) has hidden system columns:
-
-```zig
-pub const TupleHeader = struct {
-    xmin: u64,  // Transaction ID that created this version
-    xmax: u64,  // Transaction ID that deleted/updated this version (0 = active)
-    cid: u32,   // Command ID within transaction (for statement-level visibility)
-};
-```
-
-**Visibility rules:**
-
-A tuple is visible to transaction `T` with snapshot `S` if:
-
-```zig
-pub fn isTupleVisible(tuple: TupleHeader, snapshot: Snapshot) bool {
-    // Rule 1: Tuple created after snapshot → not visible
-    if (tuple.xmin > snapshot.xmax) {
-        return false;
-    }
-
-    // Rule 2: Tuple created by in-progress txn (not in snapshot) → not visible
-    if (snapshot.isInProgress(tuple.xmin)) {
-        return false;
-    }
-
-    // Rule 3: Tuple deleted before snapshot → not visible
-    if (tuple.xmax != 0 and tuple.xmax < snapshot.xmin) {
-        return false;
-    }
-
-    // Rule 4: Tuple deleted by committed txn in snapshot → not visible
-    if (tuple.xmax != 0 and snapshot.isCommitted(tuple.xmax)) {
-        return false;
-    }
-
-    // All checks passed → visible
-    return true;
-}
-```
-
-**Snapshot types:**
-
-```zig
-pub const Snapshot = struct {
-    xmin: u64,         // Oldest active txn at snapshot time
-    xmax: u64,         // Next txn ID at snapshot time
-    in_progress: []u64,  // List of active txn IDs
-};
-
-pub fn takeSnapshot(txn_manager: *TransactionManager) Snapshot {
-    return .{
-        .xmin = txn_manager.oldest_active_txn,
-        .xmax = txn_manager.next_txn_id,
-        .in_progress = txn_manager.active_txns.items,  // Copy
-    };
-}
-```
-
-**Isolation levels:**
-
-| Level | Snapshot Timing | Anomalies Prevented |
+| Level | What a transaction sees | A change of rows that others have changed meanwhile |
 |-------|-----------------|---------------------|
-| READ UNCOMMITTED | (not implemented) | None |
-| **READ COMMITTED** | Per-statement snapshot | Dirty reads |
-| **REPEATABLE READ** | Per-transaction snapshot | Dirty reads, non-repeatable reads, phantom reads |
-| **SERIALIZABLE** | Per-transaction snapshot + SSI | All anomalies (equivalent to serial execution) |
+| **READ COMMITTED**, the default | Each statement sees the last commit before it | goes on with the new rows |
+| **REPEATABLE READ** | One commit from the first statement on | `SerializationFailure` |
+| **SERIALIZABLE** | The same | `SerializationFailure` |
 
-**Example:**
+READ UNCOMMITTED is READ COMMITTED, as in PostgreSQL.
 
-```
-Timeline:
-  T1: BEGIN;
-  T1: SELECT * FROM accounts;  -- Snapshot S1 taken (xmin=1, xmax=5, in_progress=[2,3])
-  T2: BEGIN;
-  T2: UPDATE accounts SET balance = 200 WHERE id = 1;  -- xmin=2, xmax=0
-  T2: COMMIT;  -- xmin=2 now committed
-  T1: SELECT * FROM accounts;  -- Still sees old value (balance=100) if REPEATABLE READ
-
-Tuple versions:
-  Row 1 (old): xmin=1, xmax=2, balance=100  → Visible to T1 (xmax=2 is committed but < xmin in S1)
-  Row 1 (new): xmin=2, xmax=0, balance=200  → Not visible to T1 (xmin=2 is in S1.in_progress)
-```
-
-### Serializable Snapshot Isolation (SSI)
-
-**Purpose**: Prevent write skew and other anomalies not prevented by snapshot isolation.
-
-**Location**: `src/tx/mvcc.zig` (SSI implementation)
-
-**SSI algorithm:**
-
-Silica uses **read-write conflict detection**:
-
-1. Track **rw-antidependencies**: T1 reads X, T2 writes X, T1 commits first
-2. Build **conflict graph**: T1 → T2 if rw-antidependency exists
-3. Detect **dangerous structures**: Two consecutive rw-edges forming a cycle
-4. Abort one transaction in the cycle
-
-**Data structures:**
-
-```zig
-pub const SSIManager = struct {
-    read_sets: HashMap(TxnID, HashSet(RowID)),
-    write_sets: HashMap(TxnID, HashSet(RowID)),
-    conflict_graph: WaitGraph,
-
-    pub fn recordRead(self: *SSIManager, txn_id: u64, row_id: u64) !void;
-    pub fn recordWrite(self: *SSIManager, txn_id: u64, row_id: u64) !void;
-    pub fn checkConflicts(self: *SSIManager, txn_id: u64) !void;
-};
-```
-
-**Example (write skew prevention):**
+A transaction that changes something is the only one that does. In REPEATABLE READ and SERIALIZABLE, it also
+has to have the last commit as its snapshot. So such transactions are as if they had run one after another,
+and write skew cannot happen:
 
 ```sql
--- On-call doctor scenario
--- Constraint: At least one doctor must be on call
-
--- T1:
+-- At least one doctor has to be on call. Both transactions see two of them.
+-- T1
 BEGIN ISOLATION LEVEL SERIALIZABLE;
-SELECT COUNT(*) FROM doctors WHERE on_call = true;  -- Returns 2
--- (Sees 2 doctors on call, safe to go off-call)
-UPDATE doctors SET on_call = false WHERE id = 1;
-
--- T2 (concurrent):
-BEGIN ISOLATION LEVEL SERIALIZABLE;
-SELECT COUNT(*) FROM doctors WHERE on_call = true;  -- Returns 2
-UPDATE doctors SET on_call = false WHERE id = 2;
-
--- Without SSI: Both commit → constraint violated (0 doctors on call)
--- With SSI: Second commit aborted with SerializationFailure error
+SELECT count(*) FROM doctors WHERE on_call;
+-- T2 does the same with doctor 2, and commits first
+UPDATE doctors SET on_call = FALSE WHERE id = 1;  -- SerializationFailure: run T1 again
 ```
 
 ---
@@ -1494,9 +1225,11 @@ When a cycle is detected, abort the **youngest transaction** (highest txn_id) to
 | `src/main.zig` | 250 | 0 | Entry point, CLI/TUI routing |
 | `src/cli.zig` | 380 | 0 | CLI argument parsing |
 | `src/tui.zig` | 1376 | 18 | TUI database browser |
-| `src/storage/page.zig` | 530 | 45 | Page manager, file I/O |
+| `src/storage/storage.zig` | 310 | 0 | Open files and their sessions |
+| `src/storage/pages.zig` | 470 | 2 | How a session reads and changes pages |
+| `src/storage/page.zig` | 1400 | 24 | Header of a page; reads files of v1.0.x |
 | `src/storage/btree.zig` | 4300 | 53 | B+Tree index |
-| `src/storage/buffer_pool.zig` | 480 | 32 | LRU buffer pool |
+| `src/storage/buffer_pool.zig` | 2200 | 37 | Reads files of v1.0.x |
 | `src/storage/overflow.zig` | 280 | 18 | Overflow page handling |
 | `src/sql/tokenizer.zig` | 1100 | 142 | SQL lexer |
 | `src/sql/parser.zig` | 3500 | 785 | SQL parser (AST) |
@@ -1505,8 +1238,10 @@ When a cycle is detected, abort the **youngest transaction** (highest txn_id) to
 | `src/sql/optimizer.zig` | 1500 | 64 | Query optimization |
 | `src/sql/executor.zig` | 7000 | 360 | Query execution |
 | `src/sql/engine.zig` | 9000 | 515 | Database integration |
-| `src/tx/wal.zig` | 900 | 78 | Write-ahead log |
-| `src/tx/mvcc.zig` | 600 | 95 | MVCC visibility |
+| `src/sql/stored_row.zig` | 120 | 2 | Which statement a row is from |
+| `src/sql/upgrade.zig` | 500 | 5 | Makes a new file from one of v1.0.x |
+| `src/tx/wal.zig` | 2900 | 53 | Reads the log of v1.0.x |
+| `src/tx/mvcc.zig` | 3200 | 88 | Reads rows of v1.0.x |
 | `src/tx/lock.zig` | 800 | 60 | Lock manager |
 | `src/server/wire.zig` | 1900 | 58 | PostgreSQL wire protocol |
 | `src/server/connection.zig` | 890 | 0 | Statements, portals and transactions of a client |

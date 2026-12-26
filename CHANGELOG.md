@@ -37,17 +37,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shell and the server. Before, a commit was only in memory until the database was closed, and a
   process that was killed lost it. See "What a Commit Promises" in the README. What changes with it:
   - A commit waits for the disk. Put rows that belong together into one transaction, or see the
-    README for what single commits cost. `wal_mode = false` brings the old behaviour back.
-  - `<database>-wal` is next to the database file while it is open and after a crash. A clean close
-    deletes it. Keep the two files together.
+    README for what single commits cost. With `wal_mode = false` it does not wait, and a commit
+    survives the end of the process, but not a power cut.
+  - The directory `<database>-wal` with the log is next to the database file while it is open and after
+    a crash. A clean close deletes it. Keep the two together.
   - Statements can fail with `StorageError` when the disk is full.
-- A commit copies the WAL to the main file when it has 1000 pages. The WAL file grew until `close`.
+- **Pages, their cache and the log are those of [strata](https://github.com/yusa-imit/strata).** The
+  file has a new format, see "A file of v1.0.x" below. What comes with it:
+  - **CREATE, ALTER and DROP are a part of their transaction**, and ROLLBACK takes them back.
+  - **Sessions**: with `OpenOptions.exclusive = false` in all of them, each `Database` that a process opens
+    on a file has transactions of its own. Nobody waits for a session that only reads, and it does not
+    wait either. Two that change something take turns, and the second one fails with `LockConflict`
+    after `OpenOptions.lock_timeout_ms`.
+  - Under REPEATABLE READ and SERIALIZABLE, a transaction that has read an older commit cannot change
+    anything: it fails with `SerializationFailure`, and has to be run again.
+  - The rows of a result are the ones of its statement, whatever is changed while they are read. If they
+    belong to a transaction, they end with it (`TransactionEnded`).
+  - The pages of deleted rows can be used again at once. VACUUM only checks a table, and
+    `OpenOptions.auto_vacuum` is gone.
+  - Transaction IDs have 64 bits.
+- A commit copies the log to the file when it has 1000 pages (`OpenOptions.write_back_pages`). The WAL
+  file grew until `close`.
 - `COPY ... FROM` and `.import` commit all rows at once instead of one by one. A COPY that fails
   leaves no rows; `.import` leaves out the rows that are rejected, as before.
 - **A database file can be open once at a time.** Opening it again, in the same or another process,
   fails with `error.FileLocked` (in the shell: "Another process has the database open."). Before,
   the rows of one of the two were lost without an error. The lock ends with `close` or with the
-  process. `OpenOptions.exclusive = false` brings the old behaviour back.
+  process. For several sessions in one process, see above.
 - A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
   was `StorageError`.
 - **A doubled quote in a string literal is one quote.** `'it''s'` was stored as `it''s`, with both
@@ -55,9 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WHERE a = 'it''s'` no longer finds it. For each TEXT column that can hold such text, run once:
   `UPDATE t SET a = replace(a, '''''', '''') WHERE a LIKE '%''''%'`. Text that a program bound as a
   parameter was stored right, so leave those columns out.
-- **A file of v1.0.x gets new indexes when it is opened for the first time.** That takes as long as
-  `REINDEX DATABASE` does. After that, v1.0.x does not open the file any more (`UnsupportedVersion`),
-  so keep a copy if you may want to go back. If the file already has two rows with the same value in
+- **A file of v1.0.x is written anew when it is opened for the first time.** That takes as long as reading
+  a dump of it, and the disk needs room for both files. The old one stays as `<database>-v1`: v1.0.x does
+  not open the new one (`InvalidMagic`). If the file already has two rows with the same value in
   a unique column, both stay, and a warning says so. `REINDEX` fails as long as there are such rows.
   The same goes for the constraints that v1.0.x did not keep, see "Constraints are kept" below: the
   file gets their indexes, and a warning if there are rows that break them. A CHECK of the whole table
@@ -68,9 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about the column, so a second index on a column was not made.
 - `USING HASH` and `USING GIST` make the same kind of index as `BTREE`.
 - Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
-- **Breaking (Zig API)**: `BufferPool.allocPage` and `BufferPool.freePage` replace those of `Pager`
-  wherever there is a buffer pool. `BTree.create`, `HashIndex.create` and `GIN.create` make a new
-  tree or index. The root of a tree keeps its page for good. `BufferPool.setWal` can fail.
+- **Breaking (Zig API)**: `Database.storage` and `Database.pages` take the place of `pager`, `pool`, `wal`
+  and `tm`, and trees and indexes work on `Pages`. `BTree.create`, `HashIndex.create` and `GIN.create`
+  make a new tree or index. The root of a tree keeps its page for good.
 - **Zig 0.17.1** is now required (was 0.15.x); sailor v4.0.0, zuda v3.0.0. File formats, WAL format,
   wire protocol and SQL behaviour are unchanged. `SELECT version()` reports `Zig 0.17`.
 - WAL frame checksums no longer depend on how std keeps its CRC32C state. Zig 0.17 has a second,
@@ -669,8 +685,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   killed, a process without it did not see its last commits and could damage the file. `open` now
   puts them into the main file whatever the option says.
 - A database that was opened through a symbolic link used another WAL file than by its own name.
-- A WAL file that belongs to a database file that was deleted is renamed to `<database>-wal.bak`,
-  and not applied to the new database of that name.
+- The log of a database file that was deleted is renamed to `<database>-wal-set-aside-1`, and not
+  applied to the new database of that name.
 - **A commit that failed was reported as a success**: with `wal_mode`, a full disk or an error of
   the disk at COMMIT went unnoticed, and the rows were gone after a reopen. The statement or the
   COMMIT now fails with `StorageError`, and the database goes back to its last commit and stays
@@ -679,8 +695,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a transaction, an error of the disk undoes the whole transaction. The statements after it fail
   with `TransactionError` until ROLLBACK, and COMMIT fails.
 - CREATE, DROP and ALTER inside a transaction were committed at once with `wal_mode`, together with
-  everything that the transaction had changed. They now wait for its COMMIT. ROLLBACK still does not
-  take them back.
+  everything that the transaction had changed. They now wait for its COMMIT.
 - A WAL file that cannot be read because of an error of the disk was deleted at `open`, and the
   commits in it were lost. `open` now fails. A file that is not a WAL of the database is renamed to
   `<database>-wal.bak`.
@@ -695,16 +710,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DELETE and UPDATE did nothing after a reopen**: a new process began again with the first
   transaction ID and did not see the rows of earlier processes. DELETE and UPDATE reported success
   and changed nothing, and `BEGIN; SELECT` found no rows. The file now stores the next transaction
-  ID. The first open of a file from v1.0.x reads all rows once to find it. A file takes about 4.29
-  billion transactions that write; there is no wraparound.
+  ID.
 - **Freed pages overwrote each other**: a page that was freed stayed in the page cache, and its old
   contents could be written over the list of free pages. The next allocation then handed out a page
   that was in use. This lost rows and tables, brought deleted rows back twice after a ROLLBACK, or
-  ended in an endless loop. A file whose list of free pages is damaged opens, and its free pages
-  stay unused. A query that meets a damaged table fails with an error instead of running forever.
+  ended in an endless loop. A query that meets a damaged table fails with an error instead of running
+  forever.
 - **Crash with a WAL**: the list of free pages was written to the file before the transaction that
-  changed it was committed, so pages in use counted as free after a crash. The header page now goes
-  through the WAL like all other pages.
+  changed it was committed, so pages in use counted as free after a crash.
 - **Tables disappeared** when their definitions no longer fitted into one page (about 85
   small tables). They come back when a file from v1.0.x is opened.
 - **Tables of v1.0.x with more than one index could not be read**, for example one with a PRIMARY KEY

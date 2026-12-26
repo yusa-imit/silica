@@ -58,7 +58,6 @@ const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
 const btree_mod = @import("../storage/btree.zig");
 const gin_index_mod = @import("../storage/gin_index.zig");
-const buffer_pool_mod = @import("../storage/buffer_pool.zig");
 const page_mod = @import("../storage/page.zig");
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
 
@@ -77,21 +76,16 @@ const LogicalPlan = planner_mod.LogicalPlan;
 const PlanType = planner_mod.PlanType;
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
-const BufferPool = buffer_pool_mod.BufferPool;
-const Pages = @import("../storage/pages.zig").Pages;
-const Pager = page_mod.Pager;
-const wal_mod = @import("../tx/wal.zig");
-const Wal = wal_mod.Wal;
+const pages_mod = @import("../storage/pages.zig");
+const Pages = pages_mod.Pages;
+const Lease = pages_mod.Lease;
+const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
-const TransactionManager = mvcc_mod.TransactionManager;
-const TupleHeader = mvcc_mod.TupleHeader;
-const Snapshot = mvcc_mod.Snapshot;
+const stored_row = @import("stored_row.zig");
+const RowHeader = stored_row.RowHeader;
 const IsolationLevel = mvcc_mod.IsolationLevel;
 const lock_mod = @import("../tx/lock.zig");
-const vacuum_mod = @import("../tx/vacuum.zig");
 const stats_mod = @import("stats.zig");
-const fsm_mod = @import("../storage/fsm.zig");
-const FreeSpaceMap = fsm_mod.FreeSpaceMap;
 const LockManager = lock_mod.LockManager;
 const LockTarget = lock_mod.LockTarget;
 const LockMode = lock_mod.LockMode;
@@ -123,6 +117,7 @@ const MaterializedOp = executor_mod.MaterializedOp;
 const with_query = @import("with_query.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
+const upgrade = @import("upgrade.zig");
 const CommonScanOp = with_query.CommonScanOp;
 const CommonTable = with_query.CommonTable;
 const EmptyOp = executor_mod.EmptyOp;
@@ -134,165 +129,14 @@ const IndexOnlyScanOp = executor_mod.IndexOnlyScanOp;
 const SetOp = executor_mod.SetOp;
 const ShowOp = executor_mod.ShowOp;
 const ResetOp = executor_mod.ResetOp;
-const MvccContext = executor_mod.MvccContext;
 const serializeRow = executor_mod.serializeRow;
 const deserializeRow = executor_mod.deserializeRow;
 const evalExpr = executor_mod.evalExpr;
-
-// ── Shared Transaction Manager Registry ──────────────────
-
-/// Global registry mapping database file paths to shared TransactionManager instances.
-/// This ensures multiple Database connections to the same file share a single TM,
-/// which is required for proper MVCC isolation across connections.
-///
-/// A TM lives as long as a connection uses it. The next one goes on with the transaction IDs
-/// from the file (`DatabaseHeader.next_xid`), in this process or in another one.
-const SharedTmRegistry = struct {
-    mutex: Io.Mutex = .init,
-    map: std.StringHashMapUnmanaged(SharedTmEntry) = .empty,
-    gpa: Allocator,
-
-    const SharedTmEntry = struct {
-        tm: *TransactionManager,
-        refcount: usize,
-    };
-
-    fn init(allocator: Allocator) SharedTmRegistry {
-        return .{ .gpa = allocator };
-    }
-
-    fn deinit(self: *SharedTmRegistry) void {
-        var it = self.map.iterator();
-        while (it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            entry.value_ptr.tm.deinit();
-            self.gpa.destroy(entry.value_ptr.tm);
-        }
-        self.map.deinit(self.gpa);
-    }
-
-    fn acquire(self: *SharedTmRegistry, io: Io, path: []const u8) !*TransactionManager {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        const gop = try self.map.getOrPut(self.gpa, path);
-        if (!gop.found_existing) {
-            // First connection to this database — create new TM
-            const path_copy = try self.gpa.dupe(u8, path);
-            errdefer self.gpa.free(path_copy);
-            gop.key_ptr.* = path_copy;
-
-            const tm = try self.gpa.create(TransactionManager);
-            errdefer self.gpa.destroy(tm);
-            tm.* = TransactionManager.init(self.gpa);
-
-            gop.value_ptr.* = .{
-                .tm = tm,
-                .refcount = 1,
-            };
-            return tm;
-        } else {
-            // Existing TM — increment refcount
-            gop.value_ptr.refcount += 1;
-            return gop.value_ptr.tm;
-        }
-    }
-
-    /// End the use of a TM. The last connection gets the XID that the next transaction would have
-    /// got, to store it in the file.
-    fn release(self: *SharedTmRegistry, io: Io, path: []const u8) ?u32 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        const entry = self.map.getPtr(path) orelse return null;
-        entry.refcount -= 1;
-        if (entry.refcount > 0) return null;
-
-        const removed = self.map.fetchRemove(path).?;
-        self.gpa.free(removed.key);
-        const next_xid = removed.value.tm.getNextXid(io);
-        removed.value.tm.deinit();
-        self.gpa.destroy(removed.value.tm);
-        return next_xid;
-    }
-};
-
-var global_tm_registry: SharedTmRegistry = undefined;
-var registry_initialized: bool = false;
-/// Every critical section below is short and does no I/O, so both locks are taken uncancelably.
-var registry_mutex: Io.Mutex = .init;
-
-/// Cleanup the global TM registry (for tests).
-pub fn cleanupGlobalTmRegistry(io: Io) void {
-    registry_mutex.lockUncancelable(io);
-    defer registry_mutex.unlock(io);
-    if (registry_initialized) {
-        global_tm_registry.deinit();
-        registry_initialized = false;
-    }
-}
 
 // ── View Column Extraction ──────────────────────
 
 const ColumnRef = planner_mod.ColumnRef;
 const planColumns = planner_mod.planColumns;
-
-// ── MVCC Row Detection ───────────────────────
-
-/// Detect whether raw row data has an MVCC tuple header.
-/// Delegates to mvcc_mod.isVersionedRow for consistent detection.
-fn isVersionedRowData(data: []const u8) bool {
-    return mvcc_mod.isVersionedRow(data);
-}
-
-/// Find a transaction ID above all that the rows of the file have, for a file whose header does
-/// not tell (`DatabaseHeader.next_xid`): v1.0.x and older did not store it.
-///
-/// Reads every row, but only once per file: closing the database stores the result.
-fn findNextXid(catalog: *Catalog) u32 {
-    // Rows of a damaged table can be out of reach. Every process of v1.0.x began at
-    // `FIRST_NORMAL_XID`, so no real file comes near this.
-    const above_unknown = 1 << 31;
-
-    const allocator = catalog.allocator;
-    const tables = catalog.listTables(allocator) catch return above_unknown;
-    defer {
-        for (tables) |name| allocator.free(name);
-        allocator.free(tables);
-    }
-
-    var highest_xid: u32 = mvcc_mod.BOOTSTRAP_XID;
-    for (tables) |name| {
-        const table_xid = findHighestXid(catalog, name) catch return above_unknown;
-        highest_xid = @max(highest_xid, table_xid);
-    }
-    return highest_xid +| 1;
-}
-
-/// The highest transaction ID in the rows of a table, or 0 if there is none.
-fn findHighestXid(catalog: *Catalog, table_name: []const u8) !u32 {
-    const allocator = catalog.allocator;
-    const table_info = try catalog.getTable(table_name);
-    defer table_info.deinit(allocator);
-
-    var tree = BTree.init(catalog.pages, table_info.data_root_page_id);
-    var cursor = Cursor.init(allocator, &tree);
-    defer cursor.deinit();
-    try cursor.seekFirst();
-
-    var highest_xid: u32 = mvcc_mod.INVALID_XID;
-    while (try cursor.next()) |entry| {
-        defer {
-            allocator.free(entry.key);
-            allocator.free(entry.value);
-        }
-        if (!isVersionedRowData(entry.value)) continue;
-
-        const header = TupleHeader.deserialize(entry.value[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-        highest_xid = @max(highest_xid, header.xmin, header.xmax);
-    }
-    return highest_xid;
-}
 
 // ── Index Key Encoding ───────────────────────
 
@@ -311,7 +155,7 @@ fn resolveGinOpClass(column_type: catalog_mod.ColumnType) catalog_mod.GinOpClass
 
 /// Map a catalog GinOpClass to its storage-layer OpClass implementation.
 /// Must only be called with a non-.none opclass.
-fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
+pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
     return switch (op) {
         .array_ops => gin_index_mod.ArrayOpsOpClass.getOpClass(),
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
@@ -515,15 +359,22 @@ fn collectOrLeaves(
 pub const OpenOptions = struct {
     page_size: u32 = 4096,
     cache_size: u32 = 2000,
-    /// Write each commit to `<path>-wal` and wait until it is on the disk before the statement
-    /// returns. Without this, a process that is killed loses its commits and can leave a file that
-    /// is damaged. No effect in memory.
+    /// Wait until a commit is on the disk before the statement returns. Without this, a power cut
+    /// can take the last commits and damage the file; the end of the process alone does neither.
+    /// No effect in memory.
     wal_mode: bool = true,
-    /// Fail with `error.FileLocked` while another `Database` has the file open, in this process
-    /// or in another. Two of them overwrite each other's rows, because each has its own page cache.
-    /// The lock ends with `close` or with the process, also if it is killed.
+    /// Fail with `error.FileLocked` while another `Database` of this process has the file open. If
+    /// all of them say `false`, they share the file: each is a session with transactions of its
+    /// own. Another process can never open the file at the same time. The lock ends with `close` or
+    /// with the process, also if it is killed.
     exclusive: bool = true,
-    auto_vacuum: vacuum_mod.AutoVacuumConfig = .{},
+    /// With this many changed pages in the log, a commit copies them to the file. As in SQLite:
+    /// with more, the log grows and `open` after a crash takes longer; with less, more commits wait
+    /// for both.
+    write_back_pages: u32 = 1000,
+    /// How long a statement that changes something waits for the transaction of another session to
+    /// end. Then it fails with `LockConflict`.
+    lock_timeout_ms: u32 = 5000,
     standby_mode: StandbyMode = .disabled,
     /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
     /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
@@ -607,10 +458,16 @@ fn rowError(err: executor_mod.ExecError) EngineError {
         error.StorageError => EngineError.StorageError,
         error.TableNotFound => EngineError.TableNotFound,
         error.LockConflict => EngineError.LockConflict,
+        error.TransactionEnded => EngineError.TransactionError,
         error.RecursionTooLong => EngineError.RecursionTooLong,
         error.InvalidRowData, error.ExecutionError => EngineError.ExecutionError,
         else => |eval_error| evalError(eval_error),
     };
+}
+
+/// The error of a statement for an error of the pages.
+fn storageError(err: anyerror) EngineError {
+    return if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
 }
 
 /// Free the values of a row and the slice that holds them.
@@ -619,37 +476,16 @@ fn freeValues(allocator: Allocator, values: []Value) void {
     allocator.free(values);
 }
 
-/// Record of a change for physical undo (issue #125 fix).
-pub const UndoRecord = struct {
-    table_name: []const u8,
-    row_key: []const u8,
-    before_data: ?[]const u8,
-    after_data: ?[]const u8,
-
-    fn deinit(self: UndoRecord, allocator: Allocator) void {
-        allocator.free(self.table_name);
-        allocator.free(self.row_key);
-        if (self.before_data) |data| allocator.free(data);
-        if (self.after_data) |data| allocator.free(data);
-    }
-};
-
-/// A row as read from the data B+Tree. Rows written outside a transaction have no MVCC header.
+/// A row as read from the data B+Tree.
 const StoredRow = struct {
-    header: TupleHeader,
+    header: RowHeader,
     values: []Value,
 
     fn decode(allocator: Allocator, data: []const u8) !StoredRow {
-        const is_versioned = isVersionedRowData(data);
+        const stored = stored_row.split(data);
         return .{
-            .header = if (is_versioned)
-                TupleHeader.deserialize(data[1..][0..mvcc_mod.TUPLE_HEADER_SIZE])
-            else
-                TupleHeader.forInsert(0, 0),
-            .values = try executor_mod.deserializeRow(
-                allocator,
-                if (is_versioned) data[mvcc_mod.MVCC_ROW_OVERHEAD..] else data,
-            ),
+            .header = stored.header,
+            .values = try executor_mod.deserializeRow(allocator, stored.values),
         };
     }
 
@@ -659,58 +495,54 @@ const StoredRow = struct {
     }
 };
 
-/// A named savepoint within a transaction.
+/// A savepoint of the user.
 pub const Savepoint = struct {
     name: []const u8,
-    cid: mvcc_mod.CommandId,
-    undo_len: usize,
+    /// Its number in `Pages`. Null while the transaction has changed nothing.
+    number: ?u32,
 };
 
-/// Active transaction context for the current session.
+/// The transaction of a session, from BEGIN on or for one statement that changes something.
 pub const TransactionContext = struct {
-    xid: u32,
+    allocator: Allocator,
     isolation: IsolationLevel,
-    /// For REPEATABLE READ / SERIALIZABLE: snapshot taken at BEGIN.
-    /// For READ COMMITTED: null (fresh snapshot per statement).
-    snapshot: ?Snapshot = null,
-    /// Stack of named savepoints (most recent last).
-    savepoints: std.ArrayListUnmanaged(Savepoint) = .empty,
-    /// Physical undo log for issue #125 fix (SAVEPOINT rollback).
-    undo_log: std.ArrayListUnmanaged(UndoRecord) = .empty,
-    /// Allocator for savepoint stack and undo log.
-    allocator: ?Allocator = null,
+    /// What tells the rows of this transaction from all others. 0 until the first
+    /// statement that changes something: from then on, the pages have a transaction too, and other
+    /// sessions wait before they change anything.
+    xid: u64 = 0,
+    /// The number of the current statement. A statement does not see the rows that it writes.
+    cid: stored_row.Command = 0,
+    /// For REPEATABLE READ and SERIALIZABLE: what every statement reads until the first change.
+    /// With READ COMMITTED each statement reads the newest commit.
+    lease: ?*Lease = null,
+    /// The last one is the innermost.
+    savepoints: std.ArrayList(Savepoint) = .empty,
     /// A statement failed and could not be taken back alone. No other statement can follow, and
-    /// COMMIT ends the transaction with an error. With a WAL, all of its changes are gone already.
+    /// COMMIT ends the transaction with an error. All of its changes are gone already.
     is_failed: bool = false,
+    /// It is one statement outside of any BEGIN.
+    is_implicit: bool = false,
 
-    pub fn deinit(self: *TransactionContext) void {
-        if (self.snapshot) |*snap| snap.deinit();
-        if (self.allocator) |alloc| {
-            for (self.savepoints.items) |sp| alloc.free(sp.name);
-            self.savepoints.deinit(alloc);
-            for (self.undo_log.items) |record| record.deinit(alloc);
-            self.undo_log.deinit(alloc);
-        }
+    fn deinit(self: *TransactionContext, pages: *Pages) void {
+        if (self.lease) |lease| pages.releaseLease(lease);
+        self.forgetSavepoints(0);
+        self.savepoints.deinit(self.allocator);
     }
 
-    /// The rows that the undo log is about are in a table with another name now.
-    fn renameTable(self: *TransactionContext, old_name: []const u8, new_name: []const u8) !void {
-        const alloc = self.allocator orelse return;
-        for (self.undo_log.items) |*record| {
-            if (!std.mem.eql(u8, record.table_name, old_name)) continue;
-            const table_name = try alloc.dupe(u8, new_name);
-            alloc.free(record.table_name);
-            record.table_name = table_name;
-        }
+    /// Forget all savepoints but the first `count`.
+    fn forgetSavepoints(self: *TransactionContext, count: usize) void {
+        for (self.savepoints.items[count..]) |savepoint| self.allocator.free(savepoint.name);
+        self.savepoints.shrinkRetainingCapacity(count);
     }
 
-    /// The pages do not have the changes any more: there is nothing to undo.
-    fn forgetChanges(self: *TransactionContext) void {
-        const alloc = self.allocator orelse return;
-        for (self.savepoints.items) |sp| alloc.free(sp.name);
-        self.savepoints.clearRetainingCapacity();
-        for (self.undo_log.items) |record| record.deinit(alloc);
-        self.undo_log.clearRetainingCapacity();
+    /// The place of the innermost savepoint with a name.
+    fn findSavepoint(self: *const TransactionContext, name: []const u8) ?usize {
+        var i = self.savepoints.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.savepoints.items[i].name, name)) return i;
+        }
+        return null;
     }
 };
 
@@ -752,6 +584,7 @@ pub const PreparedStatement = struct {
     plan: LogicalPlan,
     /// Parameter count (number of ? placeholders).
     param_count: usize,
+    access: Database.Access,
     /// The text of a statement that has no plan to execute, such as CREATE VIEW.
     text: ?[]const u8 = null,
     /// Bound parameter values (indexed by position).
@@ -783,10 +616,8 @@ pub const PreparedStatement = struct {
 
     /// Unlocked implementation of execute, for callers that hold exec_mutex.
     fn executeUnlocked(self: *PreparedStatement) !QueryResult {
-        if (self.db.is_unusable) return error.StorageError;
         if (self.db.isTransactionFailed()) return error.TransactionError;
         if (self.text) |sql| return self.db.execSQLUnlocked(sql);
-        self.db.setStatementContext();
 
         // Validate all parameters are bound
         for (self.bound_flags, 0..) |bound, i| {
@@ -811,6 +642,7 @@ pub const PreparedStatement = struct {
         return self.db.executePlanWithParams(
             execution_arena,
             self.plan,
+            self.access,
             self.bound_params,
         );
     }
@@ -849,6 +681,7 @@ pub const OperatorChain = struct {
     empty: ?*EmptyOp = null,
     materialized: ?*MaterializedOp = null,
     series: ?*SeriesOp = null,
+    open_rows: ?*OpenRows = null,
     distinct: ?*DistinctOp = null,
     set_op: ?*SetOpOp = null,
     window: ?*WindowOp = null,
@@ -861,8 +694,6 @@ pub const OperatorChain = struct {
     common: ?*const CommonTable = null,
     common_tables: std.ArrayList(*CommonTable) = .empty,
     common_scans: std.ArrayList(*CommonScanOp) = .empty,
-    /// Per-statement RC snapshot that needs cleanup (owned by this chain).
-    rc_snapshot: ?Snapshot = null,
     /// Activity tracker for pg_stat_activity (reference, not owned).
     activity_tracker: ?*const executor_mod.ActivityTracker = null,
     /// StatActivityScanOp for pg_stat_activity.
@@ -902,8 +733,6 @@ pub const OperatorChain = struct {
     }
 
     fn deinit(self: *OperatorChain, allocator: Allocator) void {
-        // Free per-statement RC snapshot if allocated
-        if (self.rc_snapshot) |*snap| snap.deinit();
         // Operators are closed via RowIterator.close() already.
         // We just free the heap-allocated structs.
         if (self.scan) |s| {
@@ -985,6 +814,7 @@ pub const OperatorChain = struct {
         if (self.empty) |e| allocator.destroy(e);
         if (self.materialized) |m| allocator.destroy(m);
         if (self.series) |op| allocator.destroy(op);
+        if (self.open_rows) |rows| allocator.destroy(rows);
         if (self.distinct) |d| allocator.destroy(d);
         if (self.set_op) |s| allocator.destroy(s);
         if (self.window) |w| allocator.destroy(w);
@@ -1001,6 +831,45 @@ pub const OperatorChain = struct {
         for (self.common_tables.items) |table| table.destroy();
         self.common_tables.deinit(allocator);
         allocator.destroy(self);
+    }
+};
+
+/// The rows of a result, until the caller closes it. They come from the pages that the statement
+/// had, whatever the session has done since.
+const OpenRows = struct {
+    pages: *Pages,
+    rows: RowIterator,
+    source: Pages.Source,
+
+    fn init(pages: *Pages, rows: RowIterator) OpenRows {
+        const source = pages.source;
+        if (source == .lease) _ = pages.shareLease(source.lease);
+        return .{ .pages = pages, .rows = rows, .source = source };
+    }
+
+    pub fn next(self: *OpenRows) ExecError!?Row {
+        const outer = self.enter();
+        defer self.pages.source = outer;
+        if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
+        return self.rows.next();
+    }
+
+    pub fn close(self: *OpenRows) void {
+        const outer = self.enter();
+        defer self.pages.source = outer;
+        self.rows.close();
+        if (self.source == .lease) self.pages.releaseLease(self.source.lease);
+        self.source = .idle;
+    }
+
+    pub fn columns(self: *OpenRows, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.rows.columns(gpa);
+    }
+
+    /// Returns what the session was reading.
+    fn enter(self: *OpenRows) Pages.Source {
+        defer self.pages.source = self.source;
+        return self.pages.source;
     }
 };
 
@@ -1153,26 +1022,19 @@ pub const Database = struct {
     /// Used for all file, clock, lock and randomness operations. Must outlive the database.
     io: Io,
     allocator: Allocator,
-    pager: *Pager,
-    pool: *BufferPool,
-    /// The pages of `pool`, for the trees and indexes.
+    /// The file, shared with other sessions of this process.
+    storage: *Storage,
+    /// What this session reads and changes.
     pages: *Pages,
     catalog: Catalog,
     /// Arena for schema lookups — TableInfo allocated here is freed between
     /// exec calls. Avoids the analyzer needing to manage TableInfo lifetimes.
     schema_arena: std.heap.ArenaAllocator,
-    /// Optional WAL for transaction durability.
-    wal: ?*Wal = null,
-    /// Transaction manager for MVCC (shared across connections to same file).
-    tm: *TransactionManager,
-    /// Database file path (owned, for TM registry release on close).
-    db_path: []const u8,
-    /// Lock manager for row-level and table-level locking.
+    /// The rows that the transaction of this session has locked, for pg_locks. What keeps others
+    /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
-    /// Free space map for tracking available space per page.
-    fsm: FreeSpaceMap,
-    /// Auto-vacuum daemon for background dead tuple reclamation.
-    auto_vacuum: vacuum_mod.AutoVacuumDaemon,
+    /// See `OpenOptions.lock_timeout_ms`.
+    lock_timeout_ms: u32,
     /// Standby coordinator for hot standby read-only access on replicas.
     standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
@@ -1190,25 +1052,15 @@ pub const Database = struct {
     current_txn: ?TransactionContext = null,
     /// Serializes all SQL execution against this Database instance. Server mode
     /// shares one Database across per-connection threads (src/server/server.zig);
-    /// pool/catalog/schema_arena/tm.next_xid are not independently thread-safe,
+    /// pages/catalog/schema_arena are not independently thread-safe,
     /// so every entry point that touches them takes this lock. Not reentrant —
     /// internal recursive calls (triggers, COPY) must use the *Unlocked variants.
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
-    /// The pages in memory are neither those of the last commit nor those of the current
-    /// transaction, after more than one error of the disk. Every statement fails until the database
-    /// is opened again.
-    is_unusable: bool = false,
-    /// See `checkpointIfDue`.
-    next_checkpoint: u32 = checkpoint_interval,
 
-    /// With this many frames in the WAL, a commit copies them to the main file. As in SQLite: with
-    /// more, the WAL file grows and `open` after a crash takes longer. With less, more commits wait
-    /// for the two files.
-    const checkpoint_interval = 1000;
-
-    /// Open or create a database file.
+    /// Open or create a database file. One of an older version is brought to the current format:
+    /// see `upgrade.zig`.
     pub fn open(
         io: Io,
         allocator: Allocator,
@@ -1217,56 +1069,28 @@ pub const Database = struct {
     ) !Database {
         const guard: Uncancelable = .begin(io);
         defer guard.end();
-        // Initialize shared TM registry if not already done.
-        // IMPORTANT: Use page_allocator for the registry instead of the passed-in allocator
-        // to avoid conflicts with per-test testing.allocators. The map of the registry persists
-        // across multiple Database.open/close cycles, but testing.allocator expects all
-        // allocations to be freed when a test ends. Using page_allocator avoids this mismatch.
-        registry_mutex.lockUncancelable(io);
-        if (!registry_initialized) {
-            global_tm_registry = SharedTmRegistry.init(std.heap.page_allocator);
-            registry_initialized = true;
-        }
-        registry_mutex.unlock(io);
+        if (try upgrade.isOldFile(io, path)) try upgrade.run(io, allocator, path, opts);
+        return openCurrent(io, allocator, path, opts);
+    }
 
-        const pager = try allocator.create(Pager);
-        errdefer allocator.destroy(pager);
-        pager.* = try Pager.init(io, allocator, path, .{
+    /// Open or create a file of the current format.
+    pub fn openCurrent(
+        io: Io,
+        allocator: Allocator,
+        path: []const u8,
+        opts: OpenOptions,
+    ) !Database {
+        const storage: *Storage = try .open(io, allocator, path, .{
             .page_size = opts.page_size,
+            .cache_pages = opts.cache_size,
+            .is_durable = opts.wal_mode,
             .is_exclusive = opts.exclusive,
+            .write_back_pages = opts.write_back_pages,
         });
-        errdefer pager.deinit();
-
-        const is_new = pager.page_count <= 1;
-        const real_path = try realPath(io, allocator, pager, path);
-        errdefer allocator.free(real_path);
-
-        const wal_ptr = try openWal(allocator, pager, real_path, opts.wal_mode);
-        errdefer if (wal_ptr) |w| {
-            w.deinit();
-            allocator.destroy(w);
-        };
-
-        const pool = try allocator.create(BufferPool);
-        errdefer allocator.destroy(pool);
-        pool.* = try BufferPool.init(allocator, pager, opts.cache_size);
-        errdefer pool.deinit();
-        if (wal_ptr) |w| try pool.setWal(w);
+        errdefer storage.close(io);
         const pages = try allocator.create(Pages);
         errdefer allocator.destroy(pages);
-        pages.* = .ofPool(pool);
-
-        var cat = try Catalog.init(allocator, pages, is_new);
-        _ = &cat;
-        if (is_new) try pager.setTypedValues();
-        // The catalog can have repaired a file of v1.0.x. A statement that fails goes back to the
-        // last commit, so that has to include the repair.
-        if (wal_ptr != null) try pool.commit();
-
-        // Acquire shared TM for this database file path
-        const tm = try global_tm_registry.acquire(io, real_path);
-        errdefer _ = global_tm_registry.release(io, real_path);
-        tm.skipXidsBelow(io, if (pager.next_xid > 0) pager.next_xid else findNextXid(&cat));
+        pages.* = .ofStore(allocator, io, &storage.store);
 
         // Initialize ConfigManager with default parameters
         var config = ConfigManager.init(allocator);
@@ -1332,425 +1156,68 @@ pub const Database = struct {
             };
         }
 
-        var db: Database = .{
+        return .{
             .io = io,
             .allocator = allocator,
-            .pager = pager,
-            .pool = pool,
+            .storage = storage,
             .pages = pages,
-            .catalog = cat,
+            .catalog = .open(allocator, pages),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
-            .wal = wal_ptr,
-            .tm = tm,
-            .db_path = real_path,
             .lock_manager = LockManager.init(io, allocator),
-            .fsm = FreeSpaceMap.init(allocator, pager.page_size),
-            .auto_vacuum = vacuum_mod.AutoVacuumDaemon.init(allocator, opts.auto_vacuum),
+            .lock_timeout_ms = opts.lock_timeout_ms,
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
-        db.rebuildOldIndexes() catch |err| {
-            log.warn("cannot rebuild the indexes of an old file: {t}", .{err});
-            return err;
-        };
-        db.convertOldValues(10_000) catch |err| {
-            // The file is as it was. The next `open` tries again.
-            log.warn("cannot give the values of an old file their types: {t}", .{err});
-        };
-        return db;
     }
 
-    /// Rebuild the indexes of a file of v1.0.x, which had other keys. A lookup would miss rows
-    /// until then, so a file is not opened if that fails. It is as it was, and v1.0.x can read it.
-    fn rebuildOldIndexes(self: *Database) !void {
-        if (self.pager.format_version == page_mod.FORMAT_VERSION) return;
-        errdefer if (self.wal != null) self.discardChanges();
-        const failure_count = self.pool.failure_count;
-        const names = try self.catalog.listTables(self.allocator);
-        defer {
-            for (names) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-        for (names) |name| {
-            const table = try self.catalog.getTable(name);
-            defer table.deinit(self.allocator);
-            for (table.indexes) |index| try self.replaceIndex(&table, index, .keep_duplicates);
-            try self.addMissingIndexes(&table);
-            try self.refuseNullInPrimaryKey(name);
-        }
-        // Without a WAL, the header is written at once.
-        if (self.wal == null) try self.pool.flushAll();
-        if (self.hasPoolFailed(failure_count)) return error.StorageError;
-        try self.pager.setFormatVersion();
-        try self.commitWal();
-    }
-
-    /// v1.0.x made no index for UNIQUE after a column, and none for a key of several columns, so
-    /// that nothing kept these constraints.
-    fn addMissingIndexes(self: *Database, table: *const TableInfo) !void {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const wanted = try catalog_mod.constraintIndexes(
-            arena.allocator(),
-            table.columns,
-            table.table_constraints,
-        );
-        var indexes: std.ArrayList(catalog_mod.IndexInfo) = .empty;
-        for (wanted) |index| {
-            if (index.columnCount() > table_index.columnCountMax(self.pages)) {
-                log.warn("table {s}: too many columns to keep ({f}) unique", .{
-                    table.name, table.indexColumns(&index),
-                });
-                continue;
-            }
-            const is_there = for (table.indexes) |old| {
-                if (haveSameColumns(&old, &index) and isUniqueIndex(table, old)) break true;
-            } else false;
-            if (is_there) continue;
-            const missing = try self.emptyIndex(index);
-            try self.fillIndex(table, missing, .keep_duplicates);
-            try indexes.append(arena.allocator(), missing);
-        }
-        for (indexes.items) |index| {
-            const stored = try self.catalog.getTable(table.name);
-            defer stored.deinit(self.allocator);
-            try self.addIndexToTable(&stored, index);
-        }
-    }
-
-    /// v1.0.x let NULL into a PRIMARY KEY of several columns.
-    fn refuseNullInPrimaryKey(self: *Database, table_name: []const u8) !void {
-        const table = try self.catalog.getTable(table_name);
-        defer table.deinit(self.allocator);
-        const columns = try self.allocator.dupe(catalog_mod.ColumnInfo, table.columns);
-        defer self.allocator.free(columns);
-        for (table.table_constraints) |constraint| {
-            if (constraint != .primary_key) continue;
-            for (constraint.primary_key) |name| {
-                const place = table.columnIndex(name) orelse return error.InvalidSchemaData;
-                columns[place].flags.not_null = true;
-                self.checkNoNull(&table, place) catch |err| switch (err) {
-                    error.ConstraintViolation => log.warn(
-                        "table {s}: rows have NULL in {s}, which is in the PRIMARY KEY",
-                        .{ table.name, name },
-                    ),
-                    else => return err,
-                };
-            }
-        }
-        var altered = table;
-        altered.columns = columns;
-        try self.catalog.replaceTable(&altered);
-    }
-
-    fn haveSameColumns(a: *const catalog_mod.IndexInfo, b: *const catalog_mod.IndexInfo) bool {
-        if (a.columnCount() != b.columnCount()) return false;
-        for (0..a.columnCount()) |i| if (!b.hasColumn(a.columnAt(i))) return false;
-        return true;
-    }
-
-    /// Give the values in a file of v1.0.x the types of their columns.
+    /// Close the database. A transaction that is still open is taken back.
     ///
-    /// It stored what a statement gave: the text '2024-01-31' in a DATE column, 5 in a REAL column
-    /// and '12' in an INTEGER column. A comparison or an index lookup would not find them now. A
-    /// value stays as it is if it would lose something, such as 1.6 or 'abc' in an INTEGER column.
-    ///
-    /// A transaction converts so many rows at most, so that a big table fits into memory.
-    fn convertOldValues(self: *Database, rows_max: usize) !void {
-        if (self.pager.has_typed_values) return;
-        const names = try self.catalog.listTables(self.allocator);
-        defer {
-            for (names) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-        for (names) |name| {
-            const table = try self.catalog.getTable(name);
-            defer table.deinit(self.allocator);
-            for (table.columns) |column| {
-                if (!column.flags.has_default or column.default_expr.len > 0) continue;
-                log.warn("table {s}: the DEFAULT of column {s} is lost, new rows have NULL. " ++
-                    "ALTER TABLE ... ALTER COLUMN ... SET DEFAULT gives it a new one", .{
-                    name,
-                    column.name,
-                });
-            }
-            const counts = try self.convertTable(&table, rows_max);
-            if (counts.converted > 0) {
-                log.info("table {s}: {d} rows have the types of their columns now", .{
-                    name,
-                    counts.converted,
-                });
-            }
-            if (counts.left > 0) {
-                log.warn("table {s}: {d} values do not fit the type of their column. " ++
-                    "typeof(column) finds them", .{ name, counts.left });
-            }
-        }
-        try self.pager.setTypedValues();
-        try self.commitWal();
-    }
-
-    const ConversionCounts = struct { converted: usize = 0, left: usize = 0 };
-
-    fn convertTable(
-        self: *Database,
-        table: *const catalog_mod.TableInfo,
-        rows_max: usize,
-    ) !ConversionCounts {
-        var counts: ConversionCounts = .{};
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        var next_key: std.ArrayList(u8) = .empty;
-        defer next_key.deinit(self.allocator);
-        while (true) {
-            _ = arena.reset(.retain_capacity);
-            _ = try self.execSQLUnlocked("BEGIN");
-            errdefer self.rollbackTransaction() catch self.finishAborted();
-            const first_key = next_key.items;
-            const gpa = arena.allocator();
-            const updates = try self.collectConversions(gpa, table, first_key, rows_max);
-            for (updates.items) |update| {
-                const is_unique = try self.convertRow(table, update);
-                if (!is_unique) {
-                    // There is another row with the converted value. Convert the other columns.
-                    counts.left += 1;
-                    const rest = try self.withoutUniqueColumns(gpa, table, update);
-                    if (!try self.convertRow(table, rest)) continue;
-                }
-                counts.converted += 1;
-            }
-            counts.left += updates.left;
-            next_key.clearRetainingCapacity();
-            if (updates.next_key) |key| try next_key.appendSlice(self.allocator, key);
-            _ = try self.execSQLUnlocked("COMMIT");
-            if (updates.next_key == null) return counts;
-        }
-    }
-
-    /// False if a unique index has another row with a value of this one. Then nothing is changed.
-    fn convertRow(
-        self: *Database,
-        table: *const catalog_mod.TableInfo,
-        update: RowUpdate,
-    ) !bool {
-        const mark = self.undoMark();
-        try self.updateRow(table, update);
-        self.indexUpdatedRow(table, update) catch |err| {
-            if (err != error.UniqueConstraintViolation) return err;
-            try self.undoTo(mark);
-            return false;
-        };
-        return true;
-    }
-
-    fn withoutUniqueColumns(
-        self: *Database,
-        gpa: Allocator,
-        table: *const catalog_mod.TableInfo,
-        update: RowUpdate,
-    ) !RowUpdate {
-        const new_values = try gpa.dupe(Value, update.new_values);
-        for (table.indexes) |index| {
-            if (!isUniqueIndex(table, index)) continue;
-            for (0..index.columnCount()) |i| {
-                new_values[index.columnAt(i)] = update.old_values[index.columnAt(i)];
-            }
-        }
-        var rest = update;
-        rest.new_values = new_values;
-        rest.new_data = try self.encodeRow(gpa, update.new_header, new_values);
-        return rest;
-    }
-
-    const Conversions = struct {
-        items: []const RowUpdate,
-        /// How many values cannot be converted.
-        left: usize,
-        /// Where the next transaction goes on. Null at the end of the table.
-        next_key: ?[]const u8,
-    };
-
-    fn collectConversions(
-        self: *Database,
-        gpa: Allocator,
-        table: *const catalog_mod.TableInfo,
-        first_key: []const u8,
-        rows_max: usize,
-    ) !Conversions {
-        var updates: std.ArrayList(RowUpdate) = .empty;
-        var left: usize = 0;
-        var scan: RowScan = undefined;
-        try scan.init(self, table);
-        defer scan.deinit();
-        if (first_key.len > 0) try scan.cursor.seek(first_key);
-        while (try scan.next()) |stored| {
-            if (updates.items.len == rows_max) {
-                const key = try gpa.dupe(u8, stored.key);
-                return .{ .items = updates.items, .left = left, .next_key = key };
-            }
-            if (haveTypesOf(stored.values, table.columns)) continue;
-
-            const old_values = try gpa.alloc(Value, stored.values.len);
-            for (old_values, stored.values) |*to, from| to.* = try from.dupe(gpa);
-            const new_values = try gpa.dupe(Value, old_values);
-            const left_before = left;
-            var converted_count: usize = 0;
-            for (table.columns, new_values) |*column, *value| {
-                if (cast.isOfType(value.*, column.column_type)) continue;
-                if (try cast.withoutLoss(gpa, value.*, .ofColumn(column))) |converted| {
-                    value.* = converted;
-                    converted_count += 1;
-                } else left += 1;
-            }
-            if (converted_count == 0) {
-                assert(left > left_before);
-                continue;
-            }
-            const header = try self.newRowHeader();
-            try updates.append(gpa, .{
-                .key = try gpa.dupe(u8, stored.key),
-                .old_data = try gpa.dupe(u8, stored.data),
-                .old_values = old_values,
-                .new_data = try self.encodeRow(gpa, header, new_values),
-                .new_values = new_values,
-                .new_header = header,
-            });
-        }
-        return .{ .items = updates.items, .left = left, .next_key = null };
-    }
-
-    fn haveTypesOf(values: []const Value, columns: []const catalog_mod.ColumnInfo) bool {
-        for (values, columns) |value, column| {
-            if (!cast.isOfType(value, column.column_type)) return false;
-        }
-        return true;
-    }
-
-    /// The one name that the open file has for all who use it. The WAL file is next to it: opened
-    /// through a symbolic link, or after the working directory has changed, the database has to
-    /// find the same one. Caller frees it.
-    fn realPath(io: Io, allocator: Allocator, pager: *const Pager, path: []const u8) ![]const u8 {
-        if (pager.backing == .memory) return allocator.dupe(u8, path);
-        var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-        const length = Io.Dir.cwd().realPathFile(io, path, &buffer) catch |err| {
-            // Not every system can tell. The name is good as long as nobody uses another one.
-            log.debug("no real path for {s}: {t}", .{ path, err });
-            return allocator.dupe(u8, path);
-        };
-        return allocator.dupe(u8, buffer[0..length]);
-    }
-
-    /// The WAL of the database, or null without `wal_mode`.
-    ///
-    /// An earlier process can have left a WAL file with commits that are not in the main file. They
-    /// belong to the database in any mode.
-    fn openWal(allocator: Allocator, pager: *Pager, path: []const u8, wal_mode: bool) !?*Wal {
-        if (pager.backing == .memory) return null;
-
-        const w = try allocator.create(Wal);
-        errdefer allocator.destroy(w);
-        w.* = try Wal.init(pager.io, allocator, path, pager.page_size);
-        errdefer w.deinit();
-        if (pager.is_new and w.hasCommits()) try w.setAsideOrphan();
-        if (wal_mode) {
-            // The first commit has only the pages that it changed. The others must not depend on
-            // whether the process that wrote them has flushed them: without a WAL, none does.
-            try pager.sync();
-            return w;
-        }
-
-        try w.checkpoint(pager);
-        w.deleteFile() catch |err| log.warn("cannot delete {s}: {t}", .{ w.wal_path, err });
-        w.deinit();
-        allocator.destroy(w);
-        return null;
-    }
-
-    /// Close the database, flushing all dirty pages.
-    ///
-    /// With a WAL, everything that a statement has reported as committed is on the disk before
-    /// this. If the main file cannot be written now, the WAL file keeps it for the next `open`.
+    /// Everything that a statement has reported as committed is on the disk before this. If the
+    /// file cannot be written now, `<path>-wal` keeps it for the next `open`.
     pub fn close(self: *Database) void {
-        // A transaction that is still open ends here. Its changes are in the pages already.
-        if (self.current_txn != null) {
-            self.rollbackTransaction() catch self.finishAborted();
-        }
-
-        self.auto_vacuum.deinit();
+        self.finishTransaction();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
-        self.fsm.deinit();
-        // Release shared TM. The last connection gives back the reserved XIDs that no transaction
-        // got (see `reserveXid`).
-        if (global_tm_registry.release(self.io, self.db_path)) |next_xid| {
-            if (next_xid != self.pager.next_xid) self.pager.setNextXid(next_xid) catch {};
-        }
-        self.allocator.free(self.db_path);
         self.config.deinit();
         self.schema_arena.deinit();
-
-        // Checkpoint WAL before closing — writes committed pages to main DB
-        if (self.wal) |w| {
-            if (!self.is_unusable) self.commitWal() catch |err| {
-                // Only the reserved XIDs from above: they stay unused.
-                log.warn("cannot give back transaction IDs of {s}: {t}", .{ w.wal_path, err });
-            };
-            w.checkpoint(self.pager) catch |err| {
-                log.warn("{s} still has changes for the next open: {t}", .{ w.wal_path, err });
-            };
-            // A replica counts its position from the checkpoints in the header of the file.
-            const is_replicated = w.min_retained_lsn_fn != null;
-            if (!w.hasCommits() and !w.hasPending() and !is_replicated) w.deleteFile() catch |err| {
-                log.warn("cannot delete {s}: {t}", .{ w.wal_path, err });
-            };
-        }
-
-        self.pool.deinit();
-        if (self.wal) |w| {
-            w.deinit();
-            self.allocator.destroy(w);
-        }
-        self.pager.deinit();
+        self.pages.deinit();
         self.allocator.destroy(self.pages);
-        self.allocator.destroy(self.pool);
-        self.allocator.destroy(self.pager);
+        self.storage.close(self.io);
     }
 
     // ── Backup ─────────────────────────
 
     /// Write a copy of the database to a new file at `path`. When this returns, the copy is on the
-    /// disk. It has everything that was committed.
+    /// disk. It has everything that was committed when the call began. Other sessions can go on
+    /// meanwhile.
     ///
-    /// Copying the file by other means misses what is only in memory or in the WAL file.
+    /// Copying the file by other means misses what is only in `<path>-wal`.
     pub fn backup(self: *Database, path: []const u8) !void {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
         if (self.current_txn != null) return error.TransactionInProgress;
-        if (self.is_unusable) return error.StorageError;
-
-        if (self.wal) |w| {
-            try self.commitWal();
-            try w.checkpoint(self.pager);
-        } else {
-            try self.pool.flushAll();
-        }
 
         const cwd = Io.Dir.cwd();
-        const wal_path = try std.fmt.allocPrint(self.allocator, "{s}-wal", .{path});
-        defer self.allocator.free(wal_path);
-        if (cwd.access(self.io, wal_path, .{})) |_| {
-            // It would be applied to the copy.
-            return error.PathAlreadyExists;
-        } else |err| if (err != error.FileNotFound) return err;
-
-        const file = try cwd.createFile(self.io, path, .{ .exclusive = true });
-        errdefer cwd.deleteFile(self.io, path) catch {};
-        defer file.close(self.io);
-        try self.pager.copyTo(file);
-        try file.sync(self.io);
-        try wal_mod.syncDirectoryOf(self.io, path);
+        const log_path = try std.fmt.allocPrint(self.allocator, "{s}-wal", .{path});
+        defer self.allocator.free(log_path);
+        for ([_][]const u8{ path, log_path }) |taken| {
+            // A log would be applied to the copy.
+            if (cwd.statFile(self.io, taken, .{})) |found| {
+                return if (found.kind == .directory and taken.ptr == path.ptr)
+                    error.IsDir
+                else
+                    error.PathAlreadyExists;
+            } else |err| if (err != error.FileNotFound) return err;
+        }
+        const lease = try self.pages.newestLease();
+        defer self.pages.releaseLease(lease);
+        const directory = std.fs.path.dirname(path) orelse ".";
+        // Without `iterate`, some systems give a handle that cannot be synced.
+        const dir = try cwd.openDir(self.io, directory, .{ .iterate = true });
+        defer dir.close(self.io);
+        try lease.snapshot.copy_to(self.io, dir, std.fs.path.basename(path), .fsync);
     }
 
     // ── Exclusive Use ──────────────────────
@@ -1826,6 +1293,9 @@ pub const Database = struct {
 
     /// Unlocked implementation of prepare, for callers that hold exec_mutex.
     fn prepareUnlocked(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
+        var scope = self.enter();
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
         // Create arena for AST (will be owned by PreparedStatement)
         const arena = try allocator.create(AstArena);
         arena.* = AstArena.init(allocator);
@@ -1909,6 +1379,7 @@ pub const Database = struct {
         @memset(bound_flags, false);
 
         return PreparedStatement{
+            .access = accessOf(&stmt),
             .db = self,
             .allocator = allocator,
             .template_arena = arena,
@@ -1940,6 +1411,9 @@ pub const Database = struct {
         sql: []const u8,
         given: []const cast.Target,
     ) EngineError!typing.Description {
+        var scope = self.enter();
+        defer self.leave(&scope);
+        try self.startStatement(&scope, .read);
         const gpa = arena.allocator();
         var parser = Parser.init(gpa, sql, arena) catch return EngineError.ParseError;
         const stmt = (parser.parseOnlyStatement() catch return EngineError.ParseError) orelse
@@ -1999,6 +1473,7 @@ pub const Database = struct {
         self: *Database,
         execution_arena: *AstArena,
         plan: LogicalPlan,
+        access: Access,
         params: []const ?Value,
     ) EngineError!QueryResult {
         // The plan stays as it is for the next execution.
@@ -2013,12 +1488,16 @@ pub const Database = struct {
             else
                 EngineError.ExecutionError;
         };
+        var scope = self.enter();
+        defer self.leave(&scope);
+        self.startStatement(&scope, access) catch |err| {
+            execution_arena.deinit();
+            self.allocator.destroy(execution_arena);
+            return err;
+        };
+        self.setStatementContext();
         // Pass execution_arena to executor — it will be freed in executor's defer block
-        const failure_count = self.pool.failure_count;
-        return self.finishStatement(
-            self.executePlan(execution_arena, substituted_plan),
-            failure_count,
-        );
+        return self.finishStatement(&scope, self.executePlan(execution_arena, substituted_plan));
     }
 
     /// Puts the values of parameters in their places.
@@ -2046,480 +1525,306 @@ pub const Database = struct {
         }
     };
 
-    // ── Transaction Management ─────────────────────
+    // ── Transactions ─────────────────────
 
     /// Begin an explicit transaction with the given isolation level.
     pub fn beginTransaction(self: *Database, isolation: IsolationLevel) EngineError!void {
         // Already in a transaction
         if (self.current_txn != null) return EngineError.TransactionError;
-        if (self.is_unusable) return EngineError.StorageError;
 
-        const xid = self.tm.begin(self.io, isolation) catch return EngineError.TransactionError;
-        self.reserveXid(xid) catch {
-            self.tm.abort(self.io, xid) catch {};
-            return EngineError.StorageError;
-        };
-        self.current_txn = .{
-            .xid = xid,
-            .isolation = isolation,
-            .allocator = self.allocator,
-        };
+        var txn: TransactionContext = .{ .allocator = self.allocator, .isolation = isolation };
+        if (isolation != .read_committed) txn.lease = try self.newestLease();
+        self.current_txn = txn;
         self.setTransactionTime();
+    }
 
-        // For REPEATABLE READ / SERIALIZABLE, take snapshot at BEGIN time
-        if (isolation != .read_committed) {
-            const snap = self.tm.getSnapshot(self.io, xid) catch
-                return EngineError.TransactionError;
-            self.current_txn.?.snapshot = snap;
+    /// Begin a transaction that changes the database by other means than SQL.
+    pub fn beginWriting(self: *Database) EngineError!void {
+        try self.beginTransaction(.read_committed);
+        errdefer self.finishTransaction();
+        try self.startWriting();
+    }
+
+    fn newestLease(self: *Database) EngineError!*Lease {
+        return self.pages.newestLease() catch |err| storageError(err);
+    }
+
+    /// Lets the current transaction change pages. Only one session can at a time, so this waits
+    /// for the transaction of another one to end. The caller sets the source of the pages.
+    pub fn startWriting(self: *Database) EngineError!void {
+        const txn = &self.current_txn.?;
+        assert(txn.xid == 0);
+        self.pages.source = .idle; // That is the new transaction, once it has begun.
+        const timeout: Io.Duration = .fromMilliseconds(self.lock_timeout_ms);
+        self.pages.begin(.{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err|
+            return if (err == error.Timeout) EngineError.LockConflict else storageError(err);
+        errdefer self.pages.rollback();
+        if (txn.lease) |lease| {
+            // What the transaction has read may not hold any more.
+            if (!self.pages.isBasedOn(lease)) return EngineError.SerializationFailure;
         }
+        const xid = self.storage.takeTransactionId(self.pages) catch |err| return storageError(err);
+        for (txn.savepoints.items) |*savepoint| {
+            savepoint.number = try self.newSavepoint();
+        }
+        if (txn.lease) |lease| self.pages.releaseLease(lease);
+        txn.lease = null;
+        txn.xid = xid;
     }
 
-    /// Make sure that no later user of the file assigns `xid` again: to them, a row with a higher
-    /// ID than their own belongs to a transaction that has not happened yet.
+    /// Commit the current transaction. Its changes are durable when this returns.
     ///
-    /// XIDs are reserved in blocks, so that only a few transactions write the header. After a
-    /// crash the rest of the block stays unused.
-    fn reserveXid(self: *Database, xid: u32) !void {
-        const block_size = 1024;
-        if (xid < self.pager.next_xid) return;
-
-        try self.pager.setNextXid(@min(xid +| block_size, mvcc_mod.MAX_XID + 1));
-    }
-
-    /// Commit the current transaction. With a WAL, its changes are durable when this returns.
-    ///
-    /// After `StorageError`, `OutOfMemory` or `SerializationFailure`, the transaction has ended and
-    /// none of its changes are left. `TransactionError` means the same if a statement of the
-    /// transaction could not be taken back before.
+    /// After an error the transaction has ended and none of its changes are left.
+    /// `TransactionError` means that a statement of the transaction could not be taken back before.
     pub fn commitTransaction(self: *Database) EngineError!void {
         const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
-        if (txn.is_failed or self.is_unusable) {
-            self.rollbackTransaction() catch self.finishAborted();
-            return if (txn.is_failed) EngineError.TransactionError else EngineError.StorageError;
-        }
-
-        // The changes have to be durable before another transaction can see them. After that, the
-        // commit must not fail any more.
-        self.tm.checkCommit(self.io, txn.xid) catch |err| return self.failCommit(err);
-        self.commitWal() catch |err| {
-            self.finishAborted();
-            return err;
+        defer self.finishTransaction();
+        if (txn.is_failed) return EngineError.TransactionError;
+        if (!self.pages.is_writing) return;
+        self.pages.commit() catch |err| {
+            log.warn("commit failed: {t}", .{err});
+            return storageError(err);
         };
-
-        // For RR/SERIALIZABLE: tm.commit() frees the snapshot in TransactionManager,
-        // so clear our copy first to prevent double-free in ctx.deinit().
-        if (txn.isolation != .read_committed) {
-            self.current_txn.?.snapshot = null;
-        }
-        // TransactionManager.commit() handles SSI check and finishTransaction internally
-        self.tm.commit(self.io, txn.xid) catch |err| return self.failCommit(err);
-        self.lock_manager.releaseAllLocks(txn.xid);
-        // Clean up savepoints and other transaction resources
-        self.current_txn.?.deinit();
-        self.current_txn = null;
-
-        // Record commit for auto-vacuum and trigger if thresholds exceeded
-        self.auto_vacuum.recordCommit();
-        self.runAutoVacuumIfNeeded();
-    }
-
-    fn failCommit(self: *Database, err: anyerror) EngineError {
-        if (err != error.SerializationFailure) return EngineError.TransactionError;
-        // Serialization failure — abort instead of commit
-        self.rollbackTransaction() catch self.finishAborted();
-        return EngineError.SerializationFailure;
     }
 
     /// Rollback the current transaction.
-    ///
-    /// Without a WAL, its changes can be impossible to take back, for example because the disk is
-    /// full. Then the transaction stays open and the call can be repeated.
     pub fn rollbackTransaction(self: *Database) EngineError!void {
         if (self.current_txn == null) return EngineError.NoActiveTransaction;
-        if (self.is_unusable) return self.finishAborted();
-        const failure_count = self.pool.failure_count;
-        // Replay undo log to physically revert all mutations (issue #125 step 8/8)
-        if (self.undoTo(0)) {
-            if (self.hasPoolFailed(failure_count)) self.discardChanges();
-            // Not `Wal.rollback`: a schema change stays, and it is in the same pages.
-            self.commitWal() catch |err| {
-                // Now it is gone too, but so are the changes of the transaction.
-                log.warn("a ROLLBACK went back to the last commit: {t}", .{err});
-            };
-        } else |err| {
-            if (self.wal == null) return err;
-            self.discardChanges();
-        }
-        self.finishAborted();
+        self.finishTransaction();
     }
 
-    /// Forget the current transaction and mark it as aborted. Its changes are not taken back.
-    fn finishAborted(self: *Database) void {
+    /// Forget the current transaction. What it has not committed is taken back.
+    pub fn finishTransaction(self: *Database) void {
         const txn = &(self.current_txn orelse return);
-        self.lock_manager.releaseAllLocks(txn.xid);
-        // For RR/SERIALIZABLE: tm.abort() frees the snapshot in TransactionManager,
-        // so clear our copy first to prevent double-free in ctx.deinit().
-        if (txn.isolation != .read_committed) txn.snapshot = null;
-        self.tm.abort(self.io, txn.xid) catch {};
-        txn.deinit();
+        if (self.pages.is_writing) self.pages.rollback();
+        self.lock_manager.releaseAllLocks(@truncate(txn.xid));
+        txn.deinit(self.pages);
         self.current_txn = null;
-    }
-
-    // ── Savepoint Management ─────────────────────
-
-    /// Create a named savepoint within the current transaction.
-    pub fn createSavepoint(self: *Database, name: []const u8) EngineError!void {
-        var txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
-        const alloc = txn.allocator orelse return EngineError.TransactionError;
-        if (txn.is_failed) return EngineError.TransactionError;
-
-        // Get current CID to save the transaction's command position
-        const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
-            return EngineError.TransactionError;
-
-        // Duplicate the name for ownership
-        const owned_name = alloc.dupe(u8, name) catch return EngineError.OutOfMemory;
-
-        // If savepoint with same name exists, replace it
-        for (txn.savepoints.items, 0..) |*sp, idx| {
-            if (std.mem.eql(u8, sp.name, name)) {
-                alloc.free(sp.name);
-                txn.savepoints.items[idx] = .{
-                    .name = owned_name,
-                    .cid = cid,
-                    .undo_len = txn.undo_log.items.len,
-                };
-                return;
-            }
-        }
-
-        txn.savepoints.append(
-            alloc,
-            .{ .name = owned_name, .cid = cid, .undo_len = txn.undo_log.items.len },
-        ) catch return EngineError.OutOfMemory;
-    }
-
-    /// Release a savepoint (discard it, merging into parent transaction).
-    pub fn releaseSavepoint(self: *Database, name: []const u8) EngineError!void {
-        var txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
-        const alloc = txn.allocator orelse return EngineError.TransactionError;
-
-        // Find the savepoint
-        for (txn.savepoints.items, 0..) |sp, idx| {
-            if (std.mem.eql(u8, sp.name, name)) {
-                alloc.free(sp.name);
-                _ = txn.savepoints.orderedRemove(idx);
-                return;
-            }
-        }
-        return EngineError.SavepointNotFound;
-    }
-
-    /// Rollback to a named savepoint, undoing commands issued after it.
-    pub fn rollbackToSavepoint(self: *Database, name: []const u8) EngineError!void {
-        var txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
-        const alloc = txn.allocator orelse return EngineError.TransactionError;
-
-        // Find the savepoint
-        var found_idx: ?usize = null;
-        for (txn.savepoints.items, 0..) |sp, idx| {
-            if (std.mem.eql(u8, sp.name, name)) {
-                found_idx = idx;
-                break;
-            }
-        }
-        const idx = found_idx orelse return EngineError.SavepointNotFound;
-        const saved_cid = txn.savepoints.items[idx].cid;
-        const saved_undo_len = txn.savepoints.items[idx].undo_len;
-
-        // Remove all savepoints created after this one (nested savepoints above are discarded)
-        while (txn.savepoints.items.len > idx + 1) {
-            if (txn.savepoints.pop()) |removed| {
-                alloc.free(removed.name);
-            }
-        }
-
-        // Reset the CID to the savepoint's value, effectively making
-        // commands issued after the savepoint invisible within this transaction's
-        // visibility rules (cid-based filtering in isTupleVisible).
-        self.tm.resetCid(self.io, txn.xid, saved_cid) catch return EngineError.TransactionError;
-
-        // Physically revert mutations after the savepoint. This ensures that rolled-back rows
-        // are actually removed from storage, not just hidden by visibility rules.
-        const failure_count = self.pool.failure_count;
-        errdefer self.failTransaction();
-        try self.undoTo(saved_undo_len);
-        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
-        txn.is_failed = false;
-    }
-
-    /// Whether the pages do not fit together since the pool had `failure_count`. Without a WAL
-    /// there are no others to go back to, so the answer would not help.
-    fn hasPoolFailed(self: *const Database, failure_count: u64) bool {
-        return self.wal != null and self.pool.failure_count != failure_count;
-    }
-
-    /// Whether a statement that failed with `err` can have left more behind than the undo log takes
-    /// back. That is about rows, and cannot repair a tree that was left in the middle of a split.
-    fn isBeyondUndo(self: *const Database, err: anyerror, failure_count: u64) bool {
-        if (self.hasPoolFailed(failure_count)) return true;
-        // DDL reports `StorageError` also where it ran out of memory.
-        return self.wal != null and (err == error.OutOfMemory or err == error.StorageError);
     }
 
     /// Let the current transaction accept nothing but its end.
     fn failTransaction(self: *Database) void {
         const txn = &self.current_txn.?;
         txn.is_failed = true;
-        if (self.wal == null) return;
-        self.discardChanges();
-        txn.forgetChanges();
+        txn.forgetSavepoints(0);
+        if (self.pages.is_writing) self.pages.rollback();
     }
 
-    /// Record an undo entry for physical rollback (issue #125 fix).
-    /// No-op if no active transaction. Dupes all buffers for ownership.
-    pub fn recordUndo(
-        self: *Database,
-        table_name: []const u8,
-        row_key: []const u8,
-        before_data: ?[]const u8,
-        after_data: ?[]const u8,
-    ) !void {
-        var txn = &(self.current_txn orelse return);
-        const alloc = txn.allocator orelse return;
+    // ── Savepoints ─────────────────────
 
-        const undo_record = UndoRecord{
-            .table_name = try alloc.dupe(u8, table_name),
-            .row_key = try alloc.dupe(u8, row_key),
-            .before_data = if (before_data) |bd| try alloc.dupe(u8, bd) else null,
-            .after_data = if (after_data) |ad| try alloc.dupe(u8, ad) else null,
+    /// Create a named savepoint within the current transaction. It hides one with the same name
+    /// until it is released.
+    pub fn createSavepoint(self: *Database, name: []const u8) EngineError!void {
+        const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
+        if (txn.is_failed) return EngineError.TransactionError;
+
+        try txn.savepoints.ensureUnusedCapacity(txn.allocator, 1);
+        const owned_name = try txn.allocator.dupe(u8, name);
+        errdefer txn.allocator.free(owned_name);
+        const number: ?u32 = if (self.pages.is_writing) try self.newSavepoint() else null;
+        txn.savepoints.appendAssumeCapacity(.{ .name = owned_name, .number = number });
+    }
+
+    /// Release a savepoint and the ones after it: their changes belong to the transaction now, or
+    /// to the savepoint before.
+    pub fn releaseSavepoint(self: *Database, name: []const u8) EngineError!void {
+        const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
+        const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
+        if (txn.savepoints.items[place].number) |number| self.pages.releaseSavepoint(number);
+        txn.forgetSavepoints(place);
+    }
+
+    /// Rollback to a named savepoint, undoing commands issued after it. The savepoint stays.
+    pub fn rollbackToSavepoint(self: *Database, name: []const u8) EngineError!void {
+        const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
+        const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
+        if (txn.savepoints.items[place].number) |number| try self.takeBackTo(number);
+        txn.forgetSavepoints(place + 1);
+    }
+
+    pub fn newSavepoint(self: *Database) EngineError!u32 {
+        return self.pages.savepoint() catch |err| storageError(err);
+    }
+
+    /// Take back what has changed since a savepoint, which stays.
+    pub fn takeBackTo(self: *Database, number: u32) EngineError!void {
+        self.pages.rollbackTo(number) catch |err| {
+            log.warn("cannot go back to a savepoint: {t}", .{err});
+            self.failTransaction();
+            return storageError(err);
         };
-        try txn.undo_log.append(alloc, undo_record);
     }
 
-    /// The position in the undo log to give to `undoTo` when what follows has to be taken back.
-    fn undoMark(self: *const Database) usize {
-        return if (self.current_txn) |txn| txn.undo_log.items.len else 0;
-    }
+    // ── Statements ─────────────────────
 
-    /// Take back what the current transaction changed since `mark`. The transaction stays open.
-    fn undoTo(self: *Database, mark: usize) EngineError!void {
-        const txn = &(self.current_txn orelse return);
-        self.replayUndoTo(txn, mark) catch |err| return switch (err) {
-            error.OutOfMemory => EngineError.OutOfMemory,
-            else => EngineError.StorageError,
+    /// What a statement does with the pages of the database.
+    const Access = enum {
+        none,
+        read,
+        /// SELECT ... FOR UPDATE: nobody else may change anything until the transaction ends. The
+        /// transaction gets its ID as well.
+        lock,
+        write,
+    };
+
+    /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
+    /// inside another one has a scope of its own.
+    const Scope = struct {
+        /// What the statement around this one reads.
+        outer_source: Pages.Source,
+        failure_count: u64,
+        access: Access = .none,
+        /// Only this statement reads it.
+        lease: ?*Lease = null,
+        /// The statement is a transaction of its own.
+        is_transaction: bool = false,
+        /// To take back the statement alone.
+        savepoint: ?u32 = null,
+    };
+
+    fn enter(self: *Database) Scope {
+        return .{
+            .outer_source = self.pages.source,
+            .failure_count = self.pages.failure_count,
         };
     }
 
-    /// Replay undo log from the end down to a watermark, physically reverting changes.
-    /// Used for ROLLBACK, ROLLBACK TO SAVEPOINT (watermark from Savepoint.undo_len) and for a
-    /// statement or row that failed.
-    ///
-    /// After an error the log is still complete, and replaying it again is safe.
-    pub fn replayUndoTo(self: *Database, txn: *TransactionContext, watermark: usize) !void {
-        const alloc = txn.allocator orelse return;
-        if (txn.undo_log.items.len <= watermark) return;
-        const records = txn.undo_log.items[watermark..];
-
-        var rest = records;
-        while (rest.len > 0) {
-            const run = lastTableRecords(rest);
-            try self.undoRows(run);
-            rest.len -= run.len;
-        }
-        // Index entries wait until all rows are back: rows may have handed a unique value on to
-        // each other, and then the entry of the first one needs that of the last one to be gone.
-        rest = records;
-        while (rest.len > 0) {
-            const run = lastTableRecords(rest);
-            try self.undoIndexEntries(run);
-            rest.len -= run.len;
-        }
-
-        for (records) |record| record.deinit(alloc);
-        txn.undo_log.shrinkRetainingCapacity(watermark);
+    fn leave(self: *Database, scope: *Scope) void {
+        self.pages.source = scope.outer_source;
+        if (scope.lease) |lease| self.pages.releaseLease(lease);
+        scope.lease = null;
     }
 
-    /// The records at the end of `records` that belong to the same table.
-    fn lastTableRecords(records: []const UndoRecord) []const UndoRecord {
-        assert(records.len > 0);
-        const table_name = records[records.len - 1].table_name;
-        var start = records.len - 1;
-        while (start > 0 and std.mem.eql(u8, records[start - 1].table_name, table_name)) {
-            start -= 1;
-        }
-        return records[start..];
-    }
-
-    /// Put the rows of one table back, newest change first, and remove the index entries that
-    /// the changes added.
-    fn undoRows(self: *Database, records: []const UndoRecord) !void {
-        var table_info = self.catalog.getTable(records[0].table_name) catch |err| switch (err) {
-            error.TableNotFound => return, // DROP TABLE takes effect even if it is rolled back.
-            else => return err,
-        };
-        defer table_info.deinit(self.allocator);
-
-        var tree = BTree.init(self.pages, table_info.data_root_page_id);
-        var i = records.len;
-        while (i > 0) {
-            i -= 1;
-            const record = records[i];
-            if (record.after_data) |after_data| {
-                try self.undoIndexEntriesOfRow(&table_info, record.row_key, after_data, .remove);
-            }
-            tree.delete(record.row_key) catch |err| {
-                if (err != error.KeyNotFound) return err;
-            };
-            if (record.before_data) |before_data| try tree.insert(record.row_key, before_data);
-        }
-    }
-
-    /// Add the index entries of the rows that `undoRows` has put back.
-    fn undoIndexEntries(self: *Database, records: []const UndoRecord) !void {
-        var table_info = self.catalog.getTable(records[0].table_name) catch |err| switch (err) {
-            error.TableNotFound => return,
-            else => return err,
-        };
-        defer table_info.deinit(self.allocator);
-        if (table_info.indexes.len == 0) return;
-
-        var tree = BTree.init(self.pages, table_info.data_root_page_id);
-        for (records) |record| {
-            const before_data = record.before_data orelse continue;
-            // A row that changed several times has a record per change, and only the oldest one
-            // holds what is in the table again.
-            const row_data = try tree.get(self.allocator, record.row_key) orelse continue;
-            defer self.allocator.free(row_data);
-            if (!std.mem.eql(u8, row_data, before_data)) continue;
-
-            try self.undoIndexEntriesOfRow(&table_info, record.row_key, before_data, .restore);
-        }
-    }
-
-    /// Remove or add the index entries of one row for `replayUndoTo`.
-    ///
-    /// An index that cannot be changed is no reason to stop: the rows matter more, and REINDEX
-    /// can repair an index from them.
-    fn undoIndexEntriesOfRow(
-        self: *Database,
-        table_info: *const catalog_mod.TableInfo,
-        row_key: []const u8,
-        row_data: []const u8,
-        action: enum { remove, restore },
-    ) !void {
-        if (table_info.indexes.len == 0) return;
-        const row = try readRow(self.allocator, table_info, row_data);
-        defer row.deinit(self.allocator);
-
-        for (table_info.indexes) |idx| {
-            const result = switch (action) {
-                .remove => self.deleteIndexEntry(idx, row.values, row_key),
-                .restore => self.replaceIndexEntry(table_info, idx, row, row_key),
-            };
-            result catch |err| {
-                log.warn("the index on {s} ({f}) needs a REINDEX after a rollback: {t}", .{
-                    table_info.name, table_info.indexColumns(&idx), err,
-                });
-            };
-        }
-    }
-
-    /// Add the entry of a row to an index. If the row has one already, it is replaced.
-    fn replaceIndexEntry(
-        self: *Database,
-        table_info: *const catalog_mod.TableInfo,
-        idx: catalog_mod.IndexInfo,
-        row: StoredRow,
-        row_key: []const u8,
-    ) !void {
-        try self.deleteIndexEntry(idx, row.values, row_key);
-        try self.insertIndexEntry(table_info, idx, row.values, row_key, row.header);
-    }
-
-    /// Get MVCC context for the current statement.
-    /// If `ops` is provided, RC snapshots are stored in `ops.rc_snapshot` for cleanup.
-    /// If `ops` is null (UPDATE/DELETE), the caller must free the snapshot.
-    fn getMvccContext(self: *Database) EngineError!?MvccContext {
-        return self.getMvccContextWithOps(null);
-    }
-
-    /// Get MVCC context, optionally storing RC snapshot in OperatorChain.
-    fn getMvccContextWithOps(self: *Database, ops: ?*OperatorChain) EngineError!?MvccContext {
-        if (self.current_txn) |txn| {
-            const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
-                return EngineError.TransactionError;
-
-            // For READ COMMITTED: fresh snapshot per statement
-            if (txn.isolation == .read_committed) {
-                const snap = self.tm.getSnapshot(self.io, txn.xid) catch
-                    return EngineError.TransactionError;
-                // If we have an OperatorChain, store the snapshot there for cleanup
-                if (ops) |o| {
-                    o.rc_snapshot = snap;
+    /// Gives a statement its pages, before it looks at the schema.
+    fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
+        // Outside of a transaction, the locks would be gone with the statement.
+        scope.access = if (access == .lock and self.current_txn == null) .read else access;
+        switch (scope.access) {
+            .none => return,
+            .read => if (!self.pages.is_writing) return self.startReading(scope),
+            .lock, .write => if (!self.pages.is_writing) {
+                if (self.current_txn == null) {
+                    try self.beginTransaction(.read_committed);
+                    self.current_txn.?.is_implicit = true;
+                    scope.is_transaction = true;
                 }
-                return MvccContext{
-                    .io = self.io,
-                    .snapshot = snap,
-                    .current_xid = txn.xid,
-                    .current_cid = cid,
-                    .tm = self.tm,
-                };
-            }
-            // REPEATABLE READ / SERIALIZABLE: use stored snapshot (not owned by us)
-            if (txn.snapshot) |snap| {
-                return MvccContext{
-                    .io = self.io,
-                    .snapshot = snap,
-                    .current_xid = txn.xid,
-                    .current_cid = cid,
-                    .tm = self.tm,
-                };
-            }
+                errdefer if (scope.is_transaction) self.finishTransaction();
+                try self.startWriting();
+            },
         }
-        // Auto-commit mode: use empty snapshot with TM for visibility filtering.
-        // This ensures aborted transactions are filtered out even without an explicit transaction.
-        return MvccContext{
-            .io = self.io,
-            .snapshot = mvcc_mod.Snapshot.EMPTY,
-            .current_xid = mvcc_mod.INVALID_XID,
-            .current_cid = 0,
-            .tm = self.tm,
+        if (scope.access == .write and !scope.is_transaction) {
+            scope.savepoint = try self.newSavepoint();
+        }
+        self.pages.source = .{ .transaction = self.pages.transaction_count };
+    }
+
+    fn startReading(self: *Database, scope: *Scope) EngineError!void {
+        if (self.pages.source != .idle) return; // The statement around this one has its pages.
+        if (self.current_txn) |txn| if (txn.lease) |lease| {
+            self.pages.source = .{ .lease = lease };
+            return;
+        };
+        scope.lease = try self.newestLease();
+        self.pages.source = .{ .lease = scope.lease.? };
+    }
+
+    /// End a statement. What it has changed is committed, or stays in the transaction around it. If
+    /// it failed, all of it is taken back. Every statement goes through here, so none can report a
+    /// success that is not durable.
+    fn finishStatement(
+        self: *Database,
+        scope: *Scope,
+        outcome: EngineError!QueryResult,
+    ) EngineError!QueryResult {
+        var result = outcome catch |err| {
+            self.takeBack(scope);
+            return err;
+        };
+        errdefer result.close(self.allocator);
+        if (scope.access != .write) {
+            if (result.rows != null) try self.keepReading(&result);
+            return result;
+        }
+        if (self.pages.failure_count != scope.failure_count) {
+            // Somebody has ignored an error of the disk.
+            self.takeBack(scope);
+            return EngineError.StorageError;
+        }
+        if (scope.is_transaction) {
+            try self.commitTransaction();
+        } else if (scope.savepoint) |number| {
+            if (self.pages.is_writing) self.pages.releaseSavepoint(number);
+        }
+        return result;
+    }
+
+    fn takeBack(self: *Database, scope: *const Scope) void {
+        if (scope.is_transaction) return self.finishTransaction();
+        const number = scope.savepoint orelse return;
+        if (!self.pages.is_writing) return; // The transaction has failed as a whole.
+        self.takeBackTo(number) catch return;
+        self.pages.releaseSavepoint(number);
+    }
+
+    /// The rows of a result are read when the caller asks for them. They come from the pages that
+    /// the statement had.
+    fn keepReading(self: *Database, result: *QueryResult) EngineError!void {
+        const ops = result._ops.?;
+        assert(ops.open_rows == null);
+        const open_rows = try self.allocator.create(OpenRows);
+        open_rows.* = .init(self.pages, result.rows.?);
+        ops.open_rows = open_rows;
+        result.rows = .from(open_rows);
+    }
+
+    fn accessOf(stmt: *const ast_mod.Stmt) Access {
+        return switch (stmt.*) {
+            .transaction, .set, .show, .reset => .none,
+            .explain, .vacuum => .read,
+            .select => |*select| access: {
+                const locks = select.locking_clauses.len > 0 or needsId(stmt);
+                break :access if (locks) .lock else .read;
+            },
+            .copy => |*copy| if (copy.direction == .from) .write else .read,
+            else => .write,
         };
     }
 
-    /// Register a table read for SSI tracking (SERIALIZABLE transactions only).
-    pub fn ssiRegisterRead(self: *Database, table_page_id: u32) EngineError!void {
-        if (self.current_txn) |txn| {
-            if (txn.isolation == .serializable) {
-                self.tm.registerRead(self.io, txn.xid, table_page_id) catch
-                    return EngineError.OutOfMemory;
+    fn needsId(stmt: *const ast_mod.Stmt) bool {
+        const Call = struct {
+            pub const enters_queries = true;
+
+            pub fn holds(_: @This(), expr: *const ast_mod.Expr) ?bool {
+                if (expr.* != .function_call) return null;
+                const name = expr.function_call.name;
+                return if (std.ascii.eqlIgnoreCase(name, "txid_current")) true else null;
             }
-        }
+        };
+        return rewrite.any(Call{}, ast_mod.Stmt, stmt.*);
     }
 
-    /// Register a table write for SSI tracking (SERIALIZABLE transactions only).
-    pub fn ssiRegisterWrite(self: *Database, table_page_id: u32) EngineError!void {
-        if (self.current_txn) |txn| {
-            if (txn.isolation == .serializable) {
-                self.tm.registerWrite(self.io, txn.xid, table_page_id) catch
-                    return EngineError.OutOfMemory;
-            }
-        }
+    /// Commits what a statement has done so far, if it is a transaction of its own. That stays when
+    /// the rest of the statement fails.
+    fn commitPart(self: *Database) EngineError!void {
+        if (!self.current_txn.?.is_implicit) return;
+        try self.commitTransaction();
+        try self.beginTransaction(.read_committed);
+        self.current_txn.?.is_implicit = true;
+        try self.startWriting();
+        self.pages.source = .{ .transaction = self.pages.transaction_count };
     }
 
-    /// Advance the command ID for the current transaction.
-    /// Returns the CID to use for this statement's writes.
-    fn advanceStatementCid(self: *Database) EngineError!mvcc_mod.CommandId {
-        if (self.current_txn) |txn| {
-            return self.tm.advanceCid(self.io, txn.xid) catch return EngineError.TransactionError;
-        }
-        return 0; // Auto-commit: CID doesn't matter
+    /// What the rows of the current statement are read with.
+    fn rowReader(self: *const Database) stored_row.Reader {
+        const txn = self.current_txn orelse return .{};
+        return .{ .transaction = txn.xid, .command = txn.cid };
     }
 
     /// Lets the next part of a statement see what the parts before it have written.
     pub fn advanceStatement(self: *Database) EngineError!void {
-        _ = try self.advanceStatementCid();
+        const txn = &(self.current_txn orelse return);
+        txn.cid = std.math.add(stored_row.Command, txn.cid, 1) catch
+            return EngineError.TransactionError;
     }
 
     /// Execute a SQL statement and return results.
@@ -2577,12 +1882,7 @@ pub const Database = struct {
         try self.checkStatement(query);
         const columns = try self.columnsOfQuery(arena, query);
 
-        const statement = try self.beginWrite();
-        const count = self.writeNewTable(arena, create.name, columns, query) catch |err| {
-            try self.undoWrite(statement, err);
-            return err;
-        };
-        try self.finishWrite(statement);
+        const count = try self.writeNewTable(arena, create.name, columns, query);
         return .{ .message = message, .rows_affected = count };
     }
 
@@ -2620,7 +1920,7 @@ pub const Database = struct {
         query: ast_mod.Stmt,
     ) EngineError!u64 {
         // The query sees what the statements before it in the transaction have done.
-        _ = try self.advanceStatementCid();
+        try self.advanceStatement();
         const gpa = arena.allocator();
         const typed = try self.withSharedTypes(arena, query);
         const found = try self.readSelect(arena, &typed.select);
@@ -2638,31 +1938,20 @@ pub const Database = struct {
         self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
-        try self.ssiRegisterWrite(root);
         const triggers: Triggers = try .load(self, arena, &target, .{ .insert = true });
         const written = try self.insertRows(arena, &target, rows, null, &triggers);
-        self.auto_vacuum.recordModification(name, written.len, 0, 0) catch {};
         return written.len;
     }
 
     fn executePlan(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
-        const statement: ?WriteStatement = switch (plan.plan_type) {
-            .insert, .update, .delete, .merge => try self.beginWrite(),
-            else => null,
+        // Without a new number, the statement would not see what the ones before it in the
+        // transaction have done.
+        self.advanceStatement() catch |err| {
+            arena.deinit();
+            self.allocator.destroy(arena);
+            return err;
         };
-
-        // Advance CID in explicit transactions (one CID per statement). Without a new one, the
-        // statement does not see what the ones before it have done.
-        if (self.current_txn != null) {
-            _ = self.advanceStatementCid() catch |err| {
-                arena.deinit();
-                self.allocator.destroy(arena);
-                if (statement) |started| try self.undoWrite(started, err);
-                return err;
-            };
-        }
-
-        var result = switch (plan.plan_type) {
+        return switch (plan.plan_type) {
             .select_query => self.executeSelect(arena, plan),
             .insert => self.executeInsert(arena, plan),
             .update => self.executeUpdate(arena, plan),
@@ -2675,128 +1964,6 @@ pub const Database = struct {
                 self.allocator.destroy(arena);
                 return .{ .message = "OK" };
             },
-        } catch |err| {
-            if (statement) |started| try self.undoWrite(started, err);
-            return err;
-        };
-
-        if (statement) |started| self.finishWrite(started) catch |err| {
-            result.close(self.allocator);
-            return err;
-        };
-        return result;
-    }
-
-    /// End a statement: outside a transaction, commit what it changed, or take it back if it
-    /// failed. Every statement goes through here, so none can report a success that is not durable.
-    ///
-    /// Within a transaction, all changes wait for its COMMIT, those of the schema too. Written
-    /// earlier, they would take the uncommitted rows in the same pages with them.
-    ///
-    /// `failure_count` is the one of the pool before the statement.
-    fn finishStatement(
-        self: *Database,
-        outcome: EngineError!QueryResult,
-        failure_count: u64,
-    ) EngineError!QueryResult {
-        var result = outcome catch |err| {
-            const failed = self.isBeyondUndo(err, failure_count);
-            if (self.current_txn) |txn| {
-                if (failed and !txn.is_failed) self.failTransaction();
-            } else if (self.wal != null) {
-                self.discardChanges();
-            }
-            return err;
-        };
-        // A SELECT has changed nothing. An INSERT with RETURNING has committed already.
-        if (result.rows != null) return result;
-
-        errdefer result.close(self.allocator);
-        if (self.hasPoolFailed(failure_count)) {
-            // Somebody has ignored an error of the disk.
-            if (self.current_txn != null) self.failTransaction() else self.discardChanges();
-            return EngineError.StorageError;
-        }
-        if (self.current_txn == null) try self.commitWal();
-        return result;
-    }
-
-    /// A statement that changes rows. It takes effect as a whole or, after an error, not at all.
-    const WriteStatement = struct {
-        /// In auto-commit mode, the statement is a transaction of its own. This ensures that all
-        /// writes go through TransactionManager with proper MVCC headers.
-        implicit_txn: bool,
-        undo_mark: usize,
-        /// See `BufferPool.failure_count`.
-        failure_count: u64,
-    };
-
-    fn beginWrite(self: *Database) EngineError!WriteStatement {
-        const failure_count = self.pool.failure_count;
-        const implicit_txn = self.current_txn == null;
-        if (implicit_txn) try self.beginTransaction(.read_committed);
-        return .{
-            .implicit_txn = implicit_txn,
-            .undo_mark = self.undoMark(),
-            .failure_count = failure_count,
-        };
-    }
-
-    fn finishWrite(self: *Database, statement: WriteStatement) EngineError!void {
-        if (self.hasPoolFailed(statement.failure_count)) {
-            try self.undoWrite(statement, EngineError.StorageError);
-            return EngineError.StorageError;
-        }
-        if (statement.implicit_txn) try self.commitTransaction();
-    }
-
-    /// Take back what a statement that failed with `err` has changed.
-    fn undoWrite(self: *Database, statement: WriteStatement, err: anyerror) EngineError!void {
-        if (statement.implicit_txn) {
-            if (self.wal == null) return self.rollbackTransaction() catch self.finishAborted();
-            // All that is not committed belongs to this statement.
-            self.discardChanges();
-            return self.finishAborted();
-        }
-
-        const txn = &self.current_txn.?;
-        if (txn.is_failed) return;
-        if (self.isBeyondUndo(err, statement.failure_count)) return self.failTransaction();
-        errdefer self.failTransaction();
-        try self.undoTo(statement.undo_mark);
-        if (self.hasPoolFailed(statement.failure_count)) return EngineError.StorageError;
-    }
-
-    /// Commit all changes to the WAL, if there is one. If that fails, none of them is left.
-    fn commitWal(self: *Database) EngineError!void {
-        if (self.wal == null) return;
-        self.pool.commit() catch |err| {
-            log.warn("commit failed: {t}", .{err});
-            self.discardChanges();
-            return switch (err) {
-                error.OutOfMemory => EngineError.OutOfMemory,
-                else => EngineError.StorageError,
-            };
-        };
-        self.checkpointIfDue();
-    }
-
-    /// Copy the WAL to the main file if it has become long. The commits are safe in the WAL, so an
-    /// error is not one of the statement: later commits try again.
-    fn checkpointIfDue(self: *Database) void {
-        const w = self.wal.?;
-        if (w.committed_frame_count < self.next_checkpoint) return;
-        w.checkpoint(self.pager) catch |err| {
-            log.warn("{s} stays long: {t}", .{ w.wal_path, err });
-        };
-        self.next_checkpoint = w.committed_frame_count +| checkpoint_interval;
-    }
-
-    /// Go back to the pages of the last commit. Only with a WAL.
-    fn discardChanges(self: *Database) void {
-        self.pool.discardChanges() catch |err| {
-            log.warn("cannot read the last commit, open the database again: {t}", .{err});
-            self.is_unusable = true;
         };
     }
 
@@ -3557,7 +2724,6 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
 
         // Register SSI read for SERIALIZABLE transactions
-        try self.ssiRegisterRead(table_info.data_root_page_id);
 
         // Check if this is an index-only scan
         if (scan.index_only) {
@@ -3613,7 +2779,7 @@ pub const Database = struct {
                 requested_col_names,
             );
             // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
-            index_scan_op.mvcc_ctx = try self.getMvccContextWithOps(ops);
+            index_scan_op.reader = self.rowReader();
             index_scan_op.initCursor(); // Must be called after heap placement
 
             ops.index_only_scan = index_scan_op;
@@ -3646,7 +2812,7 @@ pub const Database = struct {
             }
         }
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
-        scan_op.mvcc_ctx = try self.getMvccContextWithOps(ops);
+        scan_op.reader = self.rowReader();
         // Set row-level locking for SELECT FOR UPDATE/SHARE
         if (ops.locking_clauses.len > 0) {
             if (self.current_txn) |txn| {
@@ -3660,7 +2826,7 @@ pub const Database = struct {
                     };
                     if (applies) {
                         scan_op.lock_manager = &self.lock_manager;
-                        scan_op.lock_xid = txn.xid;
+                        scan_op.lock_xid = @truncate(txn.xid);
                         scan_op.lock_table_page_id = table_info.data_root_page_id;
                         scan_op.lock_mode = switch (lc.strength) {
                             .update, .no_key_update => LockMode.exclusive,
@@ -3756,7 +2922,6 @@ pub const Database = struct {
 
         // Register SSI read for SERIALIZABLE transactions
         // OOM here falls through to full table scan which also registers read
-        self.ssiRegisterRead(table_info.data_root_page_id) catch return null;
 
         const equalities = self.allocator.alloc(?Value, table_info.columns.len) catch return null;
         defer self.allocator.free(equalities);
@@ -3800,7 +2965,7 @@ pub const Database = struct {
         );
         idx_op.col_defaults = col_defaults;
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
-        idx_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
+        idx_op.reader = self.rowReader();
 
         ops.index_scan = idx_op;
         return idx_op.iterator();
@@ -3825,7 +2990,6 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
 
         // Register SSI read for SERIALIZABLE transactions
-        self.ssiRegisterRead(table_info.data_root_page_id) catch return null;
 
         const place = table_info.columnIndex(pred.column_name) orelse return null;
         const idx_info = for (table_info.indexes) |index| {
@@ -3886,7 +3050,7 @@ pub const Database = struct {
             col_names,
         );
         gin_op.col_defaults = col_defaults;
-        gin_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
+        gin_op.reader = self.rowReader();
         ops.gin_index_scan = gin_op;
         return gin_op.iterator();
     }
@@ -3940,7 +3104,6 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
 
         // Register SSI read for SERIALIZABLE transactions
-        self.ssiRegisterRead(table_info.data_root_page_id) catch return null;
 
         // Try to collect OR leaves first (prefer bitmap-OR when ALL disjuncts are indexed)
         var or_leaves = std.ArrayListUnmanaged(BitmapEqualityPredicate).empty;
@@ -4033,7 +3196,7 @@ pub const Database = struct {
             col_names,
         );
         heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
-        heap_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
+        heap_op.reader = self.rowReader();
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
         return heap_op.iterator();
@@ -4106,7 +3269,7 @@ pub const Database = struct {
             col_names,
         );
         heap_op.col_defaults = self.columnDefaults(&table_info) catch return null;
-        heap_op.mvcc_ctx = self.getMvccContextWithOps(ops) catch return null;
+        heap_op.reader = self.rowReader();
         ops.bitmap_heap_scans.append(self.allocator, heap_op) catch return null;
 
         return heap_op.iterator();
@@ -4831,24 +3994,9 @@ pub const Database = struct {
     }
 
     /// The start of the bytes of a row that this statement writes.
-    fn newRowHeader(self: *Database) EngineError!TupleHeader {
-        const txn = self.current_txn orelse return TupleHeader.forInsert(0, 0);
-        const cid = self.tm.getCurrentCid(self.io, txn.xid) catch
-            return EngineError.TransactionError;
-        return TupleHeader.forInsert(txn.xid, cid);
-    }
-
-    fn encodeRow(
-        self: *Database,
-        gpa: Allocator,
-        header: TupleHeader,
-        values: []const Value,
-    ) EngineError![]u8 {
-        const result = if (self.current_txn == null)
-            serializeRow(gpa, values)
-        else
-            mvcc_mod.serializeVersionedRow(gpa, header, values);
-        return result catch EngineError.OutOfMemory;
+    pub fn newRowHeader(self: *Database) EngineError!RowHeader {
+        const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
+        return .{ .transaction = txn.xid, .command = txn.cid };
     }
 
     pub fn lockRow(
@@ -4861,7 +4009,8 @@ pub const Database = struct {
             .table_page_id = table.data_root_page_id,
             .row_key = if (row_key.len == 8) std.mem.readInt(u64, row_key[0..8], .big) else 0,
         };
-        self.lock_manager.acquireRowLock(txn.xid, lock_target, .exclusive) catch
+        const owner: u32 = @truncate(txn.xid);
+        self.lock_manager.acquireRowLock(owner, lock_target, .exclusive) catch
             return EngineError.LockConflict;
     }
 
@@ -5012,7 +4161,6 @@ pub const Database = struct {
         const table = &target.table;
         if (insert.on_conflict) |clause| try checkConflictTarget(table, clause.conflict_target);
         // Register SSI write for SERIALIZABLE transactions
-        try self.ssiRegisterWrite(table.data_root_page_id);
 
         const triggers: Triggers = try .load(self, arena, &target, .{
             .insert = true,
@@ -5037,9 +4185,6 @@ pub const Database = struct {
             null;
         errdefer self.discardReturned(returned);
 
-        if (inserted_count > 0) {
-            self.auto_vacuum.recordModification(table.name, inserted_count, 0, 0) catch {};
-        }
         try cascade.finish(table, &triggers, changes);
         return self.writeResult("INSERT", written.len, returned);
     }
@@ -5080,11 +4225,12 @@ pub const Database = struct {
             var row_key: [8]u8 = undefined;
             std.mem.writeInt(u64, &row_key, next_key, .big);
             const header = try self.newRowHeader();
-            const row_data = try self.encodeRow(gpa, header, values);
+            const row_data = try stored_row.write(gpa, header, values);
             try self.lockRow(&target.table, &row_key);
 
-            const undo_mark = self.undoMark();
+            const savepoint: ?u32 = if (on_conflict != null) try self.newSavepoint() else null;
             if (self.insertRow(&target.table, &row_key, row_data, values, header)) |_| {
+                if (savepoint) |number| self.pages.releaseSavepoint(number);
                 next_key += 1;
                 const own_key = try gpa.dupe(u8, &row_key);
                 try changes.append(gpa, .{ .old = row.old, .new = row.new, .key = own_key });
@@ -5094,7 +4240,8 @@ pub const Database = struct {
             }
 
             // The row and the index entries that it got before the conflict have to go again.
-            try self.undoTo(undo_mark);
+            try self.takeBackTo(savepoint.?);
+            self.pages.releaseSavepoint(savepoint.?);
             if (on_conflict.?.action == .nothing) {
                 const names = on_conflict.?.conflict_target;
                 const found = self.findConflictingRow(&target.table, values, names) catch |err|
@@ -5138,7 +4285,7 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         vals: []const Value,
         row_key: []const u8,
-        header: TupleHeader,
+        header: RowHeader,
     ) !void {
         for (table_info.indexes) |idx| {
             if (try self.hasValue(table_info, idx, vals)) return error.UniqueConstraintViolation;
@@ -5154,7 +4301,7 @@ pub const Database = struct {
         idx: catalog_mod.IndexInfo,
         vals: []const Value,
         row_key: []const u8,
-        header: TupleHeader,
+        header: RowHeader,
     ) !void {
         if (!idx.hasRowEntries()) {
             const value = vals[idx.column_index];
@@ -5174,7 +4321,7 @@ pub const Database = struct {
     }
 
     /// The key of the entry for a row. Caller owns the returned slice.
-    fn indexKey(self: *Database, idx: catalog_mod.IndexInfo, vals: []const Value) ![]u8 {
+    pub fn indexKey(self: *Database, idx: catalog_mod.IndexInfo, vals: []const Value) ![]u8 {
         assert(idx.hasRowEntries());
         const values = try self.allocator.alloc(Value, idx.columnCount());
         defer self.allocator.free(values);
@@ -5266,7 +4413,7 @@ pub const Database = struct {
         idx: catalog_mod.IndexInfo,
         vals: []const Value,
         row_key: []const u8,
-        header: TupleHeader,
+        header: RowHeader,
     ) ![]u8 {
         assert(idx.isCovering());
         const key_count = idx.columnCount();
@@ -5388,21 +4535,19 @@ pub const Database = struct {
         old_values: []const Value,
         new_data: []const u8,
         new_values: []const Value,
-        new_header: TupleHeader,
+        new_header: RowHeader,
     };
 
     /// Write a new row and its index entries. After `UniqueConstraintViolation` the row is still
-    /// there: use `undoTo`.
+    /// there: go back to a savepoint.
     fn insertRow(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         row_key: []const u8,
         row_data: []const u8,
         vals: []const Value,
-        header: TupleHeader,
+        header: RowHeader,
     ) !void {
-        try self.recordUndo(table_info.name, row_key, null, row_data);
-
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.insert(row_key, row_data);
         try self.insertIndexEntries(table_info, vals, row_key, header);
@@ -5413,10 +4558,8 @@ pub const Database = struct {
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         row_key: []const u8,
-        row_data: []const u8,
         vals: []const Value,
     ) !void {
-        try self.recordUndo(table_info.name, row_key, row_data, null);
         try self.deleteIndexEntries(table_info, vals, row_key);
 
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
@@ -5463,7 +4606,7 @@ pub const Database = struct {
                 readRow(self.allocator, &table_info, entry.value) catch null;
             defer if (row) |r| r.deinit(self.allocator);
             const values: []const Value = if (row) |r| r.values else &.{};
-            try self.deleteRow(&table_info, entry.key, entry.value, values);
+            try self.deleteRow(&table_info, entry.key, values);
         }
     }
 
@@ -5472,12 +4615,11 @@ pub const Database = struct {
     ///
     /// A statement that changes many rows does the first half for all of them before the second:
     /// `UPDATE t SET id = id + 1` gives each row a value that the next one still has.
-    fn updateRow(
+    pub fn updateRow(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         update: RowUpdate,
     ) !void {
-        try self.recordUndo(table_info.name, update.key, update.old_data, update.new_data);
         for (table_info.indexes) |idx| {
             if (try self.indexEntryStays(idx, update)) continue;
             try self.deleteIndexEntry(idx, update.old_values, update.key);
@@ -5489,7 +4631,7 @@ pub const Database = struct {
     }
 
     /// Second half of an update: add the index entries of the new version of a row.
-    fn indexUpdatedRow(
+    pub fn indexUpdatedRow(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         update: RowUpdate,
@@ -5567,7 +4709,7 @@ pub const Database = struct {
             .key = row_key,
             .old_data = old_data,
             .old_values = old_row.values,
-            .new_data = try self.encodeRow(gpa, header, new_values),
+            .new_data = try stored_row.write(gpa, header, new_values),
             .new_values = new_values,
             .new_header = header,
         };
@@ -5657,8 +4799,6 @@ pub const Database = struct {
         for (names, columns) |*name, index| name.* = target.names[index];
 
         // Register SSI read+write for SERIALIZABLE transactions (UPDATE reads then writes)
-        try self.ssiRegisterRead(table.data_root_page_id);
-        try self.ssiRegisterWrite(table.data_root_page_id);
 
         const triggers: Triggers = try .load(self, arena, &target, .{ .update = names });
         try triggers.beforeStatement();
@@ -5680,9 +4820,6 @@ pub const Database = struct {
         try self.updateRows(table, updates);
 
         // Track updates for auto-vacuum (each update creates a dead tuple)
-        if (updates.len > 0) {
-            self.auto_vacuum.recordModification(table.name, 0, updates.len, 0) catch {};
-        }
         try cascade.finish(table, &triggers, changes);
         return self.writeResult("UPDATE", updates.len, returned);
     }
@@ -5785,7 +4922,7 @@ pub const Database = struct {
             .key = old.key,
             .old_data = old.data,
             .old_values = old.values,
-            .new_data = try self.encodeRow(gpa, header, new_values),
+            .new_data = try stored_row.write(gpa, header, new_values),
             .new_values = new_values,
             .new_header = header,
         };
@@ -5798,7 +4935,7 @@ pub const Database = struct {
         table: *const catalog_mod.TableInfo,
         tree: BTree,
         cursor: Cursor,
-        mvcc: ?MvccContext,
+        reader: stored_row.Reader,
         /// Owns the row that `next` gave last.
         scratch: std.heap.ArenaAllocator,
         /// The rows to read. Null for the whole table.
@@ -5835,7 +4972,7 @@ pub const Database = struct {
                 .table = table,
                 .tree = BTree.init(db.pages, table.data_root_page_id),
                 .cursor = undefined,
-                .mvcc = try db.getMvccContext(),
+                .reader = db.rowReader(),
                 .scratch = .init(db.allocator),
                 .row_keys = null,
                 .seen_count = 0,
@@ -5864,10 +5001,6 @@ pub const Database = struct {
             }
             self.cursor.deinit();
             self.scratch.deinit();
-            const txn = self.db.current_txn orelse return;
-            // Only a snapshot of this statement is ours, see `getMvccContext`.
-            if (txn.isolation != .read_committed) return;
-            if (self.mvcc) |*mvcc| mvcc.snapshot.deinit();
         }
 
         /// The result is valid until the next call.
@@ -5902,7 +5035,7 @@ pub const Database = struct {
         }
 
         fn take(self: *RowScan, key: []const u8, data: []const u8) EngineError!?StoredEntry {
-            if (!try self.isWritable(data)) return null;
+            if (!self.reader.sees(stored_row.split(data).header)) return null;
             _ = self.scratch.reset(.retain_capacity);
             const arena = self.scratch.allocator();
             const row = readRow(arena, self.table, data) catch return EngineError.StorageError;
@@ -5911,46 +5044,6 @@ pub const Database = struct {
                 .data = try arena.dupe(u8, data),
                 .values = row.values,
             };
-        }
-
-        /// Whether the statement sees a version of a row. An error if another transaction has
-        /// changed the row.
-        fn isWritable(self: *const RowScan, data: []const u8) EngineError!bool {
-            const mvcc = self.mvcc orelse return true;
-            if (!isVersionedRowData(data)) return true;
-            const header = TupleHeader.deserialize(data[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-            if (!mvcc_mod.isTupleVisibleWithTm(
-                mvcc.io,
-                header,
-                mvcc.snapshot,
-                mvcc.current_xid,
-                mvcc.current_cid,
-                mvcc.tm,
-            )) return false;
-
-            const is_changed_by_other =
-                header.xmax != mvcc_mod.INVALID_XID and header.xmax != mvcc.current_xid;
-            if (is_changed_by_other) {
-                const state = self.db.tm.getState(self.db.io, header.xmax);
-                if (state == .active) return EngineError.LockConflict;
-            }
-
-            // SERIALIZABLE: the first transaction that commits wins. One that changes a row which
-            // another has changed since the snapshot would undo that change.
-            const txn = self.db.current_txn orelse return true;
-            if (txn.isolation != .serializable) return true;
-            if (header.xmin >= mvcc.snapshot.xmax and header.xmin != mvcc.current_xid) {
-                return EngineError.SerializationFailure;
-            }
-            if (is_changed_by_other) {
-                if (header.xmax >= mvcc.snapshot.xmax) return EngineError.SerializationFailure;
-                const tm = mvcc.tm orelse return true;
-                const is_committed = tm.isCommitted(mvcc.io, header.xmax);
-                if (is_committed and !mvcc.snapshot.isVisible(header.xmax)) {
-                    return EngineError.SerializationFailure;
-                }
-            }
-            return true;
         }
     };
 
@@ -5961,10 +5054,6 @@ pub const Database = struct {
         table: *const catalog_mod.TableInfo,
         condition: *const ast_mod.Expr,
     ) EngineError!?[][]u8 {
-        // An older snapshot can see rows that are no longer in the index, and a change of one of
-        // them has to be refused.
-        if (self.current_txn) |txn| if (txn.isolation != .read_committed) return null;
-
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const equalities = try arena.allocator().alloc(?Value, table.columns.len);
@@ -6006,8 +5095,6 @@ pub const Database = struct {
         const table = &target.table;
 
         // Register SSI read+write for SERIALIZABLE transactions (DELETE reads then writes)
-        try self.ssiRegisterRead(table.data_root_page_id);
-        try self.ssiRegisterWrite(table.data_root_page_id);
 
         const triggers: Triggers = try .load(self, arena, &target, .{ .delete = true });
         try triggers.beforeStatement();
@@ -6028,9 +5115,6 @@ pub const Database = struct {
         try self.deleteRows(table, deletes);
 
         // Track deletes for auto-vacuum (each delete creates a dead tuple)
-        if (deletes.len > 0) {
-            self.auto_vacuum.recordModification(table.name, 0, 0, deletes.len) catch {};
-        }
         try cascade.finish(table, &triggers, changes);
         return self.writeResult("DELETE", deletes.len, returned);
     }
@@ -6041,7 +5125,7 @@ pub const Database = struct {
         deletes: []const RowScan.StoredEntry,
     ) EngineError!void {
         for (deletes) |stored| {
-            self.deleteRow(table, stored.key, stored.data, stored.values) catch |err|
+            self.deleteRow(table, stored.key, stored.values) catch |err|
                 return rowWriteError(err);
         }
     }
@@ -6106,14 +5190,7 @@ pub const Database = struct {
         else
             try self.copiedColumns(arena, table.name);
 
-        // One commit for all rows, instead of one for each.
-        const statement = try self.beginWrite();
-        const count = self.copyRecords(stmt, columns, text) catch |err| {
-            try self.undoWrite(statement, err);
-            return err;
-        };
-        try self.finishWrite(statement);
-        return count;
+        return self.copyRecords(stmt, columns, text);
     }
 
     fn copyRecords(
@@ -6273,14 +5350,9 @@ pub const Database = struct {
         const table = self.catalog.getTable(stmt.table_name) catch |err| return catalogError(err);
         defer table.deinit(self.allocator);
 
-        const statement = try self.beginWrite();
         // The rows that the statement before this one wrote are there too.
-        _ = try self.advanceStatementCid();
-        self.alterTable(arena, &table, &stmt.action) catch |err| {
-            try self.undoWrite(statement, err);
-            return err;
-        };
-        try self.finishWrite(statement);
+        try self.advanceStatement();
+        try self.alterTable(arena, &table, &stmt.action);
     }
 
     fn alterTable(
@@ -6588,7 +5660,6 @@ pub const Database = struct {
         table_rewrite.new.data_root_page_id = BTree.create(self.pages) catch |err|
             return catalogError(err);
         try table_rewrite.copyRows();
-        try table_rewrite.changeUndoLog();
         self.catalog.replaceTable(&table_rewrite.new) catch |err| return catalogError(err);
     }
 
@@ -6613,13 +5684,14 @@ pub const Database = struct {
                 _ = arena.reset(.retain_capacity);
                 const values = try self.newValues(gpa, stored.values);
                 try self.checkAdded(gpa, values);
-                const data = try newData(gpa, stored.data, values);
+                const header = stored_row.split(stored.data).header;
+                const data = try stored_row.write(gpa, header, values);
                 tree.insert(stored.key, data) catch |err| return rowWriteError(err);
                 self.db.insertIndexEntries(
                     &self.new,
                     values,
                     stored.key,
-                    headerOf(stored.data),
+                    header,
                 ) catch |err| return rowWriteError(err);
             }
         }
@@ -6663,54 +5735,6 @@ pub const Database = struct {
                 }
             }
             try added.foreign_keys.check(self.db, gpa, values);
-        }
-
-        /// A row keeps the transaction that it has: a ROLLBACK does not take ALTER TABLE back, and
-        /// must not take back the rows either.
-        fn newData(gpa: Allocator, old: []const u8, values: []const Value) EngineError![]const u8 {
-            const data = if (isVersionedRowData(old))
-                mvcc_mod.serializeVersionedRow(gpa, headerOf(old), values)
-            else
-                serializeRow(gpa, values);
-            return data catch EngineError.OutOfMemory;
-        }
-
-        fn headerOf(data: []const u8) TupleHeader {
-            if (!isVersionedRowData(data)) return TupleHeader.forInsert(0, 0);
-            return TupleHeader.deserialize(data[1..][0..mvcc_mod.TUPLE_HEADER_SIZE]);
-        }
-
-        /// The transaction can have changed rows of the table already. A ROLLBACK puts them back
-        /// into the new table.
-        fn changeUndoLog(self: *const TableRewrite) EngineError!void {
-            const txn = &(self.db.current_txn orelse return);
-            const gpa = txn.allocator orelse return;
-            var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
-            defer arena.deinit();
-            for (txn.undo_log.items) |*record| {
-                if (!std.mem.eql(u8, record.table_name, self.old.name)) continue;
-                const before = try self.changedData(gpa, &arena, record.before_data);
-                errdefer if (before) |data| gpa.free(data);
-                const after = try self.changedData(gpa, &arena, record.after_data);
-                if (record.before_data) |data| gpa.free(data);
-                if (record.after_data) |data| gpa.free(data);
-                record.before_data = before;
-                record.after_data = after;
-            }
-        }
-
-        fn changedData(
-            self: *const TableRewrite,
-            gpa: Allocator,
-            arena: *std.heap.ArenaAllocator,
-            old: ?[]const u8,
-        ) EngineError!?[]const u8 {
-            const data = old orelse return null;
-            _ = arena.reset(.retain_capacity);
-            const row = readRow(arena.allocator(), self.old, data) catch
-                return EngineError.StorageError;
-            const values = try self.newValues(arena.allocator(), row.values);
-            return try gpa.dupe(u8, try newData(arena.allocator(), data, values));
         }
     };
 
@@ -6763,7 +5787,7 @@ pub const Database = struct {
         }
     }
 
-    fn checkNoNull(
+    pub fn checkNoNull(
         self: *Database,
         table: *const catalog_mod.TableInfo,
         column: u16,
@@ -6878,7 +5902,6 @@ pub const Database = struct {
 
         self.catalog.renameTable(table.name, new_name) catch |err| return catalogError(err);
         try foreign_key.renameTable(self, gpa, table, new_name);
-        if (self.current_txn) |*txn| try txn.renameTable(table.name, new_name);
     }
 
     /// The names in the text of an expression that stand for a column.
@@ -6947,8 +5970,8 @@ pub const Database = struct {
             .eval_contains_fn = &Database.sqEvalContains,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
-        // For txid_current(). A statement outside of an explicit transaction has no xid here.
-        self.catalog.current_xid = if (self.current_txn) |txn| txn.xid else mvcc_mod.INVALID_XID;
+        // For txid_current(). A transaction that has changed nothing has no ID.
+        self.catalog.transaction = if (self.current_txn) |txn| txn.xid else 0;
         if (self.current_txn == null) self.setTransactionTime();
     }
 
@@ -7094,9 +6117,9 @@ pub const Database = struct {
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
     fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
-        if (self.is_unusable) return EngineError.StorageError;
-        const failure_count = self.pool.failure_count;
-        return self.finishStatement(self.runSQL(sql), failure_count);
+        var scope = self.enter();
+        defer self.leave(&scope);
+        return self.finishStatement(&scope, self.runSQL(sql, &scope));
     }
 
     /// Refuse a statement that names something which is not there.
@@ -7107,10 +6130,9 @@ pub const Database = struct {
         if (analyzer.hasErrors()) return EngineError.AnalysisError;
     }
 
-    fn runSQL(self: *Database, sql: []const u8) EngineError!QueryResult {
+    fn runSQL(self: *Database, sql: []const u8, scope: *Scope) EngineError!QueryResult {
         // Reset schema arena from previous exec call
         _ = self.schema_arena.reset(.retain_capacity);
-        self.setStatementContext();
 
         // Whoever takes the arena sets this to null. Nobody else frees it.
         var arena: ?*AstArena = try self.allocator.create(AstArena);
@@ -7136,6 +6158,8 @@ pub const Database = struct {
             return EngineError.TransactionError;
         }
         if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
+        try self.startStatement(scope, accessOf(&stmt));
+        self.setStatementContext();
 
         // Handle DDL directly (before analysis/planning)
         switch (stmt) {
@@ -7163,8 +6187,6 @@ pub const Database = struct {
                 };
 
                 try self.dropTable(arena.?.allocator(), &dt);
-                // Remove table from auto-vacuum tracking
-                self.auto_vacuum.removeTable(dt.name);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
@@ -7175,13 +6197,7 @@ pub const Database = struct {
                     };
                 };
 
-                const statement = try self.beginWrite();
-                self.truncateTables(arena.?, tr.names) catch |err| {
-                    try self.undoWrite(statement, err);
-                    return err;
-                };
-                try self.finishWrite(statement);
-
+                try self.truncateTables(arena.?, tr.names);
                 return .{ .message = "TRUNCATE" };
             },
             .vacuum => |v| {
@@ -7824,63 +6840,16 @@ pub const Database = struct {
 
     // ── VACUUM ──────────────────────────
 
+    /// A row that is deleted or changed leaves nothing behind, and its pages are used again, so
+    /// there is nothing to clean up.
     fn executeVacuum(self: *Database, table_name: ?[]const u8) EngineError!QueryResult {
-        // Cannot vacuum inside a transaction
+        // As in PostgreSQL.
         if (self.current_txn != null) return EngineError.TransactionError;
-
         if (table_name) |name| {
-            // Vacuum a specific table
-            _ = try self.vacuumAndCommit(name);
-        } else {
-            // Vacuum all tables
-            const tables = self.catalog.listTables(
-                self.allocator,
-            ) catch return EngineError.StorageError;
-            defer {
-                for (tables) |t| self.allocator.free(t);
-                self.allocator.free(tables);
-            }
-
-            var first_error: ?EngineError = null;
-            for (tables) |tbl_name| {
-                _ = self.vacuumAndCommit(tbl_name) catch |err| {
-                    if (first_error == null) first_error = err;
-                };
-            }
-            if (first_error) |err| return err;
+            const is_there = self.catalog.tableExists(name) catch |err| return storageError(err);
+            if (!is_there) return EngineError.TableNotFound;
         }
-
-        // Prune completed transactions after vacuuming
-        // (must be after vacuum so isAborted() can detect aborted XIDs)
-        self.tm.pruneCompleted();
-
         return .{ .message = "VACUUM" };
-    }
-
-    /// Vacuum a table and commit that. If it fails, the table is as it was, so that the next one
-    /// can follow.
-    fn vacuumAndCommit(self: *Database, name: []const u8) EngineError!vacuum_mod.VacuumResult {
-        assert(self.current_txn == null);
-        errdefer if (self.wal != null) self.discardChanges();
-        const failure_count = self.pool.failure_count;
-
-        var table_info = self.catalog.getTable(name) catch return EngineError.TableNotFound;
-        defer table_info.deinit(self.allocator);
-        const result = vacuum_mod.vacuumTable(
-            self.io,
-            self.allocator,
-            self.pages,
-            table_info.data_root_page_id,
-            self.tm,
-            &table_info,
-            &self.fsm,
-        ) catch |err| {
-            log.warn("cannot vacuum {s}: {t}", .{ name, err });
-            return EngineError.StorageError;
-        };
-        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
-        try self.commitWal();
-        return result;
     }
 
     // ── ANALYZE ──────────────────────────
@@ -7947,15 +6916,11 @@ pub const Database = struct {
 
             row_count += 1;
 
-            // Deserialize row to collect column values (handle MVCC-versioned rows)
-            const values = if (mvcc_mod.isVersionedRow(entry.value)) blk: {
-                const result = mvcc_mod.deserializeVersionedRow(
-                    self.allocator,
-                    entry.value,
-                ) catch continue;
-                // Note: We only need the values, header is discarded
-                break :blk result.values;
-            } else executor_mod.deserializeRow(self.allocator, entry.value) catch continue;
+            // Deserialize row to collect column values
+            const values = executor_mod.deserializeRow(
+                self.allocator,
+                stored_row.split(entry.value).values,
+            ) catch continue;
             defer {
                 for (values) |v| v.free(self.allocator);
                 self.allocator.free(values);
@@ -8169,7 +7134,7 @@ pub const Database = struct {
     }
 
     /// Store a table with one more index in the catalog.
-    fn addIndexToTable(
+    pub fn addIndexToTable(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         index: catalog_mod.IndexInfo,
@@ -8271,16 +7236,20 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         index: catalog_mod.IndexInfo,
     ) EngineError!void {
-        const failure_count = self.pool.failure_count;
-        errdefer if (self.current_txn == null and self.wal != null) self.discardChanges();
-        try self.replaceIndex(table_info, index, .refuse_duplicates);
-        if (self.hasPoolFailed(failure_count)) return EngineError.StorageError;
-        if (self.current_txn == null) try self.commitWal();
+        if (!self.pages.is_writing) return EngineError.StorageError; // After an index that failed.
+        const number = try self.newSavepoint();
+        self.replaceIndex(table_info, index, .refuse_duplicates) catch |err| {
+            try self.takeBackTo(number);
+            self.pages.releaseSavepoint(number);
+            return err;
+        };
+        self.pages.releaseSavepoint(number);
+        try self.commitPart();
     }
 
     /// The new index is built beside the old one, and the catalog switches to it only once it is
     /// complete. If that fails, the old index stays in use unchanged.
-    fn replaceIndex(
+    pub fn replaceIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         old_index: catalog_mod.IndexInfo,
@@ -8293,10 +7262,13 @@ pub const Database = struct {
 
     /// What to do with rows that have the same value in a unique index. v1.0.x let some in: it
     /// took 1.5 and 1.50 for different values, and its UPDATE did not look at all.
-    const Duplicates = enum { refuse_duplicates, keep_duplicates };
+    pub const Duplicates = enum { refuse_duplicates, keep_duplicates };
 
     /// An index like `index` without any entries.
-    fn emptyIndex(self: *Database, index: catalog_mod.IndexInfo) EngineError!catalog_mod.IndexInfo {
+    pub fn emptyIndex(
+        self: *Database,
+        index: catalog_mod.IndexInfo,
+    ) EngineError!catalog_mod.IndexInfo {
         var empty = index;
         empty.root_page_id = try self.createIndexRootPage(index.gin_opclass);
         empty.state = .valid;
@@ -8314,9 +7286,7 @@ pub const Database = struct {
 
     /// Add an entry for every row of the table to `index`.
     ///
-    /// Rows of running transactions get their entry too, as in the write path: index scans
-    /// check visibility themselves. Dead rows get none. Only a ROLLBACK that failed leaves any.
-    fn fillIndex(
+    pub fn fillIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         index: catalog_mod.IndexInfo,
@@ -8329,7 +7299,6 @@ pub const Database = struct {
 
         cursor.seekFirst() catch return EngineError.StorageError;
 
-        const vacuum_horizon = self.tm.getVacuumHorizon(self.io);
         while (cursor.next() catch return EngineError.StorageError) |entry| {
             defer {
                 self.allocator.free(entry.key);
@@ -8339,9 +7308,6 @@ pub const Database = struct {
             const row = readRow(self.allocator, table_info, entry.value) catch
                 return EngineError.StorageError;
             defer row.deinit(self.allocator);
-            if (isVersionedRowData(entry.value)) {
-                if (vacuum_mod.isDeadTuple(self.io, row.header, self.tm, vacuum_horizon)) continue;
-            }
 
             const has_value = self.hasValue(table_info, index, row.values) catch |err|
                 return rowWriteError(err);
@@ -8712,37 +7678,6 @@ pub const Database = struct {
 
         const correlation = 1.0 - (6.0 * sum_d_squared) / (n * (n * n - 1.0));
         return correlation;
-    }
-
-    // ── Auto-Vacuum ────────────────────────
-
-    /// Check if any tables need vacuuming and run vacuum on those that do.
-    /// Called automatically after transaction commits and auto-commit DML.
-    fn runAutoVacuumIfNeeded(self: *Database) void {
-        if (!self.auto_vacuum.config.enabled) return;
-        // Cannot auto-vacuum while inside a transaction
-        if (self.current_txn != null) return;
-
-        const tables = self.auto_vacuum.getTablesNeedingVacuum(self.allocator) catch return;
-        defer self.allocator.free(tables);
-
-        if (tables.len == 0) return;
-
-        // `vacuumAndCommit` takes care of its errors. They must not look like ones of the statement
-        // before this.
-        const failure_count = self.pool.failure_count;
-        defer self.pool.failure_count = failure_count;
-
-        for (tables) |tbl_name| {
-            // The statement before this has committed. A table that fails is tried again later.
-            const vac_result = self.vacuumAndCommit(tbl_name) catch continue;
-
-            // Report completion to reset counters
-            self.auto_vacuum.reportVacuumComplete(tbl_name, vac_result);
-        }
-
-        // Prune completed transactions after vacuuming
-        self.tm.pruneCompleted();
     }
 
     // ── SchemaProvider adapter ─────────────────────
@@ -11130,30 +10065,6 @@ test "catalog index backward compatibility (no indexes)" {
 
 // ── WAL Mode Integration Tests ─────────────────────
 
-test "WAL mode: open and close" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_wal_open.db", .{dir_path});
-
-    var wal_path_buf: [512]u8 = undefined;
-    const wal_path = try std.fmt.bufPrint(
-        &wal_path_buf,
-        "{s}/test_eng_wal_open.db-wal",
-        .{dir_path},
-    );
-    defer std.Io.Dir.cwd().deleteFile(std.testing.io, wal_path) catch {};
-
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{ .wal_mode = true });
-    try testing.expect(db.wal != null);
-    db.close();
-}
-
 test "WAL mode: CREATE TABLE and INSERT" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -12099,7 +11010,7 @@ test "MVCC: auto-commit mode still works" {
     try testing.expectEqual(@as(usize, 1), count);
 }
 
-test "MVCC: transaction manager XID assignment" {
+test "MVCC: a transaction gets its ID when it changes something" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12112,15 +11023,22 @@ test "MVCC: transaction manager XID assignment" {
     var db = try createTestDb(testing.allocator, path);
     defer cleanupTestDb(&db, path);
 
-    // First transaction should get XID 2 (FIRST_NORMAL_XID)
-    try db.beginTransaction(.read_committed);
-    try testing.expectEqual(@as(u32, mvcc_mod.FIRST_NORMAL_XID), db.current_txn.?.xid);
-    try db.commitTransaction();
+    var last_id = db.storage.next_transaction;
+    for (0..2) |_| {
+        // A transaction that changes nothing needs no ID.
+        try db.beginTransaction(.read_committed);
+        try testing.expectEqual(0, db.current_txn.?.xid);
+        try db.commitTransaction();
 
-    // Second transaction should get XID 3
-    try db.beginTransaction(.read_committed);
-    try testing.expectEqual(@as(u32, mvcc_mod.FIRST_NORMAL_XID + 1), db.current_txn.?.xid);
-    try db.commitTransaction();
+        try db.beginTransaction(.read_committed);
+        _ = try db.exec("CREATE TABLE IF NOT EXISTS t (id INTEGER)");
+        const id = db.current_txn.?.xid;
+        _ = try db.exec("INSERT INTO t VALUES (1)");
+        try testing.expectEqual(id, db.current_txn.?.xid);
+        try db.commitTransaction();
+        try testing.expectEqual(last_id, id);
+        last_id = id + 1;
+    }
 }
 
 test "MVCC: transaction context cleanup on close" {
@@ -12582,9 +11500,6 @@ test "MVCC: REPEATABLE READ uses same snapshot across statements" {
     r2.close(testing.allocator);
     try testing.expectEqual(@as(usize, 1), count1);
 
-    // Verify snapshot is stored (not null) for RR
-    try testing.expect(db.current_txn.?.snapshot != null);
-
     // Second SELECT within same transaction should return same result
     var r3 = try db.execSQL("SELECT id FROM t");
     var count2: usize = 0;
@@ -12596,49 +11511,6 @@ test "MVCC: REPEATABLE READ uses same snapshot across statements" {
     r3.close(testing.allocator);
     try testing.expectEqual(count1, count2);
 
-    try db.commitTransaction();
-}
-
-test "MVCC: sequential transactions with increasing XIDs" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_mvcc_seq_xids.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r0 = try db.execSQL("CREATE TABLE t (id INTEGER)");
-    r0.close(testing.allocator);
-
-    // Run 5 sequential transactions, each inserting one row
-    var expected_xid: u32 = mvcc_mod.FIRST_NORMAL_XID;
-    var txn_count: u32 = 0;
-    while (txn_count < 5) : (txn_count += 1) {
-        try db.beginTransaction(.read_committed);
-        try testing.expectEqual(expected_xid, db.current_txn.?.xid);
-        expected_xid += 1;
-
-        var r = try db.execSQL("INSERT INTO t (id) VALUES (1)");
-        r.close(testing.allocator);
-        try db.commitTransaction();
-    }
-
-    // Final transaction should see all 5 rows
-    try db.beginTransaction(.read_committed);
-    var r1 = try db.execSQL("SELECT id FROM t");
-    var count: usize = 0;
-    while (try r1.rows.?.next()) |*row_ptr| {
-        var row = row_ptr.*;
-        defer row.deinit();
-        count += 1;
-    }
-    r1.close(testing.allocator);
-    try testing.expectEqual(@as(usize, 5), count);
     try db.commitTransaction();
 }
 
@@ -14721,1389 +13593,6 @@ test "SAVEPOINT: outside transaction returns error" {
     }
 }
 
-// ── Undo Log (issue #125 fix, Step 1: core data structures + replay engine) ──
-// These tests exercise `Database.recordUndo` / `Database.replayUndoTo` and the
-// `TransactionContext.undo_log` / `Savepoint.undo_len` fields directly, in
-// isolation from SQL-level DML (no INSERT/UPDATE/DELETE wiring exists yet —
-// that lands in later steps of the phased plan). See
-// .claude/memory/architecture.md "SAVEPOINT Rollback Fix — Physical Undo Log
-// Design" step 1 for the full spec these tests pin.
-
-test "undo log: recordUndo is a no-op with no active transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_undo_log_noop.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    try testing.expect(db.current_txn == null);
-
-    // No active transaction — must return successfully and do nothing
-    // observable (in particular, must not create a transaction as a side
-    // effect and must not leak the caller's buffers into anywhere).
-    try db.recordUndo("nonexistent_table", "somekey", "before", "after");
-
-    try testing.expect(db.current_txn == null);
-}
-
-test "undo log: recordUndo duplicates buffers rather than aliasing them" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_undo_log_dupe.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    try db.beginTransaction(.read_committed);
-
-    const table_lit = "sp_undo_dup";
-    const key_lit = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 9 };
-    const before_lit = "BEFORE-PAYLOAD";
-    const after_lit = "AFTER-PAYLOAD";
-
-    const in_table = try testing.allocator.dupe(u8, table_lit);
-    const in_key = try testing.allocator.dupe(u8, &key_lit);
-    const in_before = try testing.allocator.dupe(u8, before_lit);
-    const in_after = try testing.allocator.dupe(u8, after_lit);
-
-    try db.recordUndo(in_table, in_key, in_before, in_after);
-
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-    const rec = db.current_txn.?.undo_log.items[0];
-
-    // Stored copies must not alias the caller-owned input buffers.
-    try testing.expect(rec.table_name.ptr != in_table.ptr);
-    try testing.expect(rec.row_key.ptr != in_key.ptr);
-    try testing.expect(rec.before_data.?.ptr != in_before.ptr);
-    try testing.expect(rec.after_data.?.ptr != in_after.ptr);
-
-    // Free the caller's inputs immediately. If recordUndo had aliased them
-    // instead of duplicating, this would either crash under the
-    // leak-checking testing allocator (double free on txn.deinit()) or
-    // corrupt the stored record, and the assertions below would fail.
-    testing.allocator.free(in_table);
-    testing.allocator.free(in_key);
-    testing.allocator.free(in_before);
-    testing.allocator.free(in_after);
-
-    try testing.expectEqualStrings(table_lit, db.current_txn.?.undo_log.items[0].table_name);
-    try testing.expectEqualSlices(u8, &key_lit, db.current_txn.?.undo_log.items[0].row_key);
-    try testing.expectEqualStrings(before_lit, db.current_txn.?.undo_log.items[0].before_data.?);
-    try testing.expectEqualStrings(after_lit, db.current_txn.?.undo_log.items[0].after_data.?);
-
-    // rollbackTransaction -> TransactionContext.deinit() must free the
-    // duplicated undo_log buffers without leaking (checked by testing.allocator).
-    try db.rollbackTransaction();
-}
-
-test "undo log: Savepoint.undo_len captures the watermark, not the current length" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_undo_log_watermark_capture.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    try db.beginTransaction(.read_committed);
-
-    // No undo records yet — savepoint must capture undo_len == 0.
-    try db.createSavepoint("s1");
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.savepoints.items.len);
-    try testing.expectEqual(@as(usize, 0), db.current_txn.?.savepoints.items[0].undo_len);
-
-    // Record two undo entries *after* the savepoint was created.
-    try db.recordUndo("t", "k1", null, "row1");
-    try db.recordUndo("t", "k2", null, "row2");
-
-    try testing.expectEqual(@as(usize, 2), db.current_txn.?.undo_log.items.len);
-    // The savepoint's watermark must still reflect the length at creation
-    // time (0), not the current length (2).
-    try testing.expectEqual(@as(usize, 0), db.current_txn.?.savepoints.items[0].undo_len);
-
-    try db.rollbackTransaction();
-}
-
-test "undo log: replayUndoTo reverts an insert (before=null)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_undo_log_replay_insert.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE undo_ins (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    var table_info = try db.catalog.getTable("undo_ins");
-    defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pages, table_info.data_root_page_id);
-
-    var key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key_buf, 1, .big);
-
-    const vals = [_]Value{.{ .integer = 777 }};
-    const header = TupleHeader.forInsert(db.current_txn.?.xid, 0);
-    const row_data = try mvcc_mod.serializeVersionedRow(testing.allocator, header, &vals);
-    defer testing.allocator.free(row_data);
-
-    // Physically perform the "insert" the record will describe.
-    try tree.insert(&key_buf, row_data);
-
-    // Sanity: row is actually there before replay.
-    {
-        const before_check = try tree.get(testing.allocator, &key_buf);
-        defer if (before_check) |b| testing.allocator.free(b);
-        try testing.expect(before_check != null);
-    }
-
-    try db.recordUndo("undo_ins", &key_buf, null, row_data);
-
-    const txn = &db.current_txn.?;
-    try db.replayUndoTo(txn, 0);
-
-    try testing.expectEqual(@as(usize, 0), txn.undo_log.items.len);
-
-    const after = try tree.get(testing.allocator, &key_buf);
-    defer if (after) |a| testing.allocator.free(a);
-    try testing.expect(after == null);
-
-    try db.rollbackTransaction();
-}
-
-test "undo log: replayUndoTo reverts a delete (after=null)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_undo_log_replay_delete.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE undo_del (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    var table_info = try db.catalog.getTable("undo_del");
-    defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pages, table_info.data_root_page_id);
-
-    var key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key_buf, 5, .big);
-
-    const vals = [_]Value{.{ .integer = 314 }};
-    const header = TupleHeader.forInsert(db.current_txn.?.xid, 0);
-    const row_data = try mvcc_mod.serializeVersionedRow(testing.allocator, header, &vals);
-    defer testing.allocator.free(row_data);
-
-    // The row currently does NOT exist (it was "deleted" already) — this is
-    // the physical state a real DELETE would have left behind.
-    {
-        const absent = try tree.get(testing.allocator, &key_buf);
-        defer if (absent) |a| testing.allocator.free(a);
-        try testing.expect(absent == null);
-    }
-
-    try db.recordUndo("undo_del", &key_buf, row_data, null);
-
-    const txn = &db.current_txn.?;
-    try db.replayUndoTo(txn, 0);
-
-    try testing.expectEqual(@as(usize, 0), txn.undo_log.items.len);
-
-    const restored = try tree.get(testing.allocator, &key_buf);
-    defer if (restored) |r| testing.allocator.free(r);
-    try testing.expect(restored != null);
-    try testing.expectEqualSlices(u8, row_data, restored.?);
-
-    try db.rollbackTransaction();
-}
-
-test "undo log: replayUndoTo reverts an update (before and after both set)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_undo_log_replay_update.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE undo_upd (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    var table_info = try db.catalog.getTable("undo_upd");
-    defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pages, table_info.data_root_page_id);
-
-    var key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key_buf, 2, .big);
-
-    const old_vals = [_]Value{.{ .integer = 100 }};
-    const new_vals = [_]Value{.{ .integer = 200 }};
-    const header = TupleHeader.forInsert(db.current_txn.?.xid, 0);
-    const old_row = try mvcc_mod.serializeVersionedRow(testing.allocator, header, &old_vals);
-    defer testing.allocator.free(old_row);
-    const new_row = try mvcc_mod.serializeVersionedRow(testing.allocator, header, &new_vals);
-    defer testing.allocator.free(new_row);
-
-    // Physically apply the "new" state — as an UPDATE already would have.
-    try tree.insert(&key_buf, new_row);
-
-    try db.recordUndo("undo_upd", &key_buf, old_row, new_row);
-
-    const txn = &db.current_txn.?;
-    try db.replayUndoTo(txn, 0);
-
-    try testing.expectEqual(@as(usize, 0), txn.undo_log.items.len);
-
-    const restored = try tree.get(testing.allocator, &key_buf);
-    defer if (restored) |r| testing.allocator.free(r);
-    try testing.expect(restored != null);
-    try testing.expectEqualSlices(u8, old_row, restored.?);
-    // Must not still hold the pre-undo "new" state.
-    try testing.expect(!std.mem.eql(u8, new_row, restored.?));
-
-    try db.rollbackTransaction();
-}
-
-test "undo log: replayUndoTo respects the watermark and only unwinds newer records" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_undo_log_watermark_replay.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE undo_wm (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    var table_info = try db.catalog.getTable("undo_wm");
-    defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pages, table_info.data_root_page_id);
-
-    const header = TupleHeader.forInsert(db.current_txn.?.xid, 0);
-
-    var key1: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key1, 1, .big);
-    var key2: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key2, 2, .big);
-    var key3: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key3, 3, .big);
-
-    const row1 = try mvcc_mod.serializeVersionedRow(
-        testing.allocator,
-        header,
-        &[_]Value{.{ .integer = 1 }},
-    );
-    defer testing.allocator.free(row1);
-    const row2 = try mvcc_mod.serializeVersionedRow(
-        testing.allocator,
-        header,
-        &[_]Value{.{ .integer = 2 }},
-    );
-    defer testing.allocator.free(row2);
-    const row3 = try mvcc_mod.serializeVersionedRow(
-        testing.allocator,
-        header,
-        &[_]Value{.{ .integer = 3 }},
-    );
-    defer testing.allocator.free(row3);
-
-    // Physically apply three "inserts" and record undo for each, in order.
-    try tree.insert(&key1, row1);
-    try db.recordUndo("undo_wm", &key1, null, row1);
-
-    try tree.insert(&key2, row2);
-    try db.recordUndo("undo_wm", &key2, null, row2);
-
-    try tree.insert(&key3, row3);
-    try db.recordUndo("undo_wm", &key3, null, row3);
-
-    const txn = &db.current_txn.?;
-    try testing.expectEqual(@as(usize, 3), txn.undo_log.items.len);
-
-    // Replay only down to watermark 1 — should undo record 3 then record 2
-    // (reverse chronological order), leaving record 1's effect untouched.
-    try db.replayUndoTo(txn, 1);
-
-    try testing.expectEqual(@as(usize, 1), txn.undo_log.items.len);
-
-    // key1's insert must remain intact (not part of the unwound range).
-    const r1 = try tree.get(testing.allocator, &key1);
-    defer if (r1) |v| testing.allocator.free(v);
-    try testing.expect(r1 != null);
-    try testing.expectEqualSlices(u8, row1, r1.?);
-
-    // key2 and key3 must have been reverted (their inserts undone).
-    const r2 = try tree.get(testing.allocator, &key2);
-    defer if (r2) |v| testing.allocator.free(v);
-    try testing.expect(r2 == null);
-
-    const r3 = try tree.get(testing.allocator, &key3);
-    defer if (r3) |v| testing.allocator.free(v);
-    try testing.expect(r3 == null);
-
-    try db.rollbackTransaction();
-}
-
-// ── Undo Log Step 2: DML wiring tests (issue #125 fix) ──
-// These tests exercise the SQL-level wiring that step 2 will add to INSERT
-// (call recordUndo for successful plain inserts, NOT for inserts retracted by
-// ON CONFLICT). They currently FAIL because the wiring doesn't exist yet.
-// After step 2 implementation, these tests should PASS.
-
-test "step 2: INSERT records an undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step2_insert_undo.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step2_ins (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    // INSERT a row — after step 2 wiring, this should call recordUndo
-    {
-        var r = try db.exec("INSERT INTO step2_ins (val) VALUES (42)");
-        r.close(testing.allocator);
-    }
-
-    // Assert that an undo entry was recorded
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-    const rec = db.current_txn.?.undo_log.items[0];
-
-    // Verify the undo entry structure
-    try testing.expectEqualStrings("step2_ins", rec.table_name);
-    try testing.expect(rec.before_data == null); // INSERT: before_data is null
-    try testing.expect(rec.after_data != null); // INSERT: after_data is not null
-    try testing.expect(rec.after_data.?.len > 0); // after_data contains serialized row
-
-    try db.rollbackTransaction();
-}
-
-test "step 2: ON CONFLICT DO NOTHING does not add undo entry for retracted insert" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step2_conflict_no_undo.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step2_conflict (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        // Column-level UNIQUE constraints are parsed into ColumnInfo.flags.unique
-        // but createTableFromAst only auto-creates a secondary index for PRIMARY
-        // KEY columns, not UNIQUE — so an explicit unique index is required here
-        // to actually get UniqueConstraintViolation/ON CONFLICT behavior at DML time.
-        var r = try db.exec("CREATE UNIQUE INDEX idx_step2_conflict_id ON step2_conflict (id)");
-        r.close(testing.allocator);
-    }
-
-    try db.beginTransaction(.read_committed);
-
-    // First INSERT: should record an undo entry
-    {
-        var r = try db.exec("INSERT INTO step2_conflict (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-
-    // Check that the first insert recorded an undo entry
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    // Second INSERT with ON CONFLICT DO NOTHING: should NOT add a new undo entry
-    // (the insert is retracted, so no undo record should be left behind)
-    {
-        var r = try db.exec(
-            "INSERT INTO step2_conflict (id, val) VALUES (1, 200) ON CONFLICT DO NOTHING",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert that undo_log length is unchanged (no stray undo entry from retracted insert)
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    try db.rollbackTransaction();
-}
-
-// ── Undo Log Step 3: DELETE DML wiring tests (issue #125 fix) ──
-// These tests exercise the SQL-level wiring that step 3 will add to DELETE
-// (call recordUndo for each deleted row with before_data set to the serialized row bytes).
-// They currently FAIL because the wiring doesn't exist yet.
-// After step 3 implementation, these tests should PASS.
-
-test "step 3: DELETE records an undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_delete_undo.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step3_del (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction (so its undo entry doesn't pollute this test)
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step3_del (val) VALUES (42)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and DELETE the row
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("DELETE FROM step3_del WHERE val = 42");
-        r.close(testing.allocator);
-    }
-
-    // Assert that an undo entry was recorded for the DELETE
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-    const rec = db.current_txn.?.undo_log.items[0];
-
-    // Verify the undo entry structure for a DELETE
-    try testing.expectEqualStrings("step3_del", rec.table_name);
-    try testing.expect(rec.before_data != null); // DELETE: before_data is the original row
-    try testing.expect(rec.before_data.?.len > 0); // before_data contains serialized row
-    try testing.expect(rec.after_data == null); // DELETE: after_data is null (row no longer exists)
-
-    try db.rollbackTransaction();
-}
-
-test "step 3: DELETE with no matching rows adds no undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_delete_no_match.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step3_del_nomatch (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step3_del_nomatch (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and DELETE with a WHERE clause that matches nothing
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("DELETE FROM step3_del_nomatch WHERE id = 999");
-        r.close(testing.allocator);
-    }
-
-    // Assert that NO undo entry was recorded (no rows were actually deleted)
-    try testing.expectEqual(@as(usize, 0), db.current_txn.?.undo_log.items.len);
-
-    try db.rollbackTransaction();
-}
-
-test "step 3: multi-row DELETE records one undo entry per deleted row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step3_delete_multi.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step3_del_multi (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert 3 rows in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step3_del_multi (val) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO step3_del_multi (val) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO step3_del_multi (val) VALUES (3)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and DELETE all 3 rows
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("DELETE FROM step3_del_multi");
-        r.close(testing.allocator);
-    }
-
-    // Assert that 3 undo entries were recorded (one per deleted row)
-    try testing.expectEqual(@as(usize, 3), db.current_txn.?.undo_log.items.len);
-
-    // Verify each undo entry has before_data set and after_data null
-    for (db.current_txn.?.undo_log.items) |rec| {
-        try testing.expectEqualStrings("step3_del_multi", rec.table_name);
-        try testing.expect(rec.before_data != null);
-        try testing.expect(rec.before_data.?.len > 0);
-        try testing.expect(rec.after_data == null);
-    }
-
-    try db.rollbackTransaction();
-}
-
-// ── Undo Log Step 4: UPDATE DML wiring tests (issue #125 fix) ──
-// These tests exercise the SQL-level wiring that step 4 will add to UPDATE
-// (call recordUndo for each updated row with both before_data and after_data set to
-// the serialized row bytes before and after the update).
-// They currently FAIL because the wiring doesn't exist yet.
-// After step 4 implementation, these tests should PASS.
-
-test "step 4: UPDATE records an undo entry with before and after data" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step4_update_undo.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step4_upd (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction (so its undo entry doesn't pollute this test)
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step4_upd (val) VALUES (42)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and UPDATE the row
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("UPDATE step4_upd SET val = 100 WHERE val = 42");
-        r.close(testing.allocator);
-    }
-
-    // Assert that an undo entry was recorded for the UPDATE
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-    const rec = db.current_txn.?.undo_log.items[0];
-
-    // Verify the undo entry structure for an UPDATE
-    try testing.expectEqualStrings("step4_upd", rec.table_name);
-    try testing.expect(rec.before_data != null); // UPDATE: before_data is the original row
-    try testing.expect(rec.before_data.?.len > 0); // before_data contains serialized row
-    // UPDATE: after_data is the new row (unlike DELETE which is null)
-    try testing.expect(rec.after_data != null);
-    try testing.expect(rec.after_data.?.len > 0); // after_data contains serialized row
-
-    // Verify that before and after are different (the value changed from 42 to 100)
-    try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-
-    try db.rollbackTransaction();
-}
-
-test "step 4: UPDATE with no matching rows adds no undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step4_update_no_match.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step4_upd_nomatch (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step4_upd_nomatch (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and UPDATE with a WHERE clause that matches nothing
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("UPDATE step4_upd_nomatch SET val = 200 WHERE id = 999");
-        r.close(testing.allocator);
-    }
-
-    // Assert that NO undo entry was recorded (no rows were actually updated)
-    try testing.expectEqual(@as(usize, 0), db.current_txn.?.undo_log.items.len);
-
-    try db.rollbackTransaction();
-}
-
-test "step 4: multi-row UPDATE records one undo entry per updated row" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_step4_update_multi.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step4_upd_multi (val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Insert 3 rows in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step4_upd_multi (val) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO step4_upd_multi (val) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO step4_upd_multi (val) VALUES (3)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and UPDATE all 3 rows
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("UPDATE step4_upd_multi SET val = val + 100");
-        r.close(testing.allocator);
-    }
-
-    // Assert that 3 undo entries were recorded (one per updated row)
-    try testing.expectEqual(@as(usize, 3), db.current_txn.?.undo_log.items.len);
-
-    // Verify each undo entry has before_data and after_data set
-    for (db.current_txn.?.undo_log.items) |rec| {
-        try testing.expectEqualStrings("step4_upd_multi", rec.table_name);
-        try testing.expect(rec.before_data != null);
-        try testing.expect(rec.before_data.?.len > 0);
-        try testing.expect(rec.after_data != null);
-        try testing.expect(rec.after_data.?.len > 0);
-        // Verify that before and after are different (the value changed)
-        try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-    }
-
-    try db.rollbackTransaction();
-}
-
-// ── Undo Log Step 5: ON CONFLICT DO UPDATE DML wiring tests (issue #125 fix) ──
-// These tests exercise the SQL-level wiring that step 5 will add to ON CONFLICT DO UPDATE
-// (call recordUndo for each upserted row with both before_data and after_data set to
-// the serialized row bytes before and after the update via ON CONFLICT).
-// They currently FAIL because the wiring doesn't exist yet.
-// After step 5 implementation, these tests should PASS.
-
-test "step 5: ON CONFLICT DO UPDATE records an undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step5_on_conflict_update_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step5_conflict (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Create a unique index on id to trigger ON CONFLICT
-    {
-        var r = try db.exec("CREATE UNIQUE INDEX step5_conflict_idx ON step5_conflict (id)");
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction (so its undo entry doesn't pollute this test)
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step5_conflict (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and do ON CONFLICT DO UPDATE on the same row
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            "INSERT INTO step5_conflict (id, val) VALUES (1, 200) ON CONFLICT (id) DO " ++
-                "UPDATE SET val = EXCLUDED.val",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert that an undo entry was recorded for the ON CONFLICT DO UPDATE
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-    const rec = db.current_txn.?.undo_log.items[0];
-
-    // Verify the undo entry structure for ON CONFLICT DO UPDATE
-    try testing.expectEqualStrings("step5_conflict", rec.table_name);
-    try testing.expect(rec.before_data != null); // before = pre-conflict existing row (val=100)
-    try testing.expect(rec.before_data.?.len > 0);
-    try testing.expect(rec.after_data != null); // after = updated row (val=200)
-    try testing.expect(rec.after_data.?.len > 0);
-
-    // Verify that before and after are different (val changed from 100 to 200)
-    try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-
-    try db.rollbackTransaction();
-}
-
-test "step 5: ON CONFLICT DO UPDATE with no prior undo entries from the plain insert path" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step5_on_conflict_update_no_plain_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step5_conflict_plain (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Create a unique index on id
-    {
-        var r = try db.exec(
-            "CREATE UNIQUE INDEX step5_conflict_plain_idx ON step5_conflict_plain (id)",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Insert a row in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step5_conflict_plain (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and do ON CONFLICT DO UPDATE
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            "INSERT INTO step5_conflict_plain (id, val) VALUES (1, 200) ON CONFLICT (id) " ++
-                "DO UPDATE SET val = EXCLUDED.val",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert that ONLY the ON CONFLICT DO UPDATE undo entry was recorded (not 2).
-    // The plain INSERT path gets retracted before the ON CONFLICT path runs,
-    // so there should be exactly 1 undo entry (the DO UPDATE), not 2.
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    try db.rollbackTransaction();
-}
-
-test "step 5: multiple ON CONFLICT DO UPDATE upserts each add one undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step5_on_conflict_update_multi.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE step5_conflict_multi (id INTEGER, val INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // Create a unique index on id
-    {
-        var r = try db.exec(
-            "CREATE UNIQUE INDEX step5_conflict_multi_idx ON step5_conflict_multi (id)",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Insert 2 rows in a committed transaction
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("INSERT INTO step5_conflict_multi (id, val) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO step5_conflict_multi (id, val) VALUES (2, 200)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction();
-
-    // Begin a NEW transaction and do two separate ON CONFLICT DO UPDATE statements
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            "INSERT INTO step5_conflict_multi (id, val) VALUES (1, 150) ON CONFLICT (id) " ++
-                "DO UPDATE SET val = EXCLUDED.val",
-        );
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec(
-            "INSERT INTO step5_conflict_multi (id, val) VALUES (2, 250) ON CONFLICT (id) " ++
-                "DO UPDATE SET val = EXCLUDED.val",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert that 2 undo entries were recorded (one per ON CONFLICT DO UPDATE)
-    try testing.expectEqual(@as(usize, 2), db.current_txn.?.undo_log.items.len);
-
-    // Verify each undo entry has before_data and after_data set
-    for (db.current_txn.?.undo_log.items) |rec| {
-        try testing.expectEqualStrings("step5_conflict_multi", rec.table_name);
-        try testing.expect(rec.before_data != null);
-        try testing.expect(rec.before_data.?.len > 0);
-        try testing.expect(rec.after_data != null);
-        try testing.expect(rec.after_data.?.len > 0);
-        // Verify that before and after are different (val changed)
-        try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-    }
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE WHEN NOT MATCHED THEN INSERT records undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_insert_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table (initially empty)
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    // Create source table with one row
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_src (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_src (id, val) VALUES (1, 'source_row')");
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with WHEN NOT MATCHED THEN INSERT
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_tgt
-            \\USING step6_merge_src ON step6_merge_tgt.id = step6_merge_src.id
-            \\WHEN NOT MATCHED THEN INSERT (id, val) VALUES (step6_merge_src.id,
-            \\step6_merge_src.val)
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 1 undo entry for the INSERT
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    const rec = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_tgt", rec.table_name);
-    // INSERT: before_data should be null
-    try testing.expect(rec.before_data == null);
-    // INSERT: after_data should be non-null
-    try testing.expect(rec.after_data != null);
-    try testing.expect(rec.after_data.?.len > 0);
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE WHEN MATCHED THEN UPDATE records undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_update_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table with initial data
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_update_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_update_tgt (id, val) VALUES (1, 'old_value')");
-        r.close(testing.allocator);
-    }
-
-    // Create source table with matching key
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_update_src (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_update_src (id, val) VALUES (1, 'new_value')");
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with WHEN MATCHED THEN UPDATE
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_update_tgt
-            \\USING step6_merge_update_src ON step6_merge_update_tgt.id = step6_merge_update_src.id
-            \\WHEN MATCHED THEN UPDATE SET val = step6_merge_update_src.val
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 1 undo entry for the UPDATE
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    const rec = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_update_tgt", rec.table_name);
-    // UPDATE: both before_data and after_data should be non-null
-    try testing.expect(rec.before_data != null);
-    try testing.expect(rec.before_data.?.len > 0);
-    try testing.expect(rec.after_data != null);
-    try testing.expect(rec.after_data.?.len > 0);
-    // UPDATE: before and after should be different
-    try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE WHEN MATCHED THEN DELETE records undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_delete_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table with initial data
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_delete_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_delete_tgt (id, val) VALUES (1, 'to_delete')");
-        r.close(testing.allocator);
-    }
-
-    // Create source table with matching key
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_delete_src (id INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_delete_src (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with WHEN MATCHED THEN DELETE
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_delete_tgt
-            \\USING step6_merge_delete_src ON step6_merge_delete_tgt.id = step6_merge_delete_src.id
-            \\WHEN MATCHED THEN DELETE
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 1 undo entry for the DELETE
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    const rec = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_delete_tgt", rec.table_name);
-    // DELETE: before_data should be non-null
-    try testing.expect(rec.before_data != null);
-    try testing.expect(rec.before_data.?.len > 0);
-    // DELETE: after_data should be null
-    try testing.expect(rec.after_data == null);
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE WHEN NOT MATCHED BY SOURCE THEN UPDATE records undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_not_matched_src_update_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table with 2 rows
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_nms_upd_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec(
-            "INSERT INTO step6_merge_nms_upd_tgt (id, val) VALUES (1, 'matched'), (2, 'unmatched')",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Create source table with only one matching row (id=1)
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_nms_upd_src (id INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_nms_upd_src (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with WHEN NOT MATCHED BY SOURCE THEN UPDATE
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_nms_upd_tgt
-            \\USING step6_merge_nms_upd_src ON step6_merge_nms_upd_tgt.id =
-            \\step6_merge_nms_upd_src.id
-            \\WHEN NOT MATCHED BY SOURCE THEN UPDATE SET val = 'updated_no_match'
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 1 undo entry (for row 2, the unmatched row)
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    const rec = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_nms_upd_tgt", rec.table_name);
-    // UPDATE: both before_data and after_data should be non-null
-    try testing.expect(rec.before_data != null);
-    try testing.expect(rec.before_data.?.len > 0);
-    try testing.expect(rec.after_data != null);
-    try testing.expect(rec.after_data.?.len > 0);
-    // UPDATE: before and after should be different
-    try testing.expect(!std.mem.eql(u8, rec.before_data.?, rec.after_data.?));
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE WHEN NOT MATCHED BY SOURCE THEN DELETE records undo entry" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_not_matched_src_delete_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table with 2 rows
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_nms_del_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec(
-            "INSERT INTO step6_merge_nms_del_tgt (id, val) VALUES (1, 'matched'), (2, 'unmatched')",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Create source table with only one matching row (id=1)
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_nms_del_src (id INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_nms_del_src (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with WHEN NOT MATCHED BY SOURCE THEN DELETE
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_nms_del_tgt
-            \\USING step6_merge_nms_del_src ON step6_merge_nms_del_tgt.id =
-            \\step6_merge_nms_del_src.id
-            \\WHEN NOT MATCHED BY SOURCE THEN DELETE
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 1 undo entry (for row 2, the deleted unmatched row)
-    try testing.expectEqual(@as(usize, 1), db.current_txn.?.undo_log.items.len);
-
-    const rec = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_nms_del_tgt", rec.table_name);
-    // DELETE: before_data should be non-null
-    try testing.expect(rec.before_data != null);
-    try testing.expect(rec.before_data.?.len > 0);
-    // DELETE: after_data should be null
-    try testing.expect(rec.after_data == null);
-
-    try db.rollbackTransaction();
-}
-
-test "step 6: MERGE with multiple mutations records one undo entry per mutation" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_step6_merge_multi_mutations_undo.db",
-        .{dir_path},
-    );
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Create target table with 1 row
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_multi_tgt (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec("INSERT INTO step6_merge_multi_tgt (id, val) VALUES (1, 'existing')");
-        r.close(testing.allocator);
-    }
-
-    // Create source table with 2 rows (one matching id=1, one new id=2)
-    {
-        var r = try db.exec("CREATE TABLE step6_merge_multi_src (id INTEGER, val TEXT)");
-        r.close(testing.allocator);
-    }
-
-    {
-        var r = try db.exec(
-            "INSERT INTO step6_merge_multi_src (id, val) VALUES (1, 'updated'), (2, 'new')",
-        );
-        r.close(testing.allocator);
-    }
-
-    // Begin transaction and execute MERGE with both WHEN MATCHED UPDATE and WHEN NOT MATCHED INSERT
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec(
-            \\MERGE INTO step6_merge_multi_tgt
-            \\USING step6_merge_multi_src ON step6_merge_multi_tgt.id = step6_merge_multi_src.id
-            \\WHEN MATCHED THEN UPDATE SET val = step6_merge_multi_src.val
-            \\WHEN NOT MATCHED THEN INSERT (id, val) VALUES (step6_merge_multi_src.id,
-            \\step6_merge_multi_src.val)
-        );
-        r.close(testing.allocator);
-    }
-
-    // Assert: exactly 2 undo entries (1 UPDATE + 1 INSERT)
-    try testing.expectEqual(@as(usize, 2), db.current_txn.?.undo_log.items.len);
-
-    // Check first entry (UPDATE for id=1)
-    const rec_update = db.current_txn.?.undo_log.items[0];
-    try testing.expectEqualStrings("step6_merge_multi_tgt", rec_update.table_name);
-    try testing.expect(rec_update.before_data != null);
-    try testing.expect(rec_update.before_data.?.len > 0);
-    try testing.expect(rec_update.after_data != null);
-    try testing.expect(rec_update.after_data.?.len > 0);
-    try testing.expect(!std.mem.eql(u8, rec_update.before_data.?, rec_update.after_data.?));
-
-    // Check second entry (INSERT for id=2)
-    const rec_insert = db.current_txn.?.undo_log.items[1];
-    try testing.expectEqualStrings("step6_merge_multi_tgt", rec_insert.table_name);
-    try testing.expect(rec_insert.before_data == null);
-    try testing.expect(rec_insert.after_data != null);
-    try testing.expect(rec_insert.after_data.?.len > 0);
-
-    try db.rollbackTransaction();
-}
-
 test "MVCC isolation: multiple sequential transactions accumulate data" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -16205,468 +13694,6 @@ test "SSI: single serializable transaction commits successfully" {
     try db.commitTransaction();
 }
 
-test "SSI: non-conflicting serializable transactions both commit" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_noconflict.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("CREATE TABLE t2 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-
-    // T1: reads/writes t1 only
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2: reads/writes t2 only — no overlap with T1
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction(); // T2 should commit fine
-
-    // Restore T1 and commit — no conflict
-    db.current_txn = saved_txn1;
-    try db.commitTransaction();
-}
-
-test "SSI: write skew detection (classic)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_write_skew.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Setup: two tables representing accounts
-    {
-        var r = try db.exec("CREATE TABLE acct_a (id INTEGER, balance INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("CREATE TABLE acct_b (id INTEGER, balance INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO acct_a (id, balance) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO acct_b (id, balance) VALUES (1, 100)");
-        r.close(testing.allocator);
-    }
-
-    // T1 begins: reads acct_a (check balance), will write acct_b
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM acct_a");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2 begins: reads acct_b (check balance), writes acct_a
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM acct_b");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    // T2 writes to acct_a (T1 read acct_a → rw-edge: T1 →rw→ T2)
-    {
-        var r = try db.exec("UPDATE acct_a SET balance = 50 WHERE id = 1");
-        r.close(testing.allocator);
-    }
-    const saved_txn2 = db.current_txn;
-    db.current_txn = null;
-
-    // T1 writes to acct_b (T2 read acct_b → rw-edge: T2 →rw→ T1)
-    db.current_txn = saved_txn1;
-    {
-        var r = try db.exec("UPDATE acct_b SET balance = 50 WHERE id = 1");
-        r.close(testing.allocator);
-    }
-
-    // Now T1 is a pivot (has both rw-in and rw-out) → commit should fail
-    try testing.expectError(EngineError.SerializationFailure, db.commitTransaction());
-
-    // T1 was auto-aborted, restore T2 and commit
-    db.current_txn = saved_txn2;
-    try db.commitTransaction();
-}
-
-test "SSI: one-way dependency allows both commits" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_oneway.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // T1 reads t1
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2 writes t1 (creates T1 →rw→ T2, but no reverse edge)
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    try db.commitTransaction(); // T2: rw-in only, no rw-out → safe
-
-    // T1: rw-out only, no rw-in → safe
-    db.current_txn = saved_txn1;
-    try db.commitTransaction();
-}
-
-test "SSI: serialization failure auto-aborts transaction" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_autoabort.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("CREATE TABLE t2 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // Create write skew
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t2");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    const saved_txn2 = db.current_txn;
-    db.current_txn = null;
-
-    db.current_txn = saved_txn1;
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-
-    // T1 commit fails with SerializationFailure
-    try testing.expectError(EngineError.SerializationFailure, db.commitTransaction());
-    // After failure, current_txn should be null (auto-aborted)
-    try testing.expect(db.current_txn == null);
-
-    // Can start a new transaction successfully
-    db.current_txn = saved_txn2;
-    try db.commitTransaction();
-}
-
-test "SSI: read-committed transactions are not tracked by SSI" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_rc_ignored.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // RC transaction: should not be tracked by SSI
-    try db.beginTransaction(.read_committed);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    // SSI tracker assertion removed - field no longer exists in Database struct
-    // try testing.expectEqual(@as(usize, 0), db.ssi_tracker.trackedTxnCount());
-    try db.commitTransaction();
-}
-
-test "SSI: DELETE creates write dependency" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_delete.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("CREATE TABLE t2 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // T1: reads t1, will delete from t2
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2: reads t2, deletes from t1
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t2");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("DELETE FROM t1 WHERE id = 1");
-        r.close(testing.allocator);
-    }
-    const saved_txn2 = db.current_txn;
-    db.current_txn = null;
-
-    // T1: deletes from t2 (creates reverse rw-edge → write skew)
-    db.current_txn = saved_txn1;
-    {
-        var r = try db.exec("DELETE FROM t2 WHERE id = 1");
-        r.close(testing.allocator);
-    }
-    try testing.expectError(EngineError.SerializationFailure, db.commitTransaction());
-
-    // T2 can commit
-    db.current_txn = saved_txn2;
-    try db.commitTransaction();
-}
-
-test "SSI: UPDATE creates rw-antidependency (read + write)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_update.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE items (id INTEGER, qty INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO items (id, qty) VALUES (1, 10)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO items (id, qty) VALUES (2, 20)");
-        r.close(testing.allocator);
-    }
-
-    // T1: reads items, will update items
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM items");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2: updates items (creates T1 →rw→ T2)
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("UPDATE items SET qty = 15 WHERE id = 1");
-        r.close(testing.allocator);
-    }
-    const saved_txn2 = db.current_txn;
-    db.current_txn = null;
-
-    // T1: updates items (creates T2 →rw→ T1 since UPDATE reads+writes)
-    db.current_txn = saved_txn1;
-    {
-        var r = try db.exec("UPDATE items SET qty = 25 WHERE id = 2");
-        r.close(testing.allocator);
-    }
-
-    // T1 is a pivot (both rw-in and rw-out on same table)
-    try testing.expectError(EngineError.SerializationFailure, db.commitTransaction());
-
-    // T2 can still commit
-    db.current_txn = saved_txn2;
-    try db.commitTransaction();
-}
-
-test "SSI: repeatable-read transactions are not tracked by SSI" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_rr_ignored.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // RR transaction should not be tracked
-    try db.beginTransaction(.repeatable_read);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    // SSI tracker assertion removed - field no longer exists
-    // try testing.expectEqual(@as(usize, 0), db.ssi_tracker.trackedTxnCount());
-    try db.commitTransaction();
-}
-
 test "SSI: sequential serializable transactions succeed" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -16718,452 +13745,7 @@ test "SSI: sequential serializable transactions succeed" {
     try db.commitTransaction(); // should succeed — no concurrent conflict
 }
 
-test "SSI: savepoint rollback preserves SSI tracking" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_savepoint.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("CREATE TABLE t2 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // T1: reads t1, creates savepoint, reads t2, rolls back savepoint
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("SAVEPOINT sp1");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("SELECT * FROM t2");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("ROLLBACK TO sp1");
-        r.close(testing.allocator);
-    }
-    // SSI read on t1 should still be tracked even after savepoint rollback
-    // (SSI tracking is transaction-scoped, not savepoint-scoped)
-    const saved_txn1 = db.current_txn;
-    db.current_txn = null;
-
-    // T2: writes t1 (creates T1→rw→T2) and reads t2
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("SELECT * FROM t2");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    const saved_txn2 = db.current_txn;
-    db.current_txn = null;
-
-    // T1: writes t2 (creates T2→rw→T1, making T1 a pivot)
-    db.current_txn = saved_txn1;
-    {
-        var r = try db.exec("INSERT INTO t2 (id) VALUES (2)");
-        r.close(testing.allocator);
-    }
-    try testing.expectError(EngineError.SerializationFailure, db.commitTransaction());
-
-    db.current_txn = saved_txn2;
-    try db.commitTransaction();
-}
-
-test "SSI: abort cleans up SSI state" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_ssi_abort_cleanup.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    {
-        var r = try db.exec("CREATE TABLE t1 (id INTEGER)");
-        r.close(testing.allocator);
-    }
-    {
-        var r = try db.exec("INSERT INTO t1 (id) VALUES (1)");
-        r.close(testing.allocator);
-    }
-
-    // Start a serializable transaction, do some reads
-    try db.beginTransaction(.serializable);
-    {
-        var r = try db.exec("SELECT * FROM t1");
-        while (try r.rows.?.next()) |*row_ptr| {
-            var row = row_ptr.*;
-            defer row.deinit();
-        }
-        r.close(testing.allocator);
-    }
-    // SSI tracker assertion removed - field no longer exists
-    // try testing.expectEqual(@as(usize, 1), db.ssi_tracker.trackedTxnCount());
-
-    // Rollback should clean up SSI state
-    try db.rollbackTransaction();
-    // SSI tracker assertion removed - field no longer exists
-    // try testing.expectEqual(@as(usize, 0), db.ssi_tracker.trackedTxnCount());
-}
-
 // ── Auto-Vacuum Engine Integration Tests ─────────────────
-
-test "auto-vacuum: tracks DML modifications" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_track.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE users (id INTEGER, name TEXT)");
-    _ = try db.exec("INSERT INTO users VALUES (1, 'Alice')");
-    _ = try db.exec("INSERT INTO users VALUES (2, 'Bob')");
-
-    const stats = db.auto_vacuum.getStats("users").?;
-    try testing.expectEqual(@as(u64, 2), stats.n_inserts);
-    try testing.expectEqual(@as(u64, 0), stats.n_dead_tuples);
-}
-
-test "auto-vacuum: UPDATE increments dead tuples" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_update.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t (id INTEGER, val INTEGER)");
-    _ = try db.exec("INSERT INTO t VALUES (1, 10)");
-    _ = try db.exec("INSERT INTO t VALUES (2, 20)");
-    _ = try db.exec("UPDATE t SET val = 99 WHERE id = 1");
-
-    const stats = db.auto_vacuum.getStats("t").?;
-    try testing.expectEqual(@as(u64, 1), stats.n_updates);
-    try testing.expectEqual(@as(u64, 1), stats.n_dead_tuples);
-}
-
-test "auto-vacuum: DELETE increments dead tuples" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_delete.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t (id INTEGER)");
-    _ = try db.exec("INSERT INTO t VALUES (1)");
-    _ = try db.exec("INSERT INTO t VALUES (2)");
-    _ = try db.exec("INSERT INTO t VALUES (3)");
-    _ = try db.exec("DELETE FROM t WHERE id = 2");
-
-    const stats = db.auto_vacuum.getStats("t").?;
-    try testing.expectEqual(@as(u64, 1), stats.n_deletes);
-    try testing.expectEqual(@as(u64, 1), stats.n_dead_tuples);
-}
-
-test "auto-vacuum: triggers vacuum when threshold exceeded" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_trigger.db", .{dir_path});
-    // Low threshold: vacuum after 2 dead tuples, no min commit interval
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 2,
-            .scale_factor = 0.0,
-            .min_commit_interval = 1,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t (id INTEGER, val TEXT)");
-
-    // Use explicit transaction to batch inserts
-    try db.beginTransaction(.read_committed);
-    _ = try db.exec("INSERT INTO t VALUES (1, 'a')");
-    _ = try db.exec("INSERT INTO t VALUES (2, 'b')");
-    _ = try db.exec("INSERT INTO t VALUES (3, 'c')");
-    try db.commitTransaction();
-
-    // Now delete 2 rows in a transaction — should trigger auto-vacuum on commit
-    try db.beginTransaction(.read_committed);
-    _ = try db.exec("DELETE FROM t WHERE id = 1");
-    _ = try db.exec("DELETE FROM t WHERE id = 2");
-    try db.commitTransaction();
-
-    // After auto-vacuum, dead tuple counter should be reset
-    const stats = db.auto_vacuum.getStats("t");
-    if (stats) |s| {
-        // Auto-vacuum should have reset the counter
-        try testing.expectEqual(@as(u64, 0), s.n_dead_tuples);
-    }
-}
-
-test "auto-vacuum: disabled config prevents vacuum" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_disabled.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = false,
-            .threshold = 0,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t (id INTEGER)");
-    _ = try db.exec("INSERT INTO t VALUES (1)");
-    _ = try db.exec("DELETE FROM t WHERE id = 1");
-
-    // Dead tuples tracked but auto-vacuum shouldn't have run
-    const stats = db.auto_vacuum.getStats("t").?;
-    try testing.expectEqual(@as(u64, 1), stats.n_dead_tuples);
-}
-
-test "auto-vacuum: DROP TABLE removes tracking" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_drop.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE temp (id INTEGER)");
-    _ = try db.exec("INSERT INTO temp VALUES (1)");
-    try testing.expect(db.auto_vacuum.getStats("temp") != null);
-
-    _ = try db.exec("DROP TABLE temp");
-    try testing.expect(db.auto_vacuum.getStats("temp") == null);
-}
-
-test "auto-vacuum: default config has auto-vacuum enabled" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_default.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{});
-    defer cleanupTestDb(&db, path);
-
-    try testing.expect(db.auto_vacuum.config.enabled);
-    try testing.expectEqual(@as(u64, 50), db.auto_vacuum.config.threshold);
-}
-
-test "auto-vacuum: multiple tables tracked independently" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_multi.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE a (id INTEGER)");
-    _ = try db.exec("CREATE TABLE b (id INTEGER)");
-
-    _ = try db.exec("INSERT INTO a VALUES (1)");
-    _ = try db.exec("INSERT INTO a VALUES (2)");
-    _ = try db.exec("INSERT INTO b VALUES (10)");
-
-    const stats_a = db.auto_vacuum.getStats("a").?;
-    const stats_b = db.auto_vacuum.getStats("b").?;
-    try testing.expectEqual(@as(u64, 2), stats_a.n_inserts);
-    try testing.expectEqual(@as(u64, 1), stats_b.n_inserts);
-}
-
-test "auto-vacuum: auto-commit DML triggers vacuum" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_autocommit.db", .{dir_path});
-    // Very low threshold — should trigger on single delete
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1,
-            .scale_factor = 0.0,
-            .min_commit_interval = 1,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t (id INTEGER)");
-    _ = try db.exec("INSERT INTO t VALUES (1)");
-    _ = try db.exec("INSERT INTO t VALUES (2)");
-
-    // Delete in auto-commit mode should trigger vacuum
-    _ = try db.exec("DELETE FROM t WHERE id = 1");
-
-    // Stats should show vacuum was triggered (counters reset)
-    const stats = db.auto_vacuum.getStats("t");
-    if (stats) |s| {
-        try testing.expectEqual(@as(u64, 0), s.n_dead_tuples);
-    }
-}
-
-test "auto-vacuum: commit count tracked across tables" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_autovac_commits.db", .{dir_path});
-    var db = try Database.open(std.testing.io, testing.allocator, path, .{
-        .auto_vacuum = .{
-            .enabled = true,
-            .threshold = 1000,
-            .scale_factor = 0.0,
-            .min_commit_interval = 0,
-        },
-    });
-    defer cleanupTestDb(&db, path);
-
-    _ = try db.exec("CREATE TABLE t1 (id INTEGER)");
-    _ = try db.exec("CREATE TABLE t2 (id INTEGER)");
-
-    // Auto-commit inserts increment commit counter
-    _ = try db.exec("INSERT INTO t1 VALUES (1)");
-    _ = try db.exec("INSERT INTO t2 VALUES (1)");
-    _ = try db.exec("INSERT INTO t1 VALUES (2)");
-
-    // recordCommit() increments ALL tracked tables' counters.
-    // t1 registered on commit 1; t2 on commit 2; so after 3 total commits:
-    //   t1.commits_since_vacuum = 3 (incremented by commits 1, 2, 3)
-    //   t2.commits_since_vacuum = 2 (incremented by commits 2 and 3)
-    const s1 = db.auto_vacuum.getStats("t1").?;
-    const s2 = db.auto_vacuum.getStats("t2").?;
-    try testing.expectEqual(@as(u64, 3), s1.commits_since_vacuum);
-    try testing.expectEqual(@as(u64, 2), s2.commits_since_vacuum);
-}
 
 // ── View integration tests ──────────────────────
 
@@ -29203,6 +25785,8 @@ test "REINDEX INDEX on invalid index state" {
     try testing.expectEqualStrings("REINDEX", r3.message);
 }
 
+const index_check = @import("index_check.zig");
+
 /// A database in its own temporary directory, with checks for REINDEX tests.
 const ReindexFixture = struct {
     tmp: std.testing.TmpDir,
@@ -29265,96 +25849,12 @@ const ReindexFixture = struct {
         try self.exec("CREATE INDEX idx_tags ON items (tags) USING GIN");
     }
 
-    /// Check that every index of the table has an entry for each stored row and, where the
-    /// format can be scanned, no other entries. Returns the number of rows.
     fn expectIndexesMatchTable(self: *ReindexFixture, table_name: []const u8) !u32 {
-        var table_info = try self.db.catalog.getTable(table_name);
-        defer table_info.deinit(testing.allocator);
-
-        const row_count = try self.countEntries(table_info.data_root_page_id);
-        for (table_info.indexes) |idx| {
-            if (idx.hasRowEntries()) {
-                try testing.expectEqual(row_count, try self.countEntries(idx.root_page_id));
-            }
-
-            var tree = BTree.init(self.db.pages, table_info.data_root_page_id);
-            var cursor = Cursor.init(testing.allocator, &tree);
-            defer cursor.deinit();
-            try cursor.seekFirst();
-
-            while (try cursor.next()) |entry| {
-                defer testing.allocator.free(entry.key);
-                defer testing.allocator.free(entry.value);
-                const row = try mvcc_mod.deserializeVersionedRow(testing.allocator, entry.value);
-                defer {
-                    for (row.values) |v| v.free(testing.allocator);
-                    testing.allocator.free(row.values);
-                }
-                try self.expectIndexPointsAt(idx, row.values, entry.key);
-            }
-        }
-        return row_count;
+        return index_check.expectIndexesMatchTable(&self.db, table_name);
     }
 
     fn countEntries(self: *ReindexFixture, root_page_id: u32) !u32 {
-        var tree = BTree.init(self.db.pages, root_page_id);
-        var cursor = Cursor.init(testing.allocator, &tree);
-        defer cursor.deinit();
-        try cursor.seekFirst();
-
-        var count: u32 = 0;
-        while (try cursor.next()) |entry| {
-            testing.allocator.free(entry.key);
-            testing.allocator.free(entry.value);
-            count += 1;
-        }
-        return count;
-    }
-
-    /// Look `values` up in the index and check that the entry leads to `row_key`.
-    fn expectIndexPointsAt(
-        self: *ReindexFixture,
-        idx: catalog_mod.IndexInfo,
-        values: []const Value,
-        row_key: []const u8,
-    ) !void {
-        if (idx.gin_opclass != .none) {
-            const value = values[idx.column_index];
-            const query = try executor_mod.serializeValueBytes(testing.allocator, value);
-            defer testing.allocator.free(query);
-            var gin = try gin_index_mod.GIN.init(
-                testing.allocator,
-                self.db.pages,
-                idx.root_page_id,
-                ginOpClassImpl(idx.gin_opclass),
-            );
-            const found = try gin.search(query, 0);
-            defer testing.allocator.free(found);
-            const wanted = std.mem.readInt(u64, row_key[0..8], .big);
-            for (found) |tid| {
-                if (tid.toU64() == wanted) return;
-            }
-            return error.TestIndexEntryMissing;
-        }
-
-        const key = try self.db.indexKey(idx, values);
-        defer testing.allocator.free(key);
-        const rows_max = std.math.maxInt(usize);
-        const rows = try table_index.findRows(
-            testing.allocator,
-            self.db.pages,
-            idx.root_page_id,
-            key,
-            rows_max,
-        );
-        defer {
-            for (rows) |row| testing.allocator.free(row);
-            testing.allocator.free(rows);
-        }
-        for (rows) |row| {
-            if (std.mem.eql(u8, row, row_key)) return;
-        }
-        return error.TestIndexEntryMissing;
+        return index_check.countEntries(&self.db, root_page_id);
     }
 };
 
@@ -29429,7 +25929,7 @@ test "REINDEX skips the row that a rejected INSERT left behind" {
     const mail_index = table_info.findIndex("mail").?;
     var values: [3]Value = @splat(.null_value);
     values[mail_index.column_index] = .{ .text = "a@x" };
-    try fixture.expectIndexPointsAt(mail_index, &values, &@as([8]u8, @splat(0)));
+    try index_check.expectIndexPointsAt(&fixture.db, mail_index, &values, &@as([8]u8, @splat(0)));
 }
 
 test "REINDEX INDEX builds a new index and leaves the others alone" {
@@ -29499,12 +25999,11 @@ test "REINDEX TABLE after most rows were deleted" {
         try fixture.init(.{ .wal_mode = wal_mode });
         defer fixture.deinit();
 
-        // Merging pages puts them on the free list while the buffer pool still caches them,
-        // so the rebuild gets its pages from there.
+        // Merging pages frees them, so the rebuild gets its pages from there.
         try fixture.createItems();
         try fixture.insertItems(0, 400);
         try fixture.exec("DELETE FROM items WHERE id >= 20 AND id < 380");
-        try testing.expect(fixture.db.pool.pager.freelist_head != 0);
+        try testing.expect((try fixture.db.storage.facts(testing.io)).free_page_count > 0);
 
         try fixture.exec("REINDEX TABLE items");
         try testing.expectEqual(40, try fixture.expectIndexesMatchTable("items"));
@@ -29549,6 +26048,9 @@ test "REINDEX reports duplicates and keeps the old unique index" {
 
         // Store a copy of the row behind the indexes' back.
         {
+            try fixture.db.beginTransaction(.read_committed);
+            errdefer fixture.db.finishTransaction();
+            try fixture.db.startWriting();
             var table_info = try fixture.db.catalog.getTable("users");
             defer table_info.deinit(testing.allocator);
             var tree = BTree.init(fixture.db.pages, table_info.data_root_page_id);
@@ -29556,7 +26058,7 @@ test "REINDEX reports duplicates and keeps the old unique index" {
             const row = (try tree.get(testing.allocator, &row_key)).?;
             defer testing.allocator.free(row);
             try tree.insert(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 1 }, row);
-            try fixture.db.commitWal();
+            try fixture.db.commitTransaction();
         }
 
         var before = try fixture.db.catalog.getTable("users");
@@ -32366,7 +28868,6 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
     var begin_r = try db.execSQL("BEGIN");
     defer begin_r.close(testing.allocator);
     try testing.expect(db.current_txn != null);
-    const xid = db.current_txn.?.xid;
 
     // Run INSERT ... ON CONFLICT DO UPDATE
     var r4 = try db.execSQL(
@@ -32387,14 +28888,8 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
         (try tree.get(testing.allocator, &key_buf)) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(raw_row_data);
 
-    // Deserialize the versioned row and check xmin matches transaction xid
-    const deserialized = try mvcc_mod.deserializeVersionedRow(testing.allocator, raw_row_data);
-    defer {
-        for (deserialized.values) |v| v.free(testing.allocator);
-        testing.allocator.free(deserialized.values);
-    }
-
-    try testing.expectEqual(xid, deserialized.header.xmin);
+    const header = stored_row.split(raw_row_data).header;
+    try testing.expectEqual(db.current_txn.?.xid, header.transaction);
 
     var commit_r = try db.execSQL("COMMIT");
     defer commit_r.close(testing.allocator);
@@ -40745,8 +37240,7 @@ test "a transaction sees its rows after more than 65535 statements" {
         var result = try db.execSQL(sql);
         result.close(allocator);
         if (i == 2) { // As if there had been many statements.
-            const xid = db.current_txn.?.xid;
-            db.tm.active_txns.getPtr(xid).?.current_cid = std.math.maxInt(u16) - 1;
+            db.current_txn.?.cid = std.math.maxInt(u16) - 1;
         }
     }
     var rows = try db.execSQL("SELECT n FROM t ORDER BY id");
@@ -40757,8 +37251,7 @@ test "a transaction sees its rows after more than 65535 statements" {
         try testing.expectEqual(expected, row.values[0].integer);
     }
 
-    const xid = db.current_txn.?.xid;
-    db.tm.active_txns.getPtr(xid).?.current_cid = std.math.maxInt(mvcc_mod.CommandId);
+    db.current_txn.?.cid = std.math.maxInt(stored_row.Command);
     try testing.expectError(EngineError.TransactionError, db.execSQL("UPDATE t SET n = 9"));
 }
 
@@ -43466,7 +39959,7 @@ test "GinIndexScanOp no match — returns null immediately" {
     try testing.expectEqual(@as(?executor_mod.Row, null), first_row);
 }
 
-test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
+test "GinIndexScanOp skips rows of the running statement" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -43487,7 +39980,6 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
     var r2 = try db.execSQL("CREATE INDEX idx_tags_labels ON tags (labels) USING GIN");
     defer r2.close(allocator);
 
-    // Insert row (will be inserted by transaction, then made invisible via MVCC context)
     var r3 = try db.execSQL("INSERT INTO tags (id, labels) VALUES (1, ARRAY[42])");
     defer r3.close(allocator);
 
@@ -43504,17 +39996,6 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
 
     const col_names = [_][]const u8{ "id", "labels" };
 
-    // Create an MVCC context with a snapshot that makes the inserted row invisible
-    // (simulating a concurrent transaction started before the insert)
-    const mvcc_ctx = executor_mod.MvccContext{
-        .io = std.testing.io,
-        .snapshot = .{ .xmin = 0, .xmax = 1, .active_xids = &.{}, .allocator = null },
-        .current_xid = 100,
-        .current_cid = 0,
-        .enabled = true,
-        .tm = null,
-    };
-
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
         db.pages,
@@ -43525,17 +40006,16 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
         0,
         &col_names,
     );
-    gin_scan.mvcc_ctx = mvcc_ctx;
+    // As the statement that has written the row. It is the first one with a transaction ID.
+    gin_scan.reader = .{ .transaction = db.storage.next_transaction - 1, .command = 1 };
     defer gin_scan.close();
 
-    // Even though the row exists in the posting list, it should be filtered by MVCC visibility
     var result_count: usize = 0;
     while (try gin_scan.next()) |row| : (result_count += 1) {
         var r = row;
         defer r.deinit();
     }
 
-    // Should return 0 rows (row is invisible to the snapshot)
     try testing.expectEqual(@as(usize, 0), result_count);
 }
 
@@ -47112,7 +43592,7 @@ fn insertUntyped(db: *Database, table_name: []const u8, values: []const Value) !
     defer table.deinit(testing.allocator);
     _ = try db.exec("BEGIN");
     const header = try db.newRowHeader();
-    const data = try db.encodeRow(arena.allocator(), header, values);
+    const data = try stored_row.write(arena.allocator(), header, values);
     var tree = BTree.init(db.pages, table.data_root_page_id);
     var key: [8]u8 = undefined;
     std.mem.writeInt(u64, &key, try db.findNextRowKey(&tree), .big);
@@ -47149,210 +43629,6 @@ fn forgetIndexes(db: *Database, table_name: []const u8) !void {
     try db.commitWal();
 }
 
-test "the indexes of an old file are rebuilt when it is opened" {
-    for ([_]bool{ false, true }) |wal_mode| {
-        var fixture: ReindexFixture = undefined;
-        try fixture.init(.{ .wal_mode = wal_mode });
-        defer fixture.deinit();
-        const db = &fixture.db;
-        for ([_][]const u8{
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, n NUMERIC UNIQUE, s TEXT, tags INTEGER[])",
-            "CREATE INDEX t_s ON t (s) INCLUDE (n)",
-            "CREATE INDEX t_tags ON t USING GIN (tags)",
-            "INSERT INTO t VALUES (1, 1.5, 'a', ARRAY[1,2]), (2, 2, 'b', ARRAY[2])",
-        }) |sql| try fixture.exec(sql);
-        try forgetIndexes(db, "t");
-        try expectRows(db, &.{}, "SELECT id FROM t WHERE id = 1");
-        // v1.0.x took 1.5 and 1.50 for two values.
-        try fixture.exec("INSERT INTO t VALUES (3, 1.50, 'a', ARRAY[3])");
-        try forgetIndexes(db, "t");
-
-        for (0..2) |_| {
-            try fixture.reopen();
-            try testing.expectEqual(page_mod.FORMAT_VERSION, db.pager.format_version);
-            try testing.expectEqual(3, try fixture.expectIndexesMatchTable("t"));
-            try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE id = 1");
-            try expectRows(db, &.{ "1", "3" }, "SELECT id FROM t WHERE n = 1.5 ORDER BY id");
-            try expectRows(db, &.{ "a", "a", "b" }, "SELECT s FROM t ORDER BY s");
-            try expectRows(db, &.{ "1", "2" }, "SELECT id FROM t WHERE tags @> ARRAY[2] " ++
-                "ORDER BY id");
-        }
-
-        // There cannot be a third one, and the two are not forgotten.
-        const insert = "INSERT INTO t VALUES (4, 1.500, 'c', NULL)";
-        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(insert));
-        const reindex = "REINDEX TABLE t";
-        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(reindex));
-        try fixture.exec("DELETE FROM t WHERE id = 3");
-        try fixture.exec(reindex);
-        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE n = 1.5");
-    }
-}
-
-test "an old file gets the indexes that its constraints need" {
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-    const db = &fixture.db;
-    for ([_][]const u8{
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, u INTEGER UNIQUE, " ++
-            "UNIQUE (a, b))",
-        "CREATE TABLE k (a INTEGER, b INTEGER, n INTEGER, PRIMARY KEY (a, b))",
-        "CREATE INDEX k_n ON k (n)",
-        "INSERT INTO t VALUES (1, 1, 'x', 5)",
-        "INSERT INTO k VALUES (1, 1, 1), (1, 2, 1)",
-    }) |sql| try fixture.exec(sql);
-    try forgetIndexes(db, "t");
-    try expectRows(db, &.{}, "SELECT id FROM t WHERE b = 'x' AND a = 1 AND u > 0");
-
-    // v1.0.x made only the index of the PRIMARY KEY with one column and those of CREATE INDEX.
-    for ([_][]const u8{ "t", "k" }) |name| {
-        const table = try db.catalog.getTable(name);
-        defer table.deinit(testing.allocator);
-        var old = table;
-        old.indexes = if (name[0] == 't') table.indexes[0..1] else table.indexes[1..];
-        const columns = try testing.allocator.dupe(catalog_mod.ColumnInfo, table.columns);
-        defer testing.allocator.free(columns);
-        for (columns) |*column| column.flags.not_null = false;
-        old.columns = columns;
-        try db.catalog.replaceTable(&old);
-    }
-    try fixture.exec("INSERT INTO t VALUES (2, 1, 'x', 5), (3, 1, NULL, 6)");
-    try fixture.exec("INSERT INTO k VALUES (1, 1, 2), (NULL, 5, 2)");
-    try db.pager.setNextXid(db.pager.next_xid);
-    try db.commitWal();
-
-    for (0..2) |_| {
-        try fixture.reopen();
-        try testing.expectEqual(3, try fixture.expectIndexesMatchTable("t"));
-        try testing.expectEqual(4, try fixture.expectIndexesMatchTable("k"));
-        const table = try db.catalog.getTable("t");
-        defer table.deinit(testing.allocator);
-        try testing.expectEqual(3, table.indexes.len);
-        try expectRows(db, &.{ "1", "2" }, "SELECT id FROM t WHERE a = 1 AND b = 'x' ORDER BY id");
-    }
-    for ([_][]const u8{
-        "INSERT INTO t VALUES (4, 1, 'x', 7)",
-        "INSERT INTO t VALUES (4, 2, 'x', 6)",
-        "INSERT INTO k VALUES (1, 2, 9)",
-    }) |sql| try testing.expectError(error.UniqueConstraintViolation, fixture.exec(sql));
-    const insert = "INSERT INTO k VALUES (3, NULL, 9)";
-    try testing.expectError(error.ConstraintViolation, fixture.exec(insert));
-    try expectRows(db, &.{ "1", "1", "2", "2" }, "SELECT n FROM k ORDER BY n");
-}
-
-test "the values of an old file get the types of their columns" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-    const path = try std.fmt.allocPrint(testing.allocator, "{s}/old.db", .{dir_path});
-    defer testing.allocator.free(path);
-
-    {
-        var db = try Database.open(testing.io, testing.allocator, path, .{});
-        defer db.close();
-        for ([_][]const u8{
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, r REAL, b BOOLEAN)",
-            "CREATE INDEX t_d ON t (d)",
-            "CREATE INDEX t_r ON t (r)",
-        }) |sql| _ = try db.exec(sql);
-        const date: Value = .{ .text = "2024-01-31" };
-        const rows = [_][4]Value{
-            .{ .{ .integer = 1 }, date, .{ .integer = 5 }, .{ .integer = 1 } },
-            .{ .{ .text = "2" }, date, .{ .text = "0.5" }, .null_value },
-            .{ .{ .text = "1" }, date, .{ .integer = 7 }, .{ .integer = 7 } },
-            .{ .{ .integer = 4 }, .{ .text = "?" }, .{ .real = 2 }, .{ .boolean = true } },
-        };
-        for (&rows) |*row| try insertUntyped(&db, "t", row);
-        db.pager.has_typed_values = false;
-        try db.pager.setNextXid(db.pager.next_xid);
-        try db.commitWal();
-    }
-
-    for (0..2) |_| {
-        var db = try Database.open(testing.io, testing.allocator, path, .{});
-        defer db.close();
-        try testing.expect(db.pager.has_typed_values);
-        // Of row "1", only the key stays as it was: 1 is there already.
-        try expectRows(&db, &.{ "1", "2", "1" }, "SELECT id FROM t WHERE d = '2024-01-31' " ++
-            "ORDER BY typeof(id), id");
-        try expectRows(&db, &.{"5"}, "SELECT r FROM t WHERE r = 5 AND typeof(r) = 'real'");
-        try expectRows(&db, &.{"7"}, "SELECT r FROM t WHERE r = 7");
-        try expectRows(&db, &.{"2"}, "SELECT id FROM t WHERE id = 2");
-        try expectRows(&db, &.{"1"}, "SELECT id FROM t WHERE id = 1");
-        try expectRows(&db, &.{"text"}, "SELECT typeof(id) FROM t WHERE r = 7");
-        // What does not fit stays.
-        try expectRows(&db, &.{"?"}, "SELECT d FROM t WHERE typeof(d) = 'text'");
-        try expectRows(&db, &.{"7"}, "SELECT b FROM t WHERE typeof(b) = 'integer'");
-        try expectRows(&db, &.{ "1", "4" }, "SELECT id FROM t WHERE typeof(b) = 'boolean' AND b " ++
-            "ORDER BY id");
-        // There is no answer to 7 = TRUE.
-        var result = try db.exec("SELECT id FROM t WHERE b = TRUE");
-        defer result.close(testing.allocator);
-        var rows = result.rows.?;
-        for (0..2) |_| {
-            var row = (rows.next() catch |err| {
-                try testing.expectEqual(error.TypeError, err);
-                break;
-            }) orelse return error.MissingError;
-            row.deinit();
-        } else return error.MissingError;
-    }
-
-    var db = try Database.open(testing.io, testing.allocator, path, .{});
-    defer db.close();
-    _ = try db.exec("UPDATE t SET b = CAST(b AS BOOLEAN) WHERE typeof(b) = 'integer'");
-    try expectRows(&db, &.{ "1", "4", "1" }, "SELECT id FROM t WHERE b = TRUE " ++
-        "ORDER BY typeof(id), id");
-}
-
-test "the JSON of an old file, which was text, gets its type and its keys" {
-    var fixture: ReindexFixture = undefined;
-    try fixture.init(.{});
-    defer fixture.deinit();
-    const db = &fixture.db;
-    for ([_][]const u8{
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, b JSONB UNIQUE, j JSON)",
-        "CREATE INDEX t_g ON t USING GIN (b)",
-    }) |sql| try fixture.exec(sql);
-    const rows = [_][3]Value{
-        .{ .{ .integer = 1 }, .{ .text = "{\"b\":1,\"a\":[1.0]}" }, .{ .text = "{\"b\":1}" } },
-        .{ .{ .integer = 2 }, .{ .text = "[10, 2]" }, .{ .text = " 1 " } },
-        .{ .{ .integer = 3 }, .{ .text = "[10.0,2]" }, .null_value },
-        .{ .{ .integer = 4 }, .null_value, .null_value },
-    };
-    for (&rows) |*row| try insertUntyped(db, "t", row);
-    db.pager.has_typed_values = false;
-    try forgetIndexes(db, "t");
-
-    for (0..2) |_| {
-        try fixture.reopen();
-        try expectRows(db, &.{ "jsonb", "jsonb", "text", "null" }, "SELECT typeof(b) FROM t " ++
-            "ORDER BY id");
-        try expectRows(db, &.{"{\"a\": [1.0], \"b\": 1}"}, "SELECT b FROM t WHERE id = 1");
-        try expectRows(db, &.{ "{\"b\":1}", " 1 " }, "SELECT j FROM t WHERE id < 3 ORDER BY id");
-        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE b = '{\"a\":[1],\"b\":1}'");
-        try expectRows(db, &.{"1"}, "SELECT id FROM t WHERE b @> '{\"b\":1}'");
-        const insert = "INSERT INTO t VALUES (5, '[10,2.0]', NULL)";
-        try testing.expectError(error.UniqueConstraintViolation, fixture.exec(insert));
-    }
-}
-
-test "the values of an old file are converted in small transactions" {
-    var db = try Database.open(testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-    _ = try db.exec("CREATE TABLE t (id INTEGER, r REAL)");
-    for (0..10) |i| {
-        const id: Value = .{ .integer = @intCast(i) };
-        try insertUntyped(&db, "t", &.{ id, if (i % 4 == 3) .{ .real = 1 } else id });
-    }
-    db.pager.has_typed_values = false;
-    try db.convertOldValues(3);
-    try expectRows(&db, &.{"10"}, "SELECT count(*) FROM t WHERE typeof(r) = 'real'");
-    try expectRows(&db, &.{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" }, "SELECT id FROM t");
-}
-
 test "ALTER TABLE in a transaction that is rolled back leaves the rows of before" {
     var db = try Database.open(testing.io, testing.allocator, ":memory:", .{});
     defer db.close();
@@ -47372,9 +43648,8 @@ test "ALTER TABLE in a transaction that is rolled back leaves the rows of before
     _ = try db.exec("ROLLBACK TO SAVEPOINT s");
     try expectRows(&db, &.{ "11", "20", "30" }, "SELECT n FROM t ORDER BY id");
     _ = try db.exec("ROLLBACK");
-    // The columns stay as ALTER TABLE left them.
     try expectRows(&db, &.{ "10", "20", "30" }, "SELECT n FROM t ORDER BY id");
-    try expectRows(&db, &.{ "7", "7", "7" }, "SELECT k FROM t");
+    try testing.expectError(error.AnalysisError, db.exec("SELECT k FROM t"));
     try expectRows(&db, &.{"2"}, "SELECT id FROM t WHERE n = 20");
     try expectRows(&db, &.{}, "SELECT id FROM t WHERE n = 11");
     try testing.expectError(
@@ -47423,22 +43698,4 @@ test "ALTER TABLE that fails changes nothing" {
         _ = try db.exec("INSERT INTO t (id) VALUES (3)");
         try expectRows(&db, &.{ "5", "5", "5" }, "SELECT u FROM t");
     }
-}
-
-test "a table of v1.0.x with a DEFAULT that is lost" {
-    var db = try Database.open(testing.io, testing.allocator, ":memory:", .{});
-    defer db.close();
-    _ = try db.exec("CREATE TABLE t (id INTEGER, n INTEGER DEFAULT 3)");
-    // It stored the flag alone.
-    try db.catalog.storeDefault("t", &.{
-        .name = "n",
-        .column_type = .integer,
-        .flags = .{ .has_default = true },
-    });
-    db.pager.has_typed_values = false;
-    try db.convertOldValues(10);
-    _ = try db.exec("INSERT INTO t (id) VALUES (1)");
-    _ = try db.exec("ALTER TABLE t ALTER COLUMN n SET DEFAULT 4");
-    _ = try db.exec("INSERT INTO t (id) VALUES (2)");
-    try expectRows(&db, &.{ "NULL", "4" }, "SELECT n FROM t ORDER BY id");
 }

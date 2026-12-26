@@ -162,7 +162,7 @@ sudo systemctl status silica
 ```
 /var/lib/silica/           # Data directory
 ├── silica.db              # Main database file
-├── silica.db-wal          # Write-Ahead Log: belongs to silica.db, never delete it alone
+├── silica.db-wal/         # Write-Ahead Log: belongs to silica.db, never delete it alone
 ├── base/                  # Tablespaces (future)
 └── pg_wal/                # WAL archive (for PITR)
 
@@ -266,8 +266,8 @@ an older version can have values of another type than their column, and a dump d
 `SELECT * FROM t WHERE typeof(a) <> 'integer'` finds them. Set the passwords of roles again after
 loading, because they are not in the dump.
 
-To put a copy back, delete the `-wal` file next to the old database together with the database. After
-a crash it is still there, and Silica would apply it to the copy.
+To put a copy back, delete the `-wal` directory next to the old database together with the database.
+After a crash it is still there. Silica sets the log of another database aside, but do not rely on it.
 
 #### 3. Base Backup (for Replication)
 

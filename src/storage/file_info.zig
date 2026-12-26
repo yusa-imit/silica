@@ -1,0 +1,45 @@
+//! The first page of a database that belongs to Silica: that the file is one of its databases, in
+//! which format, and which transaction IDs no row has yet.
+//!
+//! Layout, little-endian: magic at 0 (8 bytes), format version u32 at 8, zeros up to 16, next
+//! transaction ID u64 at 16. The rest is zero, for later versions.
+
+const std = @import("std");
+const assert = std.debug.assert;
+
+const magic = "SilicaDB";
+/// The files of Silica 1 had 1 and 2, in a header of another kind.
+pub const format_version: u32 = 3;
+
+pub const FileInfo = struct {
+    /// No row in the file has this transaction ID or a higher one.
+    next_transaction: u64,
+
+    pub fn write(self: FileInfo, page: []u8) void {
+        assert(self.next_transaction > 0);
+        @memset(page, 0);
+        @memcpy(page[0..8], magic);
+        std.mem.writeInt(u32, page[8..12], format_version, .little);
+        std.mem.writeInt(u64, page[16..24], self.next_transaction, .little);
+    }
+
+    pub fn read(page: []const u8) error{ InvalidMagic, UnsupportedVersion }!FileInfo {
+        if (!std.mem.eql(u8, page[0..8], magic)) return error.InvalidMagic;
+        const version = std.mem.readInt(u32, page[8..12], .little);
+        if (version != format_version) return error.UnsupportedVersion;
+        const next_transaction = std.mem.readInt(u64, page[16..24], .little);
+        if (next_transaction == 0) return error.InvalidMagic;
+        return .{ .next_transaction = next_transaction };
+    }
+};
+
+test "FileInfo: what was written is read, and nothing else" {
+    var page: [100]u8 = @splat(0xEE);
+    const info: FileInfo = .{ .next_transaction = 1 << 40 };
+    info.write(&page);
+    try std.testing.expectEqual(info, try FileInfo.read(&page));
+    page[8] += 1;
+    try std.testing.expectError(error.UnsupportedVersion, FileInfo.read(&page));
+    page[0] = 0;
+    try std.testing.expectError(error.InvalidMagic, FileInfo.read(&page));
+}

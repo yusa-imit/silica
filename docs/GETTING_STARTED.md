@@ -189,8 +189,8 @@ The fields of `silica.Value` say what a value is: `.integer`, `.real`, `.text`, 
 | Option | Default | Meaning |
 |---|---|---|
 | `cache_size` | 2000 | Pages to keep in memory, of 4096 bytes each |
-| `wal_mode` | `true` | With `false`, commits are faster and a crash can damage the file |
-| `exclusive` | `true` | Fail with `error.FileLocked` if the file is open already |
+| `wal_mode` | `true` | With `false`, commits are faster and a power cut can damage the file |
+| `exclusive` | `true` | Fail with `error.FileLocked` if the file is open already. With `false` everywhere, each `Database` of one process is a session with its own transactions |
 
 The path `:memory:` makes a database that ends with `close`.
 
@@ -263,10 +263,10 @@ Values go in both directions as text or in the binary format, except TSVECTOR an
 always text. A parameter of the type `timestamptz` is taken in UTC.
 
 **Transactions.** INSERT, UPDATE, DELETE and MERGE between two Sync messages are one transaction, as
-are the statements of one simple query, so an error undoes all of them. CREATE, ALTER and DROP are
-saved at once in the extended protocol, and ROLLBACK does not take them back. While a client has a
-transaction open, the statements of the others wait up to five seconds and then fail with SQLSTATE
-55P03.
+are the statements of one simple query, so an error undoes all of them. Without a BEGIN, CREATE, ALTER
+and DROP are saved at once in the extended protocol. After one, ROLLBACK takes them back too. While a
+client has a transaction open, the statements of the others wait up to five seconds and then fail with
+SQLSTATE 55P03.
 
 **Not there yet:**
 - The tables of `pg_catalog` and `information_schema`. `\d` in psql and tools that look up tables do
@@ -277,15 +277,15 @@ transaction open, the statements of the others wait up to five seconds and then 
 
 ## Copies of a Database
 
-While a database is open, its last commits are in a second file, `mydb.db-wal`. So copy it with Silica
-and not with `cp`:
+While a database is open, its last commits are in a log, in the directory `mydb.db-wal`. So copy it with
+Silica and not with `cp`:
 
 - `.backup copy.db` in the shell, or `Database.backup` in a program, writes a whole new file.
 - `.dump` writes the statements that make the database again. Newer versions of Silica can read them,
   also when they cannot read the file. `.output backup.sql` before it writes them to a file.
 
-The server has no command for it, and a process that is stopped leaves the second file there. Stop the
-server, open the database in the shell and use `.backup`.
+The server has no command for it, and a process that is killed leaves the log there. Stop the server,
+open the database in the shell and use `.backup`.
 
 ## When Something Fails
 
@@ -293,7 +293,10 @@ server, open the database in the shell and use `.backup`.
   To use a database from several programs, run the server and connect to it.
 - **A statement waits and then fails with 55P03**: another client of the server has a transaction open.
   Try again, and keep transactions short.
-- **`UnsupportedVersion`**: a newer version of Silica has written the file.
+- **`UnsupportedVersion`**: a newer version of Silica has written the file. Version 1 says `InvalidMagic`.
+- **`Corrupted`** or `InvalidMagic`: the file is not a Silica database, or it is damaged.
+- **`PathAlreadyExists`**: a file of version 1 is kept as `mydb.db-v1` when it gets the new format, but
+  there is another file with that name.
 - **An answer is wrong**: that is a bug. Please [report it](https://github.com/yusa-imit/silica/issues)
   with the statements that show it. [Known Issues](KNOWN_ISSUES.md) has the ones of the released
   versions.

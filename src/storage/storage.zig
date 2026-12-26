@@ -1,0 +1,310 @@
+//! Storage — an open database file, or a database in memory, shared by all sessions of this
+//! process that have it open.
+//!
+//! The pages and their log belong to a store of strata (see `pages.zig`). While the database is
+//! open, the log is in the directory `<database>-wal`. When the last session closes it, the file is
+//! all there is.
+//!
+//! Thread-safety: `open` and `close` may come from any thread. `takeTransactionId` is only for the
+//! session that has the transaction.
+
+const std = @import("std");
+const strata = @import("strata");
+const btree = @import("btree.zig");
+const file_info = @import("file_info.zig");
+const page_mod = @import("page.zig");
+const pages_mod = @import("pages.zig");
+
+const Allocator = std.mem.Allocator;
+const FileInfo = file_info.FileInfo;
+const Io = std.Io;
+const Pages = pages_mod.Pages;
+const Store = strata.store.Store;
+const assert = std.debug.assert;
+const log = std.log.scoped(.storage);
+
+pub const Options = struct {
+    /// Of a new database. One that is there keeps its own.
+    page_size: u32,
+    /// Pages kept in memory for reading, and changed pages that a transaction keeps there.
+    cache_pages: u32,
+    /// Whether a commit waits until it is on the disk. Without, a commit survives the end of the
+    /// process, but not a power cut.
+    is_durable: bool,
+    /// Whether no other session may have the file open.
+    is_exclusive: bool,
+    /// With this many changed pages in the log, a commit copies them to the file.
+    write_back_pages: u32,
+};
+
+/// IDs are reserved in blocks, so that few transactions have to write them down. After a crash or
+/// a `close` the rest of the block stays unused.
+const transaction_id_block = 1024;
+
+pub const Storage = struct {
+    gpa: Allocator,
+    store: Store,
+    /// The directory of the file. The store uses it as long as it is open.
+    dir: ?Io.Dir,
+    /// Where the file is, or the name that a database in memory was opened with.
+    path: []const u8,
+    is_exclusive: bool,
+    /// Null for a database in memory.
+    open_file: ?*OpenFile = null,
+    /// Only the session that has the transaction reads and changes it.
+    next_transaction: u64,
+
+    /// Opens or creates a database. Every `Storage` that is given out has to be closed.
+    pub fn open(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
+        if (!page_mod.isValidPageSize(options.page_size)) return error.InvalidPageSize;
+        if (std.mem.eql(u8, path, ":memory:")) return openMemory(io, gpa, path, options);
+
+        const file = try OpenFile.enter(io, gpa, path);
+        errdefer file.leave(io);
+        file.lock.lockUncancelable(io);
+        defer file.lock.unlock(io);
+
+        if (file.storage) |storage| {
+            if (options.is_exclusive or storage.is_exclusive) return error.FileLocked;
+            file.session_count += 1;
+            return storage;
+        }
+        // Sessions with allocators of their own can share it.
+        const owner = if (options.is_exclusive) gpa else std.heap.smp_allocator;
+        const storage = try openFile(io, owner, file.path, options);
+        storage.open_file = file;
+        file.storage = storage;
+        file.session_count = 1;
+        return storage;
+    }
+
+    /// Everything that was committed is on the disk already. When the file cannot be written now,
+    /// the log keeps it for the next `open`.
+    pub fn close(self: *Storage, io: Io) void {
+        const file = self.open_file orelse return self.destroy(io);
+        defer file.leave(io);
+        file.lock.lockUncancelable(io);
+        defer file.lock.unlock(io);
+
+        file.session_count -= 1;
+        if (file.session_count > 0) return;
+        file.storage = null;
+        self.destroy(io);
+    }
+
+    fn openMemory(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
+        const self = try gpa.create(Storage);
+        errdefer gpa.destroy(self);
+        self.* = .init(gpa, null, try gpa.dupe(u8, path), options);
+        errdefer gpa.free(self.path);
+        try self.store.open_memory(gpa, storeOptions(options));
+        errdefer self.store.close(io);
+        try self.createDatabase(io);
+        return self;
+    }
+
+    fn openFile(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
+        const directory = std.fs.path.dirname(path) orelse ".";
+        // Without `iterate`, some systems give a handle that cannot be synced.
+        const dir = try Io.Dir.cwd().openDir(io, directory, .{ .iterate = true });
+        errdefer dir.close(io);
+        const self = try gpa.create(Storage);
+        errdefer gpa.destroy(self);
+        self.* = .init(gpa, dir, try gpa.dupe(u8, path), options);
+        errdefer gpa.free(self.path);
+        const name = std.fs.path.basename(self.path);
+        self.store.open(io, gpa, dir, name, storeOptions(options)) catch |err| {
+            return if (err == error.WouldBlock) error.FileLocked else err;
+        };
+        errdefer self.store.close(io);
+        try self.readInfo(io);
+        return self;
+    }
+
+    fn init(gpa: Allocator, dir: ?Io.Dir, path: []const u8, options: Options) Storage {
+        return .{
+            .gpa = gpa,
+            .store = undefined,
+            .dir = dir,
+            .path = path,
+            .is_exclusive = options.is_exclusive,
+            .next_transaction = 0,
+        };
+    }
+
+    fn storeOptions(options: Options) strata.store.Options {
+        const cache_pages = @max(options.cache_pages, 16);
+        const write_back_bytes = @as(u64, options.write_back_pages) * options.page_size;
+        return .{
+            .page_size = options.page_size,
+            .page_count_max = std.math.maxInt(u32),
+            .cache_pages_max = cache_pages,
+            .transaction_pages_max = cache_pages,
+            .sync_policy = if (options.is_durable) .fsync else .none,
+            .write_back_bytes = write_back_bytes,
+            .log_segment_bytes_max = write_back_bytes,
+        };
+    }
+
+    fn destroy(self: *Storage, io: Io) void {
+        const gpa = self.gpa;
+        self.store.close(io);
+        if (self.dir) |dir| dir.close(io);
+        gpa.free(self.path);
+        gpa.destroy(self);
+    }
+
+    fn readInfo(self: *Storage, io: Io) !void {
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        if (pages.pageCount() <= pages_mod.info_page_id) return self.createDatabase(io);
+        const page = try pages.view(pages_mod.info_page_id);
+        defer pages.release(page);
+        self.next_transaction = (try FileInfo.read(page.data)).next_transaction;
+    }
+
+    /// Makes a database without any tables out of an empty store, in one commit.
+    fn createDatabase(self: *Storage, io: Io) !void {
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        try pages.begin(.none);
+        {
+            errdefer pages.rollback();
+            const info: FileInfo = .{ .next_transaction = first_transaction_id };
+            const page = try pages.create();
+            defer pages.releaseEdit(page);
+            assert(page.id == pages_mod.info_page_id);
+            info.write(page.data);
+            const root = try pages.create();
+            defer pages.releaseEdit(root);
+            assert(root.id == pages_mod.schema_root_id);
+            btree.initLeafPage(root.data, pages.page_size, root.id);
+        }
+        try pages.commit();
+        self.next_transaction = first_transaction_id;
+    }
+
+    pub const Facts = struct {
+        page_size: u32,
+        page_count: u32,
+        free_page_count: u32,
+        /// Without what is only in the log. 0 for a database in memory.
+        file_size: u64,
+    };
+
+    pub fn facts(self: *Storage, io: Io) !Facts {
+        var snapshot = try self.store.begin_read(io);
+        defer snapshot.end(io);
+        const counts = try snapshot.counts(io);
+        const file_size = if (self.dir) |dir|
+            (try dir.statFile(io, std.fs.path.basename(self.path), .{})).size
+        else
+            0;
+        return .{
+            .page_size = self.store.page_size,
+            .page_count = counts.pages,
+            .free_page_count = counts.free,
+            .file_size = file_size,
+        };
+    }
+
+    // ── Transaction IDs ───────────────
+
+    /// An ID for the transaction that `pages` has just begun. No row in the database has it.
+    pub fn takeTransactionId(self: *Storage, pages: *Pages) !u64 {
+        assert(pages.is_writing);
+        const id = self.next_transaction;
+        const reserved = reserved: {
+            const page = try pages.view(pages_mod.info_page_id);
+            defer pages.release(page);
+            break :reserved (try FileInfo.read(page.data)).next_transaction;
+        };
+        // More than one if the transactions that reserved them were rolled back.
+        if (id >= reserved) {
+            const page = try pages.edit(pages_mod.info_page_id);
+            defer pages.releaseEdit(page);
+            const info: FileInfo = .{ .next_transaction = id + transaction_id_block };
+            info.write(page.data);
+        }
+        self.next_transaction = id + 1;
+        return id;
+    }
+};
+
+/// 0 stands for no transaction, and 1 for one that is long over.
+const first_transaction_id = 2;
+
+// ── Open files ───────────────
+
+/// A file that sessions of this process have open, or are about to open or close.
+const OpenFile = struct {
+    /// See `realPath`.
+    path: []const u8,
+    /// Sessions, and callers of `open` and `close`. `registry_lock` guards it.
+    user_count: u32,
+    /// Held while the file is opened or closed. That can take long, and other files do not wait
+    /// for it. Guards what follows.
+    lock: Io.Mutex,
+    storage: ?*Storage,
+    session_count: u32,
+
+    /// Finds or makes the one for `path`. Every caller has to `leave` it.
+    fn enter(io: Io, gpa: Allocator, path: []const u8) !*OpenFile {
+        const real_path = try realPath(io, gpa, path);
+        defer gpa.free(real_path);
+        registry_lock.lockUncancelable(io);
+        defer registry_lock.unlock(io);
+
+        for (registry.items) |file| {
+            if (!std.mem.eql(u8, file.path, real_path)) continue;
+            file.user_count += 1;
+            return file;
+        }
+        const file = try registry_allocator.create(OpenFile);
+        errdefer registry_allocator.destroy(file);
+        file.* = .{
+            .path = try registry_allocator.dupe(u8, real_path),
+            .user_count = 1,
+            .lock = .init,
+            .storage = null,
+            .session_count = 0,
+        };
+        errdefer registry_allocator.free(file.path);
+        try registry.append(registry_allocator, file);
+        return file;
+    }
+
+    fn leave(self: *OpenFile, io: Io) void {
+        registry_lock.lockUncancelable(io);
+        defer registry_lock.unlock(io);
+
+        self.user_count -= 1;
+        if (self.user_count > 0) return;
+        assert(self.storage == null);
+        const place = std.mem.findScalar(*OpenFile, registry.items, self).?;
+        _ = registry.swapRemove(place);
+        registry_allocator.free(self.path);
+        registry_allocator.destroy(self);
+    }
+};
+
+/// Not in the allocator of a caller, because it lives on when the first one has closed its
+/// database.
+var registry: std.ArrayList(*OpenFile) = .empty;
+var registry_lock: Io.Mutex = .init;
+const registry_allocator = std.heap.smp_allocator;
+
+/// The one name that the file has for all who use it. The log is next to it: opened through a
+/// symbolic link, or after the working directory has changed, a database has to find the same one.
+/// Creates an empty file if there is none. The caller frees the name.
+pub fn realPath(io: Io, gpa: Allocator, path: []const u8) ![]const u8 {
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
+    file.close(io);
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const length = Io.Dir.cwd().realPathFile(io, path, &buffer) catch |err| {
+        // Not every system can tell. The name is good as long as nobody uses another one.
+        log.debug("no real path for {s}: {t}", .{ path, err });
+        return gpa.dupe(u8, path);
+    };
+    return gpa.dupe(u8, buffer[0..length]);
+}

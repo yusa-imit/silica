@@ -1,7 +1,7 @@
 //! Index Entry Encoder/Decoder
 //!
 //! Provides encode/decode for covering index (INCLUDE) B+Tree leaf entries.
-//! Layout: [row_key_len:u16 LE][row_key bytes][TupleHeader:12B][serialized values]
+//! Layout: [row_key_len:u16 LE][row_key bytes][RowHeader:12B][serialized values]
 //! (the values blob comes from executor.serializeRow, which embeds its own col_count)
 //!
 //! This module is storage-agnostic and focuses only on the wire format for
@@ -10,11 +10,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const executor_mod = @import("executor.zig");
-const mvcc_mod = @import("../tx/mvcc.zig");
+const stored_row = @import("stored_row.zig");
 
 const Value = executor_mod.Value;
-const TupleHeader = mvcc_mod.TupleHeader;
-const TUPLE_HEADER_SIZE = mvcc_mod.TUPLE_HEADER_SIZE;
+const RowHeader = stored_row.RowHeader;
 
 /// Errors returned by index entry operations.
 pub const IndexEntryError = error{
@@ -25,7 +24,7 @@ pub const IndexEntryError = error{
 /// Decoded index entry with owned memory.
 pub const DecodedIndexEntry = struct {
     row_key: []u8, // owned, caller frees
-    header: TupleHeader,
+    header: RowHeader,
     values: []Value, // owned, caller frees (each Value.free + slice free)
 };
 
@@ -36,7 +35,7 @@ pub const DecodedIndexEntry = struct {
 pub fn encodeIndexEntry(
     allocator: Allocator,
     row_key: []const u8,
-    header: TupleHeader,
+    header: RowHeader,
     included_vals: []const Value,
 ) IndexEntryError![]u8 {
     if (row_key.len > std.math.maxInt(u16)) return IndexEntryError.InvalidIndexEntry;
@@ -45,7 +44,7 @@ pub fn encodeIndexEntry(
         return IndexEntryError.OutOfMemory;
     defer allocator.free(values_bytes);
 
-    const total_len = 2 + row_key.len + TUPLE_HEADER_SIZE + values_bytes.len;
+    const total_len = 2 + row_key.len + RowHeader.size + values_bytes.len;
     const buf = try allocator.alloc(u8, total_len);
     errdefer allocator.free(buf);
 
@@ -56,10 +55,10 @@ pub fn encodeIndexEntry(
     @memcpy(buf[pos..][0..row_key.len], row_key);
     pos += row_key.len;
 
-    var header_buf: [TUPLE_HEADER_SIZE]u8 = undefined;
-    header.serialize(&header_buf);
-    @memcpy(buf[pos..][0..TUPLE_HEADER_SIZE], &header_buf);
-    pos += TUPLE_HEADER_SIZE;
+    var header_buf: [RowHeader.size]u8 = undefined;
+    header.write(&header_buf);
+    @memcpy(buf[pos..][0..RowHeader.size], &header_buf);
+    pos += RowHeader.size;
 
     @memcpy(buf[pos..][0..values_bytes.len], values_bytes);
     pos += values_bytes.len;
@@ -84,10 +83,10 @@ pub fn decodeIndexEntry(allocator: Allocator, bytes: []const u8) IndexEntryError
     errdefer allocator.free(row_key);
 
     const row_key_end = 2 + row_key.len;
-    const header_end = row_key_end + TUPLE_HEADER_SIZE;
+    const header_end = row_key_end + RowHeader.size;
     if (bytes.len < header_end) return IndexEntryError.InvalidIndexEntry;
 
-    const header = TupleHeader.deserialize(bytes[row_key_end..header_end][0..TUPLE_HEADER_SIZE]);
+    const header = RowHeader.read(bytes[row_key_end..header_end][0..RowHeader.size]);
 
     const values = executor_mod.deserializeRow(allocator, bytes[header_end..]) catch |err| {
         return switch (err) {
@@ -115,13 +114,8 @@ test "encode/decode round-trip with mixed value types" {
     std.mem.writeInt(u64, &row_key_buf, 12345, .big);
     const row_key = &row_key_buf;
 
-    // Create a TupleHeader
-    const header = TupleHeader{
-        .xmin = 100,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 0,
-        .flags = .{},
-    };
+    // Create a RowHeader
+    const header = RowHeader{ .transaction = 100, .command = 0 };
 
     // Create included values: mix of types (integer, text, null, real)
     const included_vals = [_]Value{
@@ -147,13 +141,7 @@ test "encode/decode round-trip with mixed value types" {
     try testing.expectEqualSlices(u8, row_key, decoded.row_key);
 
     // Verify header matches exactly
-    try testing.expectEqual(header.xmin, decoded.header.xmin);
-    try testing.expectEqual(header.xmax, decoded.header.xmax);
-    try testing.expectEqual(header.cid, decoded.header.cid);
-    try testing.expectEqual(
-        @as(u8, @bitCast(header.flags)),
-        @as(u8, @bitCast(decoded.header.flags)),
-    );
+    try testing.expectEqual(header, decoded.header);
 
     // Verify values match
     try testing.expectEqual(@as(usize, 4), decoded.values.len);
@@ -171,12 +159,7 @@ test "encode/decode round-trip with empty included values" {
     std.mem.writeInt(u64, &row_key_buf, 999, .big);
     const row_key = &row_key_buf;
 
-    const header = TupleHeader{
-        .xmin = 50,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 1,
-        .flags = .{},
-    };
+    const header = RowHeader{ .transaction = 50, .command = 1 };
 
     const included_vals = [_]Value{};
 
@@ -195,8 +178,7 @@ test "encode/decode round-trip with empty included values" {
     try testing.expectEqualSlices(u8, row_key, decoded.row_key);
 
     // Verify header matches
-    try testing.expectEqual(header.xmin, decoded.header.xmin);
-    try testing.expectEqual(header.xmax, decoded.header.xmax);
+    try testing.expectEqual(header, decoded.header);
 
     // Verify values array is empty
     try testing.expectEqual(@as(usize, 0), decoded.values.len);
@@ -211,12 +193,7 @@ test "encode/decode with standard 8-byte big-endian row_key format" {
     std.mem.writeInt(u64, &row_key_buf, expected_row_id, .big);
     const row_key = &row_key_buf;
 
-    const header = TupleHeader{
-        .xmin = 200,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 5,
-        .flags = .{},
-    };
+    const header = RowHeader{ .transaction = 200, .command = 5 };
 
     const included_vals = [_]Value{
         .{ .integer = 999 },
@@ -241,43 +218,6 @@ test "encode/decode with standard 8-byte big-endian row_key format" {
     try testing.expectEqual(expected_row_id, recovered_row_id);
 }
 
-test "encode/decode tuple header with xmax != INVALID_XID (dead tuple)" {
-    const allocator = testing.allocator;
-
-    var row_key_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &row_key_buf, 777, .big);
-    const row_key = &row_key_buf;
-
-    // Header with xmax set (simulating a deleted/updated tuple)
-    const header = TupleHeader{
-        .xmin = 100,
-        .xmax = 150, // deleted by transaction 150
-        .cid = 2,
-        .flags = .{ .xmax_committed = true },
-    };
-
-    const included_vals = [_]Value{
-        .{ .text = "deleted row" },
-    };
-
-    const encoded = try encodeIndexEntry(allocator, row_key, header, &included_vals);
-    defer allocator.free(encoded);
-
-    const decoded = try decodeIndexEntry(allocator, encoded);
-    defer {
-        allocator.free(decoded.row_key);
-        for (decoded.values) |v| v.free(allocator);
-        allocator.free(decoded.values);
-    }
-
-    // Verify xmax is preserved correctly
-    try testing.expectEqual(@as(u32, 150), decoded.header.xmax);
-    try testing.expectEqual(@as(u32, 100), decoded.header.xmin);
-
-    // Verify flags are preserved
-    try testing.expectEqual(true, decoded.header.flags.xmax_committed);
-}
-
 test "decode truncated buffer before row_key_len" {
     const allocator = testing.allocator;
 
@@ -300,14 +240,14 @@ test "decode truncated buffer in row_key bytes" {
     try testing.expectError(error.InvalidIndexEntry, result);
 }
 
-test "decode truncated buffer before TupleHeader" {
+test "decode truncated buffer before RowHeader" {
     const allocator = testing.allocator;
 
     // Buffer has row_key_len + row_key, but truncated before header
     var buf: [10]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], 4, .little); // row_key_len=4
     @memcpy(buf[2..6], "test"); // 4-byte row_key
-    // buf[6..10] = incomplete, doesn't have full 12-byte TupleHeader
+    // buf[6..10] = incomplete, doesn't have full 12-byte RowHeader
 
     const result = decodeIndexEntry(allocator, &buf);
 
@@ -319,8 +259,8 @@ test "decode truncated buffer before col_count" {
 
     // Buffer has row_key + header, but truncated before col_count
     const row_key_len: u16 = 8;
-    const total_header_start = 2 + row_key_len; // offset to TupleHeader
-    const col_count_start = total_header_start + TUPLE_HEADER_SIZE;
+    const total_header_start = 2 + row_key_len; // offset to RowHeader
+    const col_count_start = total_header_start + RowHeader.size;
 
     var buf = try allocator.alloc(u8, col_count_start + 1); // 1 byte short
     defer allocator.free(buf);
@@ -328,11 +268,11 @@ test "decode truncated buffer before col_count" {
     std.mem.writeInt(u16, buf[0..2], row_key_len, .little);
     @memset(buf[2..][0..row_key_len], 0xAA);
 
-    // Write TupleHeader
-    var header_buf: [TUPLE_HEADER_SIZE]u8 = undefined;
-    const header = TupleHeader.forInsert(100, 0);
-    header.serialize(&header_buf);
-    @memcpy(buf[total_header_start..][0..TUPLE_HEADER_SIZE], &header_buf);
+    // Write RowHeader
+    var header_buf: [RowHeader.size]u8 = undefined;
+    const header = RowHeader{ .transaction = 100, .command = 0 };
+    header.write(&header_buf);
+    @memcpy(buf[total_header_start..][0..RowHeader.size], &header_buf);
 
     // buf is 1 byte short of col_count — should error
     const result = decodeIndexEntry(allocator, buf);
@@ -346,12 +286,7 @@ test "encode/decode with various value types including nested array" {
     std.mem.writeInt(u64, &row_key_buf, 111, .big);
     const row_key = &row_key_buf;
 
-    const header = TupleHeader{
-        .xmin = 1000,
-        .xmax = mvcc_mod.INVALID_XID,
-        .cid = 3,
-        .flags = .{},
-    };
+    const header = RowHeader{ .transaction = 1000, .command = 3 };
 
     // Create an array of integers
     const arr_elems = try allocator.alloc(Value, 3);
@@ -394,7 +329,7 @@ test "encode/decode with variable-length row_key (not 8 bytes)" {
 
     // Composite key: 12 bytes (e.g., partition_id + row_id)
     const row_key = "composite_pk";
-    const header = TupleHeader.forInsert(50, 0);
+    const header = RowHeader{ .transaction = 50, .command = 0 };
 
     const included_vals = [_]Value{
         .{ .text = "data" },
@@ -422,7 +357,7 @@ test "encode/decode memory safety: multiple round trips" {
     std.mem.writeInt(u64, &row_key_buf, 555, .big);
     const row_key = &row_key_buf;
 
-    const header = TupleHeader.forInsert(777, 0);
+    const header = RowHeader{ .transaction = 777, .command = 0 };
     const included_vals = [_]Value{
         .{ .integer = 1 },
         .{ .text = "test" },
@@ -457,6 +392,6 @@ test "encode/decode memory safety: multiple round trips" {
 
     // Verify idempotence: second round-trip should match first
     try testing.expectEqualSlices(u8, decoded1.row_key, decoded2.row_key);
-    try testing.expectEqual(decoded1.header.xmin, decoded2.header.xmin);
+    try testing.expectEqual(decoded1.header, decoded2.header);
     try testing.expectEqual(decoded1.values.len, decoded2.values.len);
 }

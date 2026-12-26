@@ -1,4 +1,4 @@
-//! What a database with a WAL does when the disk fails.
+//! What a database does when the disk fails.
 //!
 //! A statement that fails has to say so and change nothing, the database has to go on when the
 //! disk works again, and what was reported as committed has to stay. Each test runs a script again
@@ -6,22 +6,20 @@
 //! without faults, runs the statements that have succeeded and tells what the first has to contain.
 
 const std = @import("std");
+const database_files = @import("../storage/database_files.zig");
 const engine_mod = @import("../sql/engine.zig");
 const FaultyDisk = @import("faulty_disk.zig").FaultyDisk;
-const wal_mod = @import("wal.zig");
-const Wal = wal_mod.Wal;
 const Database = engine_mod.Database;
 const Alignment = std.mem.Alignment;
 const allocator = std.testing.allocator;
 const real_io = std.testing.io;
 
-/// The small cache makes the database write pages in the middle of a statement. The auto-vacuum
-/// runs after several of them.
+/// The small cache makes the database write pages in the middle of a statement. After every few
+/// commits, the pages in the log are copied to the file.
 const options: engine_mod.OpenOptions = .{
-    .wal_mode = true,
     .page_size = 512,
-    .cache_size = 12,
-    .auto_vacuum = .{ .threshold = 1, .scale_factor = 0, .min_commit_interval = 1 },
+    .cache_size = 16,
+    .write_back_pages = 60,
 };
 
 const setup = [_][]const u8{
@@ -59,7 +57,6 @@ pub const Fixture = struct {
     tmp: std.testing.TmpDir,
     directory: [:0]u8,
     path: []u8,
-    wal_path: []u8,
 
     pub fn init() !Fixture {
         var tmp = std.testing.tmpDir(.{});
@@ -67,13 +64,10 @@ pub const Fixture = struct {
         const directory = try tmp.dir.realPathFileAlloc(real_io, ".", allocator);
         errdefer allocator.free(directory);
         const path = try std.fs.path.join(allocator, &.{ directory, "test.db" });
-        errdefer allocator.free(path);
-        const wal_path = try std.mem.concat(allocator, u8, &.{ path, "-wal" });
-        return .{ .tmp = tmp, .directory = directory, .path = path, .wal_path = wal_path };
+        return .{ .tmp = tmp, .directory = directory, .path = path };
     }
 
     pub fn deinit(self: *Fixture) void {
-        allocator.free(self.wal_path);
         allocator.free(self.path);
         allocator.free(self.directory);
         self.tmp.cleanup();
@@ -85,13 +79,9 @@ pub const Fixture = struct {
 
     /// What a new process finds after this one was killed now. Caller frees it.
     fn contentsAfterKill(self: *const Fixture) ![]u8 {
-        const cwd = std.Io.Dir.cwd();
         const path = try std.fs.path.join(allocator, &.{ self.directory, "killed.db" });
         defer allocator.free(path);
-        const wal_path = try std.mem.concat(allocator, u8, &.{ path, "-wal" });
-        defer allocator.free(wal_path);
-        try cwd.copyFile(self.path, cwd, path, real_io, .{});
-        try cwd.copyFile(self.wal_path, cwd, wal_path, real_io, .{});
+        try database_files.copy(self.path, path);
 
         var db = try Database.open(real_io, allocator, path, options);
         defer db.close();
@@ -169,9 +159,7 @@ fn runWithFailures(skip_count: usize, fail_count: usize) !bool {
     for (setup) |sql| try execBoth(&db, &model, sql);
 
     disk.failNext(skip_count, fail_count);
-    for (script, 0..) |sql, i| {
-        // Let some of the commits copy the WAL to the main file.
-        if (i % 3 == 2) db.next_checkpoint = 0;
+    for (script) |sql| {
         try execBoth(&db, &model, sql);
         // No statement can look into a transaction that has failed.
         if (db.current_txn) |txn| if (txn.is_failed) continue;
@@ -187,7 +175,6 @@ fn runWithFailures(skip_count: usize, fail_count: usize) !bool {
     const has_failed = disk.hasFailed();
 
     disk.heal();
-    try std.testing.expect(!db.is_unusable);
     try execBoth(&db, &model, "INSERT INTO t VALUES (1000, 'after the failure')");
     try expectSameContents(&model, &db);
 
@@ -229,7 +216,7 @@ test "while the disk is full, statements fail and the committed rows stay" {
     try std.testing.expect(skip_count > script.len);
 }
 
-test "close keeps the WAL file if the main file cannot be written" {
+test "close keeps the log if the file cannot be written" {
     const log_level = std.testing.log_level;
     std.testing.log_level = .err; // Errors of the disk are logged as warnings.
     defer std.testing.log_level = log_level;
@@ -257,7 +244,7 @@ test "close keeps the WAL file if the main file cannot be written" {
     try std.testing.expect(skip_count > 3);
 }
 
-test "an I/O error while the WAL file is read does not delete it" {
+test "an I/O error while the files are read loses nothing" {
     const log_level = std.testing.log_level;
     std.testing.log_level = .err; // Errors of the disk are logged as warnings.
     defer std.testing.log_level = log_level;
@@ -270,61 +257,46 @@ test "an I/O error while the WAL file is read does not delete it" {
         var db = try fixture.open(disk.io());
         defer db.close();
         for (setup) |sql| try exec(&db, sql);
-        disk.failNext(0, std.math.maxInt(usize)); // So that `close` leaves the WAL file.
+        disk.failNext(0, std.math.maxInt(usize)); // So that `close` leaves the log.
     }
 
-    var vtable = real_io.vtable.*;
-    vtable.fileReadPositional = struct {
+    const Reader = struct {
+        threadlocal var countdown: usize = 0;
+
         fn read(
             userdata: ?*anyopaque,
             file: std.Io.File,
             data: []const []u8,
             offset: u64,
         ) std.Io.File.ReadPositionalError!usize {
-            // Only the WAL file is read from its start with a buffer of the size of its header.
-            if (data[0].len == 32) return error.InputOutput;
+            if (countdown == 0) return error.InputOutput;
+            countdown -= 1;
             return real_io.vtable.fileReadPositional(userdata, file, data, offset);
         }
-    }.read;
+    };
+    var vtable = real_io.vtable.*;
+    vtable.fileReadPositional = Reader.read;
     const broken_io: std.Io = .{ .userdata = real_io.userdata, .vtable = &vtable };
-    try std.testing.expectError(error.InputOutput, fixture.open(broken_io));
-
-    var db = try fixture.open(real_io);
-    defer db.close();
-    const text = try contents(&db);
-    defer allocator.free(text);
-    try std.testing.expect(std.mem.startsWith(u8, text, "1=one 2=two 3=three \n"));
-}
-
-test "frames of a commit that failed are not in the file when the next ones are written" {
-    const log_level = std.testing.log_level;
-    std.testing.log_level = .err; // Errors of the disk are logged as warnings.
-    defer std.testing.log_level = log_level;
-
-    var fixture = try Fixture.init();
-    defer fixture.deinit();
-    var disk: FaultyDisk = .init();
-    defer disk.deinit();
-    var wal = try Wal.init(disk.io(), allocator, fixture.path, 512);
-    defer wal.deinit();
-    const page: [512]u8 = @splat('p');
-    try wal.writeFrame(1, &page);
-    try wal.commit(2);
-
-    // The last of these frames says that it is a commit. Only the fsync fails, and the file cannot
-    // be shortened either.
-    for (2..5) |id| try wal.writeFrame(@intCast(id), &page);
-    disk.failNext(2, std.math.maxInt(usize));
-    try std.testing.expectError(error.InputOutput, wal.commit(5));
-    wal.rollback();
-
-    // With the old frames after it, a new one could become part of a commit after a power cut.
-    try std.testing.expectError(error.InputOutput, wal.writeFrame(6, &page));
-    disk.heal();
-    try wal.writeFrame(6, &page);
-    const frame_size = wal_mod.WAL_FRAME_HEADER_SIZE + page.len;
-    const stat = try std.Io.Dir.cwd().statFile(real_io, fixture.wal_path, .{});
-    try std.testing.expectEqual(wal_mod.WAL_HEADER_SIZE + 2 * frame_size, stat.size);
+    const saved = try std.fs.path.join(allocator, &.{ fixture.directory, "saved.db" });
+    defer allocator.free(saved);
+    try database_files.copy(fixture.path, saved);
+    var read_count: usize = 0;
+    while (true) : (read_count += 1) {
+        try database_files.copy(saved, fixture.path);
+        Reader.countdown = read_count;
+        var broken = fixture.open(broken_io) catch |err| {
+            try std.testing.expect(err == error.InputOutput or err == error.StorageError);
+            var db = try fixture.open(real_io);
+            defer db.close();
+            const text = try contents(&db);
+            defer allocator.free(text);
+            try std.testing.expect(std.mem.startsWith(u8, text, "1=one 2=two 3=three \n"));
+            continue;
+        };
+        broken.close();
+        break;
+    }
+    try std.testing.expect(read_count > 5);
 }
 
 test "a schema change in a transaction does not commit its rows" {
@@ -356,9 +328,9 @@ test "ROLLBACK takes back the rows of a table that has a new name" {
     try exec(&db, "ALTER TABLE t RENAME TO u");
     try exec(&db, "INSERT INTO u VALUES (5, 'five')");
     try exec(&db, "ROLLBACK TO s");
-    try exec(&db, "ALTER TABLE u RENAME TO t");
+    try exec(&db, "INSERT INTO t VALUES (6, 'six')"); // The old name is back.
+    try exec(&db, "ALTER TABLE t RENAME TO v");
     try exec(&db, "ROLLBACK");
-    // In this process, the rows of a transaction that was aborted are hidden in any case.
     const text = try fixture.contentsAfterKill();
     defer allocator.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "1=one 2=two 3=three \n"));

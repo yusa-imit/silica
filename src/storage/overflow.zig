@@ -16,14 +16,12 @@
 
 const std = @import("std");
 const page_mod = @import("page.zig");
-const buffer_pool_mod = @import("buffer_pool.zig");
 const pages_mod = @import("pages.zig");
 const varint = @import("../util/varint.zig");
 
-const Pager = page_mod.Pager;
-const BufferPool = buffer_pool_mod.BufferPool;
 const PageEdit = pages_mod.PageEdit;
 const Pages = pages_mod.Pages;
+const TestPages = pages_mod.TestPages;
 const PageHeader = page_mod.PageHeader;
 const PageType = page_mod.PageType;
 const PAGE_HEADER_SIZE = page_mod.PAGE_HEADER_SIZE;
@@ -275,31 +273,21 @@ test "inlineValueSize - calculation" {
 test "write and read overflow chain - single page" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_single.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write 100 bytes of overflow data
     const overflow_data = &@as([100]u8, @splat('X'));
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
     try std.testing.expect(first_page != 0);
 
     // Read it back with empty inline prefix
     const result = try readOverflowValue(
         allocator,
-        &pages,
+        pages,
         page_size,
         first_page,
         "",
@@ -313,21 +301,11 @@ test "write and read overflow chain - single page" {
 test "write and read overflow chain - multiple pages" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_multi.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write data that spans 3 overflow pages
     const capacity = overflowPageCapacity(page_size); // 4076
@@ -340,14 +318,14 @@ test "write and read overflow chain - multiple pages" {
         overflow_data[i] = @intCast(i % 251); // prime modulus for variety
     }
 
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
     try std.testing.expect(first_page != 0);
 
     // Verify page count
     try std.testing.expectEqual(@as(u32, 3), overflowPageCount(page_size, total_len));
 
     // Read it back
-    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", total_len);
+    const result = try readOverflowValue(allocator, pages, page_size, first_page, "", total_len);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -356,33 +334,23 @@ test "write and read overflow chain - multiple pages" {
 test "write and read overflow chain - with inline prefix" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_prefix.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Simulate a value where 200 bytes are inline and 500 bytes overflow
     const inline_prefix = &@as([200]u8, @splat('I'));
     const overflow_data = &@as([500]u8, @splat('O'));
     const total_len = 700;
 
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
 
     // Read complete value
     const result = try readOverflowValue(
         allocator,
-        &pages,
+        pages,
         page_size,
         first_page,
         inline_prefix,
@@ -397,87 +365,60 @@ test "write and read overflow chain - with inline prefix" {
 }
 
 test "free overflow chain" {
-    const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_free.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write a chain
     const overflow_data = &@as([5000]u8, @splat('Z'));
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
 
     // Record page count before freeing
-    const pages_before = pager.page_count;
+    const pages_before = pages.pageCount();
 
     // Free the chain
-    try freeOverflowChain(&pages, first_page);
+    try freeOverflowChain(pages, first_page);
 
     // Allocating new pages should reuse freed ones
-    const new_page1 = try pool.allocPage();
-    const new_page2 = try pool.allocPage();
+    var new_pages: [2]u32 = undefined;
+    for (&new_pages) |*id| {
+        const page = try pages.create();
+        defer pages.releaseEdit(page);
+        id.* = page.id;
+    }
+    const new_page1, const new_page2 = new_pages;
 
     // The chain is the only thing that was ever allocated, and it has two pages.
     try std.testing.expect(new_page1 != new_page2);
     try std.testing.expect(new_page1 >= first_page and new_page1 < pages_before);
     try std.testing.expect(new_page2 >= first_page and new_page2 < pages_before);
-    try std.testing.expectEqual(pages_before, pager.page_count);
+    try std.testing.expectEqual(pages_before, pages.pageCount());
 }
 
 test "overflow chain - empty data returns zero" {
-    const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_empty.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 10);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 10);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Empty overflow data should return 0 (no pages allocated)
-    const first_page = try writeOverflowChain(&pages, "");
+    const first_page = try writeOverflowChain(pages, "");
     try std.testing.expectEqual(@as(u32, 0), first_page);
 }
 
 test "overflow chain - exact page boundary" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_exact.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Data exactly fills one overflow page
     const capacity = overflowPageCapacity(page_size);
@@ -485,10 +426,10 @@ test "overflow chain - exact page boundary" {
     defer allocator.free(overflow_data);
     @memset(overflow_data, 0xAB);
 
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
     try std.testing.expectEqual(@as(u32, 1), overflowPageCount(page_size, capacity));
 
-    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", capacity);
+    const result = try readOverflowValue(allocator, pages, page_size, first_page, "", capacity);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -497,21 +438,11 @@ test "overflow chain - exact page boundary" {
 test "overflow chain - large multi-page chain" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_large.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write 50KB of data → ~13 overflow pages
     const total_len: usize = 50000;
@@ -522,9 +453,9 @@ test "overflow chain - large multi-page chain" {
         overflow_data[i] = @intCast((i * 7 + 13) % 256);
     }
 
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
 
-    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", total_len);
+    const result = try readOverflowValue(allocator, pages, page_size, first_page, "", total_len);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -533,30 +464,20 @@ test "overflow chain - large multi-page chain" {
 test "overflow chain - minimum page size stress" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 512;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_minpage.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 200);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 200);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // With 512-byte pages, overflow capacity = 512-16-4 = 492 bytes per page
     // 2000 bytes → 5 pages
     const overflow_data = &@as([2000]u8, @splat('M'));
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
 
     try std.testing.expectEqual(@as(u32, 5), overflowPageCount(page_size, 2000));
 
-    const result = try readOverflowValue(allocator, &pages, page_size, first_page, "", 2000);
+    const result = try readOverflowValue(allocator, pages, page_size, first_page, "", 2000);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, overflow_data, result);
@@ -565,35 +486,25 @@ test "overflow chain - minimum page size stress" {
 test "free and rewrite overflow chain" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_rewrite.db", .{dir_path});
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write first chain
     const data1 = &@as([5000]u8, @splat('A'));
-    const first1 = try writeOverflowChain(&pages, data1);
+    const first1 = try writeOverflowChain(pages, data1);
 
     // Free it
-    try freeOverflowChain(&pages, first1);
+    try freeOverflowChain(pages, first1);
 
     // Write a different chain — should reuse pages
     const data2 = &@as([3000]u8, @splat('B'));
-    const first2 = try writeOverflowChain(&pages, data2);
+    const first2 = try writeOverflowChain(pages, data2);
 
     // Read back and verify
-    const result = try readOverflowValue(allocator, &pages, page_size, first2, "", 3000);
+    const result = try readOverflowValue(allocator, pages, page_size, first2, "", 3000);
     defer allocator.free(result);
 
     try std.testing.expectEqualSlices(u8, data2, result);
@@ -602,27 +513,15 @@ test "free and rewrite overflow chain" {
 test "Overflow: CorruptOverflowChain error when page type is not overflow" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_corrupt_type.db", .{
-        dir_path,
-    });
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Allocate a page and mark it as a different type (not overflow)
-    const bad_page_id = try pager.allocPage();
-    const frame = try pool.fetchNewPage(bad_page_id);
+    const frame = try pages.create();
+    const bad_page_id = frame.id;
 
     // Write a header with page_type = leaf (not overflow)
     const bad_header = PageHeader{
@@ -634,68 +533,44 @@ test "Overflow: CorruptOverflowChain error when page type is not overflow" {
         .checksum_value = 0,
     };
     bad_header.serialize(frame.data[0..PAGE_HEADER_SIZE]);
-    pool.unpinPage(bad_page_id, true);
+    pages.releaseEdit(frame);
 
     // Try to read from this "overflow" page — should return CorruptOverflowChain
-    const result = readOverflowValue(allocator, &pages, page_size, bad_page_id, "", 100);
+    const result = readOverflowValue(allocator, pages, page_size, bad_page_id, "", 100);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
 
 test "Overflow: CorruptOverflowChain when chain is incomplete" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_incomplete_chain.db", .{
-        dir_path,
-    });
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Write 2000 bytes across 1 page (should fit in one 4096-byte page)
     const overflow_data = &@as([2000]u8, @splat('X'));
-    const first_page = try writeOverflowChain(&pages, overflow_data);
+    const first_page = try writeOverflowChain(pages, overflow_data);
 
     // Now try to read MORE data than what was written (3000 bytes vs 2000 bytes)
     // The chain will end prematurely, causing a CorruptOverflowChain error
-    const result = readOverflowValue(allocator, &pages, page_size, first_page, "", 3000);
+    const result = readOverflowValue(allocator, pages, page_size, first_page, "", 3000);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
 
 test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
     const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_bad_next_ptr.db", .{
-        dir_path,
-    });
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Create a manually crafted overflow page with bad next_page pointer
-    const bad_page_id = try pager.allocPage();
-    const frame = try pool.fetchNewPage(bad_page_id);
+    const frame = try pages.create();
+    const bad_page_id = frame.id;
 
     // Write overflow page header
     const hdr = PageHeader{
@@ -713,11 +588,11 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
 
     // Write some dummy payload
     @memset(frame.data[OVERFLOW_HEADER_SIZE..][0..10], 0xAB);
-    pool.unpinPage(bad_page_id, true);
+    pages.releaseEdit(frame);
 
     // Try to read from this chain — will fail when trying to fetch invalid next page
     // Or will fail validation when chunk_len exceeds capacity
-    const result = readOverflowValue(allocator, &pages, page_size, bad_page_id, "", 100);
+    const result = readOverflowValue(allocator, pages, page_size, bad_page_id, "", 100);
     // This may fail during the fetchPage call on 999999, or during validation
     // Either way, it should error (corrupt chain)
     _ = result catch {
@@ -728,29 +603,16 @@ test "Overflow: CorruptOverflowChain when next pointer forms invalid chain" {
 }
 
 test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overflow page" {
-    const allocator = std.testing.allocator;
     const page_size: u32 = 4096;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const test_path = try std.fmt.bufPrint(&path_buf, "{s}/test_overflow_free_corrupt.db", .{
-        dir_path,
-    });
-
-    var pager = try Pager.init(std.testing.io, allocator, test_path, .{ .page_size = page_size });
-    defer pager.deinit();
-
-    var pool = try BufferPool.init(allocator, &pager, 100);
-    defer pool.deinit();
-    var pages: Pages = .ofPool(&pool);
+    var fixture: TestPages = undefined;
+    try fixture.init(page_size, 100);
+    defer fixture.deinit();
+    const pages = &fixture.pages;
 
     // Create a non-overflow page
-    const bad_page_id = try pager.allocPage();
-    const frame = try pool.fetchNewPage(bad_page_id);
+    const frame = try pages.create();
+    const bad_page_id = frame.id;
 
     const bad_header = PageHeader{
         .page_type = .leaf, // Not overflow!
@@ -761,9 +623,9 @@ test "Overflow: CorruptOverflowChain when freeOverflowChain encounters non-overf
         .checksum_value = 0,
     };
     bad_header.serialize(frame.data[0..PAGE_HEADER_SIZE]);
-    pool.unpinPage(bad_page_id, true);
+    pages.releaseEdit(frame);
 
     // Try to free this page as an overflow chain head — should return CorruptOverflowChain
-    const result = freeOverflowChain(&pages, bad_page_id);
+    const result = freeOverflowChain(pages, bad_page_id);
     try std.testing.expectError(OverflowError.CorruptOverflowChain, result);
 }
