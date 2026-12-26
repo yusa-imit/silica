@@ -3,14 +3,24 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!*.md'
+      # The tests run the code of these
+      - 'README.md'
+      - 'docs/GETTING_STARTED.md'
+      - 'docs/SQL_REFERENCE.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!*.md'
+      # The tests run the code of these
+      - 'README.md'
+      - 'docs/GETTING_STARTED.md'
+      - 'docs/SQL_REFERENCE.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

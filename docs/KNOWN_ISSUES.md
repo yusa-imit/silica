@@ -4,6 +4,28 @@
 
 Lost data in v1.0.x, fixed after v1.0.1 and not released yet:
 
+### Statements delete, change or find the wrong rows
+
+**Affects**: v1.0.0, v1.0.1
+
+They report success, so nothing but the rows shows it:
+
+- DELETE and UPDATE take **every row** if WHERE has a column that does not exist, such as a typo.
+- `name LIKE 'a%' AND x = 1` and `NOT a = 1` are read as another condition, so that DELETE and UPDATE
+  take the wrong rows.
+- DELETE and UPDATE with a subquery change nothing.
+- `INSERT INTO t (b, a) VALUES (...)` stores the values in the order of the table, not of the list.
+- Values are stored that do not have the type of their column.
+- Most constraints are not kept: UNIQUE and PRIMARY KEY of more than one column, CHECK after the
+  columns, and all foreign keys.
+- Triggers that fail do so without an error, and row-level security does not hold for joins, subqueries
+  and views.
+- Of two statements in one text, only the first runs.
+- Many functions, joins and aggregates give wrong answers.
+
+The [changelog](../CHANGELOG.md) has the whole list under "Fixed". A newer version cannot know which rows
+are wrong, so look at tables that such statements have written.
+
 ### Commits are lost when the process is killed
 
 **Affects**: v1.0.0, v1.0.1

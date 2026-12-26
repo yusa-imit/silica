@@ -1,9 +1,19 @@
-//! Silica — Production-grade embedded relational database engine written in Zig.
+//! Silica: a relational database in one file, to use in a program or through a server.
 //!
-//! A lightweight, high-performance storage engine inspired by SQLite's simplicity
-//! and embeddability. Single-file database format with ACID guarantees.
+//! `Database` opens a file, and `examples/embedded.zig` shows how to use it. The other modules are
+//! public for the shell, the server and the benchmarks, and change without notice.
 
 const std = @import("std");
+
+/// The version of the package, from build.zig.zon.
+pub const version = @import("build_options").version;
+
+pub const Database = engine.Database;
+pub const OpenOptions = engine.OpenOptions;
+pub const PreparedStatement = engine.PreparedStatement;
+pub const QueryResult = engine.QueryResult;
+pub const Row = executor.Row;
+pub const Value = executor.Value;
 
 // Utility modules
 pub const checksum = @import("util/checksum.zig");

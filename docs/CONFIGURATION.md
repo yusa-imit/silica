@@ -1,5 +1,9 @@
 # Silica Configuration System
 
+> **Much of this page is a plan.** It was written before the features were there, and names programs,
+> settings and functions that do not exist. [Getting Started](GETTING_STARTED.md) has what works today,
+> and [the README](../README.md#what-is-not-there) what does not.
+
 Silica provides a PostgreSQL-compatible configuration system for runtime parameter management. Configuration can be set through:
 
 1. **Configuration file** (`silica.conf`) — persistent defaults

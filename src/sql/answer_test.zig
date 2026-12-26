@@ -2597,3 +2597,19 @@ test "operators bind as tight as in PostgreSQL" {
         "NULL|t",
     );
 }
+
+test "a column can have the name of a function" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (count INTEGER, sum INTEGER, rank INTEGER, row INTEGER, copy INTEGER)",
+        "INSERT INTO t (count, sum, rank, row, copy) VALUES (1, 2, 3, 4, 5), (1, 3, 4, 5, 6)",
+        "UPDATE t SET count = count + 1, rank = 9 WHERE sum = 3 AND row > 1",
+    });
+    defer session.deinit();
+    const rows = "1|2|3|4|5;2|3|9|5|6";
+    try session.expect("SELECT count, sum, rank, row, copy FROM t ORDER BY count", rows);
+    try session.expect("SELECT count(count), sum(sum), max(t.count) FROM t WHERE row > 1", "2|5|2");
+    const groups = "SELECT count, count(*) AS n FROM t GROUP BY count ORDER BY count DESC";
+    try session.expect(groups, "2|1;1|1");
+    try session.expect("SELECT rank() OVER (ORDER BY rank) + rank AS rank FROM t", "4;11");
+    try session.expect("SELECT ROW(1, 2) = ROW(count, sum) AS exists FROM t", "t;f");
+}

@@ -23,6 +23,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mod.addImport("zuda", zuda_dep.module("zuda"));
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    mod.addOptions("build_options", build_options);
 
     // Static library artifact for consumers
     const lib = b.addLibrary(.{
@@ -148,7 +151,11 @@ pub fn build(b: *std.Build) void {
     shell_test.addCheck(.{ .expect_stdout_match = "rows_left,characters\n4,47\n" });
     shell_test.addCheck(.{ .expect_stderr_match = "it has no ';'" });
 
+    const examples_step = b.step("test-examples", "Run the examples, which must not fail");
+    addExamples(b, mod, cli_exe, examples_step);
+
     const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(examples_step);
     test_step.dependOn(&shell_test.step);
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
@@ -266,4 +273,37 @@ pub fn build(b: *std.Build) void {
 
     const tpch_step = b.step("tpch", "Run TPC-H benchmark");
     tpch_step.dependOn(&run_tpch.step);
+}
+
+/// Runs the code of the documents and the SQL files. A statement that fails writes to stderr.
+fn addExamples(
+    b: *std.Build,
+    silica: *std.Build.Module,
+    cli_exe: *std.Build.Step.Compile,
+    step: *std.Build.Step,
+) void {
+    const docs_test = b.addTest(.{
+        .name = "docs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/docs_test.zig"),
+            .target = silica.resolved_target,
+            .optimize = silica.optimize,
+            .imports = &.{.{ .name = "silica", .module = silica }},
+        }),
+    });
+    for ([_][]const u8{ "README.md", "docs/GETTING_STARTED.md", "docs/SQL_REFERENCE.md" }) |path| {
+        docs_test.root_module.addAnonymousImport(std.fs.path.basename(path), .{
+            .root_source_file = b.path(path),
+        });
+    }
+    step.dependOn(&b.addRunArtifact(docs_test).step);
+
+    for ([_][]const u8{ "quickstart", "tutorial_simple", "tutorial", "advanced_features" }) |name| {
+        const run = b.addRunArtifact(cli_exe);
+        run.setName(b.fmt("example {s}.sql", .{name}));
+        run.addArgs(&.{ ":memory:", "--csv" });
+        run.setStdIn(.{ .lazy_path = b.path(b.fmt("examples/{s}.sql", .{name})) });
+        run.expectStdErrEqual("");
+        step.dependOn(&run.step);
+    }
 }

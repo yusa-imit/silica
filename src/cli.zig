@@ -9,7 +9,7 @@ const silica = @import("silica");
 const tui_mod = @import("tui.zig");
 const server_mod = @import("server/server.zig");
 
-const version = "1.0.0";
+const version = silica.version;
 
 const executor = silica.executor;
 const Value = executor.Value;
@@ -2602,10 +2602,6 @@ test "printError formats error message" {
     const output = w.buffered();
     try std.testing.expect(std.mem.find(u8, output, "error") != null);
     try std.testing.expect(std.mem.find(u8, output, "something went wrong") != null);
-}
-
-test "version string is set" {
-    try std.testing.expectEqualStrings("1.0.0", version);
 }
 
 test "sqlValidator complete with semicolon" {
