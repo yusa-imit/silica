@@ -5,9 +5,11 @@
 //! made: the kind of `NULL`, of `'text'`, and of functions that give what they find.
 
 const std = @import("std");
+const function_mod = @import("function.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const analyzer = @import("analyzer.zig");
+const settings_mod = @import("../config/parameters.zig");
 const ast = @import("ast.zig");
 const Expr = ast.Expr;
 const catalog = @import("catalog.zig");
@@ -41,6 +43,8 @@ fn plain(column_type: ColumnType) Target {
 }
 
 pub const Error = Allocator.Error || error{
+    /// SHOW of a setting that does not exist.
+    UnknownParameter,
     /// Views read views too deep.
     StatementTooComplex,
     /// Values that share a place have types that have nothing in common, such as a date and a
@@ -352,7 +356,12 @@ const Typing = struct {
                 _ = try self.statement(explain.stmt.*);
                 return try self.textColumns(&.{"QUERY PLAN"});
             },
-            .show => return try self.textColumns(&.{ "name", "value" }),
+            .show => |show| {
+                const name = show.parameter orelse
+                    return try self.textColumns(&settings_mod.columns);
+                const definition = settings_mod.find(name) orelse return error.UnknownParameter;
+                return try self.textColumns(&.{definition.name});
+            },
             else => return null,
         }
     }
@@ -1044,6 +1053,25 @@ const Typing = struct {
         }
     }
 
+    /// The parameters of a statement that are arguments of a function have the types of these.
+    fn giveArguments(self: *Typing, name: []const u8, args: []const *const Expr) void {
+        const own = setting_functions.get(name) orelse &.{};
+        for (args[0..@min(args.len, own.len)], own[0..@min(args.len, own.len)]) |arg, wanted| {
+            self.give(arg, plain(wanted));
+        }
+        const function = function_mod.find(name) orelse return;
+        for (args, 0..) |arg, i| {
+            const argument = function.argument(i) orelse return;
+            const target = argument.typeOfText(.untyped) orelse continue;
+            if (target.column_type != .array) self.give(arg, target);
+        }
+    }
+
+    const setting_functions = std.StaticStringMap([]const ColumnType).initComptime(.{
+        .{ "current_setting", &.{ .text, .boolean } },
+        .{ "set_config", &.{ .text, .text, .boolean } },
+    });
+
     fn functionType(
         self: *Typing,
         name: []const u8,
@@ -1064,6 +1092,7 @@ const Typing = struct {
             return self.sharedType(&.{ args[0], args[2] }, scope);
         }
         const types = try self.typesOf(args, scope);
+        self.giveArguments(lower, args);
         const first = if (types.len > 0) types[0] else untyped;
         return switch (result) {
             .common => unreachable,
@@ -1452,6 +1481,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "pg_database_size", gives(.integer) },
     .{ "pg_table_size", gives(.integer) },
     .{ "pg_total_relation_size", gives(.integer) },
+    .{ "current_setting", gives(.text) },
+    .{ "set_config", gives(.text) },
     .{ "txid_current", gives(.integer) },
     .{ "typeof", gives(.text) },
     .{ "version", gives(.text) },

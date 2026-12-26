@@ -828,14 +828,24 @@ pub const DropIndexStmt = struct {
 pub const TransactionStmt = union(enum) {
     begin: struct {
         mode: TransactionMode = .deferred,
-        isolation_level: ?IsolationLevel = null,
+        characteristics: TransactionCharacteristics = .{},
     },
+    /// SET TRANSACTION, for the open one.
+    set: TransactionCharacteristics,
+    /// SET SESSION CHARACTERISTICS, for the ones from now on.
+    set_session: TransactionCharacteristics,
     commit,
     rollback: struct {
         savepoint: ?[]const u8 = null,
     },
     savepoint: []const u8,
     release: []const u8,
+};
+
+/// Null for what the statement does not say.
+pub const TransactionCharacteristics = struct {
+    isolation_level: ?IsolationLevel = null,
+    is_read_only: ?bool = null,
 };
 
 pub const TransactionMode = enum {
@@ -1196,7 +1206,10 @@ pub const AlterTableStmt = struct {
 /// SET statement: SET parameter_name = value | SET parameter_name TO value
 pub const SetStmt = struct {
     parameter: []const u8,
-    value: []const u8,
+    /// Null for DEFAULT.
+    value: ?[]const u8,
+    /// SET LOCAL
+    is_local: bool = false,
 };
 
 /// SHOW statement: SHOW parameter_name | SHOW ALL
@@ -1207,6 +1220,8 @@ pub const ShowStmt = struct {
 /// RESET statement: RESET parameter_name | RESET ALL
 pub const ResetStmt = struct {
     parameter: ?[]const u8, // null means RESET ALL
+    /// DISCARD ALL: the server forgets the prepared statements too.
+    is_discard: bool = false,
 };
 
 /// COPY statement: bulk CSV import/export
@@ -2115,7 +2130,7 @@ test "SetStmt basic structure" {
     };
 
     try std.testing.expectEqualStrings("work_mem", stmt.parameter);
-    try std.testing.expectEqualStrings("4MB", stmt.value);
+    try std.testing.expectEqualStrings("4MB", stmt.value.?);
 }
 
 test "ShowStmt single parameter" {
@@ -2161,7 +2176,7 @@ test "Stmt union set" {
     switch (stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public", s.value);
+            try std.testing.expectEqualStrings("public", s.value.?);
         },
         else => unreachable,
     }

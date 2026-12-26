@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **SET is a part of its transaction**, and ROLLBACK takes it back. SHOW gives one column with the name of the
+  setting, as in PostgreSQL, and prints a value in its biggest unit: `4MB` and not `4194304`. SHOW ALL has the
+  columns `name`, `setting` and `description`. A number for `work_mem` is in kilobytes and not in bytes.
+- RESET goes back to the value of `silica.conf`, as the documentation said, and not to the default. A line
+  of the file that cannot be used no longer keeps the ones after it from being read.
+- **Zig API**: `ConfigManager.registerParameter` is `register` and takes a `Definition`, and its errors are
+  `UnknownParameter`, `InvalidParameterValue` and `FixedParameter`.
 - **A number with a point or an exponent is a NUMERIC**, as in PostgreSQL. It was a REAL. `0.1 + 0.2`
   is `0.3`, `1 / 3.0` is `0.33333333333333333333`, and `round(2.5)` is still 3. Programs that read
   such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
@@ -59,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     25P02 until ROLLBACK or ROLLBACK TO, and COMMIT undoes everything. Before, COMMIT kept what the other
     statements had done. The library and the shell still do that.
   - In the extended protocol, CREATE, ALTER and DROP are a part of the transaction up to the next Sync.
+  - `OpenOptions.lock_timeout_ms` is null by default, which is 5 seconds or what `lock_timeout` says in
+    `silica.conf`. SET changes it for a session.
   - Under REPEATABLE READ and SERIALIZABLE, a transaction that has read an older commit cannot change
     anything: it fails with `SerializationFailure`, and has to be run again.
   - The rows of a result are the ones of its statement, whatever is changed while they are read. If they
@@ -227,6 +236,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   baseline to zero in batches.
 
 ### Added
+- **What drivers and dumps of PostgreSQL send first**: START TRANSACTION, END and ABORT, READ ONLY and READ WRITE
+  transactions (a change in one that can only read fails with 25006), SET TRANSACTION, SET SESSION
+  CHARACTERISTICS, SET LOCAL, SET NAMES, SET TIME ZONE, SET with a list, a number or DEFAULT, DISCARD ALL,
+  `set_config()` and `current_setting()`. There are 30 settings instead of 5, see
+  [Settings](docs/CONFIGURATION.md): a driver that sets `extra_float_digits` when it connects, as the one for
+  Java does, could not connect.
+- The parameters of a statement that are arguments of a function have its types: `$2` in `left($1, $2)` is
+  an INTEGER for the client.
 - `INSERT INTO t [(columns)] SELECT ...`, with `ON CONFLICT` and `RETURNING`. The documentation had it, and
   the parser refused it.
 - PostgreSQL's names of the types: `BIGINT`, `SMALLINT`, `INT2`, `INT4`, `INT8`, `DOUBLE PRECISION`,

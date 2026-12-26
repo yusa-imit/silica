@@ -12,7 +12,7 @@ pub const Failure = struct {
 
 pub fn describe(err: anyerror) Failure {
     const failure = describeStatement(err) orelse describeTransaction(err) orelse
-        describeClient(err) orelse
+        describeSetting(err) orelse describeClient(err) orelse
         Failure{ .sqlstate = "XX000", .message = "internal error" };
     assert(failure.message.len > 0);
     return failure;
@@ -127,10 +127,6 @@ fn describeTransaction(err: anyerror) ?Failure {
             .sqlstate = "55P03",
             .message = "another transaction holds the lock",
         },
-        error.TransactionInProgress => .{
-            .sqlstate = "25001",
-            .message = "a transaction is open",
-        },
         error.TransactionAborted => .{
             .sqlstate = "25P02",
             .message = "an error has ended the transaction, only ROLLBACK is left",
@@ -141,6 +137,30 @@ fn describeTransaction(err: anyerror) ?Failure {
             .message = "reading or writing the database file failed",
         },
         error.OutOfMemory => .{ .sqlstate = "53200", .message = "out of memory" },
+        else => null,
+    };
+}
+
+/// The errors of settings, those of a transaction included.
+fn describeSetting(err: anyerror) ?Failure {
+    return switch (err) {
+        error.UnknownParameter => .{ .sqlstate = "42704", .message = "setting does not exist" },
+        error.InvalidParameterValue => .{
+            .sqlstate = "22023",
+            .message = "the setting cannot have this value",
+        },
+        error.FixedParameter => .{
+            .sqlstate = "55P02",
+            .message = "the setting cannot be changed",
+        },
+        error.TransactionInProgress => .{
+            .sqlstate = "25001",
+            .message = "not possible in a transaction, or not after its first query",
+        },
+        error.ReadOnlyTransaction => .{
+            .sqlstate = "25006",
+            .message = "the transaction can only read",
+        },
         else => null,
     };
 }

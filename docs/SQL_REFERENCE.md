@@ -612,14 +612,26 @@ FROM metrics;
 ### BEGIN
 
 ```text
-BEGIN [TRANSACTION] [ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SERIALIZABLE}];
+{BEGIN [WORK | TRANSACTION] | START TRANSACTION} [mode [, ...]];
+SET TRANSACTION mode [, ...];
+SET SESSION CHARACTERISTICS AS TRANSACTION mode [, ...];
+
+mode:
+    ISOLATION LEVEL {READ UNCOMMITTED | READ COMMITTED | REPEATABLE READ | SERIALIZABLE}
+    READ WRITE | READ ONLY
+    [NOT] DEFERRABLE
 ```
+
+A transaction that is READ ONLY refuses everything that changes something, with 25006. SET TRANSACTION is
+for the open transaction and has to come before its first query. SET SESSION CHARACTERISTICS is for the
+transactions after it. DEFERRABLE changes nothing: no transaction waits when it begins.
 
 **Examples:**
 ```sql
 BEGIN;  -- Default isolation level
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION READ ONLY;
 ```
 
 ### SELECT ... FOR UPDATE
@@ -643,13 +655,13 @@ If another transaction has the lock, the statement waits for it. After five seco
 ### COMMIT
 
 ```text
-COMMIT [TRANSACTION];
+{COMMIT | END} [WORK | TRANSACTION];
 ```
 
 ### ROLLBACK
 
 ```text
-ROLLBACK [TRANSACTION];
+{ROLLBACK | ABORT} [WORK | TRANSACTION];
 ```
 
 ### SAVEPOINT
@@ -1416,12 +1428,12 @@ There is no `information_schema`, and none of the tables of `pg_catalog`. The sh
 
 ```sql
 SHOW ALL;
-SET work_mem = '64MB';
-RESET work_mem;
+SET lock_timeout = '2s';
+RESET lock_timeout;
 ```
 
-There are five: `work_mem`, `application_name`, `search_path`, `max_connections` and
-`statement_timeout`. They are kept and shown, and have no effect yet.
+[Settings](CONFIGURATION.md) has the list of them. A few change what a session does, such as `lock_timeout`.
+Most are there because drivers and dumps of PostgreSQL set them.
 
 ---
 

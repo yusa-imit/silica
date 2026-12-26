@@ -210,12 +210,13 @@ write.
 - [Known Issues](docs/KNOWN_ISSUES.md): what is wrong in the released versions, and how to look at a
   file of theirs
 - [Changelog](CHANGELOG.md)
-- [Getting Started](docs/GETTING_STARTED.md) and [SQL Reference](docs/SQL_REFERENCE.md)
+- [Getting Started](docs/GETTING_STARTED.md), [SQL Reference](docs/SQL_REFERENCE.md) and
+  [settings](docs/CONFIGURATION.md)
 - [Architecture](docs/ARCHITECTURE_GUIDE.md)
 
-The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md), the
-[settings](docs/CONFIGURATION.md) and the [product document](docs/PRD.md) tell a lot of what is planned
-as if it were there. This page is the one to trust.
+The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the
+[product document](docs/PRD.md) tell a lot of what is planned as if it were there. This page is the one
+to trust.
 
 ## License
 

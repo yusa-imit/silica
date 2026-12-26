@@ -85,13 +85,27 @@ const Command = enum {
     explain,
     show,
     begin,
+    /// START TRANSACTION
+    start,
+    /// Also END
     commit,
+    /// Also ABORT
     rollback,
     /// SAVEPOINT and RELEASE, which need a transaction that the client has begun.
     savepoint,
+    set,
     /// Forgets prepared statements, which only the connection knows.
     deallocate,
+    /// Forgets them too, and the settings.
+    discard,
     other,
+
+    fn beginsOrEnds(self: Command) bool {
+        return switch (self) {
+            .begin, .start, .commit, .rollback => true,
+            else => false,
+        };
+    }
 
     fn of(sql: []const u8) Command {
         var tokenizer: Tokenizer = .init(sql);
@@ -99,6 +113,10 @@ const Command = enum {
             const token = tokenizer.next();
             if (token.type == .left_paren) continue;
             if (isWord(sql, token, "DEALLOCATE")) return .deallocate;
+            if (isWord(sql, token, "DISCARD")) return .discard;
+            if (isWord(sql, token, "START")) return .start;
+            if (isWord(sql, token, "END")) return .commit;
+            if (isWord(sql, token, "ABORT")) return .rollback;
             return ofKeyword(token.type);
         }
     }
@@ -117,6 +135,7 @@ const Command = enum {
             .kw_commit => .commit,
             .kw_rollback => .rollback,
             .kw_savepoint, .kw_release => .savepoint,
+            .kw_set => .set,
             else => .other,
         };
     }
@@ -134,9 +153,12 @@ const Command = enum {
             .explain => "EXPLAIN",
             .show => "SHOW",
             .begin => "BEGIN",
+            .start => "START TRANSACTION",
             .commit => "COMMIT",
             .rollback => "ROLLBACK",
+            .set => "SET",
             .deallocate => "DEALLOCATE",
+            .discard => "DISCARD ALL",
             .savepoint, .other => message,
         };
         try (wire.CommandComplete{ .tag = tag }).write(writer);
@@ -315,6 +337,7 @@ pub const Connection = struct {
     }
 
     fn writeReady(self: *Connection, writer: *Writer) !void {
+        while (try self.db.config.takeReport()) |setting| try writeSetting(writer, setting);
         const status = self.transactionStatus();
         if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
         try (wire.ReadyForQuery{ .status = status }).write(writer);
@@ -404,11 +427,9 @@ pub const Connection = struct {
         var statements: StatementIterator = .init(query);
         var count: usize = 0;
         while (statements.next() orelse statements.last()) |sql| {
-            var tokenizer: Tokenizer = .init(sql);
-            switch (tokenizer.next().type) {
-                .kw_begin, .kw_commit, .kw_rollback, .kw_savepoint, .kw_release => return false,
-                else => count += 1,
-            }
+            const command: Command = .of(sql);
+            if (command.beginsOrEnds() or command == .savepoint) return false;
+            count += 1;
         }
         return count > 1;
     }
@@ -441,6 +462,7 @@ pub const Connection = struct {
             try self.deallocate(sql);
             return command.writeTag(writer, 0, "");
         }
+        if (command == .discard and self.db.current_txn == null) self.closeAll(&self.statements);
         var result = try self.db.execSQL(sql);
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
@@ -649,7 +671,7 @@ pub const Connection = struct {
             self.rollBackOpenTransaction();
             return nothing;
         }
-        if (command == .begin and self.is_implicit) {
+        if ((command == .begin or command == .start) and self.is_implicit) {
             // The transaction that is open becomes the one of the client.
             self.is_implicit = false;
             return nothing;
@@ -660,9 +682,14 @@ pub const Connection = struct {
         }
         const is_in_block = self.db.current_txn != null and !self.is_implicit;
         if (command == .savepoint and !is_in_block) return error.NoActiveTransaction;
+        if (command == .discard) {
+            if (is_in_block) return error.TransactionInProgress;
+            try self.endImplicit();
+            self.closeAll(&self.statements);
+        }
         // The statements up to the next Sync are one transaction.
-        const is_about_one = command == .begin or command == .commit or command == .rollback;
-        if (self.db.current_txn == null and !is_about_one) {
+        const is_alone = command.beginsOrEnds() or command == .discard;
+        if (self.db.current_txn == null and !is_alone) {
             try self.runWithoutAnswer("BEGIN");
             self.is_implicit = true;
         }
@@ -817,9 +844,17 @@ fn checkMessage(command: Command, message: []const u8, writer: *Writer) !void {
         return writeNotice(writer, "25P01", message[warning.len..]);
     }
     if (!std.mem.startsWith(u8, message, failure) or command == .explain) return;
-    if (command == .begin) return writeNotice(writer, "25001", message[failure.len..]);
+    if (command == .begin or command == .start) {
+        return writeNotice(writer, "25001", message[failure.len..]);
+    }
     const is_savepoint = std.mem.endsWith(u8, message, "savepoint not found");
     return if (is_savepoint) error.SavepointNotFound else error.NoActiveTransaction;
+}
+
+/// ParameterStatus: what a setting is now.
+pub fn writeSetting(writer: *Writer, setting: *const silica.config_manager.Setting) !void {
+    const name = setting.definition.name;
+    try (wire.ParameterStatus{ .name = name, .value = setting.value() }).write(writer);
 }
 
 fn writeNotice(writer: *Writer, sqlstate: []const u8, message: []const u8) !void {

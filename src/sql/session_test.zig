@@ -430,7 +430,7 @@ test "a session of a database in memory" {
         try a.run("COMMIT");
         try b.expect("SELECT n FROM t", "1");
         try b.run("SET work_mem = '1MB'");
-        try a.expect("SHOW work_mem", "work_mem|4194304");
+        try a.expect("SHOW work_mem", "4MB");
     }
     // The first one is gone, and the database is still there.
     defer b.deinit();
@@ -489,6 +489,84 @@ test "the rows of a result in a transaction do not change with later statements"
         try std.testing.expectEqual(null, try result.rows.?.next());
         try a.run("ROLLBACK");
     }
+}
+
+test "a transaction that can only read refuses every change" {
+    var a: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    });
+    defer a.deinit();
+    const refused = [_][]const u8{
+        "INSERT INTO t VALUES (2)",
+        "UPDATE t SET id = 3",
+        "DELETE FROM t",
+        "TRUNCATE t",
+        "CREATE TABLE u (id INTEGER)",
+        "ALTER TABLE t ADD COLUMN x INTEGER",
+        "CREATE INDEX i ON t (id)",
+        "DROP TABLE t",
+        "SELECT id FROM t FOR UPDATE",
+    };
+    try a.run("BEGIN READ ONLY");
+    for (refused) |sql| try a.expectError(error.ReadOnlyTransaction, sql);
+    try a.expect("SELECT id FROM t", "1");
+    try a.expectError(error.TransactionInProgress, "SET transaction_read_only = off");
+    try a.run("COMMIT");
+
+    // Without a transaction, SELECT ... FOR UPDATE locks nothing.
+    try a.run("SET default_transaction_read_only = on");
+    for (refused[0 .. refused.len - 1]) |sql| try a.expectError(error.ReadOnlyTransaction, sql);
+    try a.expect("SHOW transaction_read_only", "on");
+    try a.run("BEGIN READ WRITE");
+    try a.run("INSERT INTO t VALUES (2)");
+    try a.run("COMMIT");
+    try a.run("RESET default_transaction_read_only");
+    try a.run("DELETE FROM t WHERE id = 1");
+    try a.expect("SELECT id FROM t", "2");
+}
+
+test "lock_timeout is how long a session waits" {
+    var pair = try Pair.init(&.{"CREATE TABLE t (id INTEGER)"});
+    defer pair.deinit();
+    const a, const b = .{ &pair.a, &pair.b };
+    try std.testing.expectEqual(20, b.db.lock_timeout_ms); // From `OpenOptions`.
+    try b.expect("SHOW lock_timeout", "20ms");
+    try b.run("SET lock_timeout = '1min'");
+    try b.expect("SELECT 1", "1");
+    try std.testing.expectEqual(60_000, b.db.lock_timeout_ms);
+    try std.testing.expectEqual(20, a.db.lock_timeout_ms);
+
+    try a.run("BEGIN");
+    try a.run("INSERT INTO t VALUES (1)");
+    try b.run("BEGIN");
+    try b.run("SET LOCAL lock_timeout = 1");
+    try b.expectError(error.LockConflict, "INSERT INTO t VALUES (2)");
+    try b.run("ROLLBACK");
+    try a.run("COMMIT");
+    try b.run("INSERT INTO t VALUES (2)");
+    try std.testing.expectEqual(60_000, b.db.lock_timeout_ms);
+    try b.run("SET lock_timeout = 0"); // No limit.
+    try b.run("INSERT INTO t VALUES (3)");
+    try std.testing.expectEqual(std.math.maxInt(u32), b.db.lock_timeout_ms);
+}
+
+test "the isolation level of the next transactions" {
+    var a: Session = try .init(&.{});
+    defer a.deinit();
+    try a.run("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    try a.expect("SHOW transaction_isolation", "serializable");
+    try a.run("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    try a.expect("SHOW TRANSACTION ISOLATION LEVEL", "repeatable read");
+    try a.run("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
+    try std.testing.expectEqual(null, a.db.current_txn.?.lease);
+    try a.expect("SHOW transaction_isolation", "read committed");
+    try a.run("SET transaction_isolation TO 'repeatable read'");
+    try std.testing.expect(a.db.current_txn.?.lease != null);
+    try a.run("COMMIT");
+    try a.run("BEGIN");
+    try std.testing.expectEqual(.serializable, a.db.current_txn.?.isolation);
+    try a.run("COMMIT");
 }
 
 test "a table that is dropped stays whole for a session that reads it" {

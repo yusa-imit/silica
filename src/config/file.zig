@@ -24,6 +24,9 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ConfigManager = @import("manager.zig").ConfigManager;
+const parameters = @import("parameters.zig");
+
+const log = std.log.scoped(.config);
 
 pub const ParseError = error{
     InvalidSyntax,
@@ -95,13 +98,11 @@ pub const ConfigLoader = struct {
             const param_name = entry.key_ptr.*;
             const param_value = entry.value_ptr.*;
 
-            // Try to set the parameter in ConfigManager
-            config_manager.set(param_name, param_value) catch |err| {
-                // Ignore unknown parameters (might be for future versions)
-                if (err == error.UnknownParameter) {
-                    continue;
-                }
-                return err;
+            // One line that cannot be used does not keep the others from it.
+            config_manager.setInitial(param_name, param_value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnknownParameter => {}, // It may be for a newer version.
+                else => log.warn("{s} cannot be '{s}'", .{ param_name, param_value }),
             };
         }
     }
@@ -852,6 +853,14 @@ test "loadConfigFile loads from file path" {
     try std.testing.expectEqualStrings("200", loader.config_map.get("max_connections").?);
 }
 
+/// The settings of a session, as they are without a config file.
+fn testSettings() !ConfigManager {
+    var config: ConfigManager = .init(std.testing.allocator);
+    errdefer config.deinit();
+    for (&parameters.all) |*definition| try config.register(definition);
+    return config;
+}
+
 test "loadConfigFile applies to ConfigManager" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -868,22 +877,8 @@ test "loadConfigFile applies to ConfigManager" {
     defer loader.deinit();
     try loader.load(std.testing.io);
 
-    var config = ConfigManager.init(std.testing.allocator);
+    var config = try testSettings();
     defer config.deinit();
-
-    // Register parameters
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4MB",
-        .description = "Memory for sorts",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .description = "Max connections",
-    });
 
     try loader.applyTo(&config);
 
@@ -1068,21 +1063,8 @@ test "hot-reload preserves unchanged parameters" {
     defer loader.deinit();
     try loader.load(std.testing.io);
 
-    var config = ConfigManager.init(std.testing.allocator);
+    var config = try testSettings();
     defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4MB",
-        .description = "Memory for sorts",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .description = "Max connections",
-    });
 
     try loader.applyTo(&config);
 
@@ -1117,21 +1099,8 @@ test "hot-reload skips restart-required parameters" {
     defer loader.deinit();
     try loader.load(std.testing.io);
 
-    var config = ConfigManager.init(std.testing.allocator);
+    var config = try testSettings();
     defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4MB",
-        .description = "Memory for sorts",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .description = "Max connections",
-    });
 
     try loader.applyTo(&config);
 
@@ -1179,15 +1148,8 @@ test "runtime SET overrides config file value" {
     defer loader.deinit();
     try loader.load(std.testing.io);
 
-    var config = ConfigManager.init(std.testing.allocator);
+    var config = try testSettings();
     defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4MB",
-        .description = "Memory for sorts",
-    });
 
     try loader.applyTo(&config);
     try std.testing.expectEqualStrings("8MB", config.get("work_mem").?);
@@ -1213,15 +1175,8 @@ test "RESET restores config file value not default" {
     defer loader.deinit();
     try loader.load(std.testing.io);
 
-    var config = ConfigManager.init(std.testing.allocator);
+    var config = try testSettings();
     defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4MB", // default is 4MB
-        .description = "Memory for sorts",
-    });
 
     try loader.applyTo(&config);
     try std.testing.expectEqualStrings("8MB", config.get("work_mem").?);
@@ -1230,13 +1185,9 @@ test "RESET restores config file value not default" {
     try config.set("work_mem", "16MB");
     try std.testing.expectEqualStrings("16MB", config.get("work_mem").?);
 
-    // RESET should restore file value (8MB), not default (4MB)
-    // This requires ConfigManager to track file values separately
+    // The default is 4MB.
     try config.reset("work_mem");
-    // After implementation, this should be "8MB" from file, not "4MB" default
-    // For now, reset() restores default value
-    try std.testing.expectEqualStrings("4MB", config.get("work_mem").?);
-    // TODO: Modify ConfigManager to track file_values separately
+    try std.testing.expectEqualStrings("8MB", config.get("work_mem").?);
 }
 
 test "parseConfigFile handles case-sensitive parameter names" {
