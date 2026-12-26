@@ -1641,8 +1641,9 @@ pub const Database = struct {
         self.current_txn = null;
     }
 
-    /// Let the current transaction accept nothing but its end.
-    fn failTransaction(self: *Database) void {
+    /// Take all of the current transaction back, and let it accept nothing but its end. Others can
+    /// change something from now on.
+    pub fn failTransaction(self: *Database) void {
         const txn = &self.current_txn.?;
         txn.is_failed = true;
         txn.forgetSavepoints(0);
