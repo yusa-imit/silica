@@ -994,6 +994,18 @@ class Generator:
             return Node("run", f"UPDATE {table.name} SET {sets} WHERE {{0}}", children)
         if choice < 0.5:
             return Node("run", f"DELETE FROM {table.name} WHERE {{0}}", [condition])
+        if choice < 0.6:
+            columns = self.random.sample(table.columns[1:], self.random.randint(1, 3))
+            names = ", ".join(name for name, _ in columns)
+            source, alias, scope = self.source()
+            place = self.random.choice([0, 3, 20])
+            values = [self.expression(kind, 2, scope) for _, kind in columns]
+            places = ", ".join("{%d}" % i for i in range(1, len(values) + 1))
+            text = (
+                f"INSERT INTO {table.name} (id, {names}) SELECT {alias}.id + {place}, {places}"
+                f" FROM {source.name} {alias} WHERE {{0}} ON CONFLICT (id) DO NOTHING"
+            )
+            return Node("run", text, [self.expression("boolean", 2, scope)] + values)
         row = self.row(table, self.random.randint(1, 20))
         text = f"INSERT INTO {table.name} VALUES {{0}}"
         if choice < 0.8:

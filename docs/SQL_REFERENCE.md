@@ -176,6 +176,9 @@ VALUES (...)
 RETURNING column1, column2, ...;
 ```
 
+The query of `INSERT ... SELECT` runs to its end before the first row is written, so it can read the
+same table. If one of the rows cannot be written, none is.
+
 **Examples:**
 ```sql
 -- Single row
@@ -659,10 +662,10 @@ COMMIT;  -- Only alice committed
 | Type | Storage | Range | Description |
 |------|---------|-------|-------------|
 | `INTEGER` | 8 bytes | -2^63 to 2^63-1 | Signed 64-bit integer |
-| `BIGINT` | 8 bytes | -2^63 to 2^63-1 | Alias for INTEGER |
-| `SMALLINT` | 8 bytes | -2^63 to 2^63-1 | Alias for INTEGER (no size difference) |
+| `INT`, `BIGINT`, `INT8`, `INT4` | 8 bytes | -2^63 to 2^63-1 | Other names of INTEGER |
+| `SMALLINT`, `INT2` | 8 bytes | -2^63 to 2^63-1 | Other names of INTEGER (no size difference) |
 | `REAL` | 8 bytes | IEEE 754 | 64-bit floating point |
-| `DOUBLE PRECISION` | 8 bytes | IEEE 754 | Alias for REAL |
+| `DOUBLE PRECISION`, `FLOAT8`, `FLOAT` | 8 bytes | IEEE 754 | Other names of REAL |
 | `NUMERIC(p, s)` | Variable | Exact decimal | Fixed-point (precision, scale) |
 | `DECIMAL(p, s)` | Variable | Exact decimal | Alias for NUMERIC |
 
@@ -684,15 +687,16 @@ that, such as `1e300`, is a REAL.
 | Type | Description |
 |------|-------------|
 | `TEXT` | Variable-length UTF-8 string |
-| `VARCHAR(n)` | Variable-length string (length limit n) |
-| `CHAR(n)` | Fixed-length string (space-padded) |
+| `VARCHAR(n)`, `CHARACTER VARYING(n)` | Variable-length string (length limit n) |
+
+There is no `CHAR(n)`.
 
 **Examples:**
 ```sql
 CREATE TABLE users (
     username VARCHAR(50),
     bio TEXT,
-    country_code CHAR(2)  -- 'US', 'UK', etc.
+    country_code VARCHAR(2)  -- 'US', 'UK', etc.
 );
 ```
 
@@ -727,7 +731,7 @@ other conversions; it fails if there is no result.
 
 | Type | Values |
 |------|--------|
-| `BOOLEAN` | `TRUE`, `FALSE`, `NULL` |
+| `BOOLEAN`, `BOOL` | `TRUE`, `FALSE`, `NULL` |
 
 ### Date/Time Types
 

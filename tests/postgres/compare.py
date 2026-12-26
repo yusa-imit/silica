@@ -144,12 +144,12 @@ def is_close(a, b):
     fields_a, fields_b = a.split("|"), b.split("|")
     if len(fields_a) != len(fields_b):
         return False
-    for x, y in zip(map(field, fields_a), map(field, fields_b)):
-        if x == y:
+    for x, y in zip(fields_a, fields_b):
+        if field(x) == field(y):
             continue
         if not (NUMBER.fullmatch(x) and NUMBER.fullmatch(y)):
             return False
-        if "." not in x + y and "e" not in x + y:
+        if not re.search("[.e]", x + y):  # Two whole numbers.
             return False
         if not math.isclose(float(x), float(y), rel_tol=1e-9, abs_tol=1e-9):
             return False
