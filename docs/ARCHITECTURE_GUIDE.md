@@ -146,7 +146,7 @@ A transaction never writes over what others read: a changed page is a new versio
 there are more than `cache_size` of them, in the log. So no reader waits for a writer, and a rollback only
 forgets the new versions.
 
-**Storage** is one open file. All sessions of the process with `exclusive = false` share one. Two sessions
+**Storage** is one open file. All sessions of the process with `exclusive = false` share one, and so do those of `openSession`. Two sessions
 that change something take turns, and one waits `lock_timeout_ms` for the other at most.
 
 ### B+Tree
@@ -737,7 +737,9 @@ is why nothing is left for VACUUM to clean up.
 
 ### Lock Manager
 
-**Purpose**: Isolation, deadlock detection, lock scheduling.
+**Purpose**: The rows that SELECT ... FOR UPDATE and FOR SHARE have read in a transaction, for `pg_locks`.
+Nobody waits for these locks: only one session at a time can change something, and these statements wait
+for that turn like an UPDATE. So there is no deadlock either. The rest of the module has no user.
 
 **Location**: `src/tx/lock.zig` (800 lines)
 

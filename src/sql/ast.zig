@@ -688,7 +688,7 @@ pub const LockStrength = enum {
 
 /// Wait policy when a row lock cannot be immediately acquired.
 pub const LockWaitPolicy = enum {
-    wait, // Default: block until lock acquired (single-threaded: same as nowait)
+    wait, // Default: block until lock acquired
     nowait, // Return error if lock cannot be acquired immediately
     skip_locked, // Skip rows that are currently locked
 };

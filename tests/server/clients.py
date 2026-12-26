@@ -1,0 +1,453 @@
+"""Use the server through libpq, the library of psql and of the drivers for Python, Ruby and PHP.
+
+Usage: clients.py SILICA_EXE [--seconds N]
+
+Needs libpq, which comes with PostgreSQL. First each check runs alone, then many clients move money
+between accounts for some seconds, while others look: whoever looks always finds all of it.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import ctypes.util
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+TEXT, BINARY = 0, 1
+IDLE, IN_TRANSACTION, FAILED = 0, 2, 3
+ROWS, DONE, ERROR, PIPELINE_SYNC = 2, 1, 7, 10
+
+
+def load_libpq():
+    pq = ctypes.CDLL(ctypes.util.find_library("pq") or "libpq.so.5")
+    pointer, text, number = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int
+    signatures = {
+        "PQconnectdb": (pointer, [text]),
+        "PQstatus": (number, [pointer]),
+        "PQerrorMessage": (text, [pointer]),
+        "PQfinish": (None, [pointer]),
+        "PQsocket": (number, [pointer]),
+        "PQtransactionStatus": (number, [pointer]),
+        "PQexec": (pointer, [pointer, text]),
+        "PQexecParams": (pointer, [pointer, text, number] + [pointer] * 4 + [number]),
+        "PQprepare": (pointer, [pointer, text, text, number, pointer]),
+        "PQexecPrepared": (pointer, [pointer, text, number] + [pointer] * 3 + [number]),
+        "PQsendQueryParams": (number, [pointer, text, number] + [pointer] * 4 + [number]),
+        "PQenterPipelineMode": (number, [pointer]),
+        "PQexitPipelineMode": (number, [pointer]),
+        "PQpipelineSync": (number, [pointer]),
+        "PQgetResult": (pointer, [pointer]),
+        "PQresultStatus": (number, [pointer]),
+        "PQresultErrorField": (text, [pointer, number]),
+        "PQcmdTuples": (text, [pointer]),
+        "PQntuples": (number, [pointer]),
+        "PQnfields": (number, [pointer]),
+        "PQfname": (text, [pointer, number]),
+        "PQftype": (ctypes.c_uint, [pointer, number]),
+        "PQgetisnull": (number, [pointer, number, number]),
+        "PQgetlength": (number, [pointer, number, number]),
+        "PQgetvalue": (pointer, [pointer, number, number]),
+        "PQclear": (None, [pointer]),
+    }
+    for name, (result, arguments) in signatures.items():
+        function = getattr(pq, name)
+        function.restype, function.argtypes = result, arguments
+    return pq
+
+
+libpq = load_libpq()
+
+
+class SqlError(Exception):
+    def __init__(self, sqlstate, message):
+        super().__init__(f"{sqlstate}: {message}")
+        self.sqlstate = sqlstate
+
+
+class Client:
+    def __init__(self, port):
+        settings = f"host=127.0.0.1 port={port} user=tester dbname=test connect_timeout=5"
+        self.handle = libpq.PQconnectdb(settings.encode())
+        if libpq.PQstatus(self.handle) != 0:
+            raise ConnectionError(libpq.PQerrorMessage(self.handle).decode())
+
+    def close(self):
+        libpq.PQfinish(self.handle)
+        self.handle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    @property
+    def status(self):
+        return libpq.PQtransactionStatus(self.handle)
+
+    def query(self, sql, *parameters, result_format=TEXT):
+        """The rows of a statement. With parameters, they go through the extended protocol."""
+        if not parameters and result_format == TEXT:
+            return rows_of(libpq.PQexec(self.handle, sql.encode()), TEXT)
+        values = pointers_to(parameters)
+        result = libpq.PQexecParams(
+            self.handle, sql.encode(), len(parameters), None, values, None, None, result_format
+        )
+        return rows_of(result, result_format)
+
+    def prepare(self, name, sql):
+        rows_of(libpq.PQprepare(self.handle, name.encode(), sql.encode(), 0, None), TEXT)
+
+    def execute(self, name, *parameters):
+        values = pointers_to(parameters)
+        result = libpq.PQexecPrepared(
+            self.handle, name.encode(), len(parameters), values, None, None, TEXT
+        )
+        return rows_of(result, TEXT)
+
+
+def pointers_to(parameters):
+    if not parameters:
+        return None
+    encoded = [None if value is None else str(value).encode() for value in parameters]
+    return (ctypes.c_char_p * len(encoded))(*encoded)
+
+
+def rows_of(result, result_format):
+    try:
+        status = libpq.PQresultStatus(result)
+        if status not in (DONE, ROWS):
+            code = libpq.PQresultErrorField(result, ord("C")) or b"?????"
+            message = libpq.PQresultErrorField(result, ord("M")) or b"no message"
+            raise SqlError(code.decode(), message.decode())
+        return [
+            tuple(value_of(result, row, column, result_format) for column in range(width))
+            for width in [libpq.PQnfields(result)]
+            for row in range(libpq.PQntuples(result))
+        ]
+    finally:
+        libpq.PQclear(result)
+
+
+def value_of(result, row, column, result_format):
+    if libpq.PQgetisnull(result, row, column):
+        return None
+    length = libpq.PQgetlength(result, row, column)
+    value = ctypes.string_at(libpq.PQgetvalue(result, row, column), length)
+    return value if result_format == BINARY else value.decode()
+
+
+def expect(found, expected):
+    if found != expected:
+        raise AssertionError(f"expected {expected!r}, found {found!r}")
+
+
+@contextlib.contextmanager
+def expect_error(sqlstate):
+    try:
+        yield
+    except SqlError as error:
+        expect(error.sqlstate, sqlstate)
+    else:
+        raise AssertionError(f"expected the error {sqlstate}")
+
+
+# ── Checks ───────────────
+
+
+def check_values(server):
+    with server.connect() as client:
+        client.query("CREATE TABLE v (id INTEGER, name TEXT, price NUMERIC, at TIMESTAMP)")
+        client.query("INSERT INTO v VALUES (1, 'it''s 하나', 1.50, '2026-12-26 10:00:00')")
+        client.query("INSERT INTO v VALUES ($1, $2, $3, $4)", 2, "둘 \\ \"", "-0.05", None)
+        expect(
+            client.query("SELECT * FROM v ORDER BY id"),
+            [("1", "it's 하나", "1.50", "2026-12-26 10:00:00"), ("2", '둘 \\ "', "-0.05", None)],
+        )
+        rows = client.query("SELECT id, name FROM v WHERE id = $1", 1, result_format=BINARY)
+        expect(rows, [((1).to_bytes(8, "big"), "it's 하나".encode())])
+
+        client.prepare("by_id", "SELECT name FROM v WHERE id = $1")
+        expect(client.execute("by_id", 1), [("it's 하나",)])
+        expect(client.execute("by_id", 3), [])
+        with expect_error("42601"):
+            client.query("SELEC 1")
+        with expect_error("22012"):
+            client.query("SELECT 1 / CAST($1 AS INTEGER)", 0)
+        expect(client.query("SELECT 1; SELECT 2"), [("2",)])
+
+
+def check_transactions(server):
+    with server.connect() as a, server.connect() as b:
+        a.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
+        a.query("INSERT INTO t VALUES (1, 10), (2, 20)")
+        a.query("BEGIN")
+        a.query("UPDATE t SET n = 11 WHERE id = 1")
+        expect((a.status, b.status), (IN_TRANSACTION, IDLE))
+        # Nobody waits to read, and nobody sees what is not committed.
+        begin = time.monotonic()
+        expect(b.query("SELECT n FROM t WHERE id = $1", 1), [("10",)])
+        b.query("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        expect(b.query("SELECT sum(n) FROM t"), [("30",)])
+        expect(time.monotonic() - begin < 1, True)
+        a.query("COMMIT")
+        expect(b.query("SELECT sum(n) FROM t"), [("30",)])
+        with expect_error("40001"):
+            b.query("UPDATE t SET n = 0 WHERE id = 2")
+        b.query("ROLLBACK")
+        expect(b.query("SELECT sum(n) FROM t"), [("31",)])
+
+        a.query("BEGIN")
+        expect(a.query("SELECT n FROM t WHERE id = 1 FOR UPDATE"), [("11",)])
+        b.query("BEGIN")
+        with expect_error("55P03"):
+            b.query("SELECT n FROM t FOR UPDATE NOWAIT")
+        b.query("ROLLBACK")
+        a.query("CREATE TABLE gone (n INTEGER)")
+        a.query("ROLLBACK")
+        a.query("CREATE TABLE gone (n INTEGER)")
+
+
+def check_waiting(server):
+    """A statement that changes something waits for the transaction before it."""
+    with server.connect() as a, server.connect() as b:
+        a.query("CREATE TABLE w (n INTEGER)")
+        a.query("BEGIN")
+        a.query("INSERT INTO w VALUES (1)")
+        waiting = threading.Thread(target=b.query, args=("UPDATE w SET n = n + 1",))
+        waiting.start()
+        waiting.join(0.3)
+        expect(waiting.is_alive(), True)
+        a.query("COMMIT")
+        waiting.join(10)
+        expect(waiting.is_alive(), False)
+        expect(a.query("SELECT n FROM w"), [("2",)])
+
+
+def check_lost_client(server):
+    """The transaction of a client that is gone does not stop the others."""
+    with server.connect() as a:
+        a.query("CREATE TABLE lost (n INTEGER)")
+        gone = server.connect()
+        gone.query("BEGIN")
+        gone.query("INSERT INTO lost VALUES (1)")
+        gone.close()
+        a.query("INSERT INTO lost VALUES (2)")
+        expect(a.query("SELECT n FROM lost"), [("2",)])
+
+
+def check_pipeline(server):
+    """The statements up to a sync are one transaction."""
+    with server.connect() as client:
+        client.query("CREATE TABLE p (n INTEGER PRIMARY KEY)")
+        expect(libpq.PQenterPipelineMode(client.handle), 1)
+        for values in [(1, 2), (3, 1)]:
+            for value in values:
+                sql, parameters = b"INSERT INTO p VALUES ($1)", pointers_to([value])
+                sent = libpq.PQsendQueryParams(
+                    client.handle, sql, 1, None, parameters, None, None, TEXT
+                )
+                expect(sent, 1)
+            expect(libpq.PQpipelineSync(client.handle), 1)
+        statuses = []
+        while statuses.count(PIPELINE_SYNC) < 2:
+            result = libpq.PQgetResult(client.handle)
+            if result:
+                statuses.append(libpq.PQresultStatus(result))
+                libpq.PQclear(result)
+        expect(statuses, [DONE, DONE, PIPELINE_SYNC, DONE, ERROR, PIPELINE_SYNC])
+        expect(libpq.PQgetResult(client.handle), None)
+        expect(libpq.PQexitPipelineMode(client.handle), 1)
+        expect(client.query("SELECT n FROM p ORDER BY n"), [("1",), ("2",)])
+
+
+def check_psql(server):
+    script = "CREATE TABLE q (n INTEGER);\nINSERT INTO q VALUES (1), (2);\nSELECT sum(n) FROM q;\n"
+    answer = subprocess.run(
+        ["psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"]
+        + ["-p", str(server.port), "-U", "tester", "test"],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    expect((answer.returncode, answer.stderr), (0, ""))
+    expect(answer.stdout, "CREATE TABLE\nINSERT 0 2\n3\n")
+
+
+# ── Many clients ───────────────
+
+ACCOUNTS = 100
+MONEY = 1000
+WRITERS, READERS = 6, 6
+
+
+class Traffic:
+    def __init__(self, server, seconds):
+        self.server = server
+        self.end = time.monotonic() + seconds
+        self.lock = threading.Lock()
+        self.counts = {"transfers": 0, "taken back": 0, "looks": 0, "tried again": 0}
+        self.errors = []
+
+    def run(self):
+        with self.server.connect() as client:
+            client.query("CREATE TABLE account (id INTEGER PRIMARY KEY, money INTEGER)")
+            for first in range(0, ACCOUNTS, 50):
+                rows = ", ".join(f"({i}, {MONEY})" for i in range(first, first + 50))
+                client.query(f"INSERT INTO account VALUES {rows}")
+        roles = [self.transfer] * WRITERS + [self.look] * READERS
+        threads = [
+            threading.Thread(target=self.work, args=(role, number))
+            for number, role in enumerate(roles)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        with self.server.connect() as client:
+            total = client.query("SELECT sum(money), count(*) FROM account")
+            expect(total, [(str(ACCOUNTS * MONEY), str(ACCOUNTS))])
+        if self.errors:
+            raise self.errors[0]
+        for name, count in self.counts.items():
+            if count == 0 and name != "tried again":
+                raise AssertionError(f"no {name} at all")
+
+    def work(self, role, number):
+        try:
+            with self.server.connect() as client:
+                choose = random.Random(number)
+                while time.monotonic() < self.end and not self.errors:
+                    self.count(role(client, choose))
+        except Exception as error:  # Any one fails the whole run.
+            self.errors.append(error)
+
+    def count(self, name):
+        with self.lock:
+            self.counts[name] += 1
+
+    @staticmethod
+    def transfer(client, choose):
+        source, target = choose.sample(range(ACCOUNTS), 2)
+        amount = choose.randint(1, 50)
+        level = choose.choice(["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
+        client.query(f"BEGIN ISOLATION LEVEL {level}")
+        try:
+            if level == "READ COMMITTED":
+                change = "UPDATE account SET money = money + $1 WHERE id = $2"
+                client.query(change, -amount, source)
+                client.query(change, amount, target)
+            else:
+                # The new number comes from the client, so no commit may be between the two.
+                read = "SELECT money FROM account WHERE id = $1"
+                before = [int(client.query(read, i)[0][0]) for i in (source, target)]
+                write = "UPDATE account SET money = $1 WHERE id = $2"
+                client.query(write, before[0] - amount, source)
+                client.query(write, before[1] + amount, target)
+        except SqlError as error:
+            client.query("ROLLBACK")
+            if error.sqlstate == "40001":
+                return "tried again"
+            raise
+        if choose.random() < 0.2:
+            client.query("ROLLBACK")
+            return "taken back"
+        client.query("COMMIT")
+        return "transfers"
+
+    @staticmethod
+    def look(client, choose):
+        if choose.random() < 0.5:
+            rows = client.query("SELECT sum(money) FROM account")
+            expect(rows, [(str(ACCOUNTS * MONEY),)])
+        else:
+            rows = client.query("SELECT money FROM account WHERE id >= $1", 0)
+            expect((len(rows), sum(int(row[0]) for row in rows)), (ACCOUNTS, ACCOUNTS * MONEY))
+        return "looks"
+
+
+# ── The server ───────────────
+
+
+class Server:
+    def __init__(self, silica_exe, directory):
+        self.process = subprocess.Popen(
+            [silica_exe, "server", "--port", "0", os.path.join(directory, "test.db")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.output = []
+        self.port = None
+        while self.port is None:
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError("the server did not start:\n" + "".join(self.output))
+            self.output.append(line)
+            found = re.search(r"server listening on 127\.0\.0\.1:(\d+)", line)
+            self.port = int(found.group(1)) if found else None
+        self.reader = threading.Thread(target=self.read_output, daemon=True)
+        self.reader.start()
+
+    def read_output(self):
+        for line in self.process.stdout:
+            self.output.append(line)
+
+    def connect(self):
+        return Client(self.port)
+
+    def stop(self):
+        self.process.send_signal(signal.SIGTERM)
+        self.process.wait(30)
+
+
+CHECKS = [
+    check_values,
+    check_transactions,
+    check_waiting,
+    check_lost_client,
+    check_pipeline,
+    check_psql,
+]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("silica_exe")
+    parser.add_argument("--seconds", type=float, default=10)
+    arguments = parser.parse_args()
+    failures = 0
+    with tempfile.TemporaryDirectory() as directory:
+        server = Server(arguments.silica_exe, directory)
+        try:
+            for check in CHECKS:
+                try:
+                    check(server)
+                except (AssertionError, SqlError, OSError) as error:
+                    failures += 1
+                    print(f"{check.__name__}: {error}")
+            traffic = Traffic(server, arguments.seconds)
+            try:
+                traffic.run()
+            except (AssertionError, SqlError, OSError) as error:
+                failures += 1
+                print(f"many clients: {error}")
+            print(", ".join(f"{count} {name}" for name, count in traffic.counts.items()))
+        finally:
+            server.stop()
+        if failures:
+            print("".join(server.output[-20:]))
+    print(f"{failures} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,5 @@
-//! Queries through the protocol handlers of `Connection`, from one client and from many threads
-//! that share a `Database` as in `silica server` (issue #194).
+//! Queries through the protocol handlers of `Connection`, from one client and from many threads,
+//! each with a session of its own as in `silica server`.
 //!
 //! The clients read the response from memory, so the tests need no socket.
 
@@ -68,7 +68,7 @@ const Fixture = struct {
     }
 };
 
-/// One client with its own connection to the database that all share.
+/// One client with its own session on the database that all share.
 const Client = struct {
     db: *Database,
     client_index: usize,
@@ -86,31 +86,23 @@ const Client = struct {
     }
 
     fn sendQueries(self: Client) !void {
-        const allocator = std.testing.allocator;
-        var conn = try Connection.init(allocator, self.db, "user", "db");
-        defer conn.deinit();
-        var response: std.Io.Writer.Allocating = .init(allocator);
-        defer response.deinit();
-
+        var client: TestClient = try .init(self.db);
+        defer client.deinit();
         for (0..rounds) |round| {
-            response.clearRetainingCapacity();
-            try conn.handleSimpleQuery(.{ .query = "SELECT * FROM u" }, &response.writer);
-            try std.testing.expectEqual(rows, try countMessages(response.written(), 'D'));
+            try std.testing.expectEqual(rows, try client.query("SELECT * FROM u"));
 
-            response.clearRetainingCapacity();
-            try sendPreparedQuery(&conn, &response.writer);
-            try std.testing.expectEqual(100, try countMessages(response.written(), 'D'));
+            client.response.clearRetainingCapacity();
+            try sendPreparedQuery(&client.conn, &client.response.writer);
+            const answer = client.response.written();
+            try std.testing.expectEqual(100, try countMessages(answer, 'D'));
 
-            response.clearRetainingCapacity();
             var sql_buf: [128]u8 = undefined;
             const id = 1000 + self.client_index * rounds + round;
-            try conn.handleSimpleQuery(.{ .query = try std.fmt.bufPrint(
+            _ = try client.query(try std.fmt.bufPrint(
                 &sql_buf,
                 "INSERT INTO w VALUES ({d}, 'written by {d}')",
                 .{ id, self.client_index },
-            ) }, &response.writer);
-            const errors = try countMessages(response.written(), 'E');
-            try std.testing.expectEqual(0, errors);
+            ));
         }
     }
 
@@ -139,13 +131,10 @@ test "a prepared query with a parameter filters rows" {
     try fixture.init();
     defer fixture.deinit();
 
-    var conn = try Connection.init(std.testing.allocator, &fixture.db, "user", "db");
-    defer conn.deinit();
-    var response: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer response.deinit();
-
-    try Client.sendPreparedQuery(&conn, &response.writer);
-    try std.testing.expectEqual(100, try countMessages(response.written(), 'D'));
+    var client: TestClient = try .init(&fixture.db);
+    defer client.deinit();
+    try Client.sendPreparedQuery(&client.conn, &client.response.writer);
+    try std.testing.expectEqual(100, try countMessages(client.response.written(), 'D'));
 }
 
 test "concurrent connections read and write one database" {
@@ -163,32 +152,37 @@ test "concurrent connections read and write one database" {
     try std.testing.expectEqual(0, failures.load(.acquire));
 
     // No write got lost.
-    var conn = try Connection.init(std.testing.allocator, &fixture.db, "user", "db");
-    defer conn.deinit();
-    var response: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer response.deinit();
-    try conn.handleSimpleQuery(.{ .query = "SELECT * FROM w" }, &response.writer);
-    try std.testing.expectEqual(
-        Client.clients * Client.rounds,
-        try countMessages(response.written(), 'D'),
-    );
+    var client: TestClient = try .init(&fixture.db);
+    defer client.deinit();
+    const row_count = Client.clients * Client.rounds;
+    try std.testing.expectEqual(row_count, try client.query("SELECT * FROM w"));
 }
 
 /// A connection and the last answer to it.
 const TestClient = struct {
+    session: *Database,
     conn: Connection,
     response: std.Io.Writer.Allocating,
 
+    const allocator = std.testing.allocator;
+
     fn init(db: *Database) !TestClient {
+        const session = try allocator.create(Database);
+        errdefer allocator.destroy(session);
+        session.* = try db.openSession(allocator, .{ .lock_timeout_ms = 60_000 });
+        errdefer session.close();
         return .{
-            .conn = try .init(std.testing.allocator, db, "user", "db"),
-            .response = .init(std.testing.allocator),
+            .session = session,
+            .conn = try .init(allocator, session, "user", "db"),
+            .response = .init(allocator),
         };
     }
 
     fn deinit(self: *TestClient) void {
         self.response.deinit();
         self.conn.deinit();
+        self.session.close();
+        allocator.destroy(self.session);
     }
 
     /// Run a statement without an error, and return how many rows came back.
@@ -206,6 +200,35 @@ const TestClient = struct {
     }
 };
 
+test "nobody waits to read, whatever others are doing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var a: TestClient = try .init(&fixture.db);
+    defer a.deinit();
+    var b: TestClient = try .init(&fixture.db);
+    defer b.deinit();
+    b.session.lock_timeout_ms = 0;
+
+    _ = try a.query("BEGIN");
+    _ = try a.query("DELETE FROM u WHERE id >= 10");
+    _ = try a.query("CREATE TABLE x (n INTEGER)");
+    try std.testing.expectEqual(10, try a.query("SELECT * FROM u"));
+    try std.testing.expectEqual(Client.rows, try b.query("SELECT * FROM u"));
+    b.response.clearRetainingCapacity();
+    try Client.sendPreparedQuery(&b.conn, &b.response.writer);
+    try std.testing.expectEqual(100, try countMessages(b.response.written(), 'D'));
+
+    // Two transactions side by side.
+    _ = try b.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    try std.testing.expectEqual(Client.rows, try b.query("SELECT * FROM u"));
+    _ = try a.query("COMMIT");
+    try std.testing.expectEqual(Client.rows, try b.query("SELECT * FROM u"));
+    _ = try b.query("COMMIT");
+    try std.testing.expectEqual(10, try b.query("SELECT * FROM u"));
+    _ = try b.query("INSERT INTO x VALUES (1)");
+}
+
 test "a transaction belongs to the connection that began it" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -220,7 +243,7 @@ test "a transaction belongs to the connection that began it" {
     _ = try a.query("INSERT INTO w VALUES (1, 'a')");
 
     // Neither INSERT may join the transaction of `a`. It never ends here, so both give up.
-    b.conn.transaction_wait_ms = 20;
+    b.session.lock_timeout_ms = 20;
     const insert = "INSERT INTO w VALUES (2, 'b')";
     b.response.clearRetainingCapacity();
     try b.conn.handleSimpleQuery(.{ .query = insert }, &b.response.writer);
@@ -282,7 +305,6 @@ const Counter = struct {
     fn count(self: Counter) !void {
         var client: TestClient = try .init(self.db);
         defer client.deinit();
-        client.conn.transaction_wait_ms = std.math.maxInt(u32);
         for (0..rounds) |_| {
             _ = try client.query("BEGIN");
             _ = try client.query("UPDATE u SET id = id + 1000 WHERE id % 1000 = 7");

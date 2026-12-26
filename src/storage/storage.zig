@@ -51,6 +51,8 @@ pub const Storage = struct {
     is_exclusive: bool,
     /// Null for a database in memory.
     open_file: ?*OpenFile = null,
+    /// The last session to close it ends it.
+    session_count: std.atomic.Value(u32) = .init(1),
     /// Only the session that has the transaction reads and changes it.
     next_transaction: u64,
 
@@ -66,7 +68,7 @@ pub const Storage = struct {
 
         if (file.storage) |storage| {
             if (options.is_exclusive or storage.is_exclusive) return error.FileLocked;
-            file.session_count += 1;
+            storage.addSession();
             return storage;
         }
         // Sessions with allocators of their own can share it.
@@ -74,20 +76,40 @@ pub const Storage = struct {
         const storage = try openFile(io, owner, file.path, options);
         storage.open_file = file;
         file.storage = storage;
-        file.session_count = 1;
         return storage;
+    }
+
+    /// For one more session of the same database, which closes it too. The caller has a session,
+    /// and keeps it open during the call.
+    pub fn share(self: *Storage, io: Io) *Storage {
+        if (self.open_file) |file| file.addUser(io);
+        self.addSession();
+        return self;
+    }
+
+    fn addSession(self: *Storage) void {
+        const others = self.session_count.fetchAdd(1, .monotonic);
+        assert(others >= 1);
+    }
+
+    fn removeSession(self: *Storage) enum { others_left, was_last } {
+        const count = self.session_count.fetchSub(1, .acq_rel);
+        assert(count >= 1);
+        return if (count == 1) .was_last else .others_left;
     }
 
     /// Everything that was committed is on the disk already. When the file cannot be written now,
     /// the log keeps it for the next `open`.
     pub fn close(self: *Storage, io: Io) void {
-        const file = self.open_file orelse return self.destroy(io);
+        const file = self.open_file orelse {
+            if (self.removeSession() == .was_last) self.destroy(io);
+            return;
+        };
         defer file.leave(io);
         file.lock.lockUncancelable(io);
         defer file.lock.unlock(io);
 
-        file.session_count -= 1;
-        if (file.session_count > 0) return;
+        if (self.removeSession() == .others_left) return;
         file.storage = null;
         self.destroy(io);
     }
@@ -246,7 +268,6 @@ const OpenFile = struct {
     /// for it. Guards what follows.
     lock: Io.Mutex,
     storage: ?*Storage,
-    session_count: u32,
 
     /// Finds or makes the one for `path`. Every caller has to `leave` it.
     fn enter(io: Io, gpa: Allocator, path: []const u8) !*OpenFile {
@@ -267,11 +288,18 @@ const OpenFile = struct {
             .user_count = 1,
             .lock = .init,
             .storage = null,
-            .session_count = 0,
         };
         errdefer registry_allocator.free(file.path);
         try registry.append(registry_allocator, file);
         return file;
+    }
+
+    /// The caller is one already.
+    fn addUser(self: *OpenFile, io: Io) void {
+        registry_lock.lockUncancelable(io);
+        defer registry_lock.unlock(io);
+        assert(self.user_count >= 1);
+        self.user_count += 1;
     }
 
     fn leave(self: *OpenFile, io: Io) void {

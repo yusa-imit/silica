@@ -48,7 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Sessions**: with `OpenOptions.exclusive = false` in all of them, each `Database` that a process opens
     on a file has transactions of its own. Nobody waits for a session that only reads, and it does not
     wait either. Two that change something take turns, and the second one fails with `LockConflict`
-    after `OpenOptions.lock_timeout_ms`.
+    after `OpenOptions.lock_timeout_ms`. `Database.openSession` gives one more session without the path,
+    also of a database in memory.
+  - **Each client of the server has a session**, with its own transactions and its own SET. Before, all
+    of them waited while one had a transaction open.
+  - SELECT with FOR UPDATE or FOR SHARE in a transaction keeps all others from changing anything until
+    it ends. Before, a row that was found through an index was not locked. NOWAIT fails at once with
+    `LockConflict`, and SKIP LOCKED gives no rows if the lock is not free in time.
+  - In the extended protocol, CREATE, ALTER and DROP are a part of the transaction up to the next Sync.
   - Under REPEATABLE READ and SERIALIZABLE, a transaction that has read an older commit cannot change
     anything: it fails with `SerializationFailure`, and has to be run again.
   - The rows of a result are the ones of its statement, whatever is changed while they are read. If they

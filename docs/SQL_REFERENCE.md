@@ -230,8 +230,6 @@ WHERE id = 42;
 UPDATE users SET email = 'new@example.com' WHERE id = 1 RETURNING username;
 ```
 
-**⚠️ Known Issue (#16):** Lost update race condition in `UPDATE SET col = col + value` under READ COMMITTED. Use REPEATABLE READ or SELECT FOR UPDATE as workaround.
-
 ### DELETE
 
 ```text
@@ -623,6 +621,24 @@ BEGIN;  -- Default isolation level
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 ```
+
+### SELECT ... FOR UPDATE
+
+```sql
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER);
+INSERT INTO accounts VALUES (1, 100);
+BEGIN;
+SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;
+UPDATE accounts SET balance = 50 WHERE id = 1;
+COMMIT;
+```
+
+In a transaction, `FOR UPDATE` and `FOR SHARE` keep the other sessions from changing anything until the
+transaction ends, so that what the SELECT has read still holds at the UPDATE. The lock is on the whole
+database and not on the rows. The others can read, and can also SELECT without these words.
+
+If another transaction has the lock, the statement waits for it. After five seconds it fails, with
+`NOWAIT` it fails at once, and with `SKIP LOCKED` it gives no rows.
 
 ### COMMIT
 

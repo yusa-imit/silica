@@ -128,8 +128,8 @@ fn describeTransaction(err: anyerror) ?Failure {
             .message = "another transaction holds the lock",
         },
         error.TransactionInProgress => .{
-            .sqlstate = "55P03",
-            .message = "another connection is in a transaction",
+            .sqlstate = "25001",
+            .message = "a transaction is open",
         },
         error.TransactionError => .{ .sqlstate = "25000", .message = "the transaction failed" },
         error.StorageError => .{
