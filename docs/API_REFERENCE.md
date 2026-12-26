@@ -74,7 +74,7 @@ pub const OpenOptions = struct {
     exclusive: bool = true,          // Fail if the file is open already. If all say `false`, each
                                      // Database of the process is a session of its own
     write_back_pages: u32 = 1000,    // Pages in the log until a commit copies them to the file
-    lock_timeout_ms: u32 = 5000,     // How long to wait for the transaction of another session
+    lock_timeout_ms: ?u32 = null,    // How long to wait for the transaction of another session: 5 seconds
     // Finds ~/.config/silica/silica.conf; null skips it. Read only by open().
     environ_map: ?*const std.process.Environ.Map = null,
 };
@@ -693,14 +693,7 @@ var all = try db.exec("SHOW ALL", .{});
 defer all.deinit();
 ```
 
-**Available Parameters:**
-- `work_mem` — Memory for sort/hash operations (default: 4MB)
-- `max_connections` — Max concurrent connections (default: 100, server mode only)
-- `statement_timeout` — Query timeout in milliseconds (default: 0 = disabled)
-- `search_path` — Schema search order (default: "public")
-- `application_name` — Client application identifier
-
-See [CONFIGURATION.md](CONFIGURATION.md) for details.
+See [Settings](CONFIGURATION.md) for all of them.
 
 ---
 

@@ -242,21 +242,55 @@ pub const Parser = struct {
             .kw_reindex => .{ .reindex = try self.parseReindex() },
             .kw_grant => try self.parseGrant(),
             .kw_revoke => try self.parseRevoke(),
-            .kw_set => .{ .set = try self.parseSet() },
+            .kw_set => try self.parseSet(),
             .kw_show => .{ .show = try self.parseShow() },
             .kw_reset => .{ .reset = try self.parseReset() },
             .kw_copy => .{ .copy = try self.parseCreateCopy() },
             .kw_truncate => .{ .truncate = try self.parseTruncate() },
-            else => {
-                try self.addError(t, "expected statement");
-                return error.ParseFailed;
-            },
+            else => try self.parseOtherWords(),
         };
 
         // Text that is left over is a mistake in the statement. `DELETE FROM t WEHRE id = 1` must
         // not delete every row.
         if (self.match(.semicolon) or self.check(.eof)) return stmt;
         try self.addError(self.peek(), "expected ';' or the end of the statement");
+        return error.ParseFailed;
+    }
+
+    /// The statements that begin with a word that is a name everywhere else.
+    fn parseOtherWords(self: *Parser) Error!ast.Stmt {
+        const t = self.peek();
+        if (self.matchWord("START")) {
+            _ = try self.expect(.kw_transaction);
+            const characteristics = try self.parseCharacteristics();
+            return .{ .transaction = .{ .begin = .{ .characteristics = characteristics } } };
+        }
+        if (self.checkWord("END")) return .{ .transaction = self.parseCommit() };
+        if (self.checkWord("ABORT")) return .{ .transaction = try self.parseRollback() };
+        if (self.matchWord("DISCARD")) {
+            _ = try self.expect(.kw_all);
+            return .{ .reset = .{ .parameter = null, .is_discard = true } };
+        }
+        try self.addError(t, "expected statement");
+        return error.ParseFailed;
+    }
+
+    /// Whether the next token is this word, as a keyword or as a name.
+    fn checkWord(self: *const Parser, word: []const u8) bool {
+        const t = self.peek();
+        if (t.type != .identifier and !t.type.isKeyword()) return false;
+        return std.ascii.eqlIgnoreCase(self.lexeme(t), word);
+    }
+
+    fn matchWord(self: *Parser, word: []const u8) bool {
+        if (!self.checkWord(word)) return false;
+        _ = self.advance();
+        return true;
+    }
+
+    fn expectWord(self: *Parser, comptime word: []const u8) Error!void {
+        if (self.matchWord(word)) return;
+        try self.addError(self.peek(), "expected " ++ word);
         return error.ParseFailed;
     }
 
@@ -422,15 +456,6 @@ pub const Parser = struct {
                 return;
             }
         }
-    }
-
-    /// Match a word that is a keyword only in one place, so the tokenizer gives an identifier.
-    fn matchWord(self: *Parser, word: []const u8) bool {
-        const token = self.peek();
-        if (token.type != .identifier) return false;
-        if (!std.ascii.eqlIgnoreCase(self.lexeme(token), word)) return false;
-        _ = self.advance();
-        return true;
     }
 
     /// Parse the body of a SELECT (without CTEs, ORDER BY, LIMIT).
@@ -3416,41 +3441,63 @@ pub const Parser = struct {
         } else if (self.match(.kw_exclusive)) {
             mode = .exclusive;
         }
-        _ = self.match(.kw_transaction);
+        self.skipTransactionWord();
+        const characteristics = try self.parseCharacteristics();
+        return .{ .begin = .{ .mode = mode, .characteristics = characteristics } };
+    }
 
-        // Parse optional ISOLATION LEVEL clause
-        var isolation_level: ?ast.IsolationLevel = null;
-        if (self.match(.kw_isolation)) {
-            _ = try self.expect(.kw_level);
-            if (self.match(.kw_read)) {
-                _ = try self.expect(.kw_committed);
-                isolation_level = .read_committed;
-            } else if (self.match(.kw_repeatable)) {
-                _ = try self.expect(.kw_read);
-                isolation_level = .repeatable_read;
-            } else if (self.match(.kw_serializable)) {
-                isolation_level = .serializable;
-            } else {
-                try self.addError(
-                    self.peek(),
-                    "Expected READ COMMITTED, REPEATABLE READ, or SERIALIZABLE",
-                );
-                return Error.ParseFailed;
+    fn skipTransactionWord(self: *Parser) void {
+        if (!self.match(.kw_transaction)) _ = self.matchWord("WORK");
+    }
+
+    /// Any number of: ISOLATION LEVEL ..., READ ONLY, READ WRITE, [NOT] DEFERRABLE. A comma can
+    /// stand between two of them.
+    fn parseCharacteristics(self: *Parser) Error!ast.TransactionCharacteristics {
+        var result: ast.TransactionCharacteristics = .{};
+        while (true) {
+            if (self.match(.kw_isolation)) {
+                _ = try self.expect(.kw_level);
+                result.isolation_level = try self.parseIsolationLevel();
+            } else if (self.match(.kw_read)) {
+                result.is_read_only = self.matchWord("ONLY");
+                if (!result.is_read_only.?) try self.expectWord("WRITE");
+            } else if (self.match(.kw_not)) {
+                try self.expectWord("DEFERRABLE");
+            } else if (!self.matchWord("DEFERRABLE")) return result;
+            // Nothing waits when a transaction begins, so DEFERRABLE changes nothing.
+            if (self.match(.comma) and (self.check(.semicolon) or self.check(.eof))) {
+                try self.addError(self.peek(), "expected ISOLATION LEVEL, READ or DEFERRABLE");
+                return error.ParseFailed;
             }
         }
+    }
 
-        return .{ .begin = .{ .mode = mode, .isolation_level = isolation_level } };
+    fn parseIsolationLevel(self: *Parser) Error!ast.IsolationLevel {
+        if (self.match(.kw_serializable)) return .serializable;
+        if (self.match(.kw_repeatable)) {
+            _ = try self.expect(.kw_read);
+            return .repeatable_read;
+        }
+        // READ UNCOMMITTED is READ COMMITTED, as in PostgreSQL.
+        if (self.match(.kw_read) and (self.match(.kw_committed) or self.matchWord("UNCOMMITTED"))) {
+            return .read_committed;
+        }
+        try self.addError(
+            self.peek(),
+            "Expected READ COMMITTED, REPEATABLE READ, or SERIALIZABLE",
+        );
+        return error.ParseFailed;
     }
 
     fn parseCommit(self: *Parser) ast.TransactionStmt {
         _ = self.advance();
-        _ = self.match(.kw_transaction);
+        self.skipTransactionWord();
         return .commit;
     }
 
     fn parseRollback(self: *Parser) Error!ast.TransactionStmt {
-        _ = try self.expect(.kw_rollback);
-        _ = self.match(.kw_transaction);
+        _ = self.advance();
+        self.skipTransactionWord();
         if (self.match(.kw_to)) {
             _ = self.match(.kw_savepoint);
             return .{ .rollback = .{ .savepoint = try self.expectIdentifier() } };
@@ -3536,43 +3583,89 @@ pub const Parser = struct {
 
     // ── Configuration statements ────────────────────
 
-    fn parseSet(self: *Parser) Error!ast.SetStmt {
-        _ = self.advance(); // consume SET keyword
-
-        // Get parameter name
+    /// SET [SESSION | LOCAL] name {= | TO} value, and the forms of it that have words of their own.
+    fn parseSet(self: *Parser) Error!ast.Stmt {
+        _ = try self.expect(.kw_set);
+        if (self.match(.kw_transaction)) {
+            return .{ .transaction = .{ .set = try self.parseCharacteristics() } };
+        }
+        const is_local = self.match(.kw_local);
+        if (!is_local and self.matchWord("SESSION") and self.matchWord("CHARACTERISTICS")) {
+            _ = try self.expect(.kw_as);
+            _ = try self.expect(.kw_transaction);
+            return .{ .transaction = .{ .set_session = try self.parseCharacteristics() } };
+        }
+        if (self.matchWord("NAMES")) return .{ .set = .{
+            .parameter = "client_encoding",
+            .value = try self.parseSettingValue(),
+            .is_local = is_local,
+        } };
+        const is_time_zone = self.checkWord("TIME") and !self.checkAhead(.kw_to, 1) and
+            !self.checkAhead(.equals, 1);
+        if (is_time_zone) {
+            _ = self.advance();
+            try self.expectWord("ZONE");
+            const is_default = self.match(.kw_local);
+            return .{ .set = .{
+                .parameter = "TimeZone",
+                .value = if (is_default) null else try self.parseSettingValue(),
+                .is_local = is_local,
+            } };
+        }
         const parameter = try self.expectIdentifier();
-
-        // Expect = or TO
         if (!self.match(.equals) and !self.match(.kw_to)) {
             try self.addError(self.peek(), "expected '=' or 'TO' after parameter name");
             return error.ParseFailed;
         }
+        const value = try self.parseSettingValue();
+        return .{ .set = .{ .parameter = parameter, .value = value, .is_local = is_local } };
+    }
 
-        // Get value (can be identifier, string literal, or integer)
-        const value_token = self.peek();
-        const value = switch (value_token.type) {
-            .string_literal => blk: {
-                _ = self.advance();
-                break :blk try self.stringText(value_token);
-            },
-            .integer_literal => blk: {
-                _ = self.advance();
-                break :blk self.lexeme(value_token);
-            },
-            .identifier => blk: {
-                _ = self.advance();
-                break :blk self.lexeme(value_token);
-            },
-            else => {
-                try self.addError(value_token, "expected value after '=' or 'TO'");
+    /// One value or a list of them, as one text. Null for DEFAULT.
+    fn parseSettingValue(self: *Parser) Error!?[]const u8 {
+        if (self.match(.kw_default)) return null;
+        var values: std.ArrayList(u8) = .empty;
+        while (true) {
+            const sign = self.peek();
+            const has_sign = self.match(.minus) or self.match(.plus);
+            if (has_sign and sign.type == .minus) try values.append(self.alloc(), '-');
+            const t = self.peek();
+            const is_number = t.type == .integer_literal or t.type == .float_literal;
+            if (has_sign and !is_number) {
+                try self.addError(t, "expected a number");
                 return error.ParseFailed;
-            },
-        };
+            }
+            const text = switch (t.type) {
+                .string_literal => try self.stringText(t),
+                .integer_literal, .float_literal => self.lexeme(t),
+                .quoted_identifier => self.lexeme(t)[1 .. self.lexeme(t).len - 1],
+                else => if (t.type == .identifier or t.type.isKeyword()) self.lexeme(t) else {
+                    try self.addError(t, "expected value after '=' or 'TO'");
+                    return error.ParseFailed;
+                },
+            };
+            _ = self.advance();
+            try values.appendSlice(self.alloc(), text);
+            if (!self.match(.comma)) return values.items;
+            try values.appendSlice(self.alloc(), ", ");
+        }
+    }
 
-        return .{
-            .parameter = parameter,
-            .value = value,
-        };
+    /// The name of a setting after SHOW or RESET. Some have two or three words.
+    fn parseSettingName(self: *Parser, comptime message: []const u8) Error![]const u8 {
+        const t = self.peek();
+        if (self.match(.kw_transaction)) {
+            _ = try self.expect(.kw_isolation);
+            _ = try self.expect(.kw_level);
+            return "transaction_isolation";
+        }
+        if (self.matchWord("TIME")) {
+            try self.expectWord("ZONE");
+            return "TimeZone";
+        }
+        if (t.type == .identifier or t.type.isKeyword()) return self.expectIdentifier();
+        try self.addError(t, message);
+        return error.ParseFailed;
     }
 
     fn parseShow(self: *Parser) Error!ast.ShowStmt {
@@ -3583,15 +3676,9 @@ pub const Parser = struct {
             return .{ .parameter = null };
         }
 
-        // Otherwise expect a parameter name
-        const param_token = self.peek();
-        if (param_token.type != .identifier) {
-            try self.addError(param_token, "expected parameter name or 'ALL' after SHOW");
-            return error.ParseFailed;
-        }
-
-        const parameter = try self.expectIdentifier();
-        return .{ .parameter = parameter };
+        return .{ .parameter = try self.parseSettingName(
+            "expected parameter name or 'ALL' after SHOW",
+        ) };
     }
 
     fn parseReset(self: *Parser) Error!ast.ResetStmt {
@@ -3602,15 +3689,9 @@ pub const Parser = struct {
             return .{ .parameter = null };
         }
 
-        // Otherwise expect a parameter name
-        const param_token = self.peek();
-        if (param_token.type != .identifier) {
-            try self.addError(param_token, "expected parameter name or 'ALL' after RESET");
-            return error.ParseFailed;
-        }
-
-        const parameter = try self.expectIdentifier();
-        return .{ .parameter = parameter };
+        return .{ .parameter = try self.parseSettingName(
+            "expected parameter name or 'ALL' after RESET",
+        ) };
     }
 
     fn parseCreateCopy(self: *Parser) Error!ast.CopyStmt {
@@ -7520,7 +7601,7 @@ test "parse SET with equals syntax" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("work_mem", s.parameter);
-            try std.testing.expectEqualStrings("4MB", s.value);
+            try std.testing.expectEqualStrings("4MB", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7533,7 +7614,7 @@ test "parse SET with TO syntax" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public", s.value);
+            try std.testing.expectEqualStrings("public", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7546,7 +7627,7 @@ test "parse SET integer parameter" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("max_connections", s.parameter);
-            try std.testing.expectEqualStrings("100", s.value);
+            try std.testing.expectEqualStrings("100", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7559,7 +7640,7 @@ test "parse SET with quoted value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("application_name", s.parameter);
-            try std.testing.expectEqualStrings("my_app", s.value);
+            try std.testing.expectEqualStrings("my_app", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7657,7 +7738,7 @@ test "parse SET with size value (4MB)" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("work_mem", s.parameter);
-            try std.testing.expectEqualStrings("4MB", s.value);
+            try std.testing.expectEqualStrings("4MB", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7670,7 +7751,7 @@ test "parse SET with size value (1GB)" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("shared_buffers", s.parameter);
-            try std.testing.expectEqualStrings("1GB", s.value);
+            try std.testing.expectEqualStrings("1GB", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7683,7 +7764,7 @@ test "parse SET max_connections to integer" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("max_connections", s.parameter);
-            try std.testing.expectEqualStrings("200", s.value);
+            try std.testing.expectEqualStrings("200", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7696,7 +7777,7 @@ test "parse SET application_name to string" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("application_name", s.parameter);
-            try std.testing.expectEqualStrings("test", s.value);
+            try std.testing.expectEqualStrings("test", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7709,7 +7790,7 @@ test "parse SET search_path to identifier" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public", s.value);
+            try std.testing.expectEqualStrings("public", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7722,7 +7803,7 @@ test "parse SET search_path with quoted value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public, private", s.value);
+            try std.testing.expectEqualStrings("public, private", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7735,7 +7816,7 @@ test "parse SET with unquoted comma-separated value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public", s.value);
+            try std.testing.expectEqualStrings("public", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7748,7 +7829,7 @@ test "parse SET parameter with zero integer value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("statement_timeout", s.parameter);
-            try std.testing.expectEqualStrings("0", s.value);
+            try std.testing.expectEqualStrings("0", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7761,7 +7842,7 @@ test "parse SET parameter with large integer value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("effective_cache_size", s.parameter);
-            try std.testing.expectEqualStrings("2147483647", s.value);
+            try std.testing.expectEqualStrings("2147483647", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7774,7 +7855,7 @@ test "parse SET with empty string value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("datestyle", s.parameter);
-            try std.testing.expectEqualStrings("", s.value);
+            try std.testing.expectEqualStrings("", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7915,7 +7996,7 @@ test "parse SET statement with TO keyword" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("max_connections", s.parameter);
-            try std.testing.expectEqualStrings("500", s.value);
+            try std.testing.expectEqualStrings("500", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7928,7 +8009,7 @@ test "parse SET statement with TO and string value" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("application_name", s.parameter);
-            try std.testing.expectEqualStrings("myapp", s.value);
+            try std.testing.expectEqualStrings("myapp", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7941,7 +8022,7 @@ test "parse SET with numeric string parameter (numeric identifier)" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("lc_time", s.parameter);
-            try std.testing.expectEqualStrings("C", s.value);
+            try std.testing.expectEqualStrings("C", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -7998,7 +8079,7 @@ test "parse SET with single-quoted numeric string" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("random_page_cost", s.parameter);
-            try std.testing.expectEqualStrings("4.0", s.value);
+            try std.testing.expectEqualStrings("4.0", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }
@@ -8011,7 +8092,7 @@ test "parse SET with identifier value containing underscore" {
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("log_statement", s.parameter);
-            try std.testing.expectEqualStrings("all", s.value);
+            try std.testing.expectEqualStrings("all", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }

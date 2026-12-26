@@ -1256,6 +1256,9 @@ pub const EvalError = cast.Error || function_mod.Error || error{
     /// A subquery that stands for one value has more than one row.
     CardinalityViolation,
     StorageError,
+    UnknownParameter,
+    InvalidParameterValue,
+    FixedParameter,
 };
 
 /// Vtable for executing subqueries at the engine level.
@@ -1282,6 +1285,15 @@ pub const SubqueryEvaluator = struct {
         row: *const Row,
         needle: Operand,
     ) EvalError!Truth,
+    /// For current_setting()
+    setting_fn: *const fn (ptr: *const anyopaque, name: []const u8) ?[]const u8,
+    /// For set_config()
+    set_setting_fn: *const fn (
+        ptr: *anyopaque,
+        name: []const u8,
+        value: ?[]const u8,
+        is_local: bool,
+    ) EvalError!void,
 
     /// How many rows a query that stands for one value can have.
     pub const Rows = enum {
@@ -2215,6 +2227,116 @@ fn transactionTime(io: Io, catalog: ?*const Catalog) i64 {
     return time orelse Io.Clock.real.now(io).toMicroseconds();
 }
 
+/// The functions that tell about the server and the session.
+const SystemFunction = enum {
+    clock_timestamp,
+    current_database,
+    current_schema,
+    current_setting,
+    current_user,
+    set_config,
+    txid_current,
+    version,
+};
+
+const system_functions = names: {
+    const functions = std.enums.values(SystemFunction);
+    var pairs: [functions.len]struct { []const u8, SystemFunction } = undefined;
+    for (&pairs, functions) |*pair, function| pair.* = .{ @tagName(function), function };
+    const Map = std.StaticStringMapWithEql(SystemFunction, std.ascii.eqlIgnoreCase);
+    break :names Map.initComptime(pairs);
+};
+
+fn systemFunction(
+    io: Io,
+    allocator: Allocator,
+    function: SystemFunction,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    switch (function) {
+        .current_setting => return currentSetting(io, allocator, args, row, catalog),
+        .set_config => return setConfig(io, allocator, args, row, catalog),
+        else => if (args.len != 0) return error.TypeError,
+    }
+    return switch (function) {
+        .current_setting, .set_config => unreachable,
+        .version => .{ .text = try allocator.dupe(u8, version_text) },
+        .current_user, .current_database => .{ .text = try allocator.dupe(u8, "silica") },
+        .current_schema => .{ .text = try allocator.dupe(u8, "public") },
+        .clock_timestamp => .{ .timestamp = Io.Clock.real.now(io).toMicroseconds() },
+        .txid_current => {
+            const transaction = if (catalog) |cat| cat.transaction else 0;
+            // A transaction that has changed nothing has no ID.
+            return .{ .integer = if (transaction == 0) 1 else @intCast(transaction) };
+        },
+    };
+}
+
+/// An argument that is a BOOLEAN, or a text that stands for one.
+fn evalFlag(
+    io: Io,
+    allocator: Allocator,
+    arg: *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const value = try evalExpr(io, allocator, arg, row, catalog);
+    defer value.free(allocator);
+    if (value == .null_value) return .null_value;
+    return cast.cast(allocator, value, .{ .column_type = .boolean }, .assignment);
+}
+
+/// current_setting(name [, missing_ok])
+fn currentSetting(
+    io: Io,
+    allocator: Allocator,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    if (args.len != 1 and args.len != 2) return error.TypeError;
+    const name = try evalExpr(io, allocator, args[0], row, catalog);
+    defer name.free(allocator);
+    const missing_ok: Value = if (args.len == 2)
+        try evalFlag(io, allocator, args[1], row, catalog)
+    else
+        .{ .boolean = false };
+    if (name == .null_value or missing_ok == .null_value) return .null_value;
+    if (name != .text) return error.TypeError;
+    const evaluator = try SubqueryEvaluator.of(catalog);
+    const value = evaluator.setting_fn(evaluator.ptr, name.text) orelse
+        return if (missing_ok.boolean) .null_value else error.UnknownParameter;
+    return .{ .text = try allocator.dupe(u8, value) };
+}
+
+/// set_config(name, value, is_local): SET as an expression. Gives the new value.
+fn setConfig(
+    io: Io,
+    allocator: Allocator,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    if (args.len != 3) return error.TypeError;
+    const name = try evalExpr(io, allocator, args[0], row, catalog);
+    defer name.free(allocator);
+    const value = try evalExpr(io, allocator, args[1], row, catalog);
+    defer value.free(allocator);
+    const is_local = try evalFlag(io, allocator, args[2], row, catalog);
+    if (name != .text or is_local != .boolean) return error.TypeError;
+    const text: ?[]const u8 = switch (value) {
+        .text => |text| text,
+        .null_value => null,
+        else => return error.TypeError,
+    };
+    const evaluator = try SubqueryEvaluator.of(catalog);
+    try evaluator.set_setting_fn(evaluator.ptr, name.text, text, is_local.boolean);
+    const new = evaluator.setting_fn(evaluator.ptr, name.text) orelse return error.UnknownParameter;
+    return .{ .text = try allocator.dupe(u8, new) };
+}
+
 fn evalBuiltin(
     io: Io,
     allocator: Allocator,
@@ -2350,39 +2472,8 @@ fn evalBuiltin(
         return .{ .timestamp = transactionTime(io, catalog) };
     }
 
-    // System information functions
-    if (std.ascii.eqlIgnoreCase(fc.name, "version")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, version_text) };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_user")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, "silica") };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_schema")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, "public") };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_database")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return Value{ .text = try allocator.dupe(u8, "silica") };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "clock_timestamp")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        return .{ .timestamp = Io.Clock.real.now(io).toMicroseconds() };
-    }
-
-    if (std.ascii.eqlIgnoreCase(fc.name, "txid_current")) {
-        if (fc.args.len != 0) return EvalError.TypeError;
-        if (catalog) |cat| {
-            if (cat.transaction != 0) return .{ .integer = @intCast(cat.transaction) };
-        }
-        // Autocommit / no catalog: no explicit transaction xid to report.
-        return Value{ .integer = 1 };
+    if (system_functions.get(fc.name)) |function| {
+        return systemFunction(io, allocator, function, fc.args, row, catalog);
     }
 
     if (std.ascii.eqlIgnoreCase(fc.name, "num_nulls")) {
@@ -11262,171 +11353,6 @@ pub const LocksScanOp = struct {
     }
 };
 
-// ── Configuration System Operators ───────────────────
-
-const config_mod = @import("../config/manager.zig");
-const ConfigManager = config_mod.ConfigManager;
-const ConfigError = config_mod.ConfigError;
-
-/// Operator for SET statement (runtime parameter configuration)
-pub const SetOp = struct {
-    parameter: []const u8,
-    value: []const u8,
-    config: *ConfigManager,
-    executed: bool = false,
-
-    pub fn init(parameter: []const u8, value: []const u8, config: *ConfigManager) SetOp {
-        return .{
-            .parameter = parameter,
-            .value = value,
-            .config = config,
-        };
-    }
-
-    pub fn next(self: *SetOp) ExecError!?Row {
-        if (self.executed) return null;
-        self.executed = true;
-
-        // Call ConfigManager.set(), which validates type/range
-        self.config.set(self.parameter, self.value) catch |err| {
-            return switch (err) {
-                ConfigError.UnknownParameter => error.ExecutionError,
-                ConfigError.InvalidType => error.ExecutionError,
-                ConfigError.OutOfRange => error.ExecutionError,
-                ConfigError.InvalidSizeFormat => error.ExecutionError,
-                ConfigError.OutOfMemory => error.OutOfMemory,
-            };
-        };
-
-        // SET doesn't return rows
-        return null;
-    }
-
-    pub fn close(_: *SetOp) void {}
-};
-
-/// Operator for SHOW statement (query runtime parameters)
-pub const ShowOp = struct {
-    allocator: Allocator,
-    parameter: ?[]const u8, // null for SHOW ALL
-    config: *ConfigManager,
-    all_params: ?[]config_mod.ParamEntry = null,
-    current_index: usize = 0,
-    returned_single: bool = false,
-
-    pub fn init(allocator: Allocator, parameter: ?[]const u8, config: *ConfigManager) ShowOp {
-        return .{
-            .allocator = allocator,
-            .parameter = parameter,
-            .config = config,
-        };
-    }
-
-    pub fn next(self: *ShowOp) ExecError!?Row {
-        if (self.parameter) |param| {
-            // SHOW <parameter> — single row
-            if (self.returned_single) return null;
-            self.returned_single = true;
-
-            const value = self.config.get(param) orelse {
-                return error.ExecutionError; // Unknown parameter
-            };
-
-            // Build row with 2 columns: [name, value]
-            const row_values = try self.allocator.alloc(Value, 2);
-            errdefer self.allocator.free(row_values);
-
-            const name_dup = try self.allocator.dupe(u8, param);
-            errdefer self.allocator.free(name_dup);
-            const value_dup = try self.allocator.dupe(u8, value);
-            errdefer self.allocator.free(value_dup);
-
-            row_values[0] = .{ .text = name_dup };
-            row_values[1] = .{ .text = value_dup };
-
-            return Row{
-                .values = row_values,
-                .columns = &.{},
-                .allocator = self.allocator,
-            };
-        } else {
-            // SHOW ALL — multiple rows
-            if (self.all_params == null) {
-                self.all_params = self.config.getAll(self.allocator) catch return error.OutOfMemory;
-            }
-
-            if (self.current_index >= self.all_params.?.len) {
-                return null;
-            }
-
-            const param = self.all_params.?[self.current_index];
-            self.current_index += 1;
-
-            // Build row with 2 columns: [name, value]
-            const row_values = try self.allocator.alloc(Value, 2);
-            errdefer self.allocator.free(row_values);
-
-            const name_dup = try self.allocator.dupe(u8, param.name);
-            errdefer self.allocator.free(name_dup);
-            const value_dup = try self.allocator.dupe(u8, param.value);
-            errdefer self.allocator.free(value_dup);
-
-            row_values[0] = .{ .text = name_dup };
-            row_values[1] = .{ .text = value_dup };
-
-            return Row{
-                .values = row_values,
-                .columns = &.{},
-                .allocator = self.allocator,
-            };
-        }
-    }
-
-    pub fn close(self: *ShowOp) void {
-        if (self.all_params) |params| {
-            self.allocator.free(params);
-            self.all_params = null;
-        }
-    }
-};
-
-/// Operator for RESET statement (restore default parameter values)
-pub const ResetOp = struct {
-    parameter: ?[]const u8, // null for RESET ALL
-    config: *ConfigManager,
-    executed: bool = false,
-
-    pub fn init(parameter: ?[]const u8, config: *ConfigManager) ResetOp {
-        return .{
-            .parameter = parameter,
-            .config = config,
-        };
-    }
-
-    pub fn next(self: *ResetOp) ExecError!?Row {
-        if (self.executed) return null;
-        self.executed = true;
-
-        if (self.parameter) |param| {
-            // RESET <parameter>
-            self.config.reset(param) catch |err| {
-                return switch (err) {
-                    ConfigError.UnknownParameter => error.ExecutionError,
-                    else => error.ExecutionError,
-                };
-            };
-        } else {
-            // RESET ALL
-            self.config.resetAll() catch return error.OutOfMemory;
-        }
-
-        // RESET doesn't return rows
-        return null;
-    }
-
-    pub fn close(_: *ResetOp) void {}
-};
-
 // Tests for pg_stat_activity
 
 test "ActivityTracker initialization" {
@@ -12148,475 +12074,6 @@ test "LocksScanOp next without open returns error" {
 }
 
 // ── Configuration System Tests ─────────────────────
-
-test "SetOp sets work_mem parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304", // 4MB
-        .description = "Working memory",
-    });
-
-    var op = SetOp.init("work_mem", "8388608", &config);
-    _ = try op.next();
-
-    const value = config.get("work_mem");
-    try std.testing.expect(value != null);
-    try std.testing.expectEqualStrings("8388608", value.?);
-}
-
-test "SetOp sets max_connections parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    var op = SetOp.init("max_connections", "200", &config);
-    _ = try op.next();
-
-    const value = config.get("max_connections");
-    try std.testing.expect(value != null);
-    try std.testing.expectEqualStrings("200", value.?);
-}
-
-test "SetOp sets search_path parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "search_path",
-        .param_type = .text,
-        .default_value = "public",
-        .description = "Schema search path",
-    });
-
-    var op = SetOp.init("search_path", "public, private", &config);
-    _ = try op.next();
-
-    const value = config.get("search_path");
-    try std.testing.expect(value != null);
-    try std.testing.expectEqualStrings("public, private", value.?);
-}
-
-test "SetOp sets application_name parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "application_name",
-        .param_type = .text,
-        .default_value = "",
-        .description = "Application name",
-    });
-
-    var op = SetOp.init("application_name", "test_app", &config);
-    _ = try op.next();
-
-    const value = config.get("application_name");
-    try std.testing.expect(value != null);
-    try std.testing.expectEqualStrings("test_app", value.?);
-}
-
-test "SetOp rejects unknown parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    var op = SetOp.init("unknown_param", "value", &config);
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "SetOp rejects invalid integer value" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    var op = SetOp.init("max_connections", "not_a_number", &config);
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "SetOp rejects integer below minimum" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    var op = SetOp.init("max_connections", "5", &config);
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "SetOp rejects integer above maximum" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    var op = SetOp.init("max_connections", "10000", &config);
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "ShowOp returns single parameter value" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-
-    var op = ShowOp.init(allocator, "work_mem", &config);
-    defer op.close();
-
-    var row = try op.next();
-    try std.testing.expect(row != null);
-    defer if (row) |*r| r.deinit();
-
-    try std.testing.expectEqualStrings("work_mem", row.?.values[0].text);
-    try std.testing.expectEqualStrings("4194304", row.?.values[1].text);
-
-    const row2 = try op.next();
-    try std.testing.expect(row2 == null);
-}
-
-test "ShowOp returns all parameters" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    var op = ShowOp.init(allocator, null, &config);
-    defer op.close();
-
-    var count: usize = 0;
-    while (try op.next()) |*rp| {
-        var row = rp.*;
-        defer row.deinit();
-        count += 1;
-        try std.testing.expect(row.values.len == 2);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), count);
-}
-
-test "ShowOp returns error for unknown parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    var op = ShowOp.init(allocator, "unknown_param", &config);
-    defer op.close();
-
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "ResetOp restores default value" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-
-    // Set to non-default value
-    try config.set("work_mem", "8388608");
-    try std.testing.expectEqualStrings("8388608", config.get("work_mem").?);
-
-    // Reset to default
-    var op = ResetOp.init("work_mem", &config);
-    _ = try op.next();
-
-    try std.testing.expectEqualStrings("4194304", config.get("work_mem").?);
-}
-
-test "ResetOp resets all parameters" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    // Set to non-default values
-    try config.set("work_mem", "8388608");
-    try config.set("max_connections", "200");
-
-    // Reset all
-    var op = ResetOp.init(null, &config);
-    _ = try op.next();
-
-    try std.testing.expectEqualStrings("4194304", config.get("work_mem").?);
-    try std.testing.expectEqualStrings("100", config.get("max_connections").?);
-}
-
-test "ResetOp returns error for unknown parameter" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    var op = ResetOp.init("unknown_param", &config);
-    const result = op.next();
-    try std.testing.expectError(error.ExecutionError, result);
-}
-
-test "SET updates session state" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-
-    // Execute SET
-    var set_op = SetOp.init("work_mem", "8388608", &config);
-    _ = try set_op.next();
-
-    // Execute SHOW
-    var show_op = ShowOp.init(allocator, "work_mem", &config);
-    defer show_op.close();
-
-    var row = try show_op.next();
-    try std.testing.expect(row != null);
-    defer if (row) |*r| r.deinit();
-
-    try std.testing.expectEqualStrings("8388608", row.?.values[1].text);
-}
-
-test "RESET restores default after SET" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    // Execute SET
-    var set_op = SetOp.init("max_connections", "200", &config);
-    _ = try set_op.next();
-
-    // Verify SET worked
-    try std.testing.expectEqualStrings("200", config.get("max_connections").?);
-
-    // Execute RESET
-    var reset_op = ResetOp.init("max_connections", &config);
-    _ = try reset_op.next();
-
-    // Verify RESET worked
-    try std.testing.expectEqualStrings("100", config.get("max_connections").?);
-}
-
-test "SHOW ALL lists all configured parameters" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-    try config.registerParameter(.{
-        .name = "search_path",
-        .param_type = .text,
-        .default_value = "public",
-        .description = "Schema search path",
-    });
-
-    var op = ShowOp.init(allocator, null, &config);
-    defer op.close();
-
-    var count: usize = 0;
-    while (try op.next()) |*rp| {
-        var row = rp.*;
-        defer row.deinit();
-        count += 1;
-        try std.testing.expect(row.values.len == 2);
-        // Verify columns have text values
-        try std.testing.expect(row.values[0] == .text);
-        try std.testing.expect(row.values[1] == .text);
-    }
-
-    // Verify we got all 3 parameters
-    try std.testing.expectEqual(@as(usize, 3), count);
-}
-
-test "SET enforces statement_timeout parameter" {
-    // TODO: Requires pg_sleep() function and timeout enforcement in executor
-    // This is a complex integration test that requires:
-    //   - Function registry with pg_sleep()
-    //   - Executor timeout mechanism
-    //   - Integration with ConfigManager.get("statement_timeout")
-    // Skipping for now - will implement when pg_sleep() is added
-    return error.SkipZigTest;
-}
-
-test "multiple SETs in same session persist" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-
-    // Execute multiple SETs
-    var set_op1 = SetOp.init("work_mem", "8388608", &config);
-    _ = try set_op1.next();
-
-    var set_op2 = SetOp.init("max_connections", "200", &config);
-    _ = try set_op2.next();
-
-    // Verify both persisted
-    try std.testing.expectEqualStrings("8388608", config.get("work_mem").?);
-    try std.testing.expectEqualStrings("200", config.get("max_connections").?);
-}
-
-test "RESET ALL clears all custom settings" {
-    const allocator = std.testing.allocator;
-    var config = ConfigManager.init(allocator);
-    defer config.deinit();
-
-    try config.registerParameter(.{
-        .name = "work_mem",
-        .param_type = .size,
-        .default_value = "4194304",
-        .description = "Working memory",
-    });
-    try config.registerParameter(.{
-        .name = "max_connections",
-        .param_type = .integer,
-        .default_value = "100",
-        .min_value = 10,
-        .max_value = 1000,
-        .description = "Maximum connections",
-    });
-    try config.registerParameter(.{
-        .name = "search_path",
-        .param_type = .text,
-        .default_value = "public",
-        .description = "Schema search path",
-    });
-
-    // Set multiple parameters
-    try config.set("work_mem", "8388608");
-    try config.set("max_connections", "200");
-    try config.set("search_path", "test, public");
-
-    // Execute RESET ALL
-    var reset_op = ResetOp.init(null, &config);
-    _ = try reset_op.next();
-
-    // Verify all defaults restored
-    try std.testing.expectEqualStrings("4194304", config.get("work_mem").?);
-    try std.testing.expectEqualStrings("100", config.get("max_connections").?);
-    try std.testing.expectEqualStrings("public", config.get("search_path").?);
-}
 
 // ============================================================================
 // JSON Built-in SQL Functions — TDD Tests

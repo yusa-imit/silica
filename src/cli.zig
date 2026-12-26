@@ -1077,6 +1077,7 @@ fn printStmtInfo(writer: anytype, stmt: silica.ast.Stmt) void {
         .transaction => |t| {
             switch (t) {
                 .begin => writer.writeAll("Parsed: BEGIN\n") catch {},
+                .set, .set_session => writer.writeAll("Parsed: SET TRANSACTION\n") catch {},
                 .commit => writer.writeAll("Parsed: COMMIT\n") catch {},
                 .rollback => writer.writeAll("Parsed: ROLLBACK\n") catch {},
                 .savepoint => |n| writer.print("Parsed: SAVEPOINT {s}\n", .{n}) catch {},
@@ -1217,7 +1218,8 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
             }
         },
         .set => |s| {
-            writer.print("Parsed: SET {s} = {s}\n", .{ s.parameter, s.value }) catch {};
+            const value = s.value orelse "DEFAULT";
+            writer.print("Parsed: SET {s} = {s}\n", .{ s.parameter, value }) catch {};
         },
         .show => |s| {
             if (s.parameter) |p| {

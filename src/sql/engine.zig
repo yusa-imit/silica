@@ -94,6 +94,7 @@ const StandbyCoordinator = standby_mod.StandbyCoordinator;
 const StandbyMode = standby_mod.StandbyCoordinator.StandbyMode;
 const config_mod = @import("../config/manager.zig");
 const ConfigManager = config_mod.ConfigManager;
+const settings_mod = @import("../config/parameters.zig");
 const config_file = @import("../config/file.zig");
 const ConfigLoader = config_file.ConfigLoader;
 const findConfigFile = config_file.findConfigFile;
@@ -126,9 +127,6 @@ const SetOpOp = executor_mod.SetOpOp;
 const WindowOp = executor_mod.WindowOp;
 const IndexScanOp = executor_mod.IndexScanOp;
 const IndexOnlyScanOp = executor_mod.IndexOnlyScanOp;
-const SetOp = executor_mod.SetOp;
-const ShowOp = executor_mod.ShowOp;
-const ResetOp = executor_mod.ResetOp;
 const serializeRow = executor_mod.serializeRow;
 const deserializeRow = executor_mod.deserializeRow;
 const evalExpr = executor_mod.evalExpr;
@@ -374,7 +372,10 @@ pub const OpenOptions = struct {
     write_back_pages: u32 = 1000,
     /// How long a statement that changes something waits for the transaction of another session to
     /// end. Then it fails with `LockConflict`.
-    lock_timeout_ms: u32 = 5000,
+    ///
+    /// Null is what the setting `lock_timeout` of the config file says, or 5 seconds. A session can
+    /// change it with SET. With 0, the statement does not wait at all.
+    lock_timeout_ms: ?u32 = null,
     standby_mode: StandbyMode = .disabled,
     /// Environment used to find the per-user config file ($HOME/.config/silica/silica.conf, or
     /// %USERPROFILE% on Windows). Read only during `open`. Null skips that location.
@@ -396,6 +397,16 @@ pub const EngineError = error{
     InvalidCsv,
     TransactionError,
     NoActiveTransaction,
+    /// The statement cannot run inside a transaction, or so late in it.
+    TransactionInProgress,
+    /// The transaction can only read.
+    ReadOnlyTransaction,
+    /// SET, SHOW or RESET of a setting that does not exist.
+    UnknownParameter,
+    /// A setting has no such value, or silica does not support it.
+    InvalidParameterValue,
+    /// A setting that cannot be changed.
+    FixedParameter,
     LockConflict,
     SavepointNotFound,
     SerializationFailure,
@@ -448,6 +459,9 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.UnsupportedPattern => EngineError.UnsupportedPattern,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
+        error.UnknownParameter => EngineError.UnknownParameter,
+        error.InvalidParameterValue => EngineError.InvalidParameterValue,
+        error.FixedParameter => EngineError.FixedParameter,
         else => EngineError.ExecutionError,
     };
 }
@@ -500,6 +514,8 @@ pub const Savepoint = struct {
     name: []const u8,
     /// Its number in `Pages`. Null while the transaction has changed nothing.
     number: ?u32,
+    /// Its place among the changes of the settings.
+    settings: usize,
 };
 
 /// The transaction of a session, from BEGIN on or for one statement that changes something.
@@ -517,6 +533,10 @@ pub const TransactionContext = struct {
     lease: ?*Lease = null,
     /// The last one is the innermost.
     savepoints: std.ArrayList(Savepoint) = .empty,
+    /// READ ONLY
+    is_read_only: bool = false,
+    /// Whether a statement has looked at data, so that it is too late for SET TRANSACTION.
+    has_read: bool = false,
     /// A statement failed and could not be taken back alone. No other statement can follow, and
     /// COMMIT ends the transaction with an error. All of its changes are gone already.
     is_failed: bool = false,
@@ -1076,7 +1096,12 @@ pub const Database = struct {
     /// from changing them is that only one session at a time changes anything.
     lock_manager: LockManager,
     /// See `OpenOptions.lock_timeout_ms`.
-    lock_timeout_ms: u32,
+    lock_timeout_ms: u32 = 0,
+    /// What a transaction is that does not say it.
+    isolation: IsolationLevel = .read_committed,
+    is_read_only: bool = false,
+    /// The settings that the three above come from.
+    settings_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
     standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
@@ -1162,7 +1187,14 @@ pub const Database = struct {
         pages.* = .ofStore(allocator, io, &storage.store);
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
-        return .{
+        if (opts.lock_timeout_ms) |wait_ms| {
+            // For SET and SHOW, 0 is no limit.
+            var buffer: [16]u8 = undefined;
+            // SAFETY: a u32 has 10 digits at most.
+            const text = std.fmt.bufPrint(&buffer, "{d}", .{@max(1, wait_ms)}) catch unreachable;
+            try config.setInitial("lock_timeout", text);
+        }
+        var db: Database = .{
             .io = io,
             .allocator = allocator,
             .storage = storage,
@@ -1170,10 +1202,12 @@ pub const Database = struct {
             .catalog = .open(allocator, pages),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .lock_manager = LockManager.init(io, allocator),
-            .lock_timeout_ms = opts.lock_timeout_ms,
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
             .config = config,
         };
+        db.applySettings();
+        if (opts.lock_timeout_ms) |wait_ms| db.lock_timeout_ms = wait_ms;
+        return db;
     }
 
     /// The parameters that SET changes, with the values of the config file if there is one.
@@ -1185,43 +1219,7 @@ pub const Database = struct {
         var config = ConfigManager.init(allocator);
         errdefer config.deinit();
 
-        // Register default parameters (PostgreSQL-compatible)
-        try config.registerParameter(.{
-            .name = "work_mem",
-            .param_type = .size,
-            .default_value = "4194304", // 4MB in bytes
-            .min_value = 65536, // 64KB minimum
-            .max_value = 2147483647, // 2GB maximum
-            .description = "Sets the maximum memory to be used for query workspaces",
-        });
-        try config.registerParameter(.{
-            .name = "max_connections",
-            .param_type = .integer,
-            .default_value = "100",
-            .min_value = 1,
-            .max_value = 10000,
-            .description = "Sets the maximum number of concurrent connections",
-        });
-        try config.registerParameter(.{
-            .name = "statement_timeout",
-            .param_type = .integer,
-            .default_value = "0", // 0 = no timeout
-            .min_value = 0,
-            .max_value = 2147483647,
-            .description = "Sets the maximum allowed duration of any statement (in milliseconds)",
-        });
-        try config.registerParameter(.{
-            .name = "search_path",
-            .param_type = .text,
-            .default_value = "public",
-            .description = "Sets the schema search order for names that are not schema-qualified",
-        });
-        try config.registerParameter(.{
-            .name = "application_name",
-            .param_type = .text,
-            .default_value = "",
-            .description = "Sets the application name to be reported in statistics and logs",
-        });
+        for (&settings_mod.all) |*definition| try config.register(definition);
 
         // Load configuration from silica.conf if present
         // Search standard locations: ./silica.conf, ~/.config/silica/silica.conf,
@@ -1609,10 +1607,68 @@ pub const Database = struct {
         // Already in a transaction
         if (self.current_txn != null) return EngineError.TransactionError;
 
-        var txn: TransactionContext = .{ .allocator = self.allocator, .isolation = isolation };
+        var txn: TransactionContext = .{
+            .allocator = self.allocator,
+            .isolation = isolation,
+            .is_read_only = self.is_read_only,
+        };
         if (isolation != .read_committed) txn.lease = try self.newestLease();
         self.current_txn = txn;
+        self.config.begin();
         self.setTransactionTime();
+    }
+
+    /// BEGIN, with what it says about the transaction. The settings have the rest.
+    fn beginAs(
+        self: *Database,
+        characteristics: *const ast_mod.TransactionCharacteristics,
+    ) EngineError!void {
+        if (self.current_txn != null) return EngineError.TransactionInProgress;
+        self.applySettings();
+        const level = characteristics.isolation_level;
+        try self.beginTransaction(if (level) |given| isolationOf(given) else self.isolation);
+        if (characteristics.is_read_only) |is_read_only| {
+            self.current_txn.?.is_read_only = is_read_only;
+        }
+    }
+
+    /// SET TRANSACTION
+    fn characterize(
+        self: *Database,
+        characteristics: *const ast_mod.TransactionCharacteristics,
+    ) EngineError!void {
+        const txn = &self.current_txn.?;
+        const allows_writing = characteristics.is_read_only == false and txn.is_read_only;
+        const is_late = txn.has_read or txn.savepoints.items.len > 0;
+        if (is_late and (allows_writing or characteristics.isolation_level != null)) {
+            return EngineError.TransactionInProgress;
+        }
+        if (characteristics.isolation_level) |level| {
+            txn.isolation = isolationOf(level);
+            if (txn.isolation == .read_committed) {
+                if (txn.lease) |lease| self.pages.releaseLease(lease);
+                txn.lease = null;
+            } else if (txn.lease == null) {
+                txn.lease = try self.newestLease();
+            }
+        }
+        if (characteristics.is_read_only) |is_read_only| txn.is_read_only = is_read_only;
+    }
+
+    fn isolationOf(level: ast_mod.IsolationLevel) IsolationLevel {
+        return switch (level) {
+            .read_committed => .read_committed,
+            .repeatable_read => .repeatable_read,
+            .serializable => .serializable,
+        };
+    }
+
+    fn isolationName(level: ast_mod.IsolationLevel) []const u8 {
+        return switch (level) {
+            .read_committed => "read committed",
+            .repeatable_read => "repeatable read",
+            .serializable => "serializable",
+        };
     }
 
     /// Begin a transaction that changes the database by other means than SQL.
@@ -1661,11 +1717,11 @@ pub const Database = struct {
         const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
         defer self.finishTransaction();
         if (txn.is_failed) return EngineError.TransactionError;
-        if (!self.pages.is_writing) return;
-        self.pages.commit() catch |err| {
+        if (self.pages.is_writing) self.pages.commit() catch |err| {
             log.warn("commit failed: {t}", .{err});
             return storageError(err);
         };
+        self.config.commit();
     }
 
     /// Rollback the current transaction.
@@ -1678,6 +1734,7 @@ pub const Database = struct {
     pub fn finishTransaction(self: *Database) void {
         const txn = &(self.current_txn orelse return);
         if (self.pages.is_writing) self.pages.rollback();
+        self.config.rollback(); // A transaction that was committed has no changes left.
         self.lock_manager.releaseAllLocks(@truncate(txn.xid));
         txn.deinit(self.pages);
         self.current_txn = null;
@@ -1704,7 +1761,11 @@ pub const Database = struct {
         const owned_name = try txn.allocator.dupe(u8, name);
         errdefer txn.allocator.free(owned_name);
         const number: ?u32 = if (self.pages.is_writing) try self.newSavepoint() else null;
-        txn.savepoints.appendAssumeCapacity(.{ .name = owned_name, .number = number });
+        txn.savepoints.appendAssumeCapacity(.{
+            .name = owned_name,
+            .number = number,
+            .settings = self.config.mark(),
+        });
     }
 
     /// Release a savepoint and the ones after it: their changes belong to the transaction now, or
@@ -1722,6 +1783,7 @@ pub const Database = struct {
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
         try self.keepOpenRows();
         if (txn.savepoints.items[place].number) |number| try self.takeBackTo(number);
+        self.config.rollbackTo(txn.savepoints.items[place].settings);
         txn.forgetSavepoints(place + 1);
     }
 
@@ -1735,6 +1797,168 @@ pub const Database = struct {
             log.warn("cannot go back to a savepoint: {t}", .{err});
             self.failTransaction();
             return storageError(err);
+        };
+    }
+
+    // ── Settings ─────────────────────
+
+    /// Takes the settings that change what the session does.
+    fn applySettings(self: *Database) void {
+        if (self.settings_revision == self.config.revision) return;
+        self.settings_revision = self.config.revision;
+        const wait_ms = self.config.milliseconds("lock_timeout");
+        self.lock_timeout_ms = if (wait_ms == 0) std.math.maxInt(u32) else @intCast(wait_ms);
+        self.is_read_only = self.config.isOn("default_transaction_read_only");
+        const level = levelNamed(self.config.get("default_transaction_isolation").?);
+        self.isolation = isolationOf(level.?);
+    }
+
+    fn levelNamed(name: []const u8) ?ast_mod.IsolationLevel {
+        for (std.enums.values(ast_mod.IsolationLevel)) |level| {
+            if (std.mem.eql(u8, isolationName(level), name)) return level;
+        }
+        return null;
+    }
+
+    /// SET, or RESET without a value.
+    pub fn setSetting(
+        self: *Database,
+        name: []const u8,
+        value: ?[]const u8,
+        is_local: bool,
+    ) EngineError!void {
+        if (settings_mod.findOfTransaction(name)) |definition| {
+            // They are another way to write SET TRANSACTION.
+            const given = value orelse definition.default;
+            const text = config_mod.canonical(self.allocator, definition, given) catch |err|
+                return settingError(err);
+            defer self.allocator.free(text);
+            if (self.current_txn == null) return;
+            if (levelNamed(text)) |level| return self.characterize(&.{ .isolation_level = level });
+            return self.characterize(&.{ .is_read_only = std.mem.eql(u8, text, "on") });
+        }
+        const text = value orelse initial: {
+            const setting = self.config.find(name) orelse return EngineError.UnknownParameter;
+            break :initial setting.initial;
+        };
+        const outcome =
+            if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
+        outcome catch |err| return settingError(err);
+    }
+
+    /// The value of a setting as SHOW prints it, valid until the next change.
+    pub fn settingValue(self: *const Database, name: []const u8) ?[]const u8 {
+        if (settings_mod.findOfTransaction(name)) |definition| {
+            const txn = self.current_txn;
+            if (definition.kind == .boolean) {
+                const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
+                return if (is_read_only) "on" else "off";
+            }
+            return switch (if (txn) |current| current.isolation else self.isolation) {
+                .read_committed => "read committed",
+                .repeatable_read => "repeatable read",
+                .serializable => "serializable",
+            };
+        }
+        return self.config.get(name);
+    }
+
+    /// SHOW, for one setting or, with null, for all of them.
+    fn showSettings(self: *Database, name: ?[]const u8) EngineError!QueryResult {
+        self.applySettings();
+        const definitions = [_][]const config_mod.Definition{
+            &settings_mod.of_transaction, &settings_mod.all,
+        };
+        var shown: std.ArrayList(*const config_mod.Definition) = .empty;
+        defer shown.deinit(self.allocator);
+        if (name) |one| {
+            const definition = settings_mod.find(one) orelse return EngineError.UnknownParameter;
+            try shown.append(self.allocator, definition);
+        } else {
+            for (definitions) |list| {
+                for (list) |*definition| try shown.append(self.allocator, definition);
+            }
+            std.mem.sort(*const config_mod.Definition, shown.items, {}, isNamedBefore);
+        }
+
+        const names: []const []const u8 = if (name != null)
+            &.{shown.items[0].name}
+        else
+            &settings_mod.columns;
+        var table: OwnedTable = try .init(self.allocator, names);
+        errdefer table.deinit();
+        for (shown.items) |definition| {
+            const texts = [_][]const u8{
+                definition.name, self.settingValue(definition.name).?, definition.description,
+            };
+            try table.append(if (name != null) texts[1..2] else &texts);
+        }
+        return table.toResult("SHOW");
+    }
+
+    fn isNamedBefore(
+        _: void,
+        a: *const config_mod.Definition,
+        b: *const config_mod.Definition,
+    ) bool {
+        return std.ascii.lessThanIgnoreCase(a.name, b.name);
+    }
+
+    /// A few rows of text that are a result of their own.
+    const OwnedTable = struct {
+        gpa: Allocator,
+        columns: [][]const u8,
+        rows: std.ArrayList([]Value) = .empty,
+
+        fn init(gpa: Allocator, names: []const []const u8) Allocator.Error!OwnedTable {
+            const columns = try gpa.alloc([]const u8, names.len);
+            @memset(columns, "");
+            var table: OwnedTable = .{ .gpa = gpa, .columns = columns };
+            errdefer table.deinit();
+            for (columns, names) |*column, name| column.* = try gpa.dupe(u8, name);
+            return table;
+        }
+
+        fn deinit(self: *OwnedTable) void {
+            for (self.columns) |column| self.gpa.free(column);
+            self.gpa.free(self.columns);
+            for (self.rows.items) |row| self.freeRow(row);
+            self.rows.deinit(self.gpa);
+        }
+
+        fn freeRow(self: *OwnedTable, row: []Value) void {
+            for (row) |value| value.free(self.gpa);
+            self.gpa.free(row);
+        }
+
+        fn append(self: *OwnedTable, texts: []const []const u8) Allocator.Error!void {
+            assert(texts.len == self.columns.len);
+            try self.rows.ensureUnusedCapacity(self.gpa, 1);
+            const row = try self.gpa.alloc(Value, texts.len);
+            @memset(row, .null_value);
+            errdefer self.freeRow(row);
+            for (row, texts) |*value, text| value.* = .{ .text = try self.gpa.dupe(u8, text) };
+            self.rows.appendAssumeCapacity(row);
+        }
+
+        /// The result owns everything then.
+        fn toResult(self: *OwnedTable, message: []const u8) Allocator.Error!QueryResult {
+            const scan = try self.gpa.create(MaterializedOp);
+            errdefer self.gpa.destroy(scan);
+            const ops = try self.gpa.create(OperatorChain);
+            errdefer self.gpa.destroy(ops);
+            scan.* = .init(self.gpa, self.columns, try self.rows.toOwnedSlice(self.gpa));
+            ops.* = .{ .materialized = scan };
+            return .{ .rows = scan.iterator(), ._ops = ops, .message = message };
+        }
+    };
+
+    fn settingError(err: config_mod.ConfigError) EngineError {
+        return switch (err) {
+            error.OutOfMemory => EngineError.OutOfMemory,
+            error.UnknownParameter => EngineError.UnknownParameter,
+            error.InvalidParameterValue => EngineError.InvalidParameterValue,
+            error.FixedParameter => EngineError.FixedParameter,
         };
     }
 
@@ -1805,8 +2029,14 @@ pub const Database = struct {
 
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
+        self.applySettings();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
+        if (scope.access != .none) {
+            const txn = self.current_txn;
+            const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
+            if (is_read_only and scope.access != .read) return EngineError.ReadOnlyTransaction;
+        }
         switch (scope.access) {
             .none => return,
             .read => if (!self.pages.is_writing) return self.startReading(scope),
@@ -1850,6 +2080,9 @@ pub const Database = struct {
         scope: *Scope,
         outcome: EngineError!QueryResult,
     ) EngineError!QueryResult {
+        if (scope.access != .none) if (self.current_txn) |*txn| {
+            txn.has_read = true;
+        };
         var result = outcome catch |err| {
             self.takeBack(scope);
             return err;
@@ -6082,6 +6315,8 @@ pub const Database = struct {
             .eval_scalar_fn = &Database.sqEvalScalar,
             .eval_exists_fn = &Database.sqEvalExists,
             .eval_contains_fn = &Database.sqEvalContains,
+            .setting_fn = &Database.sqSetting,
+            .set_setting_fn = &Database.sqSetSetting,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
         // For txid_current(). A transaction that has changed nothing has no ID.
@@ -6148,6 +6383,26 @@ pub const Database = struct {
             error.InvalidPattern => error.InvalidPattern,
             error.UnsupportedPattern => error.UnsupportedPattern,
             else => error.UnsupportedExpression,
+        };
+    }
+
+    fn sqSetting(ptr: *const anyopaque, name: []const u8) ?[]const u8 {
+        const db: *const Database = @ptrCast(@alignCast(ptr));
+        return db.settingValue(name);
+    }
+
+    fn sqSetSetting(
+        ptr: *anyopaque,
+        name: []const u8,
+        value: ?[]const u8,
+        is_local: bool,
+    ) executor_mod.EvalError!void {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        db.setSetting(name, value, is_local) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnknownParameter => error.UnknownParameter,
+            error.FixedParameter => error.FixedParameter,
+            else => error.InvalidParameterValue,
         };
     }
 
@@ -6323,19 +6578,32 @@ pub const Database = struct {
             .transaction => |txn| {
                 switch (txn) {
                     .begin => |begin_stmt| {
-                        const isolation: mvcc_mod.IsolationLevel =
-                            if (begin_stmt.isolation_level) |iso|
-                                switch (iso) {
-                                    .read_committed => .read_committed,
-                                    .repeatable_read => .repeatable_read,
-                                    .serializable => .serializable,
-                                }
-                            else
-                                .read_committed;
-                        self.beginTransaction(isolation) catch {
-                            return .{ .message = "ERROR: already in a transaction" };
+                        self.beginAs(&begin_stmt.characteristics) catch |err| return switch (err) {
+                            error.TransactionInProgress => .{
+                                .message = "ERROR: already in a transaction",
+                            },
+                            else => err,
                         };
                         return .{ .message = "BEGIN" };
+                    },
+                    .set => |characteristics| {
+                        if (self.current_txn == null) return .{
+                            .message = "WARNING: SET TRANSACTION can only be used in a " ++
+                                "transaction",
+                        };
+                        try self.characterize(&characteristics);
+                        return .{ .message = "SET" };
+                    },
+                    .set_session => |characteristics| {
+                        if (characteristics.isolation_level) |level| {
+                            const name = "default_transaction_isolation";
+                            try self.setSetting(name, isolationName(level), false);
+                        }
+                        if (characteristics.is_read_only) |is_read_only| {
+                            const value = if (is_read_only) "on" else "off";
+                            try self.setSetting("default_transaction_read_only", value, false);
+                        }
+                        return .{ .message = "SET" };
                     },
                     .commit => {
                         self.commitTransaction() catch |err| switch (err) {
@@ -6683,77 +6951,24 @@ pub const Database = struct {
 
                 return self.executeReindex(r);
             },
-            .set => |s| {
-                var set_op = SetOp.init(s.parameter, s.value, &self.config);
-                while (set_op.next() catch return EngineError.ExecutionError) |_| {}
-                return .{ .message = "SET" };
+            .set => |set| {
+                try self.setSetting(set.parameter, set.value, set.is_local);
+                return .{ .message = if (set.is_local and self.current_txn == null)
+                    "WARNING: SET LOCAL can only be used in a transaction"
+                else
+                    "SET" };
             },
-            .show => |s| {
-                // Materialize all rows from ShowOp
-                var show_op = ShowOp.init(self.allocator, s.parameter, &self.config);
-                defer show_op.close();
-
-                var rows = std.ArrayListUnmanaged([]Value).empty;
-                errdefer {
-                    for (rows.items) |row_vals| {
-                        for (row_vals) |v| v.free(self.allocator);
-                        self.allocator.free(row_vals);
-                    }
-                    rows.deinit(self.allocator);
+            .show => |show| return self.showSettings(show.parameter),
+            .reset => |reset| {
+                if (reset.is_discard and self.current_txn != null) {
+                    return EngineError.TransactionInProgress;
                 }
-
-                while (show_op.next() catch return EngineError.ExecutionError) |row_data| {
-                    var row = row_data;
-                    const vals = self.allocator.alloc(
-                        Value,
-                        row.values.len,
-                    ) catch return EngineError.OutOfMemory;
-                    errdefer self.allocator.free(vals);
-                    for (row.values, 0..) |v, i| {
-                        vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-                    }
-                    row.deinit();
-                    rows.append(self.allocator, vals) catch return EngineError.OutOfMemory;
+                if (reset.parameter) |name| {
+                    try self.setSetting(name, null, false);
+                } else {
+                    self.config.resetAll() catch |err| return settingError(err);
                 }
-
-                // Create column names: [name, value]
-                const col_names = self.allocator.alloc(
-                    []const u8,
-                    2,
-                ) catch return EngineError.OutOfMemory;
-                errdefer self.allocator.free(col_names);
-                col_names[0] = self.allocator.dupe(u8, "name") catch return EngineError.OutOfMemory;
-                errdefer self.allocator.free(col_names[0]);
-                col_names[1] = self.allocator.dupe(
-                    u8,
-                    "value",
-                ) catch return EngineError.OutOfMemory;
-
-                // Create MaterializedOp to hold the rows
-                const mat_op = self.allocator.create(
-                    MaterializedOp,
-                ) catch return EngineError.OutOfMemory;
-                mat_op.* = MaterializedOp.init(
-                    self.allocator,
-                    col_names,
-                    rows.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory,
-                );
-
-                const ops = self.allocator.create(
-                    OperatorChain,
-                ) catch return EngineError.OutOfMemory;
-                ops.* = .{ .materialized = mat_op };
-
-                return .{
-                    .rows = mat_op.iterator(),
-                    ._ops = ops,
-                    .message = "SHOW",
-                };
-            },
-            .reset => |r| {
-                var reset_op = ResetOp.init(r.parameter, &self.config);
-                while (reset_op.next() catch return EngineError.ExecutionError) |_| {}
-                return .{ .message = "RESET" };
+                return .{ .message = if (reset.is_discard) "DISCARD ALL" else "RESET" };
             },
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
@@ -6921,6 +7136,7 @@ pub const Database = struct {
             error.OutOfMemory => EngineError.OutOfMemory,
             error.StatementTooComplex => EngineError.AnalysisError,
             error.TypesDiffer => EngineError.TypeMismatch,
+            error.UnknownParameter => EngineError.UnknownParameter,
         };
     }
 

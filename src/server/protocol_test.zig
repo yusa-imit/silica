@@ -13,8 +13,8 @@
 //!     S                         Sync
 //!
 //! `=>` stands before the answers since the last one: `T` has the name and the type of each column,
-//! and `:b` if it is binary, `D` the values of a row, `E` a SQLSTATE, and `C` the tag of a
-//! statement. `..` goes on with the line before.
+//! and `:b` if it is binary, `D` the values of a row, `E` a SQLSTATE, `C` the tag of a statement,
+//! and `S` a setting that has changed. `..` goes on with the line before.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -154,6 +154,10 @@ const Client = struct {
         switch (message_type) {
             'Z' => try writer.print(" {s}", .{payload}),
             'C' => try writer.print(" {s}", .{payload[0 .. payload.len - 1]}),
+            'S' => {
+                const name = try reader.takeSentinel(0);
+                try writer.print(" {s}={s}", .{ name, try reader.takeSentinel(0) });
+            },
             't' => for (0..try reader.takeInt(u16, .big)) |_| {
                 try writer.print(" {d}", .{try reader.takeInt(i32, .big)});
             },
@@ -771,5 +775,236 @@ test "an error in the extended protocol ends a transaction too" {
         \\=> 1 ; 2 ; C ROLLBACK ; 2 ; C INSERT 0 1 ; 2 ; C COMMIT ; Z I
         \\Q SELECT * FROM t ORDER BY id
         \\=> T id:20 ; D 7 ; D 8 ; C SELECT 2 ; Z I
+    );
+}
+
+test "the statements that begin and end a transaction have several names" {
+    try expectTranscript(
+        \\Q START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY
+        \\=> C START TRANSACTION ; Z T
+        \\Q SHOW transaction_isolation
+        \\=> T transaction_isolation:25 ; D serializable ; C SHOW ; Z T
+        \\Q SHOW transaction_read_only
+        \\=> T transaction_read_only:25 ; D on ; C SHOW ; Z T
+        \\Q CREATE TABLE t (id INTEGER)
+        \\=> E 25006 ; Z E
+        \\Q SHOW transaction_read_only
+        \\=> E 25P02 ; Z E
+        \\Q ABORT WORK
+        \\=> C ROLLBACK ; Z I
+        \\Q BEGIN TRANSACTION READ WRITE ISOLATION LEVEL REPEATABLE READ
+        \\=> C BEGIN ; Z T
+        \\Q END
+        \\=> C COMMIT ; Z I
+        \\Q BEGIN; END WORK
+        \\=> C BEGIN ; C COMMIT ; Z I
+        \\Q END
+        \\=> N 25P01 ; C COMMIT ; Z I
+        \\Q SET TRANSACTION READ ONLY
+        \\=> N 25P01 ; C SET ; Z I
+        \\P ~START TRANSACTION~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; n ; C START TRANSACTION ; Z T
+        \\P ~SHOW TRANSACTION ISOLATION LEVEL~
+        \\D S
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; t ; T transaction_isolation:25 ; 2 ; D read committed ; C SHOW ; Z T
+        \\P ~END TRANSACTION~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C COMMIT ; Z I
+    );
+}
+
+test "a transaction can only read, and says so before its first query" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\Q INSERT INTO t VALUES (1)
+        \\=> C INSERT 0 1 ; Z I
+        \\Q BEGIN READ ONLY; INSERT INTO t VALUES (2)
+        \\=> C BEGIN ; E 25006 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q BEGIN READ ONLY; SELECT id FROM t FOR UPDATE
+        \\=> C BEGIN ; E 25006 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q BEGIN; SET TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ; SELECT id FROM t;
+        \\.. SHOW transaction_isolation; DELETE FROM t
+        \\=> C BEGIN ; C SET ; T id:20 ; D 1 ; C SELECT 1 ; T transaction_isolation:25 ; D
+        \\.. repeatable read ; C SHOW ; E 25006 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q BEGIN; SELECT id FROM t; SET TRANSACTION READ ONLY; SET TRANSACTION READ WRITE
+        \\=> C BEGIN ; T id:20 ; D 1 ; C SELECT 1 ; C SET ; E 25001 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q BEGIN; SELECT id FROM t; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+        \\=> C BEGIN ; T id:20 ; D 1 ; C SELECT 1 ; E 25001 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\P ~BEGIN~
+        \\B ~~~~
+        \\E
+        \\P set~SET TRANSACTION ISOLATION LEVEL SERIALIZABLE~
+        \\B ~set~~~
+        \\E
+        \\P ~SHOW transaction_isolation~
+        \\B ~~~~
+        \\E
+        \\P ~COMMIT~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C BEGIN ; 1 ; 2 ; C SET ; 1 ; 2 ; D serializable ; C SHOW ; 1 ; 2 ; C COMMIT
+        \\.. ; Z I
+        \\Q SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY, ISOLATION LEVEL SERIALIZABLE
+        \\=> C SET ; S default_transaction_read_only=on ; Z I
+        \\Q SHOW transaction_isolation
+        \\=> T transaction_isolation:25 ; D serializable ; C SHOW ; Z I
+        \\Q DELETE FROM t
+        \\=> E 25006 ; Z I
+        \\Q BEGIN READ WRITE; DELETE FROM t; COMMIT
+        \\=> C BEGIN ; C DELETE 1 ; C COMMIT ; Z I
+        \\Q SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE
+        \\=> C SET ; S default_transaction_read_only=off ; Z I
+        \\Q INSERT INTO t VALUES (3)
+        \\=> C INSERT 0 1 ; Z I
+    );
+}
+
+test "SET is a part of its transaction" {
+    try expectTranscript(
+        \\Q SET application_name = 'one'
+        \\=> C SET ; S application_name=one ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D one ; C SHOW ; Z I
+        \\Q BEGIN; SET application_name TO two; SET LOCAL lock_timeout = '1500ms'; SHOW
+        \\.. lock_timeout
+        \\=> C BEGIN ; C SET ; C SET ; T lock_timeout:25 ; D 1500ms ; C SHOW ; S
+        \\.. application_name=two ; Z T
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D two ; C SHOW ; Z T
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; S application_name=one ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D one ; C SHOW ; Z I
+        \\Q BEGIN; SAVEPOINT a; SET application_name = 'three'; ROLLBACK TO a; SHOW
+        \\.. application_name; SET LOCAL application_name = 'four'; COMMIT
+        \\=> C BEGIN ; C SAVEPOINT ; C SET ; C ROLLBACK ; T application_name:25 ; D one ; C SHOW
+        \\.. ; C SET ; C COMMIT ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D one ; C SHOW ; Z I
+        \\Q SET application_name = 'five'; SELECT 1/0
+        \\=> C SET ; E 22012 ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D one ; C SHOW ; Z I
+        \\P ~SET application_name = 'six'~
+        \\D S
+        \\B ~~~~
+        \\D P
+        \\E
+        \\P ~SHOW application_name~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; t ; n ; 2 ; n ; C SET ; 1 ; 2 ; D six ; C SHOW ; S application_name=six ; Z I
+        \\Q SET LOCAL application_name = 'seven'
+        \\=> N 25P01 ; C SET ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D six ; C SHOW ; Z I
+        \\Q SET application_name TO DEFAULT
+        \\=> C SET ; S application_name= ; Z I
+    );
+}
+
+test "the values of settings" {
+    try expectTranscript(
+        \\Q SET DateStyle = iso, mdy; SHOW datestyle
+        \\=> C SET ; T DateStyle:25 ; D ISO, MDY ; C SHOW ; Z I
+        \\Q SET NAMES 'utf-8'; SHOW client_encoding
+        \\=> C SET ; T client_encoding:25 ; D UTF8 ; C SHOW ; Z I
+        \\Q SET TIME ZONE 'gmt'; SHOW TIME ZONE
+        \\=> C SET ; T TimeZone:25 ; D GMT ; C SHOW ; S TimeZone=GMT ; Z I
+        \\Q SET SESSION extra_float_digits = -3; SHOW extra_float_digits
+        \\=> C SET ; T extra_float_digits:25 ; D -3 ; C SHOW ; Z I
+        \\Q SET lock_timeout = 120000; SHOW lock_timeout
+        \\=> C SET ; T lock_timeout:25 ; D 2min ; C SHOW ; Z I
+        \\Q SET work_mem = '65536'; SHOW work_mem
+        \\=> C SET ; T work_mem:25 ; D 64MB ; C SHOW ; Z I
+        \\Q SET standard_conforming_strings = on; SET jit TO false; SHOW jit
+        \\=> C SET ; C SET ; T jit:25 ; D off ; C SHOW ; Z I
+        \\Q SET nothing = 1
+        \\=> E 42704 ; Z I
+        \\Q SHOW nothing
+        \\=> E 42704 ; Z I
+        \\Q RESET nothing
+        \\=> E 42704 ; Z I
+        \\Q SET lock_timeout = -1
+        \\=> E 22023 ; Z I
+        \\Q SET jit = maybe
+        \\=> E 22023 ; Z I
+        \\Q SET client_min_messages TO loud
+        \\=> E 22023 ; Z I
+        \\Q SET server_version = '1'
+        \\=> E 55P02 ; Z I
+        \\Q SELECT set_config('application_name', 'x', false), current_setting('application_name')
+        \\=> T set_config:25 current_setting:25 ; D x|x ; C SELECT 1 ; S application_name=x ; Z I
+        \\Q SELECT current_setting('nothing', true)
+        \\=> T current_setting:25 ; D NULL ; C SELECT 1 ; Z I
+        \\Q BEGIN; SELECT set_config('application_name', 'y', true); COMMIT; SHOW application_name
+        \\=> C BEGIN ; T set_config:25 ; D y ; C SELECT 1 ; C COMMIT ; T application_name:25 ; D
+        \\.. x ; C SHOW ; Z I
+        \\P ~SELECT set_config($1, $2, $3)~
+        \\D S
+        \\B ~~~application_name,z,true~
+        \\E
+        \\S
+        \\=> 1 ; t 25 25 16 ; T set_config:25 ; 2 ; D z ; C SELECT 1 ; Z I
+    );
+}
+
+test "DISCARD ALL forgets all of a session" {
+    try expectTranscript(
+        \\P s~SELECT 1 AS a~
+        \\S
+        \\=> 1 ; Z I
+        \\Q SET application_name = 'x'
+        \\=> C SET ; S application_name=x ; Z I
+        \\Q BEGIN; DISCARD ALL
+        \\=> C BEGIN ; E 25001 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q DISCARD ALL
+        \\=> C DISCARD ALL ; S application_name= ; Z I
+        \\Q SHOW application_name
+        \\=> T application_name:25 ; D  ; C SHOW ; Z I
+        \\D S s
+        \\S
+        \\=> E 26000 ; Z I
+        \\P ~DISCARD ALL~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C DISCARD ALL ; Z I
+    );
+}
+
+test "a parameter has the type of its argument" {
+    try expectTranscript(
+        \\P ~SELECT left($1, $2), make_date($3, $4, $5), regexp_count($6, $7)~
+        \\D S 
+        \\B ~~~abc,2,2024,2,29,banana,an~
+        \\E 
+        \\S
+        \\=> 1 ; t 25 20 20 20 20 25 25 ; T left:25 make_date:1082 regexp_count:20 ; 2 ; D
+        \\.. ab|2024-02-29|2 ; C SELECT 1 ; Z I
     );
 }

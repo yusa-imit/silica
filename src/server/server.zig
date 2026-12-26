@@ -8,7 +8,8 @@ const Allocator = std.mem.Allocator;
 const silica = @import("silica");
 const Database = silica.engine.Database;
 const Uncancelable = silica.uncancelable.Uncancelable;
-const Connection = @import("connection.zig").Connection;
+const connection_mod = @import("connection.zig");
+const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
 const wire = @import("wire.zig");
 const auth = @import("auth.zig");
@@ -200,12 +201,20 @@ pub const Server = struct {
         var stream_reader = client.reader(self.io, &read_buf);
 
         // Perform startup handshake and authentication
-        const startup_info = self.performStartup(client, &stream_reader.interface) catch |err| {
+        const payload = self.readStartup(client, &stream_reader.interface) catch |err| {
             log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
             return;
         };
-        defer self.allocator.free(startup_info.user);
-        defer self.allocator.free(startup_info.database);
+        defer self.allocator.free(payload);
+        var startup = wire.Startup.parse(payload, self.allocator) catch |err| {
+            log.warn("Startup handshake failed: {any}", .{err});
+            return;
+        };
+        defer startup.deinit(self.allocator);
+        self.authenticate(client, &stream_reader.interface, &startup) catch |err| {
+            log.warn("Startup handshake failed: {any}", .{readCause(&stream_reader, err)});
+            return;
+        };
 
         var session = self.database.openSession(self.allocator, .{
             .environ_map = self.environ_map,
@@ -214,13 +223,17 @@ pub const Server = struct {
             return;
         };
         defer session.close();
+        self.greet(client, &startup, &session) catch |err| {
+            log.warn("Startup handshake failed: {any}", .{err});
+            return;
+        };
 
         // Create a connection handler with authenticated user
         var conn = Connection.init(
             self.allocator,
             &session,
-            startup_info.user,
-            startup_info.database,
+            startup.user,
+            startup.database,
         ) catch |err| {
             log.warn("Failed to initialize connection: {any}", .{err});
             return;
@@ -246,18 +259,35 @@ pub const Server = struct {
         response.clearRetainingCapacity();
     }
 
-    /// What drivers have to know to read and write values. Without `standard_conforming_strings`,
-    /// libpq doubles each backslash in a text that it puts into a statement.
-    const parameters = [_]wire.ParameterStatus{
-        .{ .name = "server_version", .value = "14.0" },
-        .{ .name = "server_encoding", .value = "UTF8" },
-        .{ .name = "client_encoding", .value = "UTF8" },
-        .{ .name = "DateStyle", .value = "ISO, MDY" },
-        .{ .name = "IntervalStyle", .value = "postgres" },
-        .{ .name = "TimeZone", .value = "UTC" },
-        .{ .name = "integer_datetimes", .value = "on" },
-        .{ .name = "standard_conforming_strings", .value = "on" },
-    };
+    /// Takes the settings that a client asks for, and tells it what they are. Drivers have to know
+    /// some of them to read and write values. Without `standard_conforming_strings`, libpq doubles
+    /// each backslash in a text that it puts into a statement.
+    ///
+    /// PostgreSQL ends the connection if there is no such setting or value. Here it stays as it is:
+    /// some drivers always ask for the time zone of their machine.
+    fn greet(
+        self: *Self,
+        stream: net.Stream,
+        startup: *const wire.Startup,
+        session: *Database,
+    ) !void {
+        var wanted = startup.params.iterator();
+        while (wanted.next()) |entry| {
+            session.config.setInitial(entry.key_ptr.*, entry.value_ptr.*) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                log.info("{s} stays as it is: {t}", .{ entry.key_ptr.*, err });
+            };
+        }
+        while (try session.config.takeReport()) |_| {} // They are all told now.
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        for (session.config.settings.items) |*setting| {
+            if (!setting.definition.is_reported) continue;
+            try connection_mod.writeSetting(&write_buf.writer, setting);
+        }
+        try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
+        try self.flushResponse(stream, &write_buf);
+    }
 
     /// The startup message. Before it, most clients ask for an encrypted connection, and go on
     /// without one if the answer is N. Caller owns the result.
@@ -281,17 +311,13 @@ pub const Server = struct {
         return error.InvalidMessage;
     }
 
-    /// Perform startup handshake and authentication
-    fn performStartup(
+    /// Asks the client for its password, if the server wants one.
+    fn authenticate(
         self: *Self,
         stream: net.Stream,
         reader: *Io.Reader,
-    ) !struct { user: []const u8, database: []const u8 } {
-        const startup_payload = try self.readStartup(stream, reader);
-        defer self.allocator.free(startup_payload);
-
-        var startup = try wire.Startup.parse(startup_payload, self.allocator);
-        defer startup.deinit(self.allocator);
+        startup: *const wire.Startup,
+    ) !void {
         if (startup.protocol_version != wire.version_3_0) {
             // Clients of PostgreSQL 18 can ask for 3.2, and go on with 3.0 if they get this answer.
             var write_buf: Io.Writer.Allocating = .init(self.allocator);
@@ -387,18 +413,6 @@ pub const Server = struct {
                 try self.flushResponse(stream, &write_buf);
             },
         }
-
-        var write_buf: Io.Writer.Allocating = .init(self.allocator);
-        defer write_buf.deinit();
-        for (parameters) |parameter| try parameter.write(&write_buf.writer);
-        try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
-        try self.flushResponse(stream, &write_buf);
-
-        // Return user and database (must dupe for caller)
-        return .{
-            .user = try self.allocator.dupe(u8, startup.user),
-            .database = try self.allocator.dupe(u8, startup.database),
-        };
     }
 
     /// Process wire protocol messages from a client stream

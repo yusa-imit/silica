@@ -1,0 +1,266 @@
+//! The settings that a session has.
+//!
+//! The names and the values are those of PostgreSQL. Its drivers set some of them as soon as they
+//! are connected, and go away if they cannot. Where silica has only one way to do something, the
+//! setting has only that value, so that nobody believes to have changed it.
+
+const std = @import("std");
+const manager = @import("manager.zig");
+const Definition = manager.Definition;
+const Kind = manager.Kind;
+
+/// The version of PostgreSQL that the server says it is. Drivers choose by it what they send.
+pub const server_version = "14.0";
+
+const on_only: Kind = .{ .choice = &.{&.{ "on", "true", "yes", "1" }} };
+const milliseconds: Kind = .{ .milliseconds = .{ .min = 0, .max = 2147483647 } };
+pub const isolation_levels: Kind = .{ .choice = &.{
+    &.{ "read committed", "read uncommitted" },
+    &.{"repeatable read"},
+    &.{"serializable"},
+} };
+
+/// The settings that belong to the open transaction, or say how the next one will be.
+pub const of_transaction = [_]Definition{
+    .{
+        .name = "transaction_isolation",
+        .kind = isolation_levels,
+        .default = "read committed",
+        .description = "The isolation level of the transaction",
+    },
+    .{
+        .name = "transaction_read_only",
+        .kind = .boolean,
+        .default = "off",
+        .description = "Whether the transaction can only read",
+    },
+};
+
+/// The columns of SHOW ALL.
+pub const columns = [_][]const u8{ "name", "setting", "description" };
+
+pub fn find(name: []const u8) ?*const Definition {
+    return findOfTransaction(name) orelse findIn(&all, name);
+}
+
+pub fn findOfTransaction(name: []const u8) ?*const Definition {
+    return findIn(&of_transaction, name);
+}
+
+fn findIn(definitions: []const Definition, name: []const u8) ?*const Definition {
+    for (definitions) |*definition| {
+        if (std.ascii.eqlIgnoreCase(definition.name, name)) return definition;
+    }
+    return null;
+}
+
+pub const all = [_]Definition{
+    // With an effect.
+    .{
+        .name = "default_transaction_isolation",
+        .kind = isolation_levels,
+        .default = "read committed",
+        .description = "The isolation level of a transaction that names none",
+    },
+    .{
+        .name = "default_transaction_read_only",
+        .kind = .boolean,
+        .default = "off",
+        .description = "Whether a transaction that does not say so can only read",
+        .is_reported = true,
+    },
+    .{
+        .name = "lock_timeout",
+        .kind = milliseconds,
+        .default = "5s",
+        .description = "How long to wait for the transaction of another session, 0 for no limit",
+    },
+
+    // What silica does anyway.
+    .{
+        .name = "bytea_output",
+        .kind = .{ .choice = &.{&.{"hex"}} },
+        .default = "hex",
+        .description = "How a BLOB is written as text",
+    },
+    .{
+        .name = "client_encoding",
+        .kind = .{ .choice = &.{&.{ "UTF8", "UTF-8", "UNICODE" }} },
+        .default = "UTF8",
+        .description = "The encoding of text",
+        .is_reported = true,
+    },
+    .{
+        .name = "DateStyle",
+        .kind = .{ .choice = &.{
+            &.{ "ISO, MDY", "ISO", "MDY", "ISO,MDY", "MDY, ISO", "US", "ISO, US" },
+            &.{ "ISO, DMY", "DMY", "ISO,DMY", "DMY, ISO", "European", "ISO, European" },
+            &.{ "ISO, YMD", "YMD", "ISO,YMD", "YMD, ISO" },
+        } },
+        .default = "ISO, MDY",
+        .description = "How dates are written: always year, month and day",
+        .is_reported = true,
+    },
+    .{
+        .name = "integer_datetimes",
+        .kind = .boolean,
+        .default = "on",
+        .description = "Whether times are whole microseconds",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
+        .name = "IntervalStyle",
+        .kind = .{ .choice = &.{&.{"postgres"}} },
+        .default = "postgres",
+        .description = "How an INTERVAL is written",
+        .is_reported = true,
+    },
+    .{
+        .name = "server_encoding",
+        .kind = .text,
+        .default = "UTF8",
+        .description = "The encoding of text in the database",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
+        .name = "server_version",
+        .kind = .text,
+        .default = server_version,
+        .description = "The version of PostgreSQL that the server is most like",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
+        .name = "server_version_num",
+        .kind = .text,
+        .default = "140000",
+        .description = "The same as a number",
+        .is_fixed = true,
+    },
+    .{
+        .name = "standard_conforming_strings",
+        .kind = on_only,
+        .default = "on",
+        .description = "Whether a backslash in a text is a backslash",
+        .is_reported = true,
+    },
+    .{
+        .name = "TimeZone",
+        .kind = .{ .choice = &.{
+            &.{ "UTC", "0", "+0", "+00", "+00:00" },
+            &.{"Etc/UTC"},
+            &.{"GMT"},
+            &.{"Etc/GMT"},
+            &.{"UCT"},
+            &.{"Universal"},
+            &.{"Zulu"},
+        } },
+        .default = "UTC",
+        .description = "The time zone of times",
+        .is_reported = true,
+    },
+
+    // Kept and shown, without an effect.
+    .{
+        .name = "application_name",
+        .kind = .text,
+        .default = "",
+        .description = "The name of the program",
+        .is_reported = true,
+    },
+    .{
+        .name = "check_function_bodies",
+        .kind = .boolean,
+        .default = "on",
+        .description = "No effect",
+    },
+    .{
+        .name = "client_min_messages",
+        .kind = .{ .choice = &.{
+            &.{"debug5"}, &.{"debug4"}, &.{"debug3"},  &.{"debug2"}, &.{"debug1"},
+            &.{"log"},    &.{"notice"}, &.{"warning"}, &.{"error"},
+        } },
+        .default = "notice",
+        .description = "No effect: the server sends errors only",
+    },
+    .{
+        .name = "default_table_access_method",
+        .kind = .text,
+        .default = "heap",
+        .description = "No effect",
+    },
+    .{
+        .name = "default_tablespace",
+        .kind = .text,
+        .default = "",
+        .description = "No effect",
+    },
+    .{
+        .name = "extra_float_digits",
+        .kind = .{ .integer = .{ .min = -15, .max = 3 } },
+        .default = "1",
+        .description = "No effect: a REAL always has the digits that give it back",
+    },
+    .{
+        .name = "idle_in_transaction_session_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "No effect yet",
+    },
+    .{
+        .name = "jit",
+        .kind = .boolean,
+        .default = "off",
+        .description = "No effect",
+    },
+    .{
+        .name = "max_connections",
+        .kind = .{ .integer = .{ .min = 1, .max = 262143 } },
+        .default = "100",
+        .description = "No effect: see the options of the server",
+    },
+    .{
+        .name = "row_security",
+        .kind = .boolean,
+        .default = "on",
+        .description = "No effect: policies are always applied",
+    },
+    .{
+        .name = "search_path",
+        .kind = .text,
+        .default = "public",
+        .description = "No effect: there are no schemas",
+    },
+    .{
+        .name = "statement_timeout",
+        .kind = milliseconds,
+        .default = "0",
+        .description = "No effect yet",
+    },
+    .{
+        .name = "synchronous_commit",
+        .kind = .{ .choice = &.{
+            &.{ "on", "true", "yes", "1" },
+            &.{ "off", "false", "no", "0" },
+            &.{"local"},
+            &.{"remote_write"},
+            &.{"remote_apply"},
+        } },
+        .default = "on",
+        .description = "No effect: a commit always waits for the disk",
+    },
+    .{
+        .name = "work_mem",
+        .kind = .{ .kilobytes = .{ .min = 64, .max = 2147483647 } },
+        .default = "4MB",
+        .description = "No effect yet",
+    },
+    .{
+        .name = "xmloption",
+        .kind = .{ .choice = &.{ &.{"content"}, &.{"document"} } },
+        .default = "content",
+        .description = "No effect",
+    },
+};
