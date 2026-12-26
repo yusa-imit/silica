@@ -9,7 +9,7 @@ function_length:src/tui.zig:renderUI:183
 function_length:src/tui.zig:renderCompletionPopup:105
 function_length:src/sql/executor.zig:serializeValue:87
 function_length:src/sql/executor.zig:deserializeValue:104
-function_length:src/sql/executor.zig:evalExpr:197
+function_length:src/sql/executor.zig:evalExpr:193
 function_length:src/sql/executor.zig:evalBuiltin:439
 function_length:src/sql/tokenizer.zig:lookupKeyword:262
 function_length:src/sql/planner.zig:deriveOutputSchemaFromNode:181

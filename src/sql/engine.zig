@@ -1095,9 +1095,9 @@ const LateralJoinOp = struct {
 
     fn isMatch(self: *LateralJoinOp, row: *const Row) executor_mod.ExecError!bool {
         const condition = self.on_condition orelse return true;
-        const value = try evalExpr(self.db.io, self.allocator, condition, row, &self.db.catalog);
-        defer value.free(self.allocator);
-        return value.isTruthy();
+        const db = self.db;
+        const gpa = self.allocator;
+        return try executor_mod.evalCondition(db.io, gpa, condition, row, &db.catalog) == true;
     }
 
     /// The row of the left side with NULL for each column of the function.
@@ -4551,9 +4551,20 @@ pub const Database = struct {
         condition: *const ast_mod.Expr,
         row: *const Row,
     ) EngineError!bool {
-        const value = try self.valueOf(gpa, condition, row);
-        defer value.free(gpa);
-        return value.isTruthy();
+        return try self.truthOf(gpa, condition, row) == true;
+    }
+
+    /// Whether a condition is true for a row. Null is unknown. Any error in it is an error of the
+    /// statement.
+    fn truthOf(
+        self: *Database,
+        gpa: Allocator,
+        condition: *const ast_mod.Expr,
+        row: *const Row,
+    ) EngineError!executor_mod.Truth {
+        const catalog = &self.catalog;
+        return executor_mod.evalCondition(self.io, gpa, condition, row, catalog) catch |err|
+            evalError(err);
     }
 
     /// Whether an UPDATE or a DELETE takes a row of the table.
@@ -4689,9 +4700,8 @@ pub const Database = struct {
             }
         }
         for (target.checks) |condition| {
-            const value = try self.valueOf(gpa, condition, &row);
             // Unknown is no violation, as in the SQL standard.
-            if (value != .null_value and !value.isTruthy()) {
+            if (try self.truthOf(gpa, condition, &row) == false) {
                 return EngineError.CheckConstraintViolation;
             }
         }
@@ -6521,8 +6531,7 @@ pub const Database = struct {
             }
             const row = borrowedRow(gpa, self.names, values);
             for (added.checks) |check| {
-                const value = try self.db.valueOf(gpa, check, &row);
-                if (value != .null_value and !value.isTruthy()) {
+                if (try self.db.truthOf(gpa, check, &row) == false) {
                     return EngineError.CheckConstraintViolation;
                 }
             }

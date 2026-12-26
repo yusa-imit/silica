@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
 - `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
   INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
+- **A condition is a BOOLEAN**, as in PostgreSQL. Any number but 0 and any text but the empty one was true,
+  so `DELETE FROM t WHERE id = 1 OR 2` deleted all rows, and `WHERE 'f'` took all. It is an error now, for
+  WHERE, ON, HAVING, WHEN, FILTER, CHECK, policies, AND, OR, NOT and `bool_and`. A text of the statement
+  such as `'f'` or `'yes'` is read as a BOOLEAN. For a column with 0 and 1, write `WHERE active <> 0`.
 - `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
   of large numbers was wrong in the last ones.
 - `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
@@ -235,6 +239,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   When a file of v1.0.x is opened, the values of its JSON and JSONB columns get their types. A text that is
   no JSON stays as it is, with a warning, and so does a JSONB that would be there twice in a UNIQUE column.
+- **AND and OR stop when the left side settles them.** `x <> 0 AND 10 / x > 2` was a division by zero.
+- An error in DEFINE of MATCH_RECOGNIZE is an error of the statement. The row did not match.
+- `(1, 2) = (1, 2, 3)`, two rows with values that have no order, `(5)[1]` and `a[1e300]` are errors. They
+  were NULL. `a[1.5]` is `a[2]`, as in PostgreSQL, and was `a[1]`.
 - **Six differences from PostgreSQL that random statements found.** 120,000 of them went to both:
   - `NOT EXISTS (...) = x`, and the same with `IN`, `IS` and all other comparisons, compared the
     result of NOT. It is `NOT (EXISTS (...) = x)`.

@@ -142,6 +142,38 @@ test "arrays are compared element by element" {
     });
 }
 
+test "a subscript is a number, and only an array has one" {
+    try expectCases(&.{
+        .{ "(ARRAY[10,20,30])[2]", "20" },
+        .{ "(ARRAY[10,20,30])['2']", "20" },
+        .{ "(ARRAY[10,20,30])[1.5]", "20" },
+        .{ "(ARRAY[10,20,30])[0]", "NULL" },
+        .{ "(ARRAY[10,20,30])[4]", "NULL" },
+        .{ "(ARRAY[10,20,30])[NULL]", "NULL" },
+        .{ "(CAST(NULL AS INTEGER[]))[1]", "NULL" },
+        .{ "(ARRAY[10,20,30])[1e300]", error.ValueOutOfRange },
+        .{ "(ARRAY[10,20,30])[CAST('nan' AS REAL)]", error.ValueOutOfRange },
+        .{ "(ARRAY[10,20,30])['a']", error.InvalidValue },
+        .{ "(5)[1]", error.TypeError },
+        .{ "('abc')[1]", error.TypeError },
+    });
+}
+
+test "rows of different lengths are no rows to compare" {
+    try expectCases(&.{
+        .{ "(1, 2) = (1, 2, 3)", error.TypeError },
+        .{ "(1, 2) < (1, 2, 3)", error.TypeError },
+        .{ "(1, 2) IN ((1, 2, 3))", error.TypeError },
+        .{ "(1, 2) = (1, 2)", "t" },
+        .{ "(1, 2) < (1, 3)", "t" },
+        .{ "(1, NULL) = (2, 3)", "f" },
+        .{ "(NULL, 1) <> (2, 3)", "t" },
+        .{ "(1, NULL) <> (1, 3)", "NULL" },
+        .{ "(NULL, 1) < (2, 3)", "NULL" },
+        .{ "(1, 1) = (1, CAST('a' AS TEXT))", error.TypeError },
+    });
+}
+
 test "|| takes a NULL for an element or for an array, by its type" {
     try expectCases(&.{
         .{ "ARRAY[1,2] || CAST(NULL AS INTEGER)", "{1,2,NULL}" },

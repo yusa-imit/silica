@@ -387,6 +387,57 @@ test "NOT in front of EXISTS takes the comparison behind it" {
     try session.expect("SELECT NOT EXISTS (SELECT 1 WHERE false) AND false", "f");
 }
 
+test "a condition is a BOOLEAN" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER, s TEXT, b BOOLEAN)",
+        "INSERT INTO t VALUES (1, 'a', TRUE), (2, '', FALSE), (3, 'f', NULL)",
+    });
+    defer session.deinit();
+    const refused = [_]struct { anyerror, []const u8 }{
+        .{ error.AnalysisError, "DELETE FROM t WHERE id = 1 OR 2" },
+        .{ error.AnalysisError, "UPDATE t SET s = 'x' WHERE id = 1 OR s" },
+        .{ error.AnalysisError, "SELECT id FROM t WHERE id" },
+        .{ error.AnalysisError, "SELECT id FROM t WHERE 1" },
+        .{ error.AnalysisError, "SELECT id FROM t WHERE NOT s" },
+        .{ error.AnalysisError, "SELECT 5 AND TRUE" },
+        .{ error.AnalysisError, "SELECT CASE WHEN 1.5 THEN 1 END" },
+        .{ error.AnalysisError, "SELECT count(*) FILTER (WHERE id) FROM t" },
+        .{ error.AnalysisError, "SELECT count(*) FROM t HAVING 1" },
+        .{ error.AnalysisError, "SELECT t.id FROM t JOIN t u ON t.id" },
+        .{ error.TypeError, "SELECT t.id FROM t JOIN t u ON t.id + 1" },
+        .{ error.TypeError, "SELECT t.id FROM t LEFT JOIN t u ON (SELECT u.id)" },
+        .{ error.TypeError, "SELECT count(*) FROM t HAVING count(*)" },
+        .{ error.TypeError, "SELECT id FROM t WHERE upper(s)" },
+        .{ error.TypeError, "SELECT id FROM t WHERE (SELECT 1)" },
+        .{ error.TypeError, "SELECT id FROM t WHERE id = 1 AND id + 1" },
+        .{ error.TypeError, "SELECT CASE WHEN lower(s) THEN 1 END FROM t" },
+        .{ error.TypeError, "SELECT count(*) FILTER (WHERE id + 1) FROM t" },
+        .{ error.TypeError, "SELECT bool_and(id) FROM t" },
+        .{ error.TypeMismatch, "DELETE FROM t WHERE id - 1" },
+        .{ error.InvalidValue, "SELECT id FROM t WHERE 'a'" },
+    };
+    for (refused) |case| try session.expectError(case[0], case[1]);
+    try session.expect("SELECT id, s FROM t ORDER BY id", "1|a;2|;3|f");
+
+    // A text of the statement is read as a BOOLEAN.
+    try session.expect("SELECT count(*) FROM t WHERE 'f'", "0");
+    try session.expect("SELECT count(*) FROM t WHERE 'yes'", "3");
+    try session.expect("SELECT NOT 'f', NOT ('t'), TRUE AND 'off'", "t|f|f");
+    try session.expect("SELECT CASE WHEN 'f' THEN 1 ELSE 2 END", "2");
+    try session.expect("SELECT id FROM t WHERE b OR NULL ORDER BY id", "1");
+}
+
+test "the right side of AND and OR counts only if the left one does not settle it" {
+    var session = try Session.init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM t WHERE id <> 2 AND 6 / (id - 2) > 0", "3");
+    try session.expect("SELECT id FROM t WHERE id = 2 OR 6 / (id - 2) > 0 ORDER BY id", "2;3");
+    try session.expectError(error.DivisionByZero, "SELECT id FROM t WHERE 6 / (id - 2) > 0");
+}
+
 test "comparisons with NULL are unknown" {
     var session = try Session.init(&.{
         "CREATE TABLE n (id INTEGER, g INTEGER, h INTEGER, t TEXT)",

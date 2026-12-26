@@ -65,9 +65,10 @@ pub const Evaluator = struct {
 
     /// Whether FILTER (WHERE condition) keeps a row.
     pub fn keeps(self: Evaluator, condition: ?*const ast.Expr, row: *const Row) Error!bool {
-        const value = try self.eval(condition orelse return true, row);
+        const expr = condition orelse return true;
+        const value = try self.eval(expr, row);
         defer value.free(self.gpa);
-        return executor.truthOf(value) == true;
+        return try executor.truthOf(self.gpa, .{ .value = value, .expr = expr }) == true;
     }
 };
 

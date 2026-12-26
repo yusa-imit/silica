@@ -902,6 +902,10 @@ are for texts. `id LIKE '1%'` with an INTEGER is an error; use `CAST(id AS TEXT)
 | `OR` | Logical OR |
 | `NOT` | Logical NOT |
 
+A condition is a BOOLEAN, here and behind WHERE, ON, HAVING, WHEN, FILTER and CHECK. `WHERE id = 1 OR 2`
+is an error; write `WHERE id = 1 OR id = 2`. The right side of AND and OR counts only if the left one does
+not settle it, so `x <> 0 AND 10 / x > 2` is safe.
+
 ### Arithmetic Operators
 
 | Operator | Description |
