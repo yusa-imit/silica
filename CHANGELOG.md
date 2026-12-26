@@ -63,8 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     anything: it fails with `SerializationFailure`, and has to be run again.
   - The rows of a result are the ones of its statement, whatever is changed while they are read. If they
     belong to a transaction, they end with it (`TransactionEnded`).
-  - The pages of deleted rows can be used again at once. VACUUM only checks a table, and
-    `OpenOptions.auto_vacuum` is gone.
+  - The pages of deleted rows can be used again at once, and so can those of a table or an index that is
+    dropped or written anew: DROP, TRUNCATE, ALTER TABLE and REINDEX never gave them back, and each time
+    the file grew by the size of the table. VACUUM only checks a table, and `OpenOptions.auto_vacuum`
+    is gone.
   - Transaction IDs have 64 bits.
 - A commit copies the log to the file when it has 1000 pages (`OpenOptions.write_back_pages`). The WAL
   file grew until `close`.

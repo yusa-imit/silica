@@ -4715,25 +4715,13 @@ pub const Database = struct {
         const table_info = try self.catalog.getTable(table_name);
         defer table_info.deinit(self.allocator);
 
-        var tree = BTree.init(self.pages, table_info.data_root_page_id);
-        while (true) {
-            // A cursor does not survive a change of the tree.
-            var cursor = Cursor.init(self.allocator, &tree);
-            defer cursor.deinit();
-            try cursor.seekFirst();
-            const entry = try cursor.next() orelse return;
-            defer {
-                self.allocator.free(entry.key);
-                self.allocator.free(entry.value);
-            }
-
-            // A damaged row goes too, although its index entries cannot be found.
-            const row: ?StoredRow =
-                readRow(self.allocator, &table_info, entry.value) catch null;
-            defer if (row) |r| r.deinit(self.allocator);
-            const values: []const Value = if (row) |r| r.values else &.{};
-            try self.deleteRow(&table_info, entry.key, values);
-        }
+        const indexes = try self.allocator.dupe(catalog_mod.IndexInfo, table_info.indexes);
+        defer self.allocator.free(indexes);
+        for (indexes) |*index| index.* = try self.emptyIndex(index.*);
+        var empty = table_info;
+        empty.indexes = indexes;
+        empty.data_root_page_id = try BTree.create(self.pages);
+        try self.catalog.replaceTable(&empty);
     }
 
     /// First half of an update: write the new version of a row and remove the index entries of
@@ -26201,7 +26189,7 @@ test "REINDEX reports duplicates and keeps the old unique index" {
         // The indexes that allow one row per value stay as they were; the other is rebuilt.
         for (before.indexes, after.indexes) |old, new| {
             const is_rebuilt = std.mem.eql(u8, old.index_name, "idx_nick");
-            try testing.expectEqual(is_rebuilt, old.root_page_id != new.root_page_id);
+            if (!is_rebuilt) try testing.expectEqual(old.root_page_id, new.root_page_id);
             const entries: u32 = if (is_rebuilt) 2 else 1;
             try testing.expectEqual(entries, try fixture.countEntries(new.root_page_id));
         }

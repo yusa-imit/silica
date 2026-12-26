@@ -818,7 +818,8 @@ zig build-lib src/ffi.zig -dynamic -OReleaseSafe -femit-h=silica.h
 3. **Index Hot Columns**: Create indexes on columns used in WHERE/JOIN clauses
 4. **Tune work_mem**: Increase for complex sorts/aggregates (default 4MB)
 5. **Use COPY for Bulk Loads**: Faster than individual INSERTs (server mode)
-6. **No VACUUM**: The pages of deleted rows are free for new ones at once. VACUUM only checks a table
+6. **No VACUUM**: The pages of deleted rows and dropped tables are free for new ones at once. The file does
+   not get smaller. VACUUM only checks a table
 
 **Batch Insert Example:**
 ```zig

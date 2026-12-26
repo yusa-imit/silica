@@ -830,6 +830,31 @@ pub const GIN = struct {
         return root.id;
     }
 
+    /// The pages of an index, once each. Fails if one of them is damaged.
+    pub fn listPages(pages: *Pages, gpa: std.mem.Allocator, root_page_id: u32) ![]const u32 {
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(gpa);
+        try ids.append(gpa, root_page_id);
+        const root = try pages.view(root_page_id);
+        defer pages.release(root);
+        _ = try root.header();
+        for (0..readEntryCount(root.data)) |i| {
+            const posting_info = readPostingInfo(root.data, i);
+            if (isInlinePostingList(posting_info)) continue;
+            var next_id = posting_info & 0x7FFFFFFF;
+            while (next_id != 0) {
+                if (ids.items.len > pages.pageCount()) return error.PageCorrupt; // A ring.
+                try ids.append(gpa, next_id);
+                const page = try pages.view(next_id);
+                defer pages.release(page);
+                _ = try page.header();
+                next_id = nextPostingPage(page.data);
+            }
+        }
+        try pages_mod.checkDistinct(ids.items);
+        return ids.toOwnedSlice(gpa);
+    }
+
     /// Insert a column value (extracts keys and inserts into entry tree).
     /// Each extracted key creates an entry → posting list mapping.
     pub fn insert(self: *GIN, column_value: []const u8, tuple_id: ItemPointer) !void {
