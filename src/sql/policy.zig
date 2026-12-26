@@ -182,9 +182,8 @@ pub const PolicyOp = struct {
             .allocator = Allocator.failing,
         };
         const gpa = db.allocator;
-        const value = try executor.evalExpr(db.io, gpa, self.predicate, &seen, &db.catalog);
-        defer value.free(gpa);
-        return value.isTruthy();
+        const catalog = &db.catalog;
+        return try executor.evalCondition(db.io, gpa, self.predicate, &seen, catalog) == true;
     }
 
     pub fn close(self: *PolicyOp) void {

@@ -300,7 +300,6 @@ const Points = struct {
 fn truthOf(value: Value) Error!bool {
     return switch (value) {
         .boolean => |boolean| boolean,
-        .integer => |integer| integer != 0,
         else => error.TypeError,
     };
 }

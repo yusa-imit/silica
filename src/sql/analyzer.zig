@@ -619,7 +619,7 @@ pub const Analyzer = struct {
         for (stmt.joins) |join| {
             self.resolveTableRef(join.table);
             if (join.on_condition) |cond| {
-                self.analyzeExpr(cond);
+                self.analyzeCondition(cond);
             }
         }
 
@@ -656,7 +656,7 @@ pub const Analyzer = struct {
         }
 
         // WHERE
-        if (stmt.where) |w| self.analyzeExpr(w);
+        if (stmt.where) |where| self.analyzeCondition(where);
 
         const columns = self.outputColumns(stmt);
         for (stmt.distinct_on) |expr| if (!isOutputName(columns, expr)) self.analyzeExpr(expr);
@@ -669,7 +669,7 @@ pub const Analyzer = struct {
         };
 
         // HAVING
-        if (stmt.having) |h| self.analyzeExpr(h);
+        if (stmt.having) |having| self.analyzeCondition(having);
 
         // WINDOW clause — validate definitions and resolve references
         for (stmt.window_defs, 0..) |def, i| {
@@ -756,6 +756,18 @@ pub const Analyzer = struct {
                 .not => .boolean,
                 else => self.typeOf(operation.operand),
             },
+            .binary_op => |operation| switch (operation.op) {
+                .@"and",
+                .@"or",
+                .equal,
+                .not_equal,
+                .less_than,
+                .greater_than,
+                .less_than_or_equal,
+                .greater_than_or_equal,
+                => .boolean,
+                else => .untyped,
+            },
             .boolean_literal,
             .between,
             .in_list,
@@ -780,6 +792,19 @@ pub const Analyzer = struct {
     fn checkComparableTypes(self: *Analyzer, left: ColumnType, right: ColumnType) void {
         if (left.isComparableWith(right)) return;
         self.addError(.type_mismatch, "cannot compare {t} with {t}", .{ left, right });
+    }
+
+    /// An expression that selects rows, such as the one behind WHERE.
+    fn analyzeCondition(self: *Analyzer, condition: *const ast.Expr) void {
+        self.analyzeExpr(condition);
+        self.checkCondition(condition);
+    }
+
+    /// `WHERE id = 1 OR 2` is an error, as in PostgreSQL. A text of the statement can be a BOOLEAN.
+    fn checkCondition(self: *Analyzer, condition: *const ast.Expr) void {
+        const column_type = self.typeOf(condition);
+        if (column_type == .boolean or column_type == .untyped) return;
+        self.addError(.type_mismatch, "a condition is a boolean, not {t}", .{column_type});
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
@@ -890,7 +915,7 @@ pub const Analyzer = struct {
         const table_info = self.schema.getTable(self.allocator, stmt.table) orelse return;
 
         self.analyzeAssignments(stmt.table, &table_info, stmt.assignments);
-        if (stmt.where) |w| self.analyzeExpr(w);
+        if (stmt.where) |where| self.analyzeCondition(where);
         self.analyzeReturning(stmt.returning);
     }
 
@@ -936,7 +961,7 @@ pub const Analyzer = struct {
 
         _ = self.addTableToScope(stmt.table, null);
 
-        if (stmt.where) |w| self.analyzeExpr(w);
+        if (stmt.where) |where| self.analyzeCondition(where);
         self.analyzeReturning(stmt.returning);
     }
 
@@ -950,7 +975,7 @@ pub const Analyzer = struct {
         self.resolveTableRef(stmt.source);
         // Without the source, every name of it would be one more error.
         if (self.currentTables().len != 2) return;
-        self.analyzeExpr(stmt.on);
+        self.analyzeCondition(stmt.on);
 
         const tables: [2]ScopeTable = self.currentTables()[0..2].*;
         for (stmt.when_clauses) |clause| {
@@ -962,7 +987,7 @@ pub const Analyzer = struct {
             };
             self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len - 1].start);
             self.scope_tables.appendSliceAssumeCapacity(visible);
-            if (clause.extra_cond) |condition| self.analyzeExpr(condition);
+            if (clause.extra_cond) |condition| self.analyzeCondition(condition);
             switch (clause.action) {
                 .nothing, .delete => {},
                 .update => |update| {
@@ -1175,7 +1200,7 @@ pub const Analyzer = struct {
 
         // Validate WHEN condition if present
         if (stmt.when_condition) |cond| {
-            self.analyzeExpr(cond);
+            self.analyzeCondition(cond);
         }
 
         // Note: Body syntax validation is deferred to executor
@@ -1337,8 +1362,8 @@ pub const Analyzer = struct {
 
         // The conditions read a row of the table.
         if (!self.addTableToScope(stmt.table_name, null)) return;
-        if (stmt.using_expr) |*expr| self.analyzeExpr(expr);
-        if (stmt.with_check_expr) |*expr| self.analyzeExpr(expr);
+        if (stmt.using_expr) |*expr| self.analyzeCondition(expr);
+        if (stmt.with_check_expr) |*expr| self.analyzeCondition(expr);
     }
 
     fn analyzeDropPolicy(self: *Analyzer, stmt: *const ast.DropPolicyStmt) void {
@@ -1525,7 +1550,7 @@ pub const Analyzer = struct {
                 // MATCH_NUMBER/CLASSIFIER.
                 self.mr_pattern_vars = pattern_vars.items;
                 self.mr_source_columns = source_columns;
-                for (mr.spec.define) |def| self.analyzeExpr(def.condition);
+                for (mr.spec.define) |def| self.analyzeCondition(def.condition);
                 for (mr.spec.measures) |m| self.analyzeExpr(m.expr);
                 self.mr_pattern_vars = null;
                 self.mr_source_columns = null;
@@ -1647,6 +1672,7 @@ pub const Analyzer = struct {
             },
             .unary_op => |u| {
                 self.analyzeExpr(u.operand);
+                if (u.op == .not) self.checkCondition(u.operand);
             },
             .binary_op => |b| {
                 self.analyzeExpr(b.left);
@@ -1659,6 +1685,10 @@ pub const Analyzer = struct {
                     .less_than_or_equal,
                     .greater_than_or_equal,
                     => self.checkComparable(b.left, b.right),
+                    .@"and", .@"or" => {
+                        self.checkCondition(b.left);
+                        self.checkCondition(b.right);
+                    },
                     else => {},
                 }
             },
@@ -1693,7 +1723,7 @@ pub const Analyzer = struct {
                     }
                     self.analyzeExpr(arg);
                 }
-                if (f.filter_clause) |condition| self.analyzeExpr(condition);
+                if (f.filter_clause) |condition| self.analyzeCondition(condition);
                 for (f.order_by) |item| self.analyzeExpr(item.expr);
             },
             .between => |b| {
@@ -1732,7 +1762,9 @@ pub const Analyzer = struct {
                 if (c.operand) |op| self.analyzeExpr(op);
                 for (c.when_clauses) |wc| {
                     self.analyzeExpr(wc.condition);
-                    if (c.operand) |operand| self.checkComparable(operand, wc.condition);
+                    if (c.operand) |operand| {
+                        self.checkComparable(operand, wc.condition);
+                    } else self.checkCondition(wc.condition);
                     self.analyzeExpr(wc.result);
                 }
                 if (c.else_expr) |el| self.analyzeExpr(el);
@@ -1754,7 +1786,7 @@ pub const Analyzer = struct {
                 for (wf.partition_by) |pb| self.analyzeExpr(pb);
                 // Analyze ORDER BY expressions
                 for (wf.order_by) |ob| self.analyzeExpr(ob.expr);
-                if (wf.filter_clause) |condition| self.analyzeExpr(condition);
+                if (wf.filter_clause) |condition| self.analyzeCondition(condition);
                 self.analyzeFrame(wf.frame);
             },
             .array_constructor => |elements| {
@@ -3483,8 +3515,8 @@ test "CREATE POLICY: valid restrictive UPDATE policy with both clauses passes" {
     defer schema.deinit();
     schema.addTable("posts", &.{.{ .name = "id", .column_type = .integer, .flags = .{} }});
 
-    const using_expr = ast.Expr{ .integer_literal = 1 };
-    const check_expr = ast.Expr{ .integer_literal = 2 };
+    const using_expr = ast.Expr{ .boolean_literal = true };
+    const check_expr = ast.Expr{ .boolean_literal = false };
     const stmt = ast.CreatePolicyStmt{
         .policy_name = "update_policy",
         .table_name = "posts",
@@ -4035,7 +4067,7 @@ test "MERGE WHEN MATCHED THEN UPDATE with valid column" {
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     });
 
-    const on_expr = ast.Expr{ .integer_literal = 1 };
+    const on_expr = ast.Expr{ .boolean_literal = true };
     const merge_source = ast.TableRef{
         .table_name = .{ .name = "source", .alias = null },
     };
@@ -4129,7 +4161,7 @@ test "MERGE WHEN NOT MATCHED THEN INSERT with valid columns and matching value c
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     });
 
-    const on_expr = ast.Expr{ .integer_literal = 1 };
+    const on_expr = ast.Expr{ .boolean_literal = true };
     const merge_source = ast.TableRef{
         .table_name = .{ .name = "source", .alias = null },
     };
@@ -4224,7 +4256,7 @@ test "MERGE WHEN MATCHED THEN DELETE with valid tables" {
         .{ .name = "id", .column_type = .integer, .flags = .{} },
     });
 
-    const on_expr = ast.Expr{ .integer_literal = 1 };
+    const on_expr = ast.Expr{ .boolean_literal = true };
     const merge_source = ast.TableRef{
         .table_name = .{ .name = "source", .alias = null },
     };

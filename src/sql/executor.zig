@@ -748,25 +748,6 @@ pub const Value = union(enum) {
         return a.compare(b) == .eq;
     }
 
-    /// Check if value is truthy (for boolean evaluation).
-    pub fn isTruthy(self: Value) bool {
-        return switch (self) {
-            .integer => |v| v != 0,
-            .real => |v| v != 0.0,
-            .text => |v| v.len > 0,
-            .blob => |v| v.len > 0,
-            .boolean => |v| v,
-            .date, .time, .timestamp, .interval => true, // temporal values are always truthy
-            .numeric => |v| v.value != 0,
-            .uuid => true, // UUID values are always truthy
-            .array => |v| v.len > 0,
-            .tsvector => |v| v.len > 0, // non-empty tsvector is truthy
-            .tsquery => |v| v.len > 0, // non-empty tsquery is truthy
-            .json, .jsonb => |v| v.len > 0,
-            .null_value => false,
-        };
-    }
-
     /// Convert to integer if possible.
     pub fn toInteger(self: Value) ?i64 {
         return switch (self) {
@@ -1363,9 +1344,31 @@ pub const SubqueryEvaluator = struct {
 /// and WHERE, ON and WHEN take a row only if their condition is true.
 pub const Truth = ?bool;
 
-/// The truth value of a condition that was evaluated to `value`.
-pub fn truthOf(value: Value) Truth {
-    return if (value == .null_value) null else value.isTruthy();
+/// The truth value of a condition. As in PostgreSQL, a number or a text is none, so that
+/// `WHERE id = 1 OR 2` is an error. A text of the statement, such as 'f', is read as a BOOLEAN.
+pub fn truthOf(gpa: Allocator, condition: Operand) EvalError!Truth {
+    return switch (condition.value) {
+        .null_value => null,
+        .boolean => |is_true| is_true,
+        else => {
+            if (!condition.isUntyped()) return EvalError.TypeError;
+            const target: cast.Target = .{ .column_type = .boolean };
+            return (try cast.cast(gpa, condition.value, target, .assignment)).boolean;
+        },
+    };
+}
+
+/// Whether a condition is true for a row. Null is unknown.
+pub fn evalCondition(
+    io: Io,
+    gpa: Allocator,
+    condition: *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Truth {
+    const value = try evalExpr(io, gpa, condition, row, catalog);
+    defer value.free(gpa);
+    return truthOf(gpa, .{ .value = value, .expr = condition });
 }
 
 fn truthValue(truth: Truth) Value {
@@ -1398,7 +1401,7 @@ pub fn compareTruth(
     std.debug.assert(isComparisonOp(op));
     const result = try evalBinaryOp(allocator, op, left, right);
     defer result.free(allocator);
-    return truthOf(result);
+    return truthOf(allocator, .{ .value = result });
 }
 
 /// One side of an operator.
@@ -1670,9 +1673,7 @@ fn evalCaseExpr(
         }
     } else {
         for (ce.when_clauses) |wc| {
-            const cond = try evalExpr(io, allocator, wc.condition, row, catalog);
-            defer cond.free(allocator);
-            if (cond.isTruthy()) {
+            if (try evalCondition(io, allocator, wc.condition, row, catalog) == true) {
                 return evalExpr(io, allocator, wc.result, row, catalog);
             }
         }
@@ -1710,10 +1711,13 @@ pub fn evalExpr(
         .unary_op => |op| {
             const operand = try evalExpr(io, allocator, op.operand, row, catalog);
             defer operand.free(allocator);
-            return evalUnaryOp(op.op, operand);
+            return evalUnaryOp(allocator, op.op, .{ .value = operand, .expr = op.operand });
         },
 
         .binary_op => |op| {
+            if (op.op == .@"and" or op.op == .@"or") {
+                return evalAndOr(io, allocator, expr, row, catalog);
+            }
             const left = try evalExpr(io, allocator, op.left, row, catalog);
             defer left.free(allocator);
             const right = try evalExpr(io, allocator, op.right, row, catalog);
@@ -1827,19 +1831,12 @@ pub fn evalExpr(
             return .{ .array = elems };
         },
 
-        .array_subscript => |sub| {
-            const arr_val = try evalExpr(io, allocator, sub.array, row, catalog);
-            defer arr_val.free(allocator);
-            const idx_val = try evalExpr(io, allocator, sub.index, row, catalog);
-            defer idx_val.free(allocator);
-            const arr = switch (arr_val) {
-                .array => |a| a,
-                else => return .null_value, // subscript on non-array returns NULL
-            };
-            const idx = idx_val.toInteger() orelse return .null_value;
-            // 1-based indexing (PostgreSQL convention)
-            if (idx < 1 or idx > @as(i64, @intCast(arr.len))) return .null_value;
-            return arr[@intCast(idx - 1)].dupe(allocator) catch return EvalError.OutOfMemory;
+        .array_subscript => |subscript| {
+            const array = try evalExpr(io, allocator, subscript.array, row, catalog);
+            defer array.free(allocator);
+            const index = try evalExpr(io, allocator, subscript.index, row, catalog);
+            defer index.free(allocator);
+            return evalSubscript(allocator, array, index);
         },
 
         .any => |quantified| {
@@ -1882,79 +1879,59 @@ pub fn evalExpr(
     }
 }
 
-/// SQL:2003 row value constructor comparison with proper NULL (UNKNOWN) semantics.
-/// Returns .null_value when the result is UNKNOWN.
-fn evalRowComparison(op: ast.BinaryOp, left: []const Value, right: []const Value) Value {
-    if (left.len != right.len) return .null_value;
-    switch (op) {
-        .equal => {
-            // TRUE iff all elements equal; UNKNOWN if any NULL pair; FALSE if any non-equal
-            // non-NULL
-            var has_unknown = false;
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) {
-                    has_unknown = true;
-                    continue;
-                }
-                if (!lv.eql(rv)) return .{ .boolean = false };
-            }
-            return if (has_unknown) .null_value else .{ .boolean = true };
-        },
-        .not_equal => {
-            // TRUE iff any element differs; UNKNOWN if any NULL pair; FALSE if all equal
-            var has_unknown = false;
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) {
-                    has_unknown = true;
-                    continue;
-                }
-                if (!lv.eql(rv)) return .{ .boolean = true };
-            }
-            return if (has_unknown) .null_value else .{ .boolean = false };
-        },
-        .less_than => {
-            // Lexicographic: first differing pair determines result; NULL → UNKNOWN
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) return .null_value;
-                const cmp = lv.compare(rv);
-                if (cmp == .lt) return .{ .boolean = true };
-                if (cmp == .gt) return .{ .boolean = false };
-            }
-            return .{ .boolean = false }; // all equal → not less than
-        },
-        .greater_than => {
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) return .null_value;
-                const cmp = lv.compare(rv);
-                if (cmp == .gt) return .{ .boolean = true };
-                if (cmp == .lt) return .{ .boolean = false };
-            }
-            return .{ .boolean = false };
-        },
-        .less_than_or_equal => {
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) return .null_value;
-                const cmp = lv.compare(rv);
-                if (cmp == .lt) return .{ .boolean = true };
-                if (cmp == .gt) return .{ .boolean = false };
-            }
-            return .{ .boolean = true }; // all equal → <=
-        },
-        .greater_than_or_equal => {
-            for (left, right) |lv, rv| {
-                if (lv == .null_value or rv == .null_value) return .null_value;
-                const cmp = lv.compare(rv);
-                if (cmp == .gt) return .{ .boolean = true };
-                if (cmp == .lt) return .{ .boolean = false };
-            }
-            return .{ .boolean = true }; // all equal → >=
-        },
-        else => return .null_value,
-    }
+/// `left AND right` or `left OR right`. The left side can settle it, as in `x <> 0 AND 1 / x > 2`.
+fn evalAndOr(
+    io: Io,
+    gpa: Allocator,
+    expr: *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const operation = expr.binary_op;
+    std.debug.assert(operation.op == .@"and" or operation.op == .@"or");
+    const left = try evalCondition(io, gpa, operation.left, row, catalog);
+    if (left == (operation.op == .@"or")) return truthValue(left);
+    const right = try evalCondition(io, gpa, operation.right, row, catalog);
+    const is_and = operation.op == .@"and";
+    return truthValue(if (is_and) truthAnd(left, right) else truthOr(left, right));
 }
 
-fn evalUnaryOp(op: ast.UnaryOp, operand: Value) EvalError!Value {
-    if (op == .not) return truthValue(truthNot(truthOf(operand)));
+/// As in PostgreSQL, 1 is the first element, and there is nothing outside of the array.
+fn evalSubscript(gpa: Allocator, array: Value, subscript: Value) EvalError!Value {
+    if (array == .null_value or subscript == .null_value) return .null_value;
+    if (array != .array) return EvalError.TypeError;
+    const index = try wholeNumber(gpa, subscript);
+    if (index < 1 or index > array.array.len) return .null_value;
+    return array.array[@intCast(index - 1)].dupe(gpa);
+}
+
+/// The number of a subscript or of an offset. A decimal is rounded, as in PostgreSQL.
+fn wholeNumber(gpa: Allocator, value: Value) EvalError!i64 {
+    return (try cast.cast(gpa, value, .{ .column_type = .integer }, .assignment)).integer;
+}
+
+/// A comparison of rows. The first two values that differ settle it, and a NULL is unknown.
+fn evalRowComparison(op: ast.BinaryOp, left: []const Value, right: []const Value) EvalError!Value {
+    if (left.len != right.len) return EvalError.TypeError;
+    const is_equality = op == .equal or op == .not_equal;
+    var has_unknown = false;
+    for (left, right) |a, b| {
+        if (a == .null_value or b == .null_value) {
+            // Two rows can still differ in the values behind it.
+            if (!is_equality) return .null_value;
+            has_unknown = true;
+            continue;
+        }
+        if (!isComparable(a, b)) return EvalError.TypeError;
+        const order = a.compare(b);
+        if (order != .eq) return .{ .boolean = holds(op, order) };
+    }
+    return if (has_unknown) .null_value else .{ .boolean = holds(op, .eq) };
+}
+
+fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalError!Value {
+    if (op == .not) return truthValue(truthNot(try truthOf(gpa, side)));
+    const operand = side.value;
     if (operand == .null_value) return .null_value;
     if (op == .bitwise_not) {
         return if (operand == .integer) .{ .integer = ~operand.integer } else EvalError.TypeError;
@@ -2067,8 +2044,11 @@ fn evalBinaryOp(allocator: Allocator, op: ast.BinaryOp, left: Value, right: Valu
     }
 
     return switch (op) {
-        .@"and" => truthValue(truthAnd(truthOf(left), truthOf(right))),
-        .@"or" => truthValue(truthOr(truthOf(left), truthOf(right))),
+        .@"and", .@"or" => {
+            const a = try truthOf(allocator, .{ .value = left });
+            const b = try truthOf(allocator, .{ .value = right });
+            return truthValue(if (op == .@"and") truthAnd(a, b) else truthOr(a, b));
+        },
         else => if (left == .null_value or right == .null_value)
             .null_value
         else
@@ -3877,10 +3857,14 @@ pub const FilterOp = struct {
         while (true) {
             var row = try self.input.next() orelse return null;
             errdefer row.deinit();
-            const val = try evalExpr(self.io, self.allocator, self.predicate, &row, self.catalog);
-            defer val.free(self.allocator);
-
-            if (val.isTruthy()) return row;
+            const truth = try evalCondition(
+                self.io,
+                self.allocator,
+                self.predicate,
+                &row,
+                self.catalog,
+            );
+            if (truth == true) return row;
             row.deinit();
         }
     }
@@ -4457,20 +4441,24 @@ pub const MatchRecognizeOp = struct {
 
         while (scan_pos < partition_rows.len) {
             // Try to find a match starting at scan_pos (within this partition)
+            var failure: ?ExecError = null;
             const match_ctx = MatchContextImpl{
                 .op = self,
                 .all_rows = partition_rows,
                 .allocator = alloc,
+                .failure = &failure,
             };
 
-            if (try pattern_match_mod.findMatch(
+            const found = try pattern_match_mod.findMatch(
                 alloc,
                 self.spec.pattern,
                 partition_rows.len,
                 scan_pos,
                 match_ctx.toMatchContext(),
-            )) |match| {
-                defer alloc.free(match.variable_per_row);
+            );
+            defer if (found) |match| alloc.free(match.variable_per_row);
+            if (failure) |err| return err;
+            if (found) |match| {
 
                 // MATCH_NUMBER() is 1-based and read by MEASURES during emit, so it must be
                 // incremented before emitting the match it identifies, not after.
@@ -4663,7 +4651,7 @@ pub const MatchRecognizeOp = struct {
             .unary_op => |op| {
                 const operand = try self.evalMatchExpr(alloc, op.operand, ctx);
                 defer operand.free(alloc);
-                return evalUnaryOp(op.op, operand);
+                return evalUnaryOp(alloc, op.op, .{ .value = operand, .expr = op.operand });
             },
             .binary_op => |op| {
                 const left = try self.evalMatchExpr(alloc, op.left, ctx);
@@ -4702,7 +4690,9 @@ pub const MatchRecognizeOp = struct {
             const dummy_row = Row{ .columns = &.{}, .values = &.{}, .allocator = alloc };
             const val = try evalExpr(self.io, alloc, args[1], &dummy_row, self.catalog);
             defer val.free(alloc);
-            break :blk @intCast(val.toInteger() orelse 1);
+            if (val == .null_value) return .null_value;
+            const count = try wholeNumber(alloc, val);
+            break :blk std.math.cast(usize, count) orelse return EvalError.ValueOutOfRange;
         } else 1;
 
         const match = ctx.match orelse return Value.null_value;
@@ -4730,7 +4720,9 @@ pub const MatchRecognizeOp = struct {
             const dummy_row = Row{ .columns = &.{}, .values = &.{}, .allocator = alloc };
             const val = try evalExpr(self.io, alloc, args[1], &dummy_row, self.catalog);
             defer val.free(alloc);
-            break :blk @intCast(val.toInteger() orelse 1);
+            if (val == .null_value) return .null_value;
+            const count = try wholeNumber(alloc, val);
+            break :blk std.math.cast(usize, count) orelse return EvalError.ValueOutOfRange;
         } else 1;
 
         const match = ctx.match orelse return Value.null_value;
@@ -4814,6 +4806,8 @@ pub const MatchRecognizeOp = struct {
         op: *MatchRecognizeOp,
         all_rows: []const Row,
         allocator: Allocator,
+        /// The first error in a condition. The search cannot return it.
+        failure: *?ExecError,
 
         fn toMatchContext(self: *const MatchContextImpl) pattern_match_mod.MatchContext {
             return .{
@@ -4852,20 +4846,25 @@ pub const MatchRecognizeOp = struct {
                         .in_define = true,
                         .current_row_offset = row_idx,
                     };
-                    const condition_result = self.op.evalMatchExpr(
-                        self.allocator,
-                        define_item.condition,
-                        eval_ctx,
-                    ) catch return false;
-                    defer condition_result.free(self.allocator);
-
-                    // Check if result is truthy
-                    return condition_result.isTruthy();
+                    return self.isTrue(define_item.condition, eval_ctx) catch |err| {
+                        if (self.failure.* == null) self.failure.* = err;
+                        return false;
+                    };
                 }
             }
 
             // No DEFINE clause for this variable: default to true (always match)
             return true;
+        }
+
+        fn isTrue(
+            self: *const MatchContextImpl,
+            condition: *const ast.Expr,
+            context: MatchEvalContext,
+        ) ExecError!bool {
+            const value = try self.op.evalMatchExpr(self.allocator, condition, context);
+            defer value.free(self.allocator);
+            return try truthOf(self.allocator, .{ .value = value, .expr = condition }) == true;
         }
     };
 
@@ -5131,9 +5130,7 @@ pub const JoinOp = struct {
             .allocator = self.allocator,
             .outer = self.outer_row,
         };
-        const value = try evalExpr(self.io, self.allocator, condition, &row, self.catalog);
-        defer value.free(self.allocator);
-        return value.isTruthy();
+        return try evalCondition(self.io, self.allocator, condition, &row, self.catalog) == true;
     }
 
     /// A row of the result. A side that is null has NULL in each of its columns.
@@ -5399,12 +5396,8 @@ pub const MergeJoinOp = struct {
 
                 // Check join condition
                 if (self.on_condition) |cond| {
-                    const val = evalExpr(self.io, self.allocator, cond, &combined, null) catch {
-                        combined.deinit();
-                        continue;
-                    };
-                    defer val.free(self.allocator);
-                    if (!val.isTruthy()) {
+                    errdefer combined.deinit();
+                    if (try evalCondition(self.io, self.allocator, cond, &combined, null) != true) {
                         combined.deinit();
                         continue;
                     }
@@ -6100,16 +6093,6 @@ test "Value compare" {
     try std.testing.expectEqual(std.math.Order.gt, n.compare(a));
     try std.testing.expectEqual(std.math.Order.lt, a.compare(n));
     try std.testing.expectEqual(std.math.Order.eq, n.compare(n));
-}
-
-test "Value isTruthy" {
-    try std.testing.expect(Value.isTruthy(.{ .integer = 1 }));
-    try std.testing.expect(!Value.isTruthy(.{ .integer = 0 }));
-    try std.testing.expect(Value.isTruthy(.{ .boolean = true }));
-    try std.testing.expect(!Value.isTruthy(.{ .boolean = false }));
-    try std.testing.expect(!Value.isTruthy(.null_value));
-    try std.testing.expect(Value.isTruthy(.{ .text = "hello" }));
-    try std.testing.expect(!Value.isTruthy(.{ .text = "" }));
 }
 
 test "Value toInteger and toReal" {
@@ -7324,7 +7307,7 @@ test "MergeJoinOp NULL join keys never match (SQL standard)" {
     // NOTE: This test documents a KNOWN LIMITATION in MergeJoinOp
     // compareJoinKeys uses Value.compare which returns .eq for (NULL, NULL)
     // BUT the join condition evaluation (evalExpr with binary_op.equal) correctly
-    // implements SQL semantics where NULL != NULL (isTruthy() returns false)
+    // implements SQL semantics where NULL != NULL
     // So MergeJoinOp WILL find NULL=NULL as potential match, but then filter it
     // out when evaluating the join condition. This is inefficient but correct.
 
@@ -9151,14 +9134,6 @@ test "Numeric serialization roundtrip" {
     try std.testing.expectEqual(@as(u8, 0), deserialized[2].numeric.scale);
 }
 
-test "Numeric isTruthy" {
-    const nonzero = Value{ .numeric = .{ .value = 1, .scale = 0 } };
-    try std.testing.expect(nonzero.isTruthy());
-
-    const zero = Value{ .numeric = .{ .value = 0, .scale = 2 } };
-    try std.testing.expect(!zero.isTruthy());
-}
-
 test "Numeric CAST from text" {
     const allocator = std.testing.allocator;
     const result = try cast.cast(
@@ -9224,11 +9199,6 @@ test "UUID serialization roundtrip" {
     const deserialized = try deserializeRow(allocator, data);
     defer allocator.free(deserialized);
     try std.testing.expectEqualSlices(u8, &original, &deserialized[0].uuid);
-}
-
-test "UUID isTruthy" {
-    const v = Value{ .uuid = (try cast.parseUuid("550e8400-e29b-41d4-a716-446655440000")) };
-    try std.testing.expect(v.isTruthy());
 }
 
 // ── ARRAY Unit Tests ────────────────────────
@@ -9602,7 +9572,7 @@ test "evalExpr array_subscript negative index returns null" {
     try std.testing.expect(result == .null_value);
 }
 
-test "evalExpr array_subscript on non-array returns null" {
+test "evalExpr array_subscript on non-array is an error" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -9627,29 +9597,8 @@ test "evalExpr array_subscript on non-array returns null" {
         .allocator = allocator,
     };
 
-    const result = try evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .null_value);
-}
-
-test "ARRAY isTruthy non-empty array" {
-    const allocator = std.testing.allocator;
-    const elems = try allocator.alloc(Value, 1);
-    defer allocator.free(elems);
-    elems[0] = Value{ .integer = 1 };
-
-    const v = Value{ .array = elems };
-    try std.testing.expect(v.isTruthy());
-}
-
-test "ARRAY isTruthy empty array" {
-    const allocator = std.testing.allocator;
-    const elems = try allocator.alloc(Value, 0);
-    defer allocator.free(elems);
-
-    const v = Value{ .array = elems };
-    try std.testing.expect(!v.isTruthy());
+    const result = evalExpr(std.testing.io, allocator, &subscript_expr, &empty_row, null);
+    try std.testing.expectError(error.TypeError, result);
 }
 
 test "ARRAY CAST from text" {
@@ -10055,24 +10004,6 @@ test "TSQUERY value creation and comparison" {
     try std.testing.expect(tq1.tsquery.ptr != duped.tsquery.ptr);
 }
 
-test "TSVECTOR isTruthy" {
-    // Non-empty tsvector is truthy
-    try std.testing.expect(Value.isTruthy(.{ .tsvector = "word" }));
-    try std.testing.expect(Value.isTruthy(.{ .tsvector = "multiple words" }));
-
-    // Empty tsvector is falsy
-    try std.testing.expect(!Value.isTruthy(.{ .tsvector = "" }));
-}
-
-test "TSQUERY isTruthy" {
-    // Non-empty tsquery is truthy
-    try std.testing.expect(Value.isTruthy(.{ .tsquery = "word" }));
-    try std.testing.expect(Value.isTruthy(.{ .tsquery = "word1 & word2" }));
-
-    // Empty tsquery is falsy
-    try std.testing.expect(!Value.isTruthy(.{ .tsquery = "" }));
-}
-
 test "TSVECTOR serialization and deserialization" {
     const allocator = std.testing.allocator;
 
@@ -10142,9 +10073,6 @@ test "TSVECTOR empty string handling" {
 
     const empty_tv = Value{ .tsvector = "" };
 
-    // Empty tsvector is falsy
-    try std.testing.expect(!Value.isTruthy(empty_tv));
-
     // Can be serialized/deserialized
     const values = [_]Value{empty_tv};
     const serialized = try serializeRow(allocator, &values);
@@ -10162,9 +10090,6 @@ test "TSQUERY empty string handling" {
     const allocator = std.testing.allocator;
 
     const empty_tq = Value{ .tsquery = "" };
-
-    // Empty tsquery is falsy
-    try std.testing.expect(!Value.isTruthy(empty_tq));
 
     // Can be serialized/deserialized
     const values = [_]Value{empty_tq};
@@ -20368,13 +20293,16 @@ test "MatchRecognizeOp ONE ROW PER MATCH basic case: V-shape pattern" {
     const pattern_children = [_]*const ast.PatternNode{ &var_a, &b_quantified, &c_quantified };
     const pattern = ast.PatternNode{ .concat = &pattern_children };
 
-    // Build DEFINE conditions: B AS price < PREV(price), C AS price > PREV(price)
-    // For simplicity in test: hard-coded to satisfy the pattern on the synthetic data
-    // (These would be evaluated by the operator's DEFINE closure)
-    const b_expr = ast.Expr{ .column_ref = .{ .name = "B.price" } };
-    const c_expr = ast.Expr{ .column_ref = .{ .name = "C.price" } };
+    // DEFINE B AS price < PREV(price), C AS price > PREV(price)
+    const price = ast.Expr{ .column_ref = .{ .name = "price" } };
+    const price_before = ast.Expr{ .function_call = .{ .name = "PREV", .args = &.{&price} } };
+    const b_expr = ast.Expr{
+        .binary_op = .{ .op = .less_than, .left = &price, .right = &price_before },
+    };
+    const c_expr = ast.Expr{
+        .binary_op = .{ .op = .greater_than, .left = &price, .right = &price_before },
+    };
     const define_items = [_]ast.DefineItem{
-        .{ .variable = "A", .condition = &b_expr },
         .{ .variable = "B", .condition = &b_expr },
         .{ .variable = "C", .condition = &c_expr },
     };
@@ -20410,20 +20338,16 @@ test "MatchRecognizeOp ONE ROW PER MATCH basic case: V-shape pattern" {
         .define = &define_items,
     };
 
-    // Construct MatchRecognizeOp (will fail to compile until implemented)
     var match_op = MatchRecognizeOp.init(std.testing.io, allocator, data.iterator(), spec, null);
     defer match_op.close();
 
     // Expect one output row (ONE ROW PER MATCH)
-    if (try match_op.next()) |output_row| {
-        var row = output_row;
-        defer row.deinit();
-
-        // Row should contain MEASURE columns: start_price=10, end_price=10
-        try std.testing.expectEqual(@as(usize, 2), row.values.len);
-        try std.testing.expectEqual(@as(i64, 10), row.values[0].integer); // start_price
-        try std.testing.expectEqual(@as(i64, 10), row.values[1].integer); // end_price
-    }
+    var row = (try match_op.next()).?;
+    defer row.deinit();
+    // Row should contain MEASURE columns: start_price=10, end_price=10
+    try std.testing.expectEqual(@as(usize, 2), row.values.len);
+    try std.testing.expectEqual(@as(i64, 10), row.values[0].integer); // start_price
+    try std.testing.expectEqual(@as(i64, 10), row.values[1].integer); // end_price
 
     // No more rows after match
     try std.testing.expectEqual(@as(?Row, null), try match_op.next());
@@ -20647,8 +20571,12 @@ test "MatchRecognizeOp PREV/FIRST/LAST navigation in DEFINE: correct row access"
             .args = &.{&ast.Expr{ .column_ref = .{ .name = "value" } }},
         },
     };
+    const value = ast.Expr{ .column_ref = .{ .name = "value" } };
+    const is_less = ast.Expr{
+        .binary_op = .{ .op = .less_than, .left = &value, .right = &prev_call },
+    };
     const define_items = [_]ast.DefineItem{
-        .{ .variable = "B", .condition = &prev_call },
+        .{ .variable = "B", .condition = &is_less },
     };
 
     const measure_items = &[_]ast.MeasureItem{};
