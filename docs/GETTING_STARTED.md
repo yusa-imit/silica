@@ -266,7 +266,8 @@ always text. A parameter of the type `timestamptz` is taken in UTC.
 is committed and never waits for that. Only one transaction at a time can change something: while it is
 open, the changes of the other clients wait up to five seconds and then fail with SQLSTATE 55P03. The
 statements between two Sync messages are one transaction, as are those of one simple query, so an error
-undoes all of them.
+undoes all of them. After an error between BEGIN and COMMIT, the other statements fail with 25P02 until the
+client sends ROLLBACK or goes back to a savepoint, and COMMIT answers ROLLBACK.
 
 **Not there yet:**
 - The tables of `pg_catalog` and `information_schema`. `\d` in psql and tools that look up tables do

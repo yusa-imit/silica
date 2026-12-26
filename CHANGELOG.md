@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - SELECT with FOR UPDATE or FOR SHARE in a transaction keeps all others from changing anything until
     it ends. Before, a row that was found through an index was not locked. NOWAIT fails at once with
     `LockConflict`, and SKIP LOCKED gives no rows if the lock is not free in time.
+  - **An error ends the transaction of a client**, as in PostgreSQL: the statements after it fail with
+    25P02 until ROLLBACK or ROLLBACK TO, and COMMIT undoes everything. Before, COMMIT kept what the other
+    statements had done. The library and the shell still do that.
   - In the extended protocol, CREATE, ALTER and DROP are a part of the transaction up to the next Sync.
   - Under REPEATABLE READ and SERIALIZABLE, a transaction that has read an older commit cannot change
     anything: it fails with `SerializationFailure`, and has to be run again.

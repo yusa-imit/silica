@@ -50,8 +50,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   time zones, temporary tables, sequences, schemas, materialized views, enum types, indexes
   on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, UPDATE with FROM,
   DELETE with USING, PREPARE, COMMENT, LISTEN, `information_schema` and most of `pg_catalog`.
-- **A statement that fails in a transaction does not end it.** COMMIT keeps what the others did. In
-  PostgreSQL it would undo all of them.
+- **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
+  what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.
 
 ## A Database in Your Program

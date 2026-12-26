@@ -149,6 +149,9 @@ pub const Connection = struct {
     db: *Database,
     /// Whether the open transaction ends with the next Sync, because the client did not begin it.
     is_implicit: bool = false,
+    /// Whether an error has put all statements out of effect until the client ends its transaction
+    /// or goes back to a savepoint.
+    is_aborted: bool = false,
     /// Whether an error has put all messages up to the next Sync out of effect.
     awaits_sync: bool = false,
     statements: std.StringHashMapUnmanaged(Statement) = .empty,
@@ -255,7 +258,7 @@ pub const Connection = struct {
         self.endImplicit() catch |err| try writeError(writer, err);
         const is_block = self.db.current_txn == null and isTransactionBlock(message.query);
         self.runSimpleQuery(message.query, is_block, writer) catch |err| {
-            if (is_block) self.rollBackOpenTransaction();
+            if (is_block) self.rollBackOpenTransaction() else self.abortTransaction();
             try writeError(writer, err);
         };
         try self.writeReady(writer);
@@ -319,7 +322,7 @@ pub const Connection = struct {
 
     /// Tells the client about an error in the extended protocol.
     fn fail(self: *Connection, writer: *Writer, err: anyerror) !void {
-        if (self.is_implicit) self.rollBackOpenTransaction();
+        self.abortTransaction();
         self.awaits_sync = true;
         try writeError(writer, err);
     }
@@ -328,7 +331,29 @@ pub const Connection = struct {
 
     fn transactionStatus(self: *const Connection) wire.TransactionStatus {
         if (self.db.current_txn == null) return .idle;
-        return if (self.db.isTransactionFailed()) .failed_transaction else .in_transaction;
+        return if (self.is_aborted) .failed_transaction else .in_transaction;
+    }
+
+    /// After an error, nothing of the transaction is committed, as in PostgreSQL. A client that
+    /// does not look at the answers would commit one half of its changes otherwise.
+    fn abortTransaction(self: *Connection) void {
+        const txn = &(self.db.current_txn orelse return);
+        if (self.is_implicit) return self.rollBackOpenTransaction();
+        self.is_aborted = true;
+        // Without a savepoint there is no way back, so nobody else has to wait for the client.
+        if (txn.savepoints.items.len == 0) self.db.failTransaction();
+    }
+
+    /// Whether `command` is one of those that an aborted transaction takes. The others are errors.
+    fn checkAborted(self: *const Connection, command: Command) !void {
+        if (!self.is_aborted or command == .commit or command == .rollback) return;
+        return error.TransactionAborted;
+    }
+
+    /// Note what a statement that succeeded has done to an aborted transaction.
+    fn endAborted(self: *Connection, command: Command) void {
+        assert(!self.is_aborted or command == .rollback); // It goes back to a savepoint, or ends.
+        self.is_aborted = false;
     }
 
     /// Roll back what nobody can commit any more, such as the transaction of a client that is gone.
@@ -338,6 +363,7 @@ pub const Connection = struct {
             log.warn("cannot roll back a transaction: {t}", .{err});
         };
         self.is_implicit = false;
+        self.is_aborted = false;
     }
 
     /// Commit the statements since the last Sync, if the client has begun no transaction itself.
@@ -406,6 +432,11 @@ pub const Connection = struct {
 
     fn runSimpleStatement(self: *Connection, sql: []const u8, writer: *Writer) !void {
         const command: Command = .of(sql);
+        try self.checkAborted(command);
+        if (command == .commit and self.is_aborted) {
+            self.rollBackOpenTransaction();
+            return Command.rollback.writeTag(writer, 0, "");
+        }
         if (command == .deallocate) {
             try self.deallocate(sql);
             return command.writeTag(writer, 0, "");
@@ -413,6 +444,7 @@ pub const Connection = struct {
         var result = try self.db.execSQL(sql);
         defer result.close(self.allocator);
         try checkMessage(command, result.message, writer);
+        self.endAborted(command);
 
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
@@ -482,7 +514,9 @@ pub const Connection = struct {
         statement.query = try arena.dupe(u8, message.query);
         var statements: StatementIterator = .init(statement.query);
         statement.is_empty = (statements.next() orelse statements.last()) == null;
-        const needs_database = !statement.is_empty and Command.of(message.query) != .deallocate;
+        const command: Command = .of(message.query);
+        if (!statement.is_empty) try self.checkAborted(command);
+        const needs_database = !statement.is_empty and command != .deallocate;
         if (needs_database) try self.readStatement(&statement, message.param_types);
 
         const own_name = try self.allocator.dupe(u8, name);
@@ -513,6 +547,7 @@ pub const Connection = struct {
         self.close(&self.portals, name);
         const statement = self.statements.getPtr(message.statement_name) orelse
             return error.StatementNotFound;
+        if (!statement.is_empty) try self.checkAborted(.of(statement.query));
 
         var portal: Portal = .{ .arena = .init(self.allocator), .is_empty = statement.is_empty };
         errdefer portal.deinit();
@@ -577,6 +612,7 @@ pub const Connection = struct {
         if (portal.outcome == null) {
             const outcome = try self.runPortal(portal);
             try checkMessage(outcome.command, outcome.message, writer);
+            self.endAborted(outcome.command);
             portal.outcome = outcome;
         }
 
@@ -598,7 +634,10 @@ pub const Connection = struct {
 
     fn runPortal(self: *Connection, portal: *Portal) !Portal.Outcome {
         const arena = portal.arena.allocator();
-        const command: Command = .of(portal.query);
+        const given: Command = .of(portal.query);
+        try self.checkAborted(given);
+        const is_commit_of_nothing = given == .commit and self.is_aborted;
+        const command: Command = if (is_commit_of_nothing) .rollback else given;
         const nothing: Portal.Outcome = .{
             .command = command,
             .rows_affected = 0,
@@ -606,6 +645,10 @@ pub const Connection = struct {
             .rows = "",
             .row_ends = &.{},
         };
+        if (is_commit_of_nothing) {
+            self.rollBackOpenTransaction();
+            return nothing;
+        }
         if (command == .begin and self.is_implicit) {
             // The transaction that is open becomes the one of the client.
             self.is_implicit = false;

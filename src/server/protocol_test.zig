@@ -614,3 +614,162 @@ test "a transaction that the client begins outlives Sync" {
         \\=> E 26000 ; Z I
     );
 }
+
+test "a statement that fails ends what its transaction can do" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q INSERT INTO t VALUES (1)
+        \\=> C INSERT 0 1 ; Z T
+        \\Q INSERT INTO t VALUES (1)
+        \\=> E 23505 ; Z E
+        \\Q INSERT INTO t VALUES (2)
+        \\=> E 25P02 ; Z E
+        \\Q SELECT * FROM t
+        \\=> E 25P02 ; Z E
+        \\Q BEGIN
+        \\=> E 25P02 ; Z E
+        \\Q SAVEPOINT a
+        \\=> E 25P02 ; Z E
+        \\Q ROLLBACK TO SAVEPOINT a
+        \\=> E 3B001 ; Z E
+        \\Q COMMIT
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q SELECT 1 / 0
+        \\=> E 22012 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 0 ; C SELECT 1 ; Z I
+        \\Q BEGIN; INSERT INTO t VALUES (3); SELECT 1 / 0; COMMIT
+        \\=> C BEGIN ; C INSERT 0 1 ; E 22012 ; Z E
+        \\Q SELECT * FROM t
+        \\=> E 25P02 ; Z E
+        \\Q ROLLBACK
+        \\=> C ROLLBACK ; Z I
+        \\Q SELECT count(*) FROM t
+        \\=> T count:20 ; D 0 ; C SELECT 1 ; Z I
+        \\Q BEGIN; SELECT 1 / 0
+        \\=> C BEGIN ; E 22012 ; Z E
+        \\Q COMMIT; INSERT INTO t VALUES (9)
+        \\=> C ROLLBACK ; C INSERT 0 1 ; Z I
+        \\Q DELETE FROM t
+        \\=> C DELETE 1 ; Z I
+    );
+}
+
+test "a savepoint is a way back after an error" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\Q INSERT INTO t VALUES (1)
+        \\=> C INSERT 0 1 ; Z T
+        \\Q SAVEPOINT a
+        \\=> C SAVEPOINT ; Z T
+        \\Q INSERT INTO t VALUES (2)
+        \\=> C INSERT 0 1 ; Z T
+        \\Q INSERT INTO t VALUES (1)
+        \\=> E 23505 ; Z E
+        \\Q SELECT * FROM t
+        \\=> E 25P02 ; Z E
+        \\Q RELEASE SAVEPOINT a
+        \\=> E 25P02 ; Z E
+        \\Q ROLLBACK TO SAVEPOINT b
+        \\=> E 3B001 ; Z E
+        \\Q ROLLBACK TO SAVEPOINT a
+        \\=> C ROLLBACK ; Z T
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z T
+        \\Q INSERT INTO t VALUES (3)
+        \\=> C INSERT 0 1 ; Z T
+        \\Q COMMIT
+        \\=> C COMMIT ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 ; D 1 ; D 3 ; C SELECT 2 ; Z I
+    );
+}
+
+test "an error in the extended protocol ends a transaction too" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
+        \\=> C CREATE TABLE ; Z I
+        \\P i~INSERT INTO t VALUES ($1)~
+        \\P c~COMMIT~
+        \\P s~SELECT * FROM t~
+        \\S
+        \\=> 1 ; 1 ; 1 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\B ~i~~1~
+        \\E
+        \\B ~i~~1~
+        \\E
+        \\B ~i~~2~
+        \\E
+        \\S
+        \\=> 2 ; C INSERT 0 1 ; 2 ; E 23505 ; Z E
+        \\B ~i~~2~
+        \\E
+        \\S
+        \\=> E 25P02 ; Z E
+        \\P ~SELECT 1~
+        \\S
+        \\=> E 25P02 ; Z E
+        \\B ~s~~~
+        \\D P
+        \\E
+        \\S
+        \\=> E 25P02 ; Z E
+        \\D S i
+        \\S
+        \\=> t 20 ; n ; Z E
+        \\B ~c~~~
+        \\E
+        \\S
+        \\=> 2 ; C ROLLBACK ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\B ~unknown~~~
+        \\S
+        \\=> E 26000 ; Z E
+        \\P ~ROLLBACK~
+        \\B ~~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C ROLLBACK ; Z I
+        \\Q SELECT * FROM t
+        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\Q BEGIN
+        \\=> C BEGIN ; Z T
+        \\B ~i~~7~
+        \\E
+        \\P ~SAVEPOINT a~
+        \\B ~~~~
+        \\E
+        \\B ~i~~7~
+        \\E
+        \\S
+        \\=> 2 ; C INSERT 0 1 ; 1 ; 2 ; C SAVEPOINT ; 2 ; E 23505 ; Z E
+        \\P ~ROLLBACK TO SAVEPOINT a~
+        \\B ~~~~
+        \\E
+        \\B ~i~~8~
+        \\E
+        \\B ~c~~~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; C ROLLBACK ; 2 ; C INSERT 0 1 ; 2 ; C COMMIT ; Z I
+        \\Q SELECT * FROM t ORDER BY id
+        \\=> T id:20 ; D 7 ; D 8 ; C SELECT 2 ; Z I
+    );
+}
