@@ -36,6 +36,14 @@ fn describeStatement(err: anyerror) ?Failure {
         error.TableAlreadyExists => .{ .sqlstate = "42P07", .message = "table already exists" },
         error.ColumnNotFound => .{ .sqlstate = "42703", .message = "column does not exist" },
         error.IndexNotFound => .{ .sqlstate = "42704", .message = "index does not exist" },
+        error.InvalidForeignKey => .{
+            .sqlstate = "42830",
+            .message = "a foreign key has to name all columns of a PRIMARY KEY or UNIQUE",
+        },
+        error.DependentObjects => .{
+            .sqlstate = "2BP01",
+            .message = "a foreign key of another table needs it",
+        },
         error.ViewNotUpdatable => .{ .sqlstate = "55000", .message = "the view cannot be changed" },
         error.UnboundParameter => .{ .sqlstate = "42P02", .message = "a parameter has no value" },
         error.InvalidArgument => .{
@@ -79,6 +87,10 @@ fn describeTransaction(err: anyerror) ?Failure {
         error.CheckConstraintViolation => .{
             .sqlstate = "23514",
             .message = "the row violates a CHECK constraint",
+        },
+        error.ForeignKeyViolation => .{
+            .sqlstate = "23503",
+            .message = "a foreign key would name a row that is not there",
         },
         error.CheckOptionViolation => .{
             .sqlstate = "44000",
@@ -181,6 +193,9 @@ test "an error has the code of PostgreSQL" {
         .{ error.InvalidValue, "22P02" },
         .{ error.UniqueConstraintViolation, "23505" },
         .{ error.DuplicateKey, "23505" },
+        .{ error.ForeignKeyViolation, "23503" },
+        .{ error.InvalidForeignKey, "42830" },
+        .{ error.DependentObjects, "2BP01" },
         .{ error.SerializationFailure, "40001" },
         .{ error.DeadlockDetected, "40P01" },
         .{ error.OutOfMemory, "53200" },

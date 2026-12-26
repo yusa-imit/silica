@@ -246,25 +246,45 @@ pub const TableConstraintInfo = union(enum) {
     unique: []const []const u8,
     /// The condition as SQL.
     check: []const u8,
+    foreign_key: ForeignKey,
 
     /// The columns whose values may be in one row only.
     pub fn keyColumns(self: TableConstraintInfo) ?[]const []const u8 {
         return switch (self) {
             .primary_key, .unique => |names| names,
-            .check => null,
+            .check, .foreign_key => null,
         };
     }
 
     pub fn deinit(self: *const TableConstraintInfo, gpa: Allocator) void {
         switch (self.*) {
-            .primary_key, .unique => |names| {
-                for (names) |name| gpa.free(name);
-                gpa.free(names);
-            },
+            .primary_key, .unique => |names| freeNames(gpa, names),
             .check => |sql| gpa.free(sql),
+            .foreign_key => |*key| key.deinit(gpa),
         }
     }
 };
+
+/// The columns of a row that name a row of the table `parent`.
+pub const ForeignKey = struct {
+    columns: []const []const u8,
+    parent: []const u8,
+    /// Those that hold the values of `columns`, in the same order. They have a unique index.
+    parent_columns: []const []const u8,
+    on_delete: ast.ForeignKeyAction,
+    on_update: ast.ForeignKeyAction,
+
+    fn deinit(self: *const ForeignKey, gpa: Allocator) void {
+        freeNames(gpa, self.columns);
+        gpa.free(self.parent);
+        freeNames(gpa, self.parent_columns);
+    }
+};
+
+fn freeNames(gpa: Allocator, names: []const []const u8) void {
+    for (names) |name| gpa.free(name);
+    gpa.free(names);
+}
 
 /// Metadata for a secondary index on a table column.
 pub const IndexInfo = struct {
@@ -382,6 +402,47 @@ pub fn constraintIndexes(
     return indexes.items;
 }
 
+/// The table that a statement describes, without its pages and its foreign keys, which need other
+/// tables (`foreign_key.zig`).
+pub fn tableFromAst(
+    arena: Allocator,
+    stmt: *const ast.CreateTableStmt,
+) error{ OutOfMemory, ColumnNotFound }!TableInfo {
+    const columns = try arena.alloc(ColumnInfo, stmt.columns.len);
+    for (stmt.columns, columns) |*definition, *column| column.* = .fromAst(definition);
+    const constraints = try tableConstraints(arena, stmt);
+    for (constraints) |constraint| {
+        if (constraint != .primary_key) continue;
+        for (constraint.primary_key) |name| {
+            const place = placeOf(columns, name) orelse return error.ColumnNotFound;
+            columns[place].flags.not_null = true;
+        }
+    }
+    return .{
+        .name = stmt.name,
+        .columns = columns,
+        .table_constraints = constraints,
+        .indexes = try constraintIndexes(arena, columns, constraints),
+    };
+}
+
+fn tableConstraints(
+    arena: Allocator,
+    stmt: *const ast.CreateTableStmt,
+) Allocator.Error![]const TableConstraintInfo {
+    var constraints: std.ArrayList(TableConstraintInfo) = .empty;
+    for (stmt.table_constraints) |constraint| switch (constraint) {
+        .primary_key => |key| try constraints.append(arena, .{ .primary_key = key.columns }),
+        .unique => |unique| try constraints.append(arena, .{ .unique = unique.columns }),
+        .check => |check| try constraints.append(arena, .{ .check = check.sql }),
+        .foreign_key => {},
+    };
+    for (stmt.columns) |*definition| {
+        try constraints.appendSlice(arena, try moreChecks(arena, definition));
+    }
+    return constraints.items;
+}
+
 fn placeOf(columns: []const ColumnInfo, name: []const u8) ?u16 {
     for (columns, 0..) |column, place| {
         if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(place);
@@ -398,6 +459,8 @@ pub const TableInfo = struct {
     data_root_page_id: u32 = 0,
     /// Secondary indexes on this table.
     indexes: []const IndexInfo = &.{},
+    /// The names of the tables with a foreign key to this one. It can be one of them itself.
+    children: []const []const u8 = &.{},
 
     /// The place of a column.
     pub fn columnIndex(self: *const TableInfo, name: []const u8) ?u16 {
@@ -410,6 +473,7 @@ pub const TableInfo = struct {
         allocator.free(self.indexes);
         for (self.table_constraints) |*constraint| constraint.deinit(allocator);
         allocator.free(self.table_constraints);
+        freeNames(allocator, self.children);
         for (self.columns) |col| {
             allocator.free(col.name);
             if (col.generated_expr.len > 0) allocator.free(col.generated_expr);
@@ -593,50 +657,19 @@ pub const Catalog = struct {
         for (table.columns) |*column| try self.storeColumnEntries(table.name, column);
     }
 
-    /// Create a table from an AST CreateTableStmt.
+    /// Create a table from an AST CreateTableStmt, without its foreign keys.
     pub fn createTableFromAst(self: *Catalog, stmt: *const ast.CreateTableStmt) !void {
         if (stmt.if_not_exists and try self.tableExists(stmt.name)) return;
         var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
 
-        const columns = try arena.alloc(ColumnInfo, stmt.columns.len);
-        for (stmt.columns, columns) |*definition, *column| column.* = .fromAst(definition);
-        const constraints = try tableConstraints(arena, stmt);
-        for (constraints) |constraint| switch (constraint) {
-            .primary_key => |names| for (names) |name| {
-                const place = placeOf(columns, name) orelse return CatalogError.ColumnNotFound;
-                columns[place].flags.not_null = true;
-            },
-            else => {},
-        };
-        const data_root_page_id = try BTree.create(self.pool);
-        const indexes = try constraintIndexes(arena, columns, constraints);
+        const planned = try tableFromAst(arena_state.allocator(), stmt);
+        const indexes = try arena_state.allocator().dupe(IndexInfo, planned.indexes);
+        var table = planned;
+        table.data_root_page_id = try BTree.create(self.pool);
         for (indexes) |*index| index.root_page_id = try BTree.create(self.pool);
-        try self.addTable(&.{
-            .name = stmt.name,
-            .columns = columns,
-            .table_constraints = constraints,
-            .data_root_page_id = data_root_page_id,
-            .indexes = indexes,
-        });
-    }
-
-    fn tableConstraints(
-        arena: Allocator,
-        stmt: *const ast.CreateTableStmt,
-    ) Allocator.Error![]const TableConstraintInfo {
-        var constraints: std.ArrayList(TableConstraintInfo) = .empty;
-        for (stmt.table_constraints) |constraint| switch (constraint) {
-            .primary_key => |key| try constraints.append(arena, .{ .primary_key = key.columns }),
-            .unique => |unique| try constraints.append(arena, .{ .unique = unique.columns }),
-            .check => |check| try constraints.append(arena, .{ .check = check.sql }),
-            .foreign_key => {},
-        };
-        for (stmt.columns) |*definition| {
-            try constraints.appendSlice(arena, try moreChecks(arena, definition));
-        }
-        return constraints.items;
+        table.indexes = indexes;
+        try self.addTable(&table);
     }
 
     /// Drop a table from the catalog.
@@ -8129,8 +8162,9 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
         },
         .{ .column_name = "v", .column_index = 1, .root_page_id = 5, .index_type = .hash },
     };
-    // A record of today has a mark before the indexes. Each index has the count of its other
-    // columns behind its first one, and a byte more at its end.
+    // A record of today has a mark before the indexes, and the names of other tables after them.
+    // Each index has the count of its other columns behind its first one, and a byte more at its
+    // end.
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(allocator);
     const without_indexes = try table_record.write(allocator, &.{
@@ -8141,7 +8175,7 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
         .data_root_page_id = 2,
     });
     defer allocator.free(without_indexes);
-    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 5]);
+    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 7]);
     try data.appendSlice(allocator, &.{ indexes.len, 0 });
     for (indexes) |index| {
         const table = try table_record.write(allocator, &.{
@@ -8152,7 +8186,7 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
             .data_root_page_id = 2,
         });
         defer allocator.free(table);
-        const today = table[without_indexes.len..];
+        const today = table[without_indexes.len - 2 .. table.len - 2];
         const count_at = 2 + index.index_name.len + 2 + index.column_name.len + 2;
         try data.appendSlice(allocator, today[0..count_at]);
         try data.appendSlice(allocator, today[count_at + 2 .. today.len - 1]);

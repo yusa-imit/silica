@@ -1939,34 +1939,44 @@ pub const Parser = struct {
             return .{ .check = .{ .expr = expr, .sql = self.source[expr_start..expr_end] } };
         }
 
-        if (self.match(.kw_references)) {
-            const table = try self.expectIdentifier();
-            var column: ?[]const u8 = null;
-            if (self.match(.left_paren)) {
-                column = try self.expectIdentifier();
-                _ = try self.expect(.right_paren);
-            }
-            var on_delete: ?ast.ForeignKeyAction = null;
-            var on_update: ?ast.ForeignKeyAction = null;
-            while (self.match(.kw_on)) {
-                if (self.match(.kw_delete)) {
-                    on_delete = try self.parseForeignKeyAction();
-                } else if (self.match(.kw_update)) {
-                    on_update = try self.parseForeignKeyAction();
-                } else {
-                    try self.addError(self.peek(), "expected DELETE or UPDATE after ON");
-                    return error.ParseFailed;
-                }
-            }
-            return .{ .foreign_key = .{
-                .table = table,
-                .column = column,
-                .on_delete = on_delete,
-                .on_update = on_update,
-            } };
-        }
+        if (self.match(.kw_references)) return .{ .foreign_key = try self.parseReferences() };
 
         try self.addError(self.peek(), "expected column constraint");
+        return error.ParseFailed;
+    }
+
+    /// What follows FOREIGN.
+    fn parseForeignKey(self: *Parser) Error!ast.ForeignKey {
+        _ = try self.expect(.kw_key);
+        const columns = try self.parseKeyColumns();
+        _ = try self.expect(.kw_references);
+        return .{ .columns = columns, .references = try self.parseReferences() };
+    }
+
+    fn parseReferences(self: *Parser) Error!ast.References {
+        var references: ast.References = .{ .table = try self.expectIdentifier() };
+        references.columns = try self.parseColumnNames() orelse &.{};
+        var has_on_delete = false;
+        var has_on_update = false;
+        while (self.match(.kw_on)) {
+            if (!has_on_delete and self.match(.kw_delete)) {
+                has_on_delete = true;
+                references.on_delete = try self.parseForeignKeyAction();
+            } else if (!has_on_update and self.match(.kw_update)) {
+                has_on_update = true;
+                references.on_update = try self.parseForeignKeyAction();
+            } else {
+                try self.addError(self.peek(), "expected DELETE or UPDATE after ON");
+                return error.ParseFailed;
+            }
+        }
+        return references;
+    }
+
+    /// Like `parseColumnNames`, but the names have to be there.
+    fn parseKeyColumns(self: *Parser) Error![]const []const u8 {
+        if (try self.parseColumnNames()) |names| return names;
+        try self.addError(self.peek(), "expected '('");
         return error.ParseFailed;
     }
 
@@ -1988,37 +1998,17 @@ pub const Parser = struct {
     }
 
     fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
-        const a = self.alloc();
-
         if (self.match(.kw_constraint)) {
             _ = try self.expectIdentifier();
         }
 
         if (self.match(.kw_primary)) {
             _ = try self.expect(.kw_key);
-            _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-            return .{ .primary_key = .{
-                .columns = cols.toOwnedSlice(a) catch return error.OutOfMemory,
-            } };
+            return .{ .primary_key = .{ .columns = try self.parseKeyColumns() } };
         }
 
         if (self.match(.kw_unique)) {
-            _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-            return .{ .unique = .{
-                .columns = cols.toOwnedSlice(a) catch return error.OutOfMemory,
-            } };
+            return .{ .unique = .{ .columns = try self.parseKeyColumns() } };
         }
 
         if (self.match(.kw_check)) {
@@ -2030,43 +2020,7 @@ pub const Parser = struct {
             return .{ .check = .{ .expr = expr, .sql = self.source[expr_start..expr_end] } };
         }
 
-        if (self.match(.kw_foreign)) {
-            _ = try self.expect(.kw_key);
-            _ = try self.expect(.left_paren);
-            var cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-            _ = try self.expect(.kw_references);
-            const ref_table = try self.expectIdentifier();
-            _ = try self.expect(.left_paren);
-            var ref_cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                ref_cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.right_paren);
-
-            var on_delete: ?ast.ForeignKeyAction = null;
-            var on_update: ?ast.ForeignKeyAction = null;
-            while (self.match(.kw_on)) {
-                if (self.match(.kw_delete)) {
-                    on_delete = try self.parseForeignKeyAction();
-                } else if (self.match(.kw_update)) {
-                    on_update = try self.parseForeignKeyAction();
-                }
-            }
-
-            return .{ .foreign_key = .{
-                .columns = cols.toOwnedSlice(a) catch return error.OutOfMemory,
-                .ref_table = ref_table,
-                .ref_columns = ref_cols.toOwnedSlice(a) catch return error.OutOfMemory,
-                .on_delete = on_delete,
-                .on_update = on_update,
-            } };
-        }
+        if (self.match(.kw_foreign)) return .{ .foreign_key = try self.parseForeignKey() };
 
         try self.addError(self.peek(), "expected table constraint");
         return error.ParseFailed;
@@ -2726,12 +2680,26 @@ pub const Parser = struct {
         };
     }
 
+    /// The other constraints cannot be added later yet.
+    fn parseAddConstraint(self: *Parser, table_name: []const u8) Error!ast.Stmt {
+        if (self.match(.kw_constraint)) _ = try self.expectIdentifier();
+        _ = try self.expect(.kw_foreign);
+        const foreign_key = try self.parseForeignKey();
+        return .{ .alter_table = .{
+            .table_name = table_name,
+            .action = .{ .add_foreign_key = foreign_key },
+        } };
+    }
+
     fn parseAlterTable(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_table);
         const table_name = try self.expectIdentifier();
 
         // Check for structural mutations (ADD/DROP/RENAME COLUMN)
         if (self.match(.kw_add)) {
+            if (self.check(.kw_constraint) or self.check(.kw_foreign)) {
+                return self.parseAddConstraint(table_name);
+            }
             // Optional COLUMN keyword
             _ = self.match(.kw_column);
             const if_not_exists = self.match(.kw_if);
@@ -4943,8 +4911,9 @@ test "parse CREATE TABLE with FOREIGN KEY" {
     const ct = r.stmt.create_table;
     const fk = ct.columns[1].constraints[0].foreign_key;
     try std.testing.expectEqualStrings("users", fk.table);
-    try std.testing.expectEqualStrings("id", fk.column.?);
-    try std.testing.expectEqual(ast.ForeignKeyAction.cascade, fk.on_delete.?);
+    try std.testing.expectEqualStrings("id", fk.columns[0]);
+    try std.testing.expectEqual(ast.ForeignKeyAction.cascade, fk.on_delete);
+    try std.testing.expectEqual(ast.ForeignKeyAction.no_action, fk.on_update);
 }
 
 // ── DROP tests ──────────────────────────

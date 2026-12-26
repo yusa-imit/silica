@@ -43,7 +43,8 @@ CREATE TABLE table_name (
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
   without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
 - `GENERATED ALWAYS AS (expression) STORED` — Computed from the columns that are not generated
-- `REFERENCES table(column)` — Foreign key
+- `REFERENCES table [(column)] [ON DELETE action] [ON UPDATE action]` — The value has to be in this
+  column of a row of the other table, see "Foreign keys"
 
 **Table constraints:**
 - `PRIMARY KEY (col1, col2, ...)` — No two rows have the same values in all of these columns, and none
@@ -51,7 +52,33 @@ CREATE TABLE table_name (
 - `UNIQUE (col1, col2, ...)` — No two rows have the same values in all of these columns. A row with
   NULL in one of them is like no other row.
 - `CHECK (expression)` — Table-level check
-- `FOREIGN KEY (col) REFERENCES table(col) [ON DELETE CASCADE|SET NULL|RESTRICT] [ON UPDATE CASCADE|SET NULL|RESTRICT]`
+- `FOREIGN KEY (col1, ...) REFERENCES table [(col1, ...)] [ON DELETE action] [ON UPDATE action]` — The
+  same for several columns together
+
+**Foreign keys:**
+
+A row names a row of another table, or of its own one. The columns that it names have to be the PRIMARY
+KEY, UNIQUE, or those of a unique index. Without a list of them it is the PRIMARY KEY. A row with NULL
+in one of its columns names none. The types have to be the same, or wider in the other table: an
+INTEGER can name a NUMERIC or a REAL, and a DATE a TIMESTAMP.
+
+What happens to the rows that name a row, if it is deleted or gets another key:
+
+| Action | |
+|---|---|
+| `NO ACTION` | An error, unless another row has the key at the end of the statement. The default. |
+| `RESTRICT` | An error |
+| `CASCADE` | They are deleted too, or get the new key |
+| `SET NULL` | Their columns get NULL |
+| `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
+
+All is checked at the end of a statement, so a row can name one that the same statement writes. In
+the file of a COPY, a row can only name one that comes before it. `DEFERRABLE` and `MATCH FULL` are not supported. An action fires the triggers of the other table, and
+row security does not hold it back.
+
+An action looks for the rows that name a row. Make an index on the columns of a foreign key if the
+table is large: there is none by itself, and without one, each deleted row costs a look at the whole
+table.
 
 **Examples:**
 ```sql
@@ -80,6 +107,10 @@ ALTER TABLE table_name
     ADD COLUMN column_name data_type [constraints];
 
 ALTER TABLE table_name
+    ADD [CONSTRAINT name] FOREIGN KEY (column_name, ...) REFERENCES other_table [(column_name, ...)]
+        [ON DELETE action] [ON UPDATE action];
+
+ALTER TABLE table_name
     DROP COLUMN column_name;
 
 ALTER TABLE table_name
@@ -96,7 +127,8 @@ ALTER TABLE table_name
 ```
 
 `ADD COLUMN` with a constraint or a DEFAULT and `DROP COLUMN` write all rows again. A ROLLBACK does
-not take ALTER TABLE back.
+not take ALTER TABLE back. A column that a foreign key names cannot be dropped. If a column of a
+foreign key goes, the foreign key goes with it.
 
 **Examples:**
 ```sql
@@ -109,14 +141,16 @@ ALTER TABLE users RENAME COLUMN username TO login;
 ### DROP TABLE
 
 ```sql
-DROP TABLE [IF EXISTS] table_name [CASCADE];
+DROP TABLE [IF EXISTS] table_name;
 ```
+
+It is an error if another table has a foreign key to this one. The same goes for `TRUNCATE`, unless it
+names both tables, and for the unique index that a foreign key needs.
 
 **Examples:**
 ```sql
 DROP TABLE temp_data;
 DROP TABLE IF EXISTS old_table;
-DROP TABLE users CASCADE;  -- Also drop dependent views/triggers
 ```
 
 ### CREATE INDEX
