@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const table_record = @import("table_record.zig");
 const engine = @import("engine.zig");
 const tokenizer = @import("tokenizer.zig");
 const Value = @import("executor.zig").Value;
@@ -108,14 +109,12 @@ pub const Dump = struct {
             try self.out.writeAll(if (number < count) ",\n" else "\n");
         }
         for (table.table_constraints, table.columns.len + 1..) |constraint, number| {
-            const names = switch (constraint) {
-                .primary_key, .unique => |names| names,
-            };
-            try self.out.writeAll(switch (constraint) {
-                .primary_key => "  PRIMARY KEY ",
-                .unique => "  UNIQUE ",
-            });
-            try self.writeNames(names);
+            switch (constraint) {
+                .primary_key => try self.out.writeAll("  PRIMARY KEY "),
+                .unique => try self.out.writeAll("  UNIQUE "),
+                .check => |sql| try self.writeExpression("  CHECK (", sql, ")"),
+            }
+            if (constraint.keyColumns()) |names| try self.writeNames(names);
             try self.out.writeAll(if (number < count) ",\n" else "\n");
         }
         try self.out.writeAll(");\n");
@@ -206,7 +205,9 @@ pub const Dump = struct {
                 try self.writeUpper(@tagName(index.index_type));
             }
             try self.out.writeAll(" ");
-            try self.writeNames(&.{index.column_name});
+            const names = try self.arena.allocator().alloc([]const u8, index.columnCount());
+            for (names, 0..) |*name, i| name.* = table.columns[index.columnAt(i)].name;
+            try self.writeNames(names);
             if (index.included_columns.len > 0) {
                 try self.out.writeAll(" INCLUDE ");
                 try self.writeNames(index.included_columns);
@@ -694,8 +695,8 @@ fn expectSameCatalog(a: *Database, b: *Database) !void {
                 try testing.expectEqualStrings(entry_a.value, entry_b.value);
                 continue;
             }
-            var table_a = try catalog.deserializeTable(arena, entry_a.name, entry_a.value);
-            var table_b = try catalog.deserializeTable(arena, entry_b.name, entry_b.value);
+            var table_a = try table_record.read(arena, entry_a.name, entry_a.value);
+            var table_b = try table_record.read(arena, entry_b.name, entry_b.value);
             for ([_]*TableInfo{ &table_a, &table_b }) |table| {
                 table.data_root_page_id = 0;
                 const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
@@ -722,6 +723,17 @@ fn expectRoundTrip(statements: []const u8) !void {
     const text_of_copy = try dumpText(&copy);
     defer testing.allocator.free(text_of_copy);
     try testing.expectEqualStrings(text, text_of_copy);
+}
+
+test "a dump makes constraints and indexes of several columns again" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (a INTEGER CHECK (a > 0) CHECK (a < 9), b TEXT UNIQUE, c DATE,
+        \\  PRIMARY KEY (c, a), UNIQUE (b, c), CHECK (a <> 5 OR b LIKE 'it''s%'));
+        \\CREATE INDEX by_b ON t (b, a) INCLUDE (c);
+        \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
+        \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
+        \\
+    );
 }
 
 test "a dump makes values of all types again" {

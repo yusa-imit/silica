@@ -428,8 +428,7 @@ pub const Optimizer = struct {
             if (idx.state != .valid) continue;
             // Use effectiveScanColumns to filter to only the columns actually needed
             const eff_cols = self.effectiveScanColumns(scan);
-            const covers = indexCoversColumns(eff_cols, idx.column_name, idx.included_columns);
-            if (idx.isCovering() and covers and eff_cols.len > 0) {
+            if (idx.isCovering() and eff_cols.len > 0 and isCovered(&table_info, &idx, eff_cols)) {
                 return self.createNode(.{
                     .scan = .{
                         .table = scan.table,
@@ -693,24 +692,18 @@ pub const Optimizer = struct {
 
 // ── Free Functions ─────────────────────────
 
-/// Returns true if all columns in scan_cols are covered by an index defined
-/// by key_column and included_cols. Case-insensitive column name matching.
-/// Empty scan_cols is vacuously true (no columns to fetch means no heap access needed).
-pub fn indexCoversColumns(
-    scan_cols: []const planner_mod.ColumnRef,
-    key_column: []const u8,
-    included_cols: []const []const u8,
+/// Whether the entries of an index have all these columns of its table.
+pub fn isCovered(
+    table: *const catalog_mod.TableInfo,
+    index: *const catalog_mod.IndexInfo,
+    columns: []const planner_mod.ColumnRef,
 ) bool {
-    for (scan_cols) |col| {
-        if (std.ascii.eqlIgnoreCase(col.column, key_column)) continue;
-        var found = false;
-        for (included_cols) |incl| {
-            if (std.ascii.eqlIgnoreCase(col.column, incl)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
+    for (columns) |column| {
+        const place = table.columnIndex(column.column) orelse return false;
+        if (index.hasColumn(place)) continue;
+        for (index.included_columns) |name| {
+            if (std.ascii.eqlIgnoreCase(column.column, name)) break;
+        } else return false;
     }
     return true;
 }
@@ -2413,119 +2406,40 @@ test "optimize sort with empty order by" {
     }
 }
 
-test "detect index-only scan when all columns are covered" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    // SELECT name, email FROM users
-    // Index: CREATE INDEX idx_name ON users (name) INCLUDE (email)
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "users", .column = "name" },
-        .{ .table = "users", .column = "email" },
+test "an index covers its columns and the included ones" {
+    var columns: [5]catalog_mod.ColumnInfo = undefined;
+    for (&columns, [_][]const u8{ "a", "b", "c", "d", "e" }) |*column, name| {
+        column.* = .{ .name = name, .column_type = .integer, .flags = .{} };
+    }
+    const index: catalog_mod.IndexInfo = .{
+        .column_name = "b",
+        .column_index = 1,
+        .other_columns = &.{0},
+        .included_columns = &.{ "d", "e" },
+        .root_page_id = 3,
     };
-    const included = [_][]const u8{"email"};
-
-    const result = indexCoversColumns(&scan_cols, "name", &included);
-    try testing.expect(result);
-}
-
-test "no index-only scan when columns are not covered" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    // SELECT name, created_at FROM users
-    // Index: CREATE INDEX idx_name ON users (name) INCLUDE (email)
-    // created_at is NOT in index
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "users", .column = "name" },
-        .{ .table = "users", .column = "created_at" },
+    const table: catalog_mod.TableInfo = .{
+        .name = "t",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &.{index},
+        .data_root_page_id = 2,
     };
-    const included = [_][]const u8{"email"};
-
-    const result = indexCoversColumns(&scan_cols, "name", &included);
-    try testing.expect(!result);
-}
-
-test "index-only scan with indexed column only" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    // SELECT name FROM users
-    // Index: CREATE INDEX idx_name ON users (name) with no INCLUDE
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "users", .column = "name" },
-    };
-    const included = [_][]const u8{};
-
-    const result = indexCoversColumns(&scan_cols, "name", &included);
-    try testing.expect(result);
-}
-
-test "index-only scan with multiple included columns" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    // SELECT user_id, total, status FROM orders
-    // Index: CREATE INDEX idx_orders ON orders (user_id) INCLUDE (total, status)
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "orders", .column = "user_id" },
-        .{ .table = "orders", .column = "total" },
-        .{ .table = "orders", .column = "status" },
-    };
-    const included = [_][]const u8{ "total", "status" };
-
-    const result = indexCoversColumns(&scan_cols, "user_id", &included);
-    try testing.expect(result);
-}
-
-test "index-only: empty scan columns always covered" {
-    // Empty scan_cols is vacuously covered
-    const scan_cols = [_]planner_mod.ColumnRef{};
-    const included = [_][]const u8{};
-
-    const result = indexCoversColumns(&scan_cols, "id", &included);
-    try testing.expect(result);
-}
-
-test "index-only: case-insensitive column matching" {
-    // SELECT Name FROM users (different case)
-    // Index: CREATE INDEX idx_name ON users (name) (lowercase key)
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "users", .column = "Name" },
-    };
-    const included = [_][]const u8{};
-
-    const result = indexCoversColumns(&scan_cols, "name", &included);
-    try testing.expect(result);
-}
-
-test "index-only: multiple scan columns one not covered" {
-    // SELECT a, b, c FROM t; only a and b in index, c is not
-    // Index: CREATE INDEX idx_t ON t (a) INCLUDE (b)
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "t", .column = "a" },
-        .{ .table = "t", .column = "b" },
-        .{ .table = "t", .column = "c" },
-    };
-    const included = [_][]const u8{"b"};
-
-    const result = indexCoversColumns(&scan_cols, "a", &included);
-    try testing.expect(!result);
-}
-
-test "index-only: key column plus INCLUDE plus extra column" {
-    // SELECT a, b, c, d FROM t; only a, b, c in index, d is not
-    // Index: CREATE INDEX idx_t ON t (a) INCLUDE (b, c)
-    const scan_cols = [_]planner_mod.ColumnRef{
-        .{ .table = "t", .column = "a" },
-        .{ .table = "t", .column = "b" },
-        .{ .table = "t", .column = "c" },
-        .{ .table = "t", .column = "d" },
-    };
-    const included = [_][]const u8{ "b", "c" };
-
-    const result = indexCoversColumns(&scan_cols, "a", &included);
-    try testing.expect(!result);
+    const Case = struct { []const []const u8, bool };
+    for ([_]Case{
+        .{ &.{}, true },
+        .{ &.{"b"}, true },
+        .{ &.{ "A", "e", "B", "d" }, true },
+        .{ &.{"c"}, false },
+        .{ &.{ "a", "b", "c", "d" }, false },
+        .{ &.{"x"}, false },
+    }) |case| {
+        var refs: [4]planner_mod.ColumnRef = undefined;
+        for (refs[0..case[0].len], case[0]) |*ref, name| {
+            ref.* = .{ .table = "t", .column = name };
+        }
+        try testing.expectEqual(case[1], isCovered(&table, &index, refs[0..case[0].len]));
+    }
 }
 
 test "index-only scan optimization: collectRequiredColumns filters scan columns" {
@@ -2538,7 +2452,7 @@ test "index-only scan optimization: collectRequiredColumns filters scan columns"
     // Before: Scan would request all 3 columns, which aren't in the index → no
     // index-only scan even though only 2 are needed.
     // After: collectRequiredColumns identifies only (id, name) needed, passes this
-    // to indexCoversColumns → returns true → index_only=true possible.
+    // to isCovered → returns true → index_only=true possible.
 
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();

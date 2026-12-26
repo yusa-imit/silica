@@ -1,26 +1,8 @@
 //! Schema Catalog — in-memory schema table backed by B+Tree on Page 1.
 //!
 //! The schema catalog stores table metadata (table name, column definitions,
-//! constraints) in a B+Tree rooted at SCHEMA_ROOT_PAGE_ID (page 1).
-//!
-//! Serialization format for table entries:
-//!   [column_count: u16]
-//!   for each column:
-//!     [name_len: u16][name_bytes...][type_tag: u8][constraint_flags: u8]
-//!   [table_constraint_count: u16]
-//!   for each table constraint:
-//!     [constraint_type: u8][payload...]
-//!
-//! Column constraint flags (bitfield):
-//!   bit 0: PRIMARY KEY
-//!   bit 1: NOT NULL
-//!   bit 2: UNIQUE
-//!   bit 3: AUTOINCREMENT
-//!   bit 4: HAS DEFAULT (default value stored separately)
-//!
-//! Table constraint types:
-//!   0x01: PRIMARY KEY (composite)
-//!   0x02: UNIQUE (composite)
+//! constraints) in a B+Tree rooted at SCHEMA_ROOT_PAGE_ID (page 1). `table_record.zig` has the
+//! format of an entry.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +11,7 @@ const buffer_pool_mod = @import("../storage/buffer_pool.zig");
 const page_mod = @import("../storage/page.zig");
 const ast = @import("ast.zig");
 const stats_mod = @import("stats.zig");
+const table_record = @import("table_record.zig");
 const mvcc_mod = @import("../tx/mvcc.zig");
 
 const BTree = btree_mod.BTree;
@@ -246,7 +229,10 @@ pub const ColumnInfo = struct {
             .generated_expr = definition.generated_expr_sql orelse "",
         };
         for (definition.constraints) |constraint| switch (constraint) {
-            .check => |check| column.check_expr = check.sql,
+            // See `moreChecks`.
+            .check => |check| if (column.check_expr.len == 0) {
+                column.check_expr = check.sql;
+            },
             .default => |default| column.default_expr = default.sql,
             else => {},
         };
@@ -254,20 +240,42 @@ pub const ColumnInfo = struct {
     }
 };
 
-/// Composite table-level constraint stored in the catalog.
+/// A constraint that does not belong to one column.
 pub const TableConstraintInfo = union(enum) {
     primary_key: []const []const u8,
     unique: []const []const u8,
+    /// The condition as SQL.
+    check: []const u8,
+
+    /// The columns whose values may be in one row only.
+    pub fn keyColumns(self: TableConstraintInfo) ?[]const []const u8 {
+        return switch (self) {
+            .primary_key, .unique => |names| names,
+            .check => null,
+        };
+    }
+
+    pub fn deinit(self: *const TableConstraintInfo, gpa: Allocator) void {
+        switch (self.*) {
+            .primary_key, .unique => |names| {
+                for (names) |name| gpa.free(name);
+                gpa.free(names);
+            },
+            .check => |sql| gpa.free(sql),
+        }
+    }
 };
 
 /// Metadata for a secondary index on a table column.
 pub const IndexInfo = struct {
     /// Name of the index.
     index_name: []const u8 = "",
-    /// Name of the indexed column.
+    /// Name of the indexed column, or of the first of them.
     column_name: []const u8,
     /// Column index in the table's column list.
     column_index: u16,
+    /// The places of the other columns, in the order in which the index has them.
+    other_columns: []const u16 = &.{},
     /// B+Tree root page ID for this index (maps column_value → row_key).
     root_page_id: u32,
     /// Non-indexed columns included in the index for covering (index-only) scans
@@ -292,7 +300,94 @@ pub const IndexInfo = struct {
     pub fn isCovering(self: *const IndexInfo) bool {
         return self.hasRowEntries() and self.included_columns.len > 0;
     }
+
+    pub fn columnCount(self: *const IndexInfo) usize {
+        return 1 + self.other_columns.len;
+    }
+
+    /// The place in the table of a column of the index.
+    pub fn columnAt(self: *const IndexInfo, i: usize) u16 {
+        return if (i == 0) self.column_index else self.other_columns[i - 1];
+    }
+
+    /// Whether the index has this column of the table.
+    pub fn hasColumn(self: *const IndexInfo, place: u16) bool {
+        return self.column_index == place or
+            std.mem.findScalar(u16, self.other_columns, place) != null;
+    }
+
+    /// Whether the index has these columns and no others, in any order.
+    pub fn hasColumns(self: *const IndexInfo, places: []const u16) bool {
+        if (places.len != self.columnCount()) return false;
+        for (places) |place| if (!self.hasColumn(place)) return false;
+        return true;
+    }
+
+    pub fn deinit(self: *const IndexInfo, gpa: Allocator) void {
+        gpa.free(self.index_name);
+        gpa.free(self.column_name);
+        gpa.free(self.other_columns);
+        for (self.included_columns) |name| gpa.free(name);
+        gpa.free(self.included_columns);
+    }
 };
+
+/// A column keeps one CHECK. These are the others of its definition, as constraints of the table.
+pub fn moreChecks(
+    arena: Allocator,
+    definition: *const ast.ColumnDef,
+) Allocator.Error![]const TableConstraintInfo {
+    var checks: std.ArrayList(TableConstraintInfo) = .empty;
+    for (definition.constraints) |constraint| {
+        if (constraint == .check) try checks.append(arena, .{ .check = constraint.check.sql });
+    }
+    return if (checks.items.len > 1) checks.items[1..] else &.{};
+}
+
+/// The indexes that PRIMARY KEY and UNIQUE need, without their pages. They have no names. There is
+/// one for each set of columns, however often the definition says it.
+pub fn constraintIndexes(
+    arena: Allocator,
+    columns: []const ColumnInfo,
+    constraints: []const TableConstraintInfo,
+) error{ OutOfMemory, ColumnNotFound }![]IndexInfo {
+    var indexes: std.ArrayList(IndexInfo) = .empty;
+    for (columns, 0..) |column, place| {
+        if (!column.flags.primary_key and !column.flags.unique) continue;
+        try indexes.append(arena, .{
+            .column_name = column.name,
+            .column_index = @intCast(place),
+            .root_page_id = 0,
+            .is_unique = true,
+        });
+    }
+    for (constraints) |constraint| {
+        const names = constraint.keyColumns() orelse continue;
+        const places = try arena.alloc(u16, names.len);
+        for (places, names) |*place, name| {
+            place.* = placeOf(columns, name) orelse return error.ColumnNotFound;
+        }
+        const is_there = for (indexes.items) |*index| {
+            if (index.hasColumns(places)) break true;
+        } else false;
+        if (is_there) continue;
+        try indexes.append(arena, .{
+            .column_name = columns[places[0]].name,
+            .column_index = places[0],
+            .other_columns = places[1..],
+            .root_page_id = 0,
+            .is_unique = true,
+        });
+    }
+    return indexes.items;
+}
+
+fn placeOf(columns: []const ColumnInfo, name: []const u8) ?u16 {
+    for (columns, 0..) |column, place| {
+        if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(place);
+    }
+    return null;
+}
 
 /// Complete table metadata.
 pub const TableInfo = struct {
@@ -306,33 +401,14 @@ pub const TableInfo = struct {
 
     /// The place of a column.
     pub fn columnIndex(self: *const TableInfo, name: []const u8) ?u16 {
-        for (self.columns, 0..) |column, i| {
-            if (std.ascii.eqlIgnoreCase(column.name, name)) return @intCast(i);
-        }
-        return null;
+        return placeOf(self.columns, name);
     }
 
     /// Free all heap-allocated memory owned by this TableInfo.
     pub fn deinit(self: *const TableInfo, allocator: Allocator) void {
-        for (self.indexes) |idx| {
-            if (idx.index_name.len > 0) allocator.free(idx.index_name);
-            allocator.free(idx.column_name);
-            for (idx.included_columns) |incl| allocator.free(incl);
-            allocator.free(idx.included_columns);
-        }
+        for (self.indexes) |*index| index.deinit(allocator);
         allocator.free(self.indexes);
-        for (self.table_constraints) |tc| {
-            switch (tc) {
-                .primary_key => |cols| {
-                    for (cols) |col_name| allocator.free(col_name);
-                    allocator.free(cols);
-                },
-                .unique => |cols| {
-                    for (cols) |col_name| allocator.free(col_name);
-                    allocator.free(cols);
-                },
-            }
-        }
+        for (self.table_constraints) |*constraint| constraint.deinit(allocator);
         allocator.free(self.table_constraints);
         for (self.columns) |col| {
             allocator.free(col.name);
@@ -344,7 +420,24 @@ pub const TableInfo = struct {
         allocator.free(self.name);
     }
 
-    /// Find an index for the given column name. Returns null if no index exists.
+    /// The names of the columns of an index, with a comma between them, for `{f}`.
+    pub fn indexColumns(self: *const TableInfo, index: *const IndexInfo) IndexColumns {
+        return .{ .table = self, .index = index };
+    }
+
+    const IndexColumns = struct {
+        table: *const TableInfo,
+        index: *const IndexInfo,
+
+        pub fn format(self: IndexColumns, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            for (0..self.index.columnCount()) |i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writer.writeAll(self.table.columns[self.index.columnAt(i)].name);
+            }
+        }
+    };
+
+    /// The first index whose first column has this name.
     pub fn findIndex(self: *const TableInfo, column_name: []const u8) ?IndexInfo {
         for (self.indexes) |idx| {
             if (std.ascii.eqlIgnoreCase(idx.column_name, column_name)) return idx;
@@ -352,437 +445,6 @@ pub const TableInfo = struct {
         return null;
     }
 };
-
-// ── Serialization ─────────────────────────
-
-/// Serialize a table definition into bytes for B+Tree storage.
-/// Format: [data_root_page_id: u32][column_count: u16][columns...]
-///         [table_constraint_count: u16][constraints...]
-///         [index_count: u16][indexes...]
-pub fn serializeTable(
-    allocator: Allocator,
-    columns: []const ColumnInfo,
-    table_constraints: []const TableConstraintInfo,
-    data_root_page_id: u32,
-) ![]u8 {
-    return serializeTableFull(allocator, columns, table_constraints, &.{}, data_root_page_id);
-}
-
-/// Compute the exact serialized byte size of a table definition.
-fn serializedTableSize(
-    columns: []const ColumnInfo,
-    table_constraints: []const TableConstraintInfo,
-    indexes: []const IndexInfo,
-) usize {
-    var size: usize = 4 + 2; // data_root_page_id: u32 + column_count: u16
-    for (columns) |col| {
-        size += 2 + col.name.len + 1 + 1; // name_len + name + type + flags
-    }
-    size += 2; // table_constraint_count: u16
-    for (table_constraints) |tc| {
-        size += 1; // constraint_type tag
-        switch (tc) {
-            .primary_key, .unique => |cols| {
-                size += 2; // column count
-                for (cols) |col_name| {
-                    size += 2 + col_name.len; // name_len + name
-                }
-            },
-        }
-    }
-    // Index info
-    size += 2; // index_count: u16
-    for (indexes) |idx| {
-        size += 2 + idx.index_name.len; // index_name_len + index_name
-        size += 2 + idx.column_name.len + 2 + 4; // name_len + name + col_index + root_page_id
-        size += 2; // is_unique + index_type
-        size += 1; // state: u8
-        size += 2; // included_count: u16
-        for (idx.included_columns) |included_col| {
-            size += 2 + included_col.len; // name_len + name
-        }
-        size += 1; // gin_opclass: u8
-        size += index_storage_size;
-    }
-    return size;
-}
-
-/// Serialize a table definition with index information.
-pub fn serializeTableFull(
-    allocator: Allocator,
-    columns: []const ColumnInfo,
-    table_constraints: []const TableConstraintInfo,
-    indexes: []const IndexInfo,
-    data_root_page_id: u32,
-) ![]u8 {
-    const size = serializedTableSize(columns, table_constraints, indexes);
-
-    const buf = try allocator.alloc(u8, size);
-    errdefer allocator.free(buf);
-
-    var pos: usize = 0;
-
-    // Data root page ID
-    std.mem.writeInt(u32, buf[pos..][0..4], data_root_page_id, .little);
-    pos += 4;
-
-    // Column count
-    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(columns.len), .little);
-    pos += 2;
-
-    // Columns
-    for (columns) |col| {
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(col.name.len), .little);
-        pos += 2;
-        @memcpy(buf[pos..][0..col.name.len], col.name);
-        pos += col.name.len;
-        buf[pos] = @backingInt(col.column_type);
-        pos += 1;
-        buf[pos] = @bitCast(col.flags);
-        pos += 1;
-    }
-
-    // Table constraints
-    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(table_constraints.len), .little);
-    pos += 2;
-
-    for (table_constraints) |tc| {
-        switch (tc) {
-            .primary_key => |cols| {
-                buf[pos] = 0x01;
-                pos += 1;
-                std.mem.writeInt(u16, buf[pos..][0..2], @intCast(cols.len), .little);
-                pos += 2;
-                for (cols) |col_name| {
-                    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(col_name.len), .little);
-                    pos += 2;
-                    @memcpy(buf[pos..][0..col_name.len], col_name);
-                    pos += col_name.len;
-                }
-            },
-            .unique => |cols| {
-                buf[pos] = 0x02;
-                pos += 1;
-                std.mem.writeInt(u16, buf[pos..][0..2], @intCast(cols.len), .little);
-                pos += 2;
-                for (cols) |col_name| {
-                    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(col_name.len), .little);
-                    pos += 2;
-                    @memcpy(buf[pos..][0..col_name.len], col_name);
-                    pos += col_name.len;
-                }
-            },
-        }
-    }
-
-    // Indexes
-    std.mem.writeInt(u16, buf[pos..][0..2], @intCast(indexes.len), .little);
-    pos += 2;
-    for (indexes) |idx| {
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(idx.index_name.len), .little);
-        pos += 2;
-        @memcpy(buf[pos..][0..idx.index_name.len], idx.index_name);
-        pos += idx.index_name.len;
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(idx.column_name.len), .little);
-        pos += 2;
-        @memcpy(buf[pos..][0..idx.column_name.len], idx.column_name);
-        pos += idx.column_name.len;
-        std.mem.writeInt(u16, buf[pos..][0..2], idx.column_index, .little);
-        pos += 2;
-        std.mem.writeInt(u32, buf[pos..][0..4], idx.root_page_id, .little);
-        pos += 4;
-        // is_unique and index_type
-        buf[pos] = if (idx.is_unique) @as(u8, 1) else @as(u8, 0);
-        pos += 1;
-        buf[pos] = @backingInt(idx.index_type);
-        pos += 1;
-        // state: building, valid, or invalid
-        buf[pos] = @backingInt(idx.state);
-        pos += 1;
-        // Included columns
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(idx.included_columns.len), .little);
-        pos += 2;
-        for (idx.included_columns) |included_col| {
-            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(included_col.len), .little);
-            pos += 2;
-            @memcpy(buf[pos..][0..included_col.len], included_col);
-            pos += included_col.len;
-        }
-        buf[pos] = @backingInt(idx.gin_opclass);
-        pos += 1;
-        @memset(buf[pos..][0..index_storage_size], 1);
-        pos += index_storage_size;
-    }
-
-    std.debug.assert(pos == size);
-    return buf;
-}
-
-/// Two bytes that told indexes with different entries apart, before all of them had the same.
-const index_storage_size = 2;
-
-/// What an index record ends with. Each version of the format has added something to its end, and
-/// the record does not say which one wrote it. v1.0.x ends with the included columns.
-const IndexFormat = enum(u8) {
-    root_page,
-    index_type,
-    state,
-    included_columns,
-    gin_opclass,
-    covering_storage,
-    composite_key,
-
-    fn has(self: IndexFormat, part: IndexFormat) bool {
-        return @backingInt(self) >= @backingInt(part);
-    }
-
-    /// Find the format in which `count` records fill `data` exactly.
-    fn detect(data: []const u8, count: usize) !IndexFormat {
-        var formats = std.mem.reverseIterator(std.enums.values(IndexFormat));
-        while (formats.next()) |format| {
-            var reader: std.Io.Reader = .fixed(data);
-            for (0..count) |_| {
-                format.skipRecord(&reader) catch break;
-            } else if (reader.end == data.len) return format;
-        }
-        return error.InvalidSchemaData;
-    }
-
-    fn skipRecord(self: IndexFormat, reader: *std.Io.Reader) !void {
-        try skipText(reader); // index_name
-        try skipText(reader); // column_name
-        _ = try reader.takeArray(2 + 4); // column_index, root_page_id
-        if (self.has(.index_type)) {
-            if (try reader.takeByte() > 1) return error.InvalidSchemaData; // is_unique
-            try skipEnum(IndexType, reader);
-        }
-        if (self.has(.state)) try skipEnum(IndexState, reader);
-        if (self.has(.included_columns)) {
-            const included_count = try reader.takeInt(u16, .little);
-            for (0..included_count) |_| try skipText(reader);
-        }
-        if (self.has(.gin_opclass)) try skipEnum(GinOpClass, reader);
-        if (self.has(.covering_storage)) {
-            if (try reader.takeByte() > 1) return error.InvalidSchemaData;
-        }
-        if (self.has(.composite_key)) {
-            if (try reader.takeByte() > 1) return error.InvalidSchemaData;
-        }
-    }
-
-    fn skipText(reader: *std.Io.Reader) !void {
-        _ = try reader.take(try reader.takeInt(u16, .little));
-    }
-
-    fn skipEnum(comptime Enum: type, reader: *std.Io.Reader) !void {
-        _ = std.enums.fromInt(Enum, try reader.takeByte()) orelse return error.InvalidSchemaData;
-    }
-};
-
-/// Deserialize a table definition from bytes stored in B+Tree.
-pub fn deserializeTable(allocator: Allocator, name: []const u8, data: []const u8) !TableInfo {
-    if (data.len < 6) return error.InvalidSchemaData; // 4 (page_id) + 2 (col_count)
-
-    var pos: usize = 0;
-
-    // Data root page ID
-    const data_root_page_id = std.mem.readInt(u32, data[pos..][0..4], .little);
-    pos += 4;
-
-    // Column count
-    const col_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-    pos += 2;
-
-    const columns = try allocator.alloc(ColumnInfo, col_count);
-    var cols_initialized: usize = 0;
-    errdefer {
-        for (columns[0..cols_initialized]) |col| allocator.free(col.name);
-        allocator.free(columns);
-    }
-
-    for (columns) |*col| {
-        if (pos + 4 > data.len) return error.InvalidSchemaData;
-        const name_len = std.mem.readInt(u16, data[pos..][0..2], .little);
-        pos += 2;
-        if (pos + name_len + 2 > data.len) return error.InvalidSchemaData;
-        col.name = try allocator.dupe(u8, data[pos..][0..name_len]);
-        pos += name_len;
-        col.column_type = @fromBackingInt(@intCast(data[pos]));
-        pos += 1;
-        col.flags = @bitCast(data[pos]);
-        pos += 1;
-        col.modifier = .{}; // Populated by getTable if needed
-        // `getTable` reads the expressions.
-        col.generated_expr = "";
-        col.check_expr = "";
-        col.default_expr = "";
-        cols_initialized += 1;
-    }
-
-    // Table constraints
-    if (pos + 2 > data.len) return error.InvalidSchemaData;
-    const tc_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-    pos += 2;
-
-    const table_constraints = try allocator.alloc(TableConstraintInfo, tc_count);
-    errdefer {
-        // Note: partial cleanup handled by caller via TableInfo.deinit
-        allocator.free(table_constraints);
-    }
-
-    var tcs_initialized: usize = 0;
-    _ = &tcs_initialized;
-
-    for (table_constraints) |*tc| {
-        if (pos + 1 > data.len) return error.InvalidSchemaData;
-        const tag = data[pos];
-        pos += 1;
-
-        switch (tag) {
-            0x01, 0x02 => {
-                if (pos + 2 > data.len) return error.InvalidSchemaData;
-                const num_cols = std.mem.readInt(u16, data[pos..][0..2], .little);
-                pos += 2;
-
-                const col_names = try allocator.alloc([]const u8, num_cols);
-                var names_init: usize = 0;
-                errdefer {
-                    for (col_names[0..names_init]) |cn| allocator.free(cn);
-                    allocator.free(col_names);
-                }
-
-                for (col_names) |*cn| {
-                    if (pos + 2 > data.len) return error.InvalidSchemaData;
-                    const cn_len = std.mem.readInt(u16, data[pos..][0..2], .little);
-                    pos += 2;
-                    if (pos + cn_len > data.len) return error.InvalidSchemaData;
-                    cn.* = try allocator.dupe(u8, data[pos..][0..cn_len]);
-                    pos += cn_len;
-                    names_init += 1;
-                }
-
-                if (tag == 0x01) {
-                    tc.* = .{ .primary_key = col_names };
-                } else {
-                    tc.* = .{ .unique = col_names };
-                }
-                tcs_initialized += 1;
-            },
-            else => return error.InvalidSchemaData,
-        }
-    }
-
-    // Indexes (optional — backward compatible with older format)
-    var indexes: []IndexInfo = &.{};
-    if (pos + 2 <= data.len) {
-        const idx_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-        pos += 2;
-
-        if (idx_count > 0) {
-            const format = try IndexFormat.detect(data[pos..], idx_count);
-            const idx_list = try allocator.alloc(IndexInfo, idx_count);
-            var idxs_initialized: usize = 0;
-            errdefer {
-                for (idx_list[0..idxs_initialized]) |idx| {
-                    if (idx.index_name.len > 0) allocator.free(idx.index_name);
-                    allocator.free(idx.column_name);
-                    for (idx.included_columns) |incl| allocator.free(incl);
-                    allocator.free(idx.included_columns);
-                }
-                allocator.free(idx_list);
-            }
-
-            for (idx_list) |*idx| {
-                if (pos + 2 > data.len) return error.InvalidSchemaData;
-                const iname_len = std.mem.readInt(u16, data[pos..][0..2], .little);
-                pos += 2;
-                if (pos + iname_len + 2 + 6 > data.len) return error.InvalidSchemaData;
-                idx.index_name = try allocator.dupe(u8, data[pos..][0..iname_len]);
-                pos += iname_len;
-                const cn_len = std.mem.readInt(u16, data[pos..][0..2], .little);
-                pos += 2;
-                if (pos + cn_len + 6 > data.len) return error.InvalidSchemaData;
-                idx.column_name = try allocator.dupe(u8, data[pos..][0..cn_len]);
-                pos += cn_len;
-                idx.column_index = std.mem.readInt(u16, data[pos..][0..2], .little);
-                pos += 2;
-                idx.root_page_id = std.mem.readInt(u32, data[pos..][0..4], .little);
-                pos += 4;
-
-                if (format.has(.index_type)) {
-                    idx.is_unique = data[pos] != 0;
-                    pos += 1;
-                    idx.index_type = @fromBackingInt(@intCast(data[pos]));
-                    pos += 1;
-                } else {
-                    idx.is_unique = false;
-                    idx.index_type = .btree;
-                }
-
-                // state: building, valid, or invalid
-                if (format.has(.state)) {
-                    idx.state = @fromBackingInt(@intCast(data[pos]));
-                    pos += 1;
-                } else {
-                    idx.state = .valid; // Backward compatibility: old DBs assume valid
-                }
-
-                if (format.has(.included_columns)) {
-                    const included_count = std.mem.readInt(u16, data[pos..][0..2], .little);
-                    pos += 2;
-
-                    if (included_count > 0) {
-                        const included_list = try allocator.alloc([]const u8, included_count);
-                        var included_init: usize = 0;
-                        errdefer {
-                            for (included_list[0..included_init]) |incl| allocator.free(incl);
-                            allocator.free(included_list);
-                        }
-
-                        for (included_list) |*incl| {
-                            if (pos + 2 > data.len) return error.InvalidSchemaData;
-                            const incl_len = std.mem.readInt(u16, data[pos..][0..2], .little);
-                            pos += 2;
-                            if (pos + incl_len > data.len) return error.InvalidSchemaData;
-                            incl.* = try allocator.dupe(u8, data[pos..][0..incl_len]);
-                            pos += incl_len;
-                            included_init += 1;
-                        }
-
-                        idx.included_columns = included_list;
-                    } else {
-                        idx.included_columns = &.{};
-                    }
-                } else {
-                    idx.included_columns = &.{};
-                }
-
-                if (format.has(.gin_opclass)) {
-                    idx.gin_opclass = @fromBackingInt(@intCast(data[pos]));
-                    pos += 1;
-                } else {
-                    idx.gin_opclass = .none; // Backward compat: old DBs have no native GIN
-                }
-
-                if (format.has(.covering_storage)) pos += 1;
-                if (format.has(.composite_key)) pos += 1;
-
-                idxs_initialized += 1;
-            }
-            indexes = idx_list;
-        }
-    }
-
-    const owned_name = try allocator.dupe(u8, name);
-
-    return .{
-        .name = owned_name,
-        .columns = columns,
-        .table_constraints = table_constraints,
-        .data_root_page_id = data_root_page_id,
-        .indexes = indexes,
-    };
-}
 
 // ── Schema Catalog ─────────────────────────
 
@@ -908,8 +570,6 @@ pub const Catalog = struct {
     }
 
     /// Create a new table in the catalog.
-    /// Returns error.TableAlreadyExists if a table with the same name exists.
-    /// `data_root_page_id` is the B+Tree root page for this table's row data.
     pub fn createTable(
         self: *Catalog,
         name: []const u8,
@@ -917,165 +577,66 @@ pub const Catalog = struct {
         table_constraints: []const TableConstraintInfo,
         data_root_page_id: u32,
     ) !void {
-        return self.createTableWithIndexes(
-            name,
-            columns,
-            table_constraints,
-            &.{},
-            data_root_page_id,
-        );
+        return self.addTable(&.{
+            .name = name,
+            .columns = columns,
+            .table_constraints = table_constraints,
+            .data_root_page_id = data_root_page_id,
+        });
     }
 
-    /// Create a new table in the catalog with secondary indexes.
-    pub fn createTableWithIndexes(
-        self: *Catalog,
-        name: []const u8,
-        columns: []const ColumnInfo,
-        table_constraints: []const TableConstraintInfo,
-        indexes: []const IndexInfo,
-        data_root_page_id: u32,
-    ) !void {
-        // Check if table already exists
-        const existing = try self.tree.get(self.allocator, name);
-        if (existing) |v| {
-            self.allocator.free(v);
-            return CatalogError.TableAlreadyExists;
-        }
-
-        // Serialize and store
-        const value = try serializeTableFull(
-            self.allocator,
-            columns,
-            table_constraints,
-            indexes,
-            data_root_page_id,
-        );
+    fn addTable(self: *Catalog, table: *const TableInfo) !void {
+        if (try self.tableExists(table.name)) return CatalogError.TableAlreadyExists;
+        const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
-
-        self.tree.insert(name, value) catch |err| {
-            return switch (err) {
-                error.DuplicateKey => CatalogError.TableAlreadyExists,
-                error.OutOfMemory => CatalogError.OutOfMemory,
-                else => err,
-            };
-        };
-        for (columns) |*column| try self.storeColumnEntries(name, column);
+        try self.tree.insert(table.name, value);
+        for (table.columns) |*column| try self.storeColumnEntries(table.name, column);
     }
 
     /// Create a table from an AST CreateTableStmt.
     pub fn createTableFromAst(self: *Catalog, stmt: *const ast.CreateTableStmt) !void {
-        // Check for IF NOT EXISTS
-        if (stmt.if_not_exists) {
-            const existing = try self.tree.get(self.allocator, stmt.name);
-            if (existing) |v| {
-                self.allocator.free(v);
-                return; // silently succeed
-            }
-        }
+        if (stmt.if_not_exists and try self.tableExists(stmt.name)) return;
+        var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
 
-        // Convert AST columns to ColumnInfo
-        const columns = try self.allocator.alloc(ColumnInfo, stmt.columns.len);
-        defer self.allocator.free(columns);
-
+        const columns = try arena.alloc(ColumnInfo, stmt.columns.len);
         for (stmt.columns, columns) |*definition, *column| column.* = .fromAst(definition);
+        const constraints = try tableConstraints(arena, stmt);
+        for (constraints) |constraint| switch (constraint) {
+            .primary_key => |names| for (names) |name| {
+                const place = placeOf(columns, name) orelse return CatalogError.ColumnNotFound;
+                columns[place].flags.not_null = true;
+            },
+            else => {},
+        };
+        const data_root_page_id = try BTree.create(self.pool);
+        const indexes = try constraintIndexes(arena, columns, constraints);
+        for (indexes) |*index| index.root_page_id = try BTree.create(self.pool);
+        try self.addTable(&.{
+            .name = stmt.name,
+            .columns = columns,
+            .table_constraints = constraints,
+            .data_root_page_id = data_root_page_id,
+            .indexes = indexes,
+        });
+    }
 
-        // Convert AST table constraints
-        var tc_list = std.ArrayListUnmanaged(TableConstraintInfo).empty;
-        defer {
-            for (tc_list.items) |tc| {
-                switch (tc) {
-                    .primary_key => |cols| self.allocator.free(cols),
-                    .unique => |cols| self.allocator.free(cols),
-                }
-            }
-            tc_list.deinit(self.allocator);
+    fn tableConstraints(
+        arena: Allocator,
+        stmt: *const ast.CreateTableStmt,
+    ) Allocator.Error![]const TableConstraintInfo {
+        var constraints: std.ArrayList(TableConstraintInfo) = .empty;
+        for (stmt.table_constraints) |constraint| switch (constraint) {
+            .primary_key => |key| try constraints.append(arena, .{ .primary_key = key.columns }),
+            .unique => |unique| try constraints.append(arena, .{ .unique = unique.columns }),
+            .check => |check| try constraints.append(arena, .{ .check = check.sql }),
+            .foreign_key => {},
+        };
+        for (stmt.columns) |*definition| {
+            try constraints.appendSlice(arena, try moreChecks(arena, definition));
         }
-
-        for (stmt.table_constraints) |tc| {
-            switch (tc) {
-                .primary_key => |pk| {
-                    const cols = try self.allocator.dupe([]const u8, pk.columns);
-                    try tc_list.append(self.allocator, .{ .primary_key = cols });
-                },
-                .unique => |uq| {
-                    const cols = try self.allocator.dupe([]const u8, uq.columns);
-                    try tc_list.append(self.allocator, .{ .unique = cols });
-                },
-                .check => {}, // Stored separately below
-                .foreign_key => {},
-            }
-        }
-
-        const data_root_id = try BTree.create(self.pool);
-
-        // Create secondary index B+Trees for PRIMARY KEY and UNIQUE columns
-        var idx_list = std.ArrayListUnmanaged(IndexInfo).empty;
-        defer idx_list.deinit(self.allocator);
-
-        // Track which column indices have already been indexed to avoid duplicates
-        var indexed_columns = std.AutoHashMap(u16, void).init(self.allocator);
-        defer indexed_columns.deinit();
-
-        for (columns, 0..) |col, ci| {
-            if (col.flags.primary_key) {
-                const idx_root_id = try BTree.create(self.pool);
-                try idx_list.append(self.allocator, .{
-                    .column_name = col.name,
-                    .column_index = @intCast(ci),
-                    .root_page_id = idx_root_id,
-                });
-                try indexed_columns.put(@intCast(ci), {});
-            }
-        }
-
-        // Create secondary index B+Trees for column-level UNIQUE columns
-        for (columns, 0..) |col, ci| {
-            if (col.flags.unique and !indexed_columns.contains(@intCast(ci))) {
-                const idx_root_id = try BTree.create(self.pool);
-                try idx_list.append(self.allocator, .{
-                    .column_name = col.name,
-                    .column_index = @intCast(ci),
-                    .root_page_id = idx_root_id,
-                    .is_unique = true,
-                });
-                try indexed_columns.put(@intCast(ci), {});
-            }
-        }
-
-        // Create secondary index B+Trees for single-column table-level UNIQUE constraints
-        for (tc_list.items) |tc| {
-            if (tc == .unique and tc.unique.len == 1) {
-                const col_name = tc.unique[0];
-                // Find column index for this constraint
-                var col_index: ?u16 = null;
-                for (columns, 0..) |col, ci| {
-                    if (std.mem.eql(u8, col.name, col_name)) {
-                        col_index = @intCast(ci);
-                        break;
-                    }
-                }
-                if (col_index) |ci| {
-                    if (!indexed_columns.contains(ci)) {
-                        const idx_root_id = try BTree.create(self.pool);
-                        try idx_list.append(self.allocator, .{
-                            .column_name = col_name,
-                            .column_index = ci,
-                            .root_page_id = idx_root_id,
-                            .is_unique = true,
-                        });
-                        try indexed_columns.put(ci, {});
-                    }
-                }
-            }
-        }
-
-        try self.createTableWithIndexes(
-            stmt.name,
-            columns,
-            tc_list.items,
-            idx_list.items,
-            data_root_id,
-        );
+        return constraints.items;
     }
 
     /// Drop a table from the catalog.
@@ -1137,13 +698,7 @@ pub const Catalog = struct {
     /// Store a new definition of a table under its name. What the columns have beside it stays, see
     /// `storeColumnEntries` and `deleteColumnEntries`.
     pub fn replaceTable(self: *Catalog, table: *const TableInfo) !void {
-        const value = try serializeTableFull(
-            self.allocator,
-            table.columns,
-            table.table_constraints,
-            table.indexes,
-            table.data_root_page_id,
-        );
+        const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
         try self.tree.delete(table.name);
         try self.tree.insert(table.name, value);
@@ -1161,7 +716,7 @@ pub const Catalog = struct {
         // Delete old table entry
         try self.tree.delete(old_name);
 
-        const columns = try deserializeTable(self.allocator, new_name, value);
+        const columns = try table_record.read(self.allocator, new_name, value);
         defer columns.deinit(self.allocator);
         for (columns.columns) |column| {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
@@ -1260,7 +815,7 @@ pub const Catalog = struct {
             return CatalogError.TableNotFound;
         defer self.allocator.free(value);
 
-        const result = try deserializeTable(self.allocator, name, value);
+        const result = try table_record.read(self.allocator, name, value);
 
         // Populate the expressions of the columns
         // Need to cast away const since we're populating the fields
@@ -3964,10 +3519,15 @@ test "serialize and deserialize table" {
         .{ .unique = &.{ "email", "name" } },
     };
 
-    const data = try serializeTable(allocator, &columns, &tc, 42);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &tc,
+        .data_root_page_id = 42,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "users", data);
+    const table = try table_record.read(allocator, "users", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqualStrings("users", table.name);
@@ -3994,10 +3554,15 @@ test "serialize and deserialize table" {
 test "serialize empty table" {
     const allocator = std.testing.allocator;
 
-    const data = try serializeTable(allocator, &.{}, &.{}, 0);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &.{},
+        .table_constraints = &.{},
+        .data_root_page_id = 0,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "empty", data);
+    const table = try table_record.read(allocator, "empty", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqualStrings("empty", table.name);
@@ -4010,10 +3575,10 @@ test "deserialize invalid data" {
     const allocator = std.testing.allocator;
 
     // Too short (needs at least 6 bytes: 4 for page_id + 2 for col_count)
-    try std.testing.expectError(error.InvalidSchemaData, deserializeTable(allocator, "bad", &.{}));
+    try std.testing.expectError(error.InvalidSchemaData, table_record.read(allocator, "bad", &.{}));
     try std.testing.expectError(
         error.InvalidSchemaData,
-        deserializeTable(allocator, "bad", &.{ 0, 0, 0, 0, 0 }),
+        table_record.read(allocator, "bad", &.{ 0, 0, 0, 0, 0 }),
     );
 }
 
@@ -4031,10 +3596,15 @@ test "serialize and deserialize JSON/JSONB columns" {
         .{ .name = "config", .column_type = .json, .flags = .{} },
     };
 
-    const data = try serializeTable(allocator, &columns, &.{}, 123);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .data_root_page_id = 123,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "documents", data);
+    const table = try table_record.read(allocator, "documents", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqualStrings("documents", table.name);
@@ -4081,10 +3651,16 @@ test "serialize and deserialize index with INCLUDE columns" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 42);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 42,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "users", data);
+    const table = try table_record.read(allocator, "users", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqualStrings("users", table.name);
@@ -4126,10 +3702,16 @@ test "serialize and deserialize hash index" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 42);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 42,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "users", data);
+    const table = try table_record.read(allocator, "users", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -4165,10 +3747,16 @@ test "serialize and deserialize unique hash index" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 50);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 50,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "accounts", data);
+    const table = try table_record.read(allocator, "accounts", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -4201,10 +3789,16 @@ test "serialize and deserialize unique btree index" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 60);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 60,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "people", data);
+    const table = try table_record.read(allocator, "people", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -4266,7 +3860,7 @@ test "backward compatibility: deserialize old format without is_unique and index
     const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "legacy_table", data);
+    const table = try table_record.read(allocator, "legacy_table", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -4320,10 +3914,16 @@ test "round-trip: multiple indexes with mixed types" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 80);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 80,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "users", data);
+    const table = try table_record.read(allocator, "users", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 3), table.indexes.len);
@@ -4371,10 +3971,16 @@ test "hash index with INCLUDE columns" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 90);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 90,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "users", data);
+    const table = try table_record.read(allocator, "users", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -4410,10 +4016,16 @@ test "edge case: empty index name" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 100);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 100,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "test", data);
+    const table = try table_record.read(allocator, "test", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8363,14 +7975,20 @@ test "Index state persists through serialization/deserialization" {
 
     // Serialize table with building-state index
     const indexes = [_]IndexInfo{idx_building};
-    const serialized = try serializeTableFull(allocator, &columns, &.{}, &indexes, 100);
+    const serialized = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 100,
+    });
     defer allocator.free(serialized);
 
     // Verify serialized data contains state byte (should not lose it)
     try std.testing.expect(serialized.len > 0);
 
     // Deserialize and verify state is preserved
-    const deserialized = try deserializeTable(allocator, "test_table", serialized);
+    const deserialized = try table_record.read(allocator, "test_table", serialized);
     defer deserialized.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), deserialized.indexes.len);
@@ -8420,10 +8038,16 @@ test "serialize and deserialize IndexInfo with gin_opclass jsonb_ops" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 42);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 42,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "docs", data);
+    const table = try table_record.read(allocator, "docs", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8463,10 +8087,16 @@ test "serialize and deserialize IndexInfo with gin_opclass array_ops" {
         },
     };
 
-    const data = try serializeTableFull(allocator, &columns, &.{}, &indexes, 43);
+    const data = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &indexes,
+        .data_root_page_id = 43,
+    });
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "items", data);
+    const table = try table_record.read(allocator, "items", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8499,20 +8129,36 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
         },
         .{ .column_name = "v", .column_index = 1, .root_page_id = 5, .index_type = .hash },
     };
-    // Each record of today has three bytes more at its end.
+    // A record of today has a mark before the indexes. Each index has the count of its other
+    // columns behind its first one, and a byte more at its end.
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(allocator);
-    const without_indexes = try serializeTableFull(allocator, &columns, &.{}, &.{}, 2);
+    const without_indexes = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .indexes = &.{},
+        .data_root_page_id = 2,
+    });
     defer allocator.free(without_indexes);
-    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 2]);
+    try data.appendSlice(allocator, without_indexes[0 .. without_indexes.len - 5]);
     try data.appendSlice(allocator, &.{ indexes.len, 0 });
     for (indexes) |index| {
-        const table = try serializeTableFull(allocator, &columns, &.{}, &.{index}, 2);
+        const table = try table_record.write(allocator, &.{
+            .name = "",
+            .columns = &columns,
+            .table_constraints = &.{},
+            .indexes = &.{index},
+            .data_root_page_id = 2,
+        });
         defer allocator.free(table);
-        try data.appendSlice(allocator, table[without_indexes.len .. table.len - 3]);
+        const today = table[without_indexes.len..];
+        const count_at = 2 + index.index_name.len + 2 + index.column_name.len + 2;
+        try data.appendSlice(allocator, today[0..count_at]);
+        try data.appendSlice(allocator, today[count_at + 2 .. today.len - 1]);
     }
 
-    const table = try deserializeTable(allocator, "t", data.items);
+    const table = try table_record.read(allocator, "t", data.items);
     defer table.deinit(allocator);
     try std.testing.expectEqual(2, table.data_root_page_id);
     try std.testing.expectEqual(indexes.len, table.indexes.len);
@@ -8582,7 +8228,7 @@ test "backward compatibility: deserialize old format without gin_opclass default
     const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "legacy_gin_table", data);
+    const table = try table_record.read(allocator, "legacy_gin_table", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8659,7 +8305,7 @@ test "backward compatibility: an index record without covering_storage" {
     const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "legacy_index_table", data);
+    const table = try table_record.read(allocator, "legacy_index_table", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8733,7 +8379,7 @@ test "backward compatibility: an index record without composite_key" {
     const data = try buf.toOwnedSlice();
     defer allocator.free(data);
 
-    const table = try deserializeTable(allocator, "legacy_composite_index_table", data);
+    const table = try table_record.read(allocator, "legacy_composite_index_table", data);
     defer table.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), table.indexes.len);
@@ -8789,7 +8435,12 @@ test "Catalog: tables beyond the first schema page are found after a reopen" {
     // A file of v1.0.x, where the user has created the last table once more.
     try moveSchemaRootLikeV1(tc.pool);
     var schema_page = BTree.init(tc.pool, SCHEMA_ROOT_PAGE_ID);
-    const value = try serializeTable(allocator, &columns, &.{}, 5000);
+    const value = try table_record.write(allocator, &.{
+        .name = "",
+        .columns = &columns,
+        .table_constraints = &.{},
+        .data_root_page_id = 5000,
+    });
     defer allocator.free(value);
     try schema_page.insert("table0199", value);
 
