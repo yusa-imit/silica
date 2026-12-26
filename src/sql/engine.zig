@@ -78,6 +78,7 @@ const PlanType = planner_mod.PlanType;
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
 const BufferPool = buffer_pool_mod.BufferPool;
+const Pages = @import("../storage/pages.zig").Pages;
 const Pager = page_mod.Pager;
 const wal_mod = @import("../tx/wal.zig");
 const Wal = wal_mod.Wal;
@@ -274,7 +275,7 @@ fn findHighestXid(catalog: *Catalog, table_name: []const u8) !u32 {
     const table_info = try catalog.getTable(table_name);
     defer table_info.deinit(allocator);
 
-    var tree = BTree.init(catalog.pool, table_info.data_root_page_id);
+    var tree = BTree.init(catalog.pages, table_info.data_root_page_id);
     var cursor = Cursor.init(allocator, &tree);
     defer cursor.deinit();
     try cursor.seekFirst();
@@ -1154,6 +1155,8 @@ pub const Database = struct {
     allocator: Allocator,
     pager: *Pager,
     pool: *BufferPool,
+    /// The pages of `pool`, for the trees and indexes.
+    pages: *Pages,
     catalog: Catalog,
     /// Arena for schema lookups — TableInfo allocated here is freed between
     /// exec calls. Avoids the analyzer needing to manage TableInfo lifetimes.
@@ -1249,8 +1252,11 @@ pub const Database = struct {
         pool.* = try BufferPool.init(allocator, pager, opts.cache_size);
         errdefer pool.deinit();
         if (wal_ptr) |w| try pool.setWal(w);
+        const pages = try allocator.create(Pages);
+        errdefer allocator.destroy(pages);
+        pages.* = .ofPool(pool);
 
-        var cat = try Catalog.init(allocator, pool, is_new);
+        var cat = try Catalog.init(allocator, pages, is_new);
         _ = &cat;
         if (is_new) try pager.setTypedValues();
         // The catalog can have repaired a file of v1.0.x. A statement that fails goes back to the
@@ -1331,6 +1337,7 @@ pub const Database = struct {
             .allocator = allocator,
             .pager = pager,
             .pool = pool,
+            .pages = pages,
             .catalog = cat,
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .wal = wal_ptr,
@@ -1390,7 +1397,7 @@ pub const Database = struct {
         );
         var indexes: std.ArrayList(catalog_mod.IndexInfo) = .empty;
         for (wanted) |index| {
-            if (index.columnCount() > table_index.columnCountMax(self.pool)) {
+            if (index.columnCount() > table_index.columnCountMax(self.pages)) {
                 log.warn("table {s}: too many columns to keep ({f}) unique", .{
                     table.name, table.indexColumns(&index),
                 });
@@ -1704,6 +1711,7 @@ pub const Database = struct {
             self.allocator.destroy(w);
         }
         self.pager.deinit();
+        self.allocator.destroy(self.pages);
         self.allocator.destroy(self.pool);
         self.allocator.destroy(self.pager);
     }
@@ -2352,7 +2360,7 @@ pub const Database = struct {
         };
         defer table_info.deinit(self.allocator);
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         var i = records.len;
         while (i > 0) {
             i -= 1;
@@ -2376,7 +2384,7 @@ pub const Database = struct {
         defer table_info.deinit(self.allocator);
         if (table_info.indexes.len == 0) return;
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         for (records) |record| {
             const before_data = record.before_data orelse continue;
             // A row that changed several times has a record per change, and only the oldest one
@@ -2626,7 +2634,7 @@ pub const Database = struct {
             row.* = .{ .old = null, .new = values };
         }
 
-        const root = BTree.create(self.pool) catch return EngineError.StorageError;
+        const root = BTree.create(self.pages) catch return EngineError.StorageError;
         self.catalog.createTable(name, columns, &.{}, root) catch |err| return catalogError(err);
         const target = try self.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
         defer target.table.deinit(self.allocator);
@@ -3599,7 +3607,7 @@ pub const Database = struct {
             ) catch return EngineError.OutOfMemory;
             index_scan_op.* = IndexOnlyScanOp.init(
                 self.allocator,
-                self.pool,
+                self.pages,
                 idx.root_page_id,
                 cov_cols,
                 requested_col_names,
@@ -3626,7 +3634,8 @@ pub const Database = struct {
         }
 
         const scan_op = self.allocator.create(ScanOp) catch return EngineError.OutOfMemory;
-        scan_op.* = ScanOp.init(self.allocator, self.pool, table_info.data_root_page_id, col_names);
+        const data_root = table_info.data_root_page_id;
+        scan_op.* = ScanOp.init(self.allocator, self.pages, data_root, col_names);
         scan_op.col_defaults = col_defaults;
         // TABLESAMPLE: configure probabilistic row sampling
         if (scan.tablesample) |ts| {
@@ -3762,7 +3771,7 @@ pub const Database = struct {
         for (key_values, 0..) |*value, i| value.* = equalities[idx_info.columnAt(i)].?;
         const idx_key = table_index.keyOf(
             self.allocator,
-            self.pool,
+            self.pages,
             key_values,
             idx_info.columnCount(),
         ) catch return null;
@@ -3783,7 +3792,7 @@ pub const Database = struct {
         const idx_op = self.allocator.create(IndexScanOp) catch return null;
         idx_op.* = IndexScanOp.init(
             self.allocator,
-            self.pool,
+            self.pages,
             table_info.data_root_page_id,
             idx_info.root_page_id,
             idx_key,
@@ -3868,7 +3877,7 @@ pub const Database = struct {
         const gin_op = self.allocator.create(executor_mod.GinIndexScanOp) catch return null;
         gin_op.* = executor_mod.GinIndexScanOp.init(
             self.allocator,
-            self.pool,
+            self.pages,
             table_info.data_root_page_id,
             idx_info.root_page_id,
             opclass_impl,
@@ -3969,7 +3978,7 @@ pub const Database = struct {
         for (leaves) |leaf| {
             const idx_key = table_index.keyOf(
                 self.allocator,
-                self.pool,
+                self.pages,
                 &.{leaf.value},
                 leaf.column_count,
             ) catch return null;
@@ -3977,7 +3986,7 @@ pub const Database = struct {
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
                 self.allocator,
-                self.pool,
+                self.pages,
                 leaf.root_page_id,
                 idx_key,
             );
@@ -4018,7 +4027,7 @@ pub const Database = struct {
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
         heap_op.* = executor_mod.BitmapHeapScanOp.init(
             self.allocator,
-            self.pool,
+            self.pages,
             table_info.data_root_page_id,
             or_op.asBitmapPlan(),
             col_names,
@@ -4042,7 +4051,7 @@ pub const Database = struct {
         for (leaves) |leaf| {
             const idx_key = table_index.keyOf(
                 self.allocator,
-                self.pool,
+                self.pages,
                 &.{leaf.value},
                 leaf.column_count,
             ) catch return null;
@@ -4050,7 +4059,7 @@ pub const Database = struct {
             const bis_op = self.allocator.create(executor_mod.BitmapIndexScanOp) catch return null;
             bis_op.* = executor_mod.BitmapIndexScanOp.init(
                 self.allocator,
-                self.pool,
+                self.pages,
                 leaf.root_page_id,
                 idx_key,
             );
@@ -4091,7 +4100,7 @@ pub const Database = struct {
         const heap_op = self.allocator.create(executor_mod.BitmapHeapScanOp) catch return null;
         heap_op.* = executor_mod.BitmapHeapScanOp.init(
             self.allocator,
-            self.pool,
+            self.pages,
             table_info.data_root_page_id,
             and_op.asBitmapPlan(),
             col_names,
@@ -5056,7 +5065,7 @@ pub const Database = struct {
         triggers: *const Triggers,
     ) EngineError![]const ChangedRow {
         const gpa = arena.allocator();
-        var tree = BTree.init(self.pool, target.table.data_root_page_id);
+        var tree = BTree.init(self.pages, target.table.data_root_page_id);
         var next_key = self.findNextRowKey(&tree) catch return EngineError.StorageError;
 
         var changes: std.ArrayList(ChangedRow) = .empty;
@@ -5152,11 +5161,11 @@ pub const Database = struct {
         const key = try self.indexKey(idx, vals);
         defer gpa.free(key);
         if (!idx.isCovering()) {
-            return table_index.insert(gpa, self.pool, idx.root_page_id, key, row_key, "");
+            return table_index.insert(gpa, self.pages, idx.root_page_id, key, row_key, "");
         }
         const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
         defer gpa.free(entry);
-        try table_index.insert(gpa, self.pool, idx.root_page_id, key, row_key, entry);
+        try table_index.insert(gpa, self.pages, idx.root_page_id, key, row_key, entry);
     }
 
     /// The key of the entry for a row. Caller owns the returned slice.
@@ -5165,7 +5174,7 @@ pub const Database = struct {
         const values = try self.allocator.alloc(Value, idx.columnCount());
         defer self.allocator.free(values);
         for (values, 0..) |*value, i| value.* = vals[idx.columnAt(i)];
-        return table_index.keyOf(self.allocator, self.pool, values, values.len);
+        return table_index.keyOf(self.allocator, self.pages, values, values.len);
     }
 
     /// Whether two rows may not have the same values.
@@ -5197,7 +5206,7 @@ pub const Database = struct {
         for (0..idx.columnCount()) |i| if (vals[idx.columnAt(i)] == .null_value) return null;
         const key = try self.indexKey(idx, vals);
         defer self.allocator.free(key);
-        return table_index.findRow(self.allocator, self.pool, idx.root_page_id, key);
+        return table_index.findRow(self.allocator, self.pages, idx.root_page_id, key);
     }
 
     /// The key of a row that has one of `vals` in a unique index already, or null. Caller owns
@@ -5277,7 +5286,7 @@ pub const Database = struct {
 
         var gin = gin_index_mod.GIN.init(
             self.allocator,
-            self.pool,
+            self.pages,
             idx.root_page_id,
             ginOpClassImpl(idx.gin_opclass),
         ) catch return error.StorageError;
@@ -5317,7 +5326,7 @@ pub const Database = struct {
         }
         const key = try self.indexKey(idx, vals);
         defer self.allocator.free(key);
-        try table_index.delete(self.allocator, self.pool, idx.root_page_id, key, row_key);
+        try table_index.delete(self.allocator, self.pages, idx.root_page_id, key, row_key);
     }
 
     /// Remove a row from a native GIN index (`gin_opclass` is not `.none`).
@@ -5331,7 +5340,7 @@ pub const Database = struct {
 
         var gin = try gin_index_mod.GIN.init(
             self.allocator,
-            self.pool,
+            self.pages,
             idx.root_page_id,
             ginOpClassImpl(idx.gin_opclass),
         );
@@ -5389,7 +5398,7 @@ pub const Database = struct {
     ) !void {
         try self.recordUndo(table_info.name, row_key, null, row_data);
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.insert(row_key, row_data);
         try self.insertIndexEntries(table_info, vals, row_key, header);
     }
@@ -5405,7 +5414,7 @@ pub const Database = struct {
         try self.recordUndo(table_info.name, row_key, row_data, null);
         try self.deleteIndexEntries(table_info, vals, row_key);
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.delete(row_key);
     }
 
@@ -5432,7 +5441,7 @@ pub const Database = struct {
         const table_info = try self.catalog.getTable(table_name);
         defer table_info.deinit(self.allocator);
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         while (true) {
             // A cursor does not survive a change of the tree.
             var cursor = Cursor.init(self.allocator, &tree);
@@ -5469,7 +5478,7 @@ pub const Database = struct {
             try self.deleteIndexEntry(idx, update.old_values, update.key);
         }
 
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.delete(update.key);
         try tree.insert(update.key, update.new_data);
     }
@@ -5531,7 +5540,7 @@ pub const Database = struct {
         const row_key = found orelse return EngineError.UniqueConstraintViolation;
         defer self.allocator.free(row_key);
 
-        var tree = BTree.init(self.pool, table.data_root_page_id);
+        var tree = BTree.init(self.pages, table.data_root_page_id);
         const old_data = (tree.get(gpa, row_key) catch return EngineError.StorageError) orelse
             return EngineError.StorageError;
         const old_row = readRow(gpa, table, old_data) catch return EngineError.StorageError;
@@ -5680,7 +5689,7 @@ pub const Database = struct {
         row_key: []const u8,
         old_data: []const u8,
     ) EngineError!void {
-        var tree = BTree.init(self.pool, table.data_root_page_id);
+        var tree = BTree.init(self.pages, table.data_root_page_id);
         const found = tree.get(self.allocator, row_key) catch return EngineError.StorageError;
         const data = found orelse return EngineError.TriggeredDataChange;
         defer self.allocator.free(data);
@@ -5814,7 +5823,7 @@ pub const Database = struct {
             self.* = .{
                 .db = db,
                 .table = table,
-                .tree = BTree.init(db.pool, table.data_root_page_id),
+                .tree = BTree.init(db.pages, table.data_root_page_id),
                 .cursor = undefined,
                 .mvcc = try db.getMvccContext(),
                 .scratch = .init(db.allocator),
@@ -6504,7 +6513,7 @@ pub const Database = struct {
             .added = added,
         };
         table_rewrite.new.indexes = indexes;
-        table_rewrite.new.data_root_page_id = BTree.create(self.pool) catch |err|
+        table_rewrite.new.data_root_page_id = BTree.create(self.pages) catch |err|
             return catalogError(err);
         try table_rewrite.copyRows();
         try table_rewrite.changeUndoLog();
@@ -6524,7 +6533,7 @@ pub const Database = struct {
             var arena: std.heap.ArenaAllocator = .init(self.db.allocator);
             defer arena.deinit();
             const gpa = arena.allocator();
-            var tree = BTree.init(self.db.pool, self.new.data_root_page_id);
+            var tree = BTree.init(self.db.pages, self.new.data_root_page_id);
             var scan: RowScan = undefined;
             try scan.init(self.db, self.old);
             defer scan.deinit();
@@ -7788,7 +7797,7 @@ pub const Database = struct {
         const result = vacuum_mod.vacuumTable(
             self.io,
             self.allocator,
-            self.pool,
+            self.pages,
             table_info.data_root_page_id,
             self.tm,
             &table_info,
@@ -7854,7 +7863,7 @@ pub const Database = struct {
         }
 
         // Scan all tuples in the table
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         var cursor = Cursor.init(self.allocator, &tree);
         defer cursor.deinit();
 
@@ -8035,7 +8044,7 @@ pub const Database = struct {
 
     /// Whether an entry has room for so many columns.
     pub fn checkIndexWidth(self: *Database, column_count: usize) EngineError!void {
-        if (column_count > table_index.columnCountMax(self.pool)) return EngineError.AnalysisError;
+        if (column_count > table_index.columnCountMax(self.pages)) return EngineError.AnalysisError;
     }
 
     fn indexTypeFromName(name: []const u8) ?catalog_mod.IndexType {
@@ -8225,9 +8234,9 @@ pub const Database = struct {
     /// Allocate a root page for an index and initialize it as an empty index.
     fn createIndexRootPage(self: *Database, gin_opclass: catalog_mod.GinOpClass) EngineError!u32 {
         const root_page_id = if (gin_opclass == .none)
-            BTree.create(self.pool)
+            BTree.create(self.pages)
         else
-            gin_index_mod.GIN.create(self.pool);
+            gin_index_mod.GIN.create(self.pages);
         return root_page_id catch return EngineError.StorageError;
     }
 
@@ -8242,7 +8251,7 @@ pub const Database = struct {
         duplicates: Duplicates,
     ) EngineError!void {
         var duplicate_count: usize = 0;
-        var tree = BTree.init(self.pool, table_info.data_root_page_id);
+        var tree = BTree.init(self.pages, table_info.data_root_page_id);
         var cursor = Cursor.init(self.allocator, &tree);
         defer cursor.deinit();
 
@@ -14784,7 +14793,7 @@ test "undo log: replayUndoTo reverts an insert (before=null)" {
 
     var table_info = try db.catalog.getTable("undo_ins");
     defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pool, table_info.data_root_page_id);
+    var tree = BTree.init(db.pages, table_info.data_root_page_id);
 
     var key_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &key_buf, 1, .big);
@@ -14840,7 +14849,7 @@ test "undo log: replayUndoTo reverts a delete (after=null)" {
 
     var table_info = try db.catalog.getTable("undo_del");
     defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pool, table_info.data_root_page_id);
+    var tree = BTree.init(db.pages, table_info.data_root_page_id);
 
     var key_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &key_buf, 5, .big);
@@ -14895,7 +14904,7 @@ test "undo log: replayUndoTo reverts an update (before and after both set)" {
 
     var table_info = try db.catalog.getTable("undo_upd");
     defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pool, table_info.data_root_page_id);
+    var tree = BTree.init(db.pages, table_info.data_root_page_id);
 
     var key_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &key_buf, 2, .big);
@@ -14954,7 +14963,7 @@ test "undo log: replayUndoTo respects the watermark and only unwinds newer recor
 
     var table_info = try db.catalog.getTable("undo_wm");
     defer table_info.deinit(testing.allocator);
-    var tree = BTree.init(db.pool, table_info.data_root_page_id);
+    var tree = BTree.init(db.pages, table_info.data_root_page_id);
 
     const header = TupleHeader.forInsert(db.current_txn.?.xid, 0);
 
@@ -29196,7 +29205,7 @@ const ReindexFixture = struct {
                 try testing.expectEqual(row_count, try self.countEntries(idx.root_page_id));
             }
 
-            var tree = BTree.init(self.db.pool, table_info.data_root_page_id);
+            var tree = BTree.init(self.db.pages, table_info.data_root_page_id);
             var cursor = Cursor.init(testing.allocator, &tree);
             defer cursor.deinit();
             try cursor.seekFirst();
@@ -29216,7 +29225,7 @@ const ReindexFixture = struct {
     }
 
     fn countEntries(self: *ReindexFixture, root_page_id: u32) !u32 {
-        var tree = BTree.init(self.db.pool, root_page_id);
+        var tree = BTree.init(self.db.pages, root_page_id);
         var cursor = Cursor.init(testing.allocator, &tree);
         defer cursor.deinit();
         try cursor.seekFirst();
@@ -29243,7 +29252,7 @@ const ReindexFixture = struct {
             defer testing.allocator.free(query);
             var gin = try gin_index_mod.GIN.init(
                 testing.allocator,
-                self.db.pool,
+                self.db.pages,
                 idx.root_page_id,
                 ginOpClassImpl(idx.gin_opclass),
             );
@@ -29261,7 +29270,7 @@ const ReindexFixture = struct {
         const rows_max = std.math.maxInt(usize);
         const rows = try table_index.findRows(
             testing.allocator,
-            self.db.pool,
+            self.db.pages,
             idx.root_page_id,
             key,
             rows_max,
@@ -29470,7 +29479,7 @@ test "REINDEX reports duplicates and keeps the old unique index" {
         {
             var table_info = try fixture.db.catalog.getTable("users");
             defer table_info.deinit(testing.allocator);
-            var tree = BTree.init(fixture.db.pool, table_info.data_root_page_id);
+            var tree = BTree.init(fixture.db.pages, table_info.data_root_page_id);
             const row_key: [8]u8 = @splat(0);
             const row = (try tree.get(testing.allocator, &row_key)).?;
             defer testing.allocator.free(row);
@@ -32240,7 +32249,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: row has TupleHeader in transaction"
     // Keys are 8-byte big-endian u64, so key 0 is: [0, 0, 0, 0, 0, 0, 0, 0]
     var key_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &key_buf, 0, .big);
-    var tree = BTree.init(db.pool, data_root);
+    var tree = BTree.init(db.pages, data_root);
     const raw_row_data =
         (try tree.get(testing.allocator, &key_buf)) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(raw_row_data);
@@ -32301,7 +32310,7 @@ test "INSERT ON CONFLICT DO UPDATE — MVCC: header has correct xmin in transact
     // Read raw row data (key 0)
     var key_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &key_buf, 0, .big);
-    var tree = BTree.init(db.pool, table_info.data_root_page_id);
+    var tree = BTree.init(db.pages, table_info.data_root_page_id);
     const raw_row_data =
         (try tree.get(testing.allocator, &key_buf)) orelse return error.TestUnexpectedResult;
     defer testing.allocator.free(raw_row_data);
@@ -42871,7 +42880,7 @@ test "GIN native storage — array_ops INSERT populates native GIN posting list"
 
     var gin = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         ArrayOpsOpClass.getOpClass(),
     );
@@ -42916,7 +42925,7 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
 
     var gin = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         ArrayOpsOpClass.getOpClass(),
     );
@@ -43009,7 +43018,7 @@ test "GIN native storage — jsonb_ops INSERT populates native GIN posting list"
 
     var gin = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         JsonbOpsOpClass.getOpClass(),
     );
@@ -43119,7 +43128,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     // Before delete: search for key=10 should find row 1
     var gin1 = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         ArrayOpsOpClass.getOpClass(),
     );
@@ -43141,7 +43150,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     // After delete: search for key=10 should find nothing
     var gin2 = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         ArrayOpsOpClass.getOpClass(),
     );
@@ -43153,7 +43162,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     // Search for key=20 should still find row 2
     var gin3 = try GIN.init(
         testing.allocator,
-        db.pool,
+        db.pages,
         idx.root_page_id,
         ArrayOpsOpClass.getOpClass(),
     );
@@ -43234,7 +43243,7 @@ test "GinIndexScanOp basic single match — returns matching row" {
     // Create GinIndexScanOp and iterate
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -43304,7 +43313,7 @@ test "GinIndexScanOp multiple matches — returns all matching rows" {
 
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -43370,7 +43379,7 @@ test "GinIndexScanOp no match — returns null immediately" {
 
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -43436,7 +43445,7 @@ test "GinIndexScanOp MVCC visibility filtering — skips invisible rows" {
 
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -43504,7 +43513,7 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
 
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -43578,7 +43587,7 @@ test "GinIndexScanOp strategy 1 (overlaps/OR) — returns union of matches" {
 
     var gin_scan = executor_mod.GinIndexScanOp.init(
         allocator,
-        db.pool,
+        db.pages,
         data_root,
         idx.root_page_id,
         gin_index_mod.ArrayOpsOpClass.getOpClass(),
@@ -47032,7 +47041,7 @@ fn insertUntyped(db: *Database, table_name: []const u8, values: []const Value) !
     _ = try db.exec("BEGIN");
     const header = try db.newRowHeader();
     const data = try db.encodeRow(arena.allocator(), header, values);
-    var tree = BTree.init(db.pool, table.data_root_page_id);
+    var tree = BTree.init(db.pages, table.data_root_page_id);
     var key: [8]u8 = undefined;
     std.mem.writeInt(u64, &key, try db.findNextRowKey(&tree), .big);
     try db.insertRow(&table, &key, data, values, header);

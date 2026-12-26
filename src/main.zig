@@ -26,6 +26,7 @@ pub const tidy = @import("tidy.zig");
 // Storage modules
 pub const page = @import("storage/page.zig");
 pub const buffer_pool = @import("storage/buffer_pool.zig");
+pub const pages = @import("storage/pages.zig");
 pub const btree = @import("storage/btree.zig");
 pub const hash_index = @import("storage/hash_index.zig");
 pub const gist_index = @import("storage/gist_index.zig");

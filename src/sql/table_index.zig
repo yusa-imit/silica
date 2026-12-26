@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const btree = @import("../storage/btree.zig");
-const BufferPool = @import("../storage/buffer_pool.zig").BufferPool;
+const Pages = @import("../storage/pages.zig").Pages;
 const value_key = @import("value_key.zig");
 const Value = @import("executor.zig").Value;
 
@@ -22,12 +22,12 @@ const row_key_length = 8;
 /// that is too long for its share is shortened to its beginning and a hash.
 pub fn keyOf(
     gpa: Allocator,
-    pool: *const BufferPool,
+    pages: *const Pages,
     values: []const Value,
     column_count: usize,
 ) ![]u8 {
     assert(values.len > 0 and values.len <= column_count);
-    const share = keyMax(pool) / column_count;
+    const share = keyMax(pages) / column_count;
     // Shorter than a shortened one, so that it cannot be the beginning of it.
     const whole_max = share - Sha256.digest_length;
     var key: std.ArrayList(u8) = .empty;
@@ -45,19 +45,19 @@ pub fn keyOf(
     return key.toOwnedSlice(gpa);
 }
 
-fn keyMax(pool: *const BufferPool) usize {
-    return btree.maxKeySize(pool.pager.page_size) - row_key_length;
+fn keyMax(pages: *const Pages) usize {
+    return btree.maxKeySize(pages.page_size) - row_key_length;
 }
 
 /// How many columns an index can have. Each needs room for a hash and for the beginning of a value.
 /// PostgreSQL has the same limit for all but the smallest pages.
-pub fn columnCountMax(pool: *const BufferPool) usize {
-    return @min(32, keyMax(pool) / (Sha256.digest_length + 8));
+pub fn columnCountMax(pages: *const Pages) usize {
+    return @min(32, keyMax(pages) / (Sha256.digest_length + 8));
 }
 
 pub fn insert(
     gpa: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     root_page_id: u32,
     key: []const u8,
     row_key: []const u8,
@@ -65,21 +65,21 @@ pub fn insert(
 ) !void {
     const whole = try std.mem.concat(gpa, u8, &.{ key, row_key });
     defer gpa.free(whole);
-    var tree = btree.BTree.init(pool, root_page_id);
+    var tree = btree.BTree.init(pages, root_page_id);
     try tree.insert(whole, entry);
 }
 
 /// It is no error if the row has no entry.
 pub fn delete(
     gpa: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     root_page_id: u32,
     key: []const u8,
     row_key: []const u8,
 ) !void {
     const whole = try std.mem.concat(gpa, u8, &.{ key, row_key });
     defer gpa.free(whole);
-    var tree = btree.BTree.init(pool, root_page_id);
+    var tree = btree.BTree.init(pages, root_page_id);
     tree.delete(whole) catch |err| if (err != error.KeyNotFound) return err;
 }
 
@@ -87,7 +87,7 @@ pub fn delete(
 /// owned by the caller.
 pub fn findRows(
     gpa: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     root_page_id: u32,
     key: []const u8,
     count_max: usize,
@@ -98,7 +98,7 @@ pub fn findRows(
         for (row_keys.items) |row_key| gpa.free(row_key);
         row_keys.deinit(gpa);
     }
-    var tree = btree.BTree.init(pool, root_page_id);
+    var tree = btree.BTree.init(pages, root_page_id);
     var cursor: btree.Cursor = .init(gpa, &tree);
     defer cursor.deinit();
     try cursor.seek(key);
@@ -115,8 +115,8 @@ pub fn findRows(
     return row_keys.toOwnedSlice(gpa);
 }
 
-pub fn findRow(gpa: Allocator, pool: *BufferPool, root_page_id: u32, key: []const u8) !?[]u8 {
-    const row_keys = try findRows(gpa, pool, root_page_id, key, 1);
+pub fn findRow(gpa: Allocator, pages: *Pages, root_page_id: u32, key: []const u8) !?[]u8 {
+    const row_keys = try findRows(gpa, pages, root_page_id, key, 1);
     defer gpa.free(row_keys);
     return if (row_keys.len > 0) row_keys[0] else null;
 }

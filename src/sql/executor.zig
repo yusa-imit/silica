@@ -40,6 +40,7 @@ const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
 const buffer_pool_mod = @import("../storage/buffer_pool.zig");
+const Pages = @import("../storage/pages.zig").Pages;
 const gin_index_mod = @import("../storage/gin_index.zig");
 const page_mod = @import("../storage/page.zig");
 const index_entry_mod = @import("index_entry.zig");
@@ -2126,10 +2127,10 @@ fn evalBitwise(op: ast.BinaryOp, left: i64, right: i64) i64 {
 /// Count the number of leaf pages allocated for a B+Tree rooted at root_page_id.
 fn countBTreeLeafPages(
     allocator: Allocator,
-    pool: *buffer_pool_mod.BufferPool,
+    pages: *Pages,
     root_page_id: u32,
 ) EvalError!i64 {
-    var tree = btree_mod.BTree.init(pool, root_page_id);
+    var tree = btree_mod.BTree.init(pages, root_page_id);
     var cursor = btree_mod.Cursor.init(allocator, &tree);
     defer cursor.deinit();
 
@@ -2452,8 +2453,8 @@ fn evalBuiltin(
             defer table_info.deinit(allocator);
             if (table_info.data_root_page_id == 0) return Value{ .integer = 0 };
             const leaf_pages =
-                try countBTreeLeafPages(allocator, cat.pool, table_info.data_root_page_id);
-            const page_size: i64 = @intCast(cat.pool.pager.page_size);
+                try countBTreeLeafPages(allocator, cat.pages, table_info.data_root_page_id);
+            const page_size: i64 = @intCast(cat.pages.page_size);
             return Value{ .integer = leaf_pages * page_size };
         }
         return Value.null_value;
@@ -2471,12 +2472,12 @@ fn evalBuiltin(
         if (catalog) |cat| {
             const table_info = cat.getTable(table_name) catch return Value.null_value;
             defer table_info.deinit(allocator);
-            const page_size: i64 = @intCast(cat.pool.pager.page_size);
+            const page_size: i64 = @intCast(cat.pages.page_size);
             var total_pages: i64 = 0;
             if (table_info.data_root_page_id != 0) {
                 total_pages += try countBTreeLeafPages(
                     allocator,
-                    cat.pool,
+                    cat.pages,
                     table_info.data_root_page_id,
                 );
             }
@@ -2484,7 +2485,7 @@ fn evalBuiltin(
                 if (idx.root_page_id != 0) {
                     total_pages += countBTreeLeafPages(
                         allocator,
-                        cat.pool,
+                        cat.pages,
                         idx.root_page_id,
                     ) catch 0;
                 }
@@ -2500,8 +2501,8 @@ fn evalBuiltin(
         defer name_val.free(allocator);
         // argument is ignored; always returns current database size
         if (catalog) |cat| {
-            const page_size: i64 = @intCast(cat.pool.pager.page_size);
-            const page_count: i64 = @intCast(cat.pool.pager.page_count);
+            const page_size: i64 = @intCast(cat.pages.page_size);
+            const page_count: i64 = @intCast(cat.pages.pageCount());
             return Value{ .integer = page_count * page_size };
         }
         return Value.null_value;
@@ -2895,13 +2896,13 @@ pub const ScanOp = struct {
     /// set up the cursor with a stable pointer to the tree.
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         data_root_page_id: u32,
         col_names: []const []const u8,
     ) ScanOp {
         return .{
             .allocator = allocator,
-            .tree = BTree.init(pool, data_root_page_id),
+            .tree = BTree.init(pages, data_root_page_id),
             .col_names = col_names,
         };
     }
@@ -3094,7 +3095,7 @@ pub const ScanOp = struct {
 /// The rows of a table that have a value, found with an index.
 pub const IndexScanOp = struct {
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     data_root_page_id: u32,
     index_root_page_id: u32,
     /// From `table_index.keyOf`.
@@ -3110,7 +3111,7 @@ pub const IndexScanOp = struct {
 
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         data_root_page_id: u32,
         index_root_page_id: u32,
         lookup_key: []const u8,
@@ -3118,7 +3119,7 @@ pub const IndexScanOp = struct {
     ) IndexScanOp {
         return .{
             .allocator = allocator,
-            .pool = pool,
+            .pages = pages,
             .data_root_page_id = data_root_page_id,
             .index_root_page_id = index_root_page_id,
             .lookup_key = lookup_key,
@@ -3130,7 +3131,7 @@ pub const IndexScanOp = struct {
     /// and default-column padding. Returns null for an orphaned index entry (no matching
     /// data row) or an MVCC-invisible tuple. `next` skips it.
     fn fetchRowFromDataTree(self: *IndexScanOp, data_row_key: []const u8) ExecError!?Row {
-        var data_tree = BTree.init(self.pool, self.data_root_page_id);
+        var data_tree = BTree.init(self.pages, self.data_root_page_id);
         const row_data =
             data_tree.get(self.allocator, data_row_key) catch return ExecError.StorageError;
         if (row_data == null) return null; // Orphaned index entry
@@ -3234,7 +3235,7 @@ pub const IndexScanOp = struct {
 fn rowsWithKey(scan: anytype, key: []const u8) ExecError![][]u8 {
     return table_index.findRows(
         scan.allocator,
-        scan.pool,
+        scan.pages,
         scan.index_root_page_id,
         key,
         std.math.maxInt(usize),
@@ -3249,19 +3250,19 @@ fn rowsWithKey(scan: anytype, key: []const u8) ExecError![][]u8 {
 /// No heap I/O, no MVCC visibility checks — those are deferred to BitmapHeapScanOp.
 pub const BitmapIndexScanOp = struct {
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     index_root_page_id: u32,
     lookup_key: []const u8,
 
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         index_root_page_id: u32,
         lookup_key: []const u8,
     ) BitmapIndexScanOp {
         return .{
             .allocator = allocator,
-            .pool = pool,
+            .pages = pages,
             .index_root_page_id = index_root_page_id,
             .lookup_key = lookup_key,
         };
@@ -3382,7 +3383,7 @@ pub const BitmapOrOp = struct {
 /// MVCC-invisible tuples are also skipped. Visible rows are returned in order.
 pub const BitmapHeapScanOp = struct {
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     data_root_page_id: u32,
     col_names: []const []const u8,
     bitmap_plan: BitmapPlan,
@@ -3397,14 +3398,14 @@ pub const BitmapHeapScanOp = struct {
 
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         data_root_page_id: u32,
         bitmap_plan: BitmapPlan,
         col_names: []const []const u8,
     ) BitmapHeapScanOp {
         return .{
             .allocator = allocator,
-            .pool = pool,
+            .pages = pages,
             .data_root_page_id = data_root_page_id,
             .col_names = col_names,
             .bitmap_plan = bitmap_plan,
@@ -3416,7 +3417,7 @@ pub const BitmapHeapScanOp = struct {
     /// tuple. Callers iterating multiple candidates must treat a null result as
     /// "skip this candidate," not "the scan is exhausted."
     fn fetchRowFromDataTree(self: *BitmapHeapScanOp, data_row_key: []const u8) ExecError!?Row {
-        var data_tree = BTree.init(self.pool, self.data_root_page_id);
+        var data_tree = BTree.init(self.pages, self.data_root_page_id);
         const row_data =
             data_tree.get(self.allocator, data_row_key) catch return ExecError.StorageError;
         if (row_data == null) return null; // Orphaned index entry
@@ -3542,14 +3543,14 @@ pub const IndexOnlyScanOp = struct {
 
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         index_root_page_id: u32,
         covering_columns: []const []const u8,
         col_names: []const []const u8,
     ) IndexOnlyScanOp {
         return .{
             .allocator = allocator,
-            .tree = BTree.init(pool, index_root_page_id),
+            .tree = BTree.init(pages, index_root_page_id),
             .covering_columns = covering_columns,
             .col_names = col_names,
         };
@@ -3642,7 +3643,7 @@ pub const IndexOnlyScanOp = struct {
 /// are cached for iteration across subsequent calls.
 pub const GinIndexScanOp = struct {
     allocator: Allocator,
-    pool: *BufferPool,
+    pages: *Pages,
     data_root_page_id: u32,
     gin_root_page_id: u32,
     opclass: gin_index_mod.OpClass,
@@ -3661,7 +3662,7 @@ pub const GinIndexScanOp = struct {
 
     pub fn init(
         allocator: Allocator,
-        pool: *BufferPool,
+        pages: *Pages,
         data_root_page_id: u32,
         gin_root_page_id: u32,
         opclass: gin_index_mod.OpClass,
@@ -3671,7 +3672,7 @@ pub const GinIndexScanOp = struct {
     ) GinIndexScanOp {
         return .{
             .allocator = allocator,
-            .pool = pool,
+            .pages = pages,
             .data_root_page_id = data_root_page_id,
             .gin_root_page_id = gin_root_page_id,
             .opclass = opclass,
@@ -3687,7 +3688,7 @@ pub const GinIndexScanOp = struct {
             self.search_done = true;
             var gin = gin_index_mod.GIN.init(
                 self.allocator,
-                self.pool,
+                self.pages,
                 self.gin_root_page_id,
                 self.opclass,
             ) catch return ExecError.StorageError;
@@ -3709,7 +3710,7 @@ pub const GinIndexScanOp = struct {
             std.mem.writeInt(u64, &row_key_bytes, candidate.toU64(), .big);
 
             // Fetch the row from the data B+Tree
-            var data_tree = BTree.init(self.pool, self.data_root_page_id);
+            var data_tree = BTree.init(self.pages, self.data_root_page_id);
             const row_data =
                 data_tree.get(self.allocator, &row_key_bytes) catch return ExecError.StorageError;
             if (row_data == null) {
@@ -18491,8 +18492,9 @@ test "BitmapAndOp with two inputs partial overlap" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("alice" ++ "row_0001", "");
     try tree1.insert("bob" ++ "row_0002", "");
     try tree1.insert("charlie" ++ "row_0003", "");
@@ -18515,19 +18517,20 @@ test "BitmapAndOp with two inputs partial overlap" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("bob" ++ "row_0002", "");
     try tree2.insert("charlie" ++ "row_0003", "");
     try tree2.insert("eve" ++ "row_0005", "");
     try tree2.insert("frank" ++ "row_0006", "");
 
     // Create BitmapIndexScanOp for first index
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "alice");
     const scan1_plan = scan1.asBitmapPlan();
 
     // Create BitmapIndexScanOp for second index
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "bob");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "bob");
     const scan2_plan = scan2.asBitmapPlan();
 
     // Create BitmapAndOp with two inputs
@@ -18570,8 +18573,9 @@ test "BitmapOrOp with two inputs partial overlap" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("alice" ++ "row_0001", "");
     try tree1.insert("bob" ++ "row_0002", "");
     try tree1.insert("charlie" ++ "row_0003", "");
@@ -18593,19 +18597,20 @@ test "BitmapOrOp with two inputs partial overlap" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("bob" ++ "row_0002", "");
     try tree2.insert("charlie" ++ "row_0003", "");
     try tree2.insert("david" ++ "row_0004", "");
     try tree2.insert("eve" ++ "row_0005", "");
 
     // Create BitmapIndexScanOp for first index
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "alice");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "alice");
     const scan1_plan = scan1.asBitmapPlan();
 
     // Create BitmapIndexScanOp for second index
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "bob");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "bob");
     const scan2_plan = scan2.asBitmapPlan();
 
     // Create BitmapOrOp with two inputs
@@ -18648,8 +18653,9 @@ test "BitmapAndOp with three inputs all common" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("a" ++ "common_1", "");
     try tree1.insert("other_a" ++ "other_1", "");
 
@@ -18670,8 +18676,9 @@ test "BitmapAndOp with three inputs all common" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("b" ++ "common_1", "");
     try tree2.insert("other_b" ++ "other_2", "");
 
@@ -18692,19 +18699,20 @@ test "BitmapAndOp with three inputs all common" {
 
     var pool3 = try BufferPool.init(allocator, &pager3, 100);
     defer pool3.deinit();
+    var pages3: Pages = .ofPool(&pool3);
 
-    var tree3 = BTree.init(&pool3, index_root3);
+    var tree3 = BTree.init(&pages3, index_root3);
     try tree3.insert("c" ++ "common_1", "");
     try tree3.insert("other_c" ++ "other_3", "");
 
     // Create three scans
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pool3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     // AND of three inputs
@@ -18745,8 +18753,9 @@ test "BitmapOrOp with three disjoint sets" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("a" ++ "row_0001", "");
 
     // Index 2: key "b" -> row_key "row_0002"
@@ -18766,8 +18775,9 @@ test "BitmapOrOp with three disjoint sets" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("b" ++ "row_0002", "");
 
     // Index 3: key "c" -> row_key "row_0003"
@@ -18787,17 +18797,18 @@ test "BitmapOrOp with three disjoint sets" {
 
     var pool3 = try BufferPool.init(allocator, &pager3, 100);
     defer pool3.deinit();
+    var pages3: Pages = .ofPool(&pool3);
 
-    var tree3 = BTree.init(&pool3, index_root3);
+    var tree3 = BTree.init(&pages3, index_root3);
     try tree3.insert("c" ++ "row_0003", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pool3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan, scan3_plan };
@@ -18838,12 +18849,13 @@ test "BitmapAndOp with single input returns input unchanged" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, index_root);
+    var tree = BTree.init(&pages, index_root);
     try tree.insert("key1" ++ "row_0001", "");
     try tree.insert("key2" ++ "row_0002", "");
 
-    var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
+    var scan = BitmapIndexScanOp.init(allocator, &pages, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{scan_plan};
@@ -18882,12 +18894,13 @@ test "BitmapOrOp with single input returns input unchanged" {
 
     var pool = try BufferPool.init(allocator, &pager, 100);
     defer pool.deinit();
+    var pages: Pages = .ofPool(&pool);
 
-    var tree = BTree.init(&pool, index_root);
+    var tree = BTree.init(&pages, index_root);
     try tree.insert("key1" ++ "row_0001", "");
     try tree.insert("key2" ++ "row_0002", "");
 
-    var scan = BitmapIndexScanOp.init(allocator, &pool, index_root, "key1");
+    var scan = BitmapIndexScanOp.init(allocator, &pages, index_root, "key1");
     const scan_plan = scan.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{scan_plan};
@@ -18927,8 +18940,9 @@ test "BitmapAndOp with disjoint sets returns empty" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
     try tree1.insert("key2" ++ "row_0002", "");
 
@@ -18949,15 +18963,16 @@ test "BitmapAndOp with disjoint sets returns empty" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("key3" ++ "row_0003", "");
     try tree2.insert("key4" ++ "row_0004", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "key3");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key3");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -18996,8 +19011,9 @@ test "BitmapOrOp with disjoint sets returns union of both" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
     try tree1.insert("key2" ++ "row_0002", "");
 
@@ -19018,15 +19034,16 @@ test "BitmapOrOp with disjoint sets returns union of both" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("key3" ++ "row_0003", "");
     try tree2.insert("key4" ++ "row_0004", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "key3");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key3");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19066,8 +19083,9 @@ test "BitmapAndOp with one empty input returns empty" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
@@ -19086,14 +19104,15 @@ test "BitmapAndOp with one empty input returns empty" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     _ = &tree2; // Index 2 is intentionally left empty
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "nonexistent");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "nonexistent");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19131,8 +19150,9 @@ test "BitmapOrOp with one empty input returns non-empty" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
@@ -19151,14 +19171,15 @@ test "BitmapOrOp with one empty input returns non-empty" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     _ = &tree2; // Index 2 is intentionally left empty
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "nonexistent");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "nonexistent");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19198,8 +19219,9 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("a" ++ "row_0001", "");
 
     // Create index 2: key "b" -> row_key "row_0001"
@@ -19219,8 +19241,9 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("b" ++ "row_0001", "");
 
     // Create index 3: key "c" -> row_key "row_0002"
@@ -19240,18 +19263,19 @@ test "BitmapOrOp can nest BitmapAndOp as input via vtable" {
 
     var pool3 = try BufferPool.init(allocator, &pager3, 100);
     defer pool3.deinit();
+    var pages3: Pages = .ofPool(&pool3);
 
-    var tree3 = BTree.init(&pool3, index_root3);
+    var tree3 = BTree.init(&pages3, index_root3);
     try tree3.insert("c" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp scans
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "a");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "a");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "b");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "b");
     const scan2_plan = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &pool3, index_root3, "c");
+    var scan3 = BitmapIndexScanOp.init(allocator, &pages3, index_root3, "c");
     const scan3_plan = scan3.asBitmapPlan();
 
     // Create BitmapAndOp for intersection of scan1 and scan2 (both return row_1)
@@ -19299,8 +19323,9 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
@@ -19320,14 +19345,15 @@ test "BitmapAndOp.scan() can be called multiple times without mutation" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("key2" ++ "row_0001", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "key2");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key2");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19373,8 +19399,9 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
 
     var pool1 = try BufferPool.init(allocator, &pager1, 100);
     defer pool1.deinit();
+    var pages1: Pages = .ofPool(&pool1);
 
-    var tree1 = BTree.init(&pool1, index_root1);
+    var tree1 = BTree.init(&pages1, index_root1);
     try tree1.insert("key1" ++ "row_0001", "");
 
     var path2_buf: [512]u8 = undefined;
@@ -19393,14 +19420,15 @@ test "BitmapOrOp.scan() can be called multiple times without mutation" {
 
     var pool2 = try BufferPool.init(allocator, &pager2, 100);
     defer pool2.deinit();
+    var pages2: Pages = .ofPool(&pool2);
 
-    var tree2 = BTree.init(&pool2, index_root2);
+    var tree2 = BTree.init(&pages2, index_root2);
     try tree2.insert("key2" ++ "row_0002", "");
 
-    var scan1 = BitmapIndexScanOp.init(allocator, &pool1, index_root1, "key1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &pages1, index_root1, "key1");
     const scan1_plan = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &pool2, index_root2, "key2");
+    var scan2 = BitmapIndexScanOp.init(allocator, &pages2, index_root2, "key2");
     const scan2_plan = scan2.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ scan1_plan, scan2_plan };
@@ -19466,12 +19494,14 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert 2 rows into data B+Tree
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const row_values1 = [_]Value{ .{ .text = "Alice" }, .{ .integer = 30 } };
     const row_data1 = try serializeRow(allocator, &row_values1);
     defer allocator.free(row_data1);
@@ -19483,18 +19513,18 @@ test "BitmapHeapScanOp basic scan with single BitmapIndexScanOp input" {
     try data_tree.insert("row_0002", row_data2);
 
     // Insert index entries: lookup_key -> row_key
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("age_30" ++ "row_0001", "");
     try index_tree.insert("age_25" ++ "row_0002", "");
 
     // Create BitmapIndexScanOp targeting age_30
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "age_30");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "age_30");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp (expected to exist and take bitmap_plan + data_root)
     const col_names = [_][]const u8{ "name", "age" };
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Scan should return the matching row
@@ -19567,15 +19597,18 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index1_pool = try BufferPool.init(allocator, &index1_pager, 10);
     defer index1_pool.deinit();
+    var index1_pages: Pages = .ofPool(&index1_pool);
 
     var index2_pool = try BufferPool.init(allocator, &index2_pager, 10);
     defer index2_pool.deinit();
+    var index2_pages: Pages = .ofPool(&index2_pool);
 
     // Insert 3 data rows
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -19592,18 +19625,18 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
     try data_tree.insert("row_0003", data3);
 
     // Index 1: status=active -> row_1
-    var idx1_tree = BTree.init(&index1_pool, index1_root);
+    var idx1_tree = BTree.init(&index1_pages, index1_root);
     try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> row_1
-    var idx2_tree = BTree.init(&index2_pool, index2_root);
+    var idx2_tree = BTree.init(&index2_pages, index2_root);
     try idx2_tree.insert("priority_high" ++ "row_0001", "");
 
     // Create two BitmapIndexScanOp: one for status, one for priority
-    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
+    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pages, index1_root, "status_active");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pool, index2_root, "priority_high");
+    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pages, index2_root, "priority_high");
     const plan2 = scan2.asBitmapPlan();
 
     // Combine with AND (both match row_1, so intersection = row_1)
@@ -19613,7 +19646,7 @@ test "BitmapHeapScanOp with BitmapAndOp intersection input" {
 
     // Create BitmapHeapScanOp with the AND plan
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pool, data_root, and_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, and_plan, &col_names);
     defer heap_scan.close();
 
     // Should return only row_1 (matching both conditions)
@@ -19684,15 +19717,18 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index1_pool = try BufferPool.init(allocator, &index1_pager, 10);
     defer index1_pool.deinit();
+    var index1_pages: Pages = .ofPool(&index1_pool);
 
     var index2_pool = try BufferPool.init(allocator, &index2_pager, 10);
     defer index2_pool.deinit();
+    var index2_pages: Pages = .ofPool(&index2_pool);
 
     // Insert 2 data rows
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "Alice" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -19704,18 +19740,18 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
     try data_tree.insert("row_0002", data2);
 
     // Index 1: status=active -> {row_1}
-    var idx1_tree = BTree.init(&index1_pool, index1_root);
+    var idx1_tree = BTree.init(&index1_pages, index1_root);
     try idx1_tree.insert("status_active" ++ "row_0001", "");
 
     // Index 2: priority=high -> {row_2}
-    var idx2_tree = BTree.init(&index2_pool, index2_root);
+    var idx2_tree = BTree.init(&index2_pages, index2_root);
     try idx2_tree.insert("priority_high" ++ "row_0002", "");
 
     // Create two BitmapIndexScanOp
-    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pool, index1_root, "status_active");
+    var scan1 = BitmapIndexScanOp.init(allocator, &index1_pages, index1_root, "status_active");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pool, index2_root, "priority_high");
+    var scan2 = BitmapIndexScanOp.init(allocator, &index2_pages, index2_root, "priority_high");
     const plan2 = scan2.asBitmapPlan();
 
     // Combine with OR (union = row_1 and row_2)
@@ -19725,7 +19761,7 @@ test "BitmapHeapScanOp with BitmapOrOp union input" {
 
     // Create BitmapHeapScanOp with the OR plan
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pool, data_root, or_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, or_plan, &col_names);
     defer heap_scan.close();
 
     // Should return both rows (union)
@@ -19787,12 +19823,14 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert a versioned row with xmax set (deleted)
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const deleted_header = TupleHeader{
         .xmin = 5,
         .xmax = 20, // Tuple is deleted
@@ -19805,17 +19843,17 @@ test "BitmapHeapScanOp MVCC visibility filters invisible tuple" {
     try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp with MVCC context
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
@@ -19881,12 +19919,14 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert a visible versioned row (xmin is committed, xmax is invalid)
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const visible_header = TupleHeader{
         .xmin = 10,
         .xmax = mvcc_mod.INVALID_XID,
@@ -19899,17 +19939,17 @@ test "BitmapHeapScanOp MVCC visibility includes visible tuple" {
     try data_tree.insert("row_0001", versioned_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp with MVCC context
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Set MVCC context: current_xid=30, snapshot sees xids < 31 as committed
@@ -19976,12 +20016,14 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert 2 data rows
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const vals1 = [_]Value{.{ .text = "First" }};
     const data1 = try serializeRow(allocator, &vals1);
     defer allocator.free(data1);
@@ -19994,20 +20036,20 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 
     // Insert index entries: key_1 -> row_1 (exists), key_2 -> row_2 (orphaned), key_3 -> row_3
     // (exists)
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
     try index_tree.insert("key_2" ++ "row_0002", ""); // No corresponding data row
     try index_tree.insert("key_3" ++ "row_0003", "");
 
     // Scan key_1, key_2, key_3 via separate BitmapIndexScanOp and combine with OR to get all three
     // row_key candidates
-    var scan1 = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
+    var scan1 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
     const plan1 = scan1.asBitmapPlan();
 
-    var scan2 = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_2");
+    var scan2 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_2");
     const plan2 = scan2.asBitmapPlan();
 
-    var scan3 = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_3");
+    var scan3 = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_3");
     const plan3 = scan3.asBitmapPlan();
 
     const inputs = [_]BitmapPlan{ plan1, plan2, plan3 };
@@ -20016,7 +20058,7 @@ test "BitmapHeapScanOp skips orphaned index entries without stopping" {
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
-    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pool, data_root, or_plan, &col_names);
+    var heap_scan = BitmapHeapScanOp.init(allocator, &data_pages, data_root, or_plan, &col_names);
     defer heap_scan.close();
 
     // Should return row_1 and row_3, skip row_2 (orphaned)
@@ -20076,18 +20118,20 @@ test "BitmapHeapScanOp with empty RowKeySet returns null immediately" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Create BitmapIndexScanOp with a lookup_key that has no matches
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "nonexistent_key");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "no_such_key");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Should return null immediately (empty RowKeySet)
@@ -20136,29 +20180,31 @@ test "BitmapHeapScanOp memory cleanup with close()" {
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert a data row
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const vals = [_]Value{.{ .text = "Test" }};
     const data = try serializeRow(allocator, &vals);
     defer allocator.free(data);
     try data_tree.insert("row_0001", data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("key_1" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "key_1");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "key_1");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp
     const col_names = [_][]const u8{"name"};
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
 
     // Call next() to populate the internal RowKeySet
     const row = try heap_scan.next();
@@ -20212,30 +20258,32 @@ test "BitmapHeapScanOp pads row with null when col_names exceeds stored values (
 
     var data_pool = try BufferPool.init(allocator, &data_pager, 10);
     defer data_pool.deinit();
+    var data_pages: Pages = .ofPool(&data_pool);
 
     var index_pool = try BufferPool.init(allocator, &index_pager, 10);
     defer index_pool.deinit();
+    var index_pages: Pages = .ofPool(&index_pool);
 
     // Insert a row with only 1 value (simulating a row inserted before ALTER TABLE ADD COLUMN)
-    var data_tree = BTree.init(&data_pool, data_root);
+    var data_tree = BTree.init(&data_pages, data_root);
     const row_values = [_]Value{.{ .text = "Alice" }};
     const row_data = try serializeRow(allocator, &row_values);
     defer allocator.free(row_data);
     try data_tree.insert("row_0001", row_data);
 
     // Insert index entry
-    var index_tree = BTree.init(&index_pool, index_root);
+    var index_tree = BTree.init(&index_pages, index_root);
     try index_tree.insert("name_Alice" ++ "row_0001", "");
 
     // Create BitmapIndexScanOp
-    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pool, index_root, "name_Alice");
+    var bitmap_scan = BitmapIndexScanOp.init(allocator, &index_pages, index_root, "name_Alice");
     const bitmap_plan = bitmap_scan.asBitmapPlan();
 
     // Create BitmapHeapScanOp with MORE columns than the stored row has
     // (simulating ALTER TABLE ADD COLUMN adding "age" and "email")
     const col_names = [_][]const u8{ "name", "age", "email" };
     var heap_scan =
-        BitmapHeapScanOp.init(allocator, &data_pool, data_root, bitmap_plan, &col_names);
+        BitmapHeapScanOp.init(allocator, &data_pages, data_root, bitmap_plan, &col_names);
     defer heap_scan.close();
 
     // Scan should return the row with padding

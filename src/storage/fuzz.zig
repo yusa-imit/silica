@@ -11,6 +11,7 @@ const page_mod = @import("page.zig");
 const buffer_pool_mod = @import("buffer_pool.zig");
 const btree_mod = @import("btree.zig");
 const overflow_mod = @import("overflow.zig");
+const Pages = @import("pages.zig").Pages;
 
 const Pager = page_mod.Pager;
 const BufferPool = buffer_pool_mod.BufferPool;
@@ -23,6 +24,7 @@ const BTree = btree_mod.BTree;
 const TestTree = struct {
     pager: *Pager,
     pool: *BufferPool,
+    pages: *Pages,
     tree: BTree,
     path: []const u8,
     allocator: std.mem.Allocator,
@@ -46,11 +48,14 @@ const TestTree = struct {
 
         const pool = try allocator.create(BufferPool);
         pool.* = try BufferPool.init(allocator, pager, pool_size);
-        const tree = BTree.init(pool, root_id);
+        const pages = try allocator.create(Pages);
+        pages.* = .ofPool(pool);
+        const tree = BTree.init(pages, root_id);
 
         return .{
             .pager = pager,
             .pool = pool,
+            .pages = pages,
             .tree = tree,
             .path = path,
             .allocator = allocator,
@@ -60,6 +65,7 @@ const TestTree = struct {
     fn deinit(self: *TestTree) void {
         self.pool.deinit();
         self.pager.deinit();
+        self.allocator.destroy(self.pages);
         self.allocator.destroy(self.pool);
         self.allocator.destroy(self.pager);
         std.Io.Dir.cwd().deleteFile(std.testing.io, self.path) catch {};
