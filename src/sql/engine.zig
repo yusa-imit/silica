@@ -116,6 +116,9 @@ const JoinOp = executor_mod.JoinOp;
 const MergeJoinOp = executor_mod.MergeJoinOp;
 const ValuesOp = executor_mod.ValuesOp;
 const MaterializedOp = executor_mod.MaterializedOp;
+const with_query = @import("with_query.zig");
+const CommonScanOp = with_query.CommonScanOp;
+const CommonTable = with_query.CommonTable;
 const EmptyOp = executor_mod.EmptyOp;
 const DistinctOp = executor_mod.DistinctOp;
 const SetOpOp = executor_mod.SetOpOp;
@@ -545,6 +548,8 @@ pub const EngineError = error{
     UnsupportedPattern,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
+    /// A WITH query that reads itself has more rows than there is room for.
+    RecursionTooLong,
 };
 
 /// The error of a statement for an error in one of its expressions.
@@ -570,6 +575,7 @@ fn rowError(err: executor_mod.ExecError) EngineError {
         error.StorageError => EngineError.StorageError,
         error.TableNotFound => EngineError.TableNotFound,
         error.LockConflict => EngineError.LockConflict,
+        error.RecursionTooLong => EngineError.RecursionTooLong,
         error.InvalidRowData, error.ExecutionError => EngineError.ExecutionError,
         else => |eval_error| evalError(eval_error),
     };
@@ -794,7 +800,7 @@ pub const PreparedStatement = struct {
 };
 
 /// Holds heap-allocated operator structs to keep them alive during iteration.
-const OperatorChain = struct {
+pub const OperatorChain = struct {
     scan: ?*ScanOp = null,
     index_scan: ?*IndexScanOp = null,
     index_only_scan: ?*IndexOnlyScanOp = null,
@@ -818,10 +824,11 @@ const OperatorChain = struct {
     /// The chains of the parts of the query that have their own operators: the sides of a join or
     /// of a set operation, and the subqueries in FROM. See `childChain`.
     children: std.ArrayListUnmanaged(*OperatorChain) = .empty,
-    /// Materialized CTE results: name → MaterializedOp*.
-    cte_materialized: ?std.StringHashMapUnmanaged(*MaterializedOp) = null,
-    /// Operator chains for CTE sub-queries (need cleanup).
-    cte_ops: std.ArrayListUnmanaged(*OperatorChain) = .empty,
+    /// The WITH queries that this part can read, the inner ones first. The chain of the statement
+    /// that has them keeps them in `common_tables`.
+    common: ?*const CommonTable = null,
+    common_tables: std.ArrayList(*CommonTable) = .empty,
+    common_scans: std.ArrayList(*CommonScanOp) = .empty,
     /// Per-statement RC snapshot that needs cleanup (owned by this chain).
     rc_snapshot: ?Snapshot = null,
     /// Activity tracker for pg_stat_activity (reference, not owned).
@@ -953,27 +960,14 @@ const OperatorChain = struct {
         if (self.stat_activity_scan) |s| allocator.destroy(s);
         if (self.locks_scan) |l| allocator.destroy(l);
         if (self.lateral_join) |lj| allocator.destroy(lj);
-        for (self.children.items) |chain| {
-            chain.cte_materialized = null;
-            chain.deinit(allocator);
-        }
+        for (self.common_scans.items) |op| op.destroy(allocator);
+        self.common_scans.deinit(allocator);
+        // The rows of a WITH query come from operators in the chains below.
+        for (self.common_tables.items) |table| table.closeSource();
+        for (self.children.items) |chain| chain.deinit(allocator);
         self.children.deinit(allocator);
-        // Clean up CTE sub-query chains first (clear their cte_materialized
-        // references to avoid double-free — the parent owns the map).
-        for (self.cte_ops.items) |cte_chain| {
-            cte_chain.cte_materialized = null;
-            cte_chain.deinit(allocator);
-        }
-        self.cte_ops.deinit(allocator);
-        // Clean up CTE materialized ops (parent owns the map)
-        if (self.cte_materialized) |*cte_map| {
-            var it = cte_map.valueIterator();
-            while (it.next()) |mat_ptr| {
-                mat_ptr.*.close();
-                allocator.destroy(mat_ptr.*);
-            }
-            cte_map.deinit(allocator);
-        }
+        for (self.common_tables.items) |table| table.destroy();
+        self.common_tables.deinit(allocator);
         allocator.destroy(self);
     }
 };
@@ -1151,6 +1145,9 @@ pub const Database = struct {
     config: ConfigManager,
     /// Vtable for subquery evaluation (self-referential, initialized lazily on first exec).
     subquery_evaluator_vtable: executor_mod.SubqueryEvaluator = undefined,
+    /// A WITH query that reads itself stops with `RecursionTooLong` when it has more rows. One
+    /// without an end would fill the memory.
+    recursion_rows_max: usize = 1_000_000,
     /// How many conditions of policies are evaluated inside each other.
     policy_depth: u8 = 0,
     /// How many triggers are running, each fired by a statement of the one before.
@@ -2692,7 +2689,7 @@ pub const Database = struct {
         plan: LogicalPlan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        if (plan.ctes.len > 0) try self.materializeCtes(plan.ctes, ops);
+        if (plan.ctes.len > 0) try self.openCommonTables(plan.ctes, ops);
 
         return self.buildIterator(plan.root, ops);
     }
@@ -2813,7 +2810,7 @@ pub const Database = struct {
         scan: PlanNode.Scan,
         ops: *const OperatorChain,
     ) EngineError!bool {
-        if (ops.cte_materialized) |ctes| if (ctes.contains(scan.table)) return false;
+        if (CommonTable.find(ops.common, scan.table) != null) return false;
         return self.catalog.isRLSEnabled(scan.table);
     }
 
@@ -2862,11 +2859,11 @@ pub const Database = struct {
         scan: PlanNode.Scan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        // Check if this scan references a materialized CTE
-        if (ops.cte_materialized) |cte_map| {
-            if (cte_map.get(scan.table)) |cte_mat| {
-                return self.buildCteScan(scan, ops, cte_mat);
-            }
+        if (CommonTable.find(ops.common, scan.table)) |table| {
+            const op: *CommonScanOp = try .create(table, scan.alias orelse scan.table);
+            errdefer op.destroy(self.allocator);
+            try ops.common_scans.append(self.allocator, op);
+            return op.iterator();
         }
 
         // Check for system tables
@@ -3650,7 +3647,7 @@ pub const Database = struct {
         const view_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
         view_ops.* = .{};
         defer view_ops.deinit(self.allocator);
-        if (optimized.ctes.len > 0) try self.materializeCtes(optimized.ctes, view_ops);
+        if (optimized.ctes.len > 0) try self.openCommonTables(optimized.ctes, view_ops);
         const table = scan.alias orelse scan.table;
         const names = view_info.column_names;
         ops.materialized = try self.materializePlan(optimized.root, view_ops, table, names);
@@ -3752,397 +3749,60 @@ pub const Database = struct {
 
     // ── CTE execution ────────────────────────
 
-    /// Materialize all CTEs in definition order and store in ops.cte_materialized.
-    fn materializeCtes(
+    /// Lets a plan read its WITH queries. Each of them can read the ones before it.
+    fn openCommonTables(
         self: *Database,
         ctes: []const planner_mod.CtePlan,
         ops: *OperatorChain,
     ) EngineError!void {
-        var cte_map = std.StringHashMapUnmanaged(*MaterializedOp).empty;
-
         for (ctes) |cte| {
-            if (cte.recursive) {
-                try self.materializeRecursiveCte(cte, &cte_map, ops);
-                continue;
-            }
-
-            // Create a sub-operator chain for this CTE's query
-            const cte_ops = self.allocator.create(
-                OperatorChain,
-            ) catch return EngineError.OutOfMemory;
-            cte_ops.* = .{};
-            // Propagate parent CTE map so later CTEs can reference earlier ones
-            cte_ops.cte_materialized = cte_map;
-
-            ops.cte_ops.append(self.allocator, cte_ops) catch return EngineError.OutOfMemory;
-
-            const mat_op = try self.materializePlan(cte.plan, cte_ops, null, cte.column_names);
-
-            cte_map.put(self.allocator, cte.name, mat_op) catch return EngineError.OutOfMemory;
+            const chain = try self.childChain(ops);
+            chain.locking_clauses = &.{}; // FOR UPDATE does not reach into WITH.
+            const rows = if (cte.recursive)
+                try with_query.openRecursion(self, chain, cte)
+            else
+                try self.buildIterator(cte.plan, chain);
+            errdefer rows.close();
+            const table: *CommonTable = try .create(self.allocator, cte, rows, ops.common);
+            errdefer table.destroy();
+            try ops.common_tables.append(self.allocator, table);
+            table.source = rows;
+            ops.common = table;
         }
-
-        ops.cte_materialized = cte_map;
     }
 
-    /// Maximum recursion depth to prevent infinite loops.
-    const max_recursive_cte_depth = 1000;
-
-    /// Materialize a recursive CTE using iterative fixed-point evaluation.
-    /// The CTE's plan must be a set_op (UNION ALL) node with left=anchor, right=recursive.
-    fn materializeRecursiveCte(
-        self: *Database,
-        cte: planner_mod.CtePlan,
-        cte_map: *std.StringHashMapUnmanaged(*MaterializedOp),
+    /// A part of a query that ends before the statement does.
+    pub const Part = struct {
+        rows: RowIterator,
         ops: *OperatorChain,
-    ) EngineError!void {
-        // The plan root must be a set_op (UNION ALL) — anchor UNION ALL recursive
-        const set_op = switch (cte.plan.*) {
-            .set_op => |s| s,
-            else => return EngineError.ExecutionError,
+
+        pub fn close(self: Part, gpa: Allocator) void {
+            self.rows.close();
+            self.ops.deinit(gpa);
+        }
+    };
+
+    /// `around` is the chain that the part belongs to, and `common` has what it can read.
+    pub fn openPart(
+        self: *Database,
+        plan: *const PlanNode,
+        around: *const OperatorChain,
+        common: ?*const CommonTable,
+    ) EngineError!Part {
+        const ops = try self.allocator.create(OperatorChain);
+        ops.* = .{
+            .common = common,
+            .activity_tracker = around.activity_tracker,
+            .outer_row = around.outer_row,
         };
-        if (set_op.op != .union_all) return EngineError.ExecutionError;
-
-        const anchor_plan = set_op.left;
-        const recursive_plan = set_op.right;
-
-        // CYCLE clause setup: evaluate TO/DEFAULT literal values
-        const has_cycle = cte.cycle != null;
-        var cycle_to_val: Value = .null_value;
-        var cycle_default_val: Value = .null_value;
-        defer {
-            if (has_cycle) {
-                cycle_to_val.free(self.allocator);
-                cycle_default_val.free(self.allocator);
-            }
-        }
-        if (cte.cycle) |cy| {
-            const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-            cycle_to_val = evalExpr(
-                self.io,
-                self.allocator,
-                cy.cycle_value,
-                &empty_row,
-                null,
-            ) catch .{ .integer = 1 };
-            cycle_default_val = evalExpr(
-                self.io,
-                self.allocator,
-                cy.no_cycle_value,
-                &empty_row,
-                null,
-            ) catch .{ .integer = 0 };
-        }
-
-        // Cycle tracking: set of cycle keys seen so far (globally across all iterations)
-        var cycle_seen = std.StringHashMapUnmanaged(void).empty;
-        defer {
-            var it = cycle_seen.keyIterator();
-            while (it.next()) |key| self.allocator.free(key.*);
-            cycle_seen.deinit(self.allocator);
-        }
-
-        // Step 1: Execute the anchor query
-        const anchor_ops = self.allocator.create(
-            OperatorChain,
-        ) catch return EngineError.OutOfMemory;
-        anchor_ops.* = .{};
-        anchor_ops.cte_materialized = cte_map.*;
-        ops.cte_ops.append(self.allocator, anchor_ops) catch return EngineError.OutOfMemory;
-
-        var anchor_iter = self.buildIterator(
-            anchor_plan,
-            anchor_ops,
-        ) catch return EngineError.ExecutionError;
-
-        // Collect anchor rows and determine column names (without cycle col)
-        // all_rows: rows with cycle col appended (if CYCLE clause present)
-        // working_rows: rows without cycle col (feed to recursive step)
-        var all_rows = std.ArrayListUnmanaged([]Value).empty;
-        var col_names: ?[]const []const u8 = null;
-
-        // Cycle column indices in base cols (determined after first anchor row)
-        var cycle_col_indices_opt: ?[]usize = null;
-        defer if (cycle_col_indices_opt) |buf| self.allocator.free(buf);
-
-        while (anchor_iter.next() catch return EngineError.ExecutionError) |row_data| {
-            var row = row_data;
-            if (col_names == null) {
-                col_names = try self.captureColNames(&row, cte.column_names);
-                // Find cycle column indices in base col_names
-                if (cte.cycle) |cy| {
-                    const indices = self.allocator.alloc(
-                        usize,
-                        cy.columns.len,
-                    ) catch return EngineError.OutOfMemory;
-                    for (cy.columns, 0..) |cycle_col, i| {
-                        indices[i] = col_names.?.len; // sentinel: not found = out of bounds
-                        for (col_names.?, 0..) |cn, j| {
-                            const base_cn =
-                                if (std.mem.findScalar(u8, cn, '.')) |dot|
-                                    cn[dot + 1 ..]
-                                else
-                                    cn;
-                            if (std.ascii.eqlIgnoreCase(base_cn, cycle_col)) {
-                                indices[i] = j;
-                                break;
-                            }
-                        }
-                    }
-                    cycle_col_indices_opt = indices;
-                }
-            }
-            const base_vals = try self.dupeRowValues(row.values);
-            row.deinit();
-
-            if (has_cycle) {
-                // Add base key to cycle_seen (anchor rows are never cycles)
-                const key = try self.computeCycleKey(base_vals, cycle_col_indices_opt orelse &.{});
-                if (!cycle_seen.contains(key)) {
-                    cycle_seen.put(self.allocator, key, {}) catch {
-                        self.allocator.free(key);
-                        return EngineError.OutOfMemory;
-                    };
-                } else {
-                    self.allocator.free(key);
-                }
-                // Append no_cycle_value to base vals
-                const full_vals = try self.appendCycleValue(base_vals, cycle_default_val);
-                all_rows.append(self.allocator, full_vals) catch return EngineError.OutOfMemory;
-            } else {
-                all_rows.append(self.allocator, base_vals) catch return EngineError.OutOfMemory;
-            }
-        }
-        // Without a row the names come from the plan.
-        if (col_names == null) {
-            const names = anchor_iter.columns(self.allocator) catch return EngineError.OutOfMemory;
-            defer self.allocator.free(names);
-            const no_values: Row =
-                .{ .columns = names, .values = &.{}, .allocator = self.allocator };
-            col_names = try self.captureColNames(&no_values, cte.column_names);
-        }
-        anchor_iter.close();
-
-        // Build extended column names (with cycle column appended) for output
-        const output_col_names: []const []const u8 = if (cte.cycle) |cy| blk: {
-            const extended = self.allocator.alloc(
-                []const u8,
-                col_names.?.len + 1,
-            ) catch return EngineError.OutOfMemory;
-            for (col_names.?, 0..) |n, i| extended[i] = n;
-            extended[col_names.?.len] = cy.cycle_column;
-            // col_names is now owned by extended; don't free it separately
-            self.allocator.free(col_names.?);
-            col_names = null;
-            break :blk extended;
-        } else col_names.?;
-
-        // Step 2: Build initial working set from anchor rows (base cols only)
-        var working_rows = std.ArrayListUnmanaged([]Value).empty;
-        for (all_rows.items) |row_vals| {
-            const base_len = if (has_cycle) row_vals.len - 1 else row_vals.len;
-            const base_copy = self.allocator.alloc(
-                Value,
-                base_len,
-            ) catch return EngineError.OutOfMemory;
-            for (0..base_len) |i| base_copy[i] = row_vals[i].dupe(
-                self.allocator,
-            ) catch return EngineError.OutOfMemory;
-            working_rows.append(self.allocator, base_copy) catch return EngineError.OutOfMemory;
-        }
-
-        // Working table column names are base only (without cycle col)
-        const base_col_names: []const []const u8 = if (has_cycle)
-            output_col_names[0 .. output_col_names.len - 1]
-        else
-            output_col_names;
-
-        var iteration: usize = 0;
-        while (iteration < max_recursive_cte_depth) : (iteration += 1) {
-            if (working_rows.items.len == 0) break;
-
-            // Create a MaterializedOp for the working table (current iteration's input)
-            // Working table uses base col names (without cycle col)
-            const working_col_names = try self.dupeColNames(base_col_names);
-            const working_data = working_rows.toOwnedSlice(
-                self.allocator,
-            ) catch return EngineError.OutOfMemory;
-            const working_mat = self.allocator.create(
-                MaterializedOp,
-            ) catch return EngineError.OutOfMemory;
-            working_mat.* = MaterializedOp.init(self.allocator, working_col_names, working_data);
-
-            // Put the working table into the CTE map so recursive scans find it
-            if (cte_map.get(cte.name)) |old_mat| {
-                old_mat.close();
-                self.allocator.destroy(old_mat);
-            }
-            cte_map.put(self.allocator, cte.name, working_mat) catch return EngineError.OutOfMemory;
-
-            // Execute the recursive part against the working table
-            const rec_ops = self.allocator.create(
-                OperatorChain,
-            ) catch return EngineError.OutOfMemory;
-            rec_ops.* = .{};
-            rec_ops.cte_materialized = cte_map.*;
-            ops.cte_ops.append(self.allocator, rec_ops) catch return EngineError.OutOfMemory;
-
-            var rec_iter = self.buildIterator(
-                recursive_plan,
-                rec_ops,
-            ) catch return EngineError.ExecutionError;
-
-            // Collect new rows from this iteration
-            working_rows = .empty;
-            while (rec_iter.next() catch return EngineError.ExecutionError) |row_data| {
-                var row = row_data;
-                const base_vals = try self.dupeRowValues(row.values);
-                row.deinit();
-
-                if (has_cycle) {
-                    // Compute cycle key from base values
-                    const key = try self.computeCycleKey(
-                        base_vals,
-                        cycle_col_indices_opt orelse &.{},
-                    );
-                    if (cycle_seen.contains(key)) {
-                        // Cycle detected: emit with cycle_to_val, don't recurse further
-                        self.allocator.free(key);
-                        const full_vals = try self.appendCycleValue(base_vals, cycle_to_val);
-                        all_rows.append(
-                            self.allocator,
-                            full_vals,
-                        ) catch return EngineError.OutOfMemory;
-                        // base_vals ownership transferred to full_vals (first n-1 elements)
-                    } else {
-                        // No cycle: emit with cycle_default_val and continue recursion
-                        cycle_seen.put(self.allocator, key, {}) catch {
-                            self.allocator.free(key);
-                            for (base_vals) |v| v.free(self.allocator);
-                            self.allocator.free(base_vals);
-                            return EngineError.OutOfMemory;
-                        };
-                        // save before appendCycleValue takes ownership
-                        const base_len = base_vals.len;
-                        const full_vals = try self.appendCycleValue(base_vals, cycle_default_val);
-                        all_rows.append(
-                            self.allocator,
-                            full_vals,
-                        ) catch return EngineError.OutOfMemory;
-                        // Add base copy to working set for next iteration
-                        const working_copy = self.allocator.alloc(
-                            Value,
-                            base_len,
-                        ) catch return EngineError.OutOfMemory;
-                        for (0..base_len) |i| working_copy[i] = full_vals[i].dupe(
-                            self.allocator,
-                        ) catch return EngineError.OutOfMemory;
-                        working_rows.append(
-                            self.allocator,
-                            working_copy,
-                        ) catch return EngineError.OutOfMemory;
-                    }
-                } else {
-                    // No CYCLE clause: add to both complete result and next working set
-                    all_rows.append(self.allocator, base_vals) catch return EngineError.OutOfMemory;
-                    const working_copy = try self.dupeRowValuesSlice(base_vals);
-                    working_rows.append(
-                        self.allocator,
-                        working_copy,
-                    ) catch return EngineError.OutOfMemory;
-                }
-            }
-            rec_iter.close();
-        }
-
-        // Free any remaining working rows (from the last empty iteration or overflow)
-        for (working_rows.items) |vals| {
-            for (vals) |v| v.free(self.allocator);
-            self.allocator.free(vals);
-        }
-        working_rows.deinit(self.allocator);
-
-        // Build final MaterializedOp with all accumulated rows
-        const final_col_names = try self.dupeColNames(output_col_names);
-        // Free the output_col_names inner strings and outer slice.
-        // In cycle case: output_col_names[0..n-1] are heap strings from captureColNames;
-        // output_col_names[n] is AST-owned (cycle_column) — must NOT be freed.
-        // In non-cycle case: all strings in output_col_names are heap-allocated.
-        const owned_count = if (has_cycle) output_col_names.len - 1 else output_col_names.len;
-        for (output_col_names[0..owned_count]) |c| self.allocator.free(@constCast(c));
-        self.allocator.free(@constCast(output_col_names));
-
-        const final_mat = self.allocator.create(
-            MaterializedOp,
-        ) catch return EngineError.OutOfMemory;
-        final_mat.* = MaterializedOp.init(
-            self.allocator,
-            final_col_names,
-            all_rows.toOwnedSlice(self.allocator) catch return EngineError.OutOfMemory,
-        );
-
-        // Replace the working table entry with the final complete result
-        if (cte_map.get(cte.name)) |old_mat| {
-            old_mat.close();
-            self.allocator.destroy(old_mat);
-        }
-        cte_map.put(self.allocator, cte.name, final_mat) catch return EngineError.OutOfMemory;
+        errdefer ops.deinit(self.allocator);
+        return .{ .rows = try self.buildIterator(plan, ops), .ops = ops };
     }
 
-    /// Compute a cycle key from specific column values (used by CYCLE clause).
-    fn computeCycleKey(
-        self: *Database,
-        vals: []const Value,
-        col_indices: []const usize,
-    ) EngineError![]const u8 {
-        const gpa = self.allocator;
-        var key: std.ArrayList(u8) = .empty;
-        errdefer key.deinit(gpa);
-        for (col_indices) |i| {
-            try value_key.append(gpa, &key, if (i < vals.len) vals[i] else .null_value);
-        }
-        return key.toOwnedSlice(gpa);
-    }
-
-    /// Append a cycle marker value to a base row's values array.
-    /// Takes ownership of base_vals and returns a new slice with cycle_val appended.
-    fn appendCycleValue(self: *Database, base_vals: []Value, cycle_val: Value) EngineError![]Value {
-        const extended = self.allocator.alloc(
-            Value,
-            base_vals.len + 1,
-        ) catch return EngineError.OutOfMemory;
-        @memcpy(extended[0..base_vals.len], base_vals);
-        self.allocator.free(base_vals);
-        extended[extended.len - 1] = cycle_val.dupe(
-            self.allocator,
-        ) catch return EngineError.OutOfMemory;
-        return extended;
-    }
-
-    /// Capture column names from a row, applying CTE column aliases if provided.
-    fn captureColNames(
-        self: *Database,
-        row: *const Row,
-        cte_col_names: []const []const u8,
-    ) EngineError![]const []const u8 {
-        if (cte_col_names.len > 0) {
-            const names = self.allocator.alloc(
-                []const u8,
-                cte_col_names.len,
-            ) catch return EngineError.OutOfMemory;
-            for (cte_col_names, 0..) |name, i| {
-                names[i] = self.allocator.dupe(u8, name) catch return EngineError.OutOfMemory;
-            }
-            return names;
-        }
-        const names = self.allocator.alloc(
-            []const u8,
-            row.columns.len,
-        ) catch return EngineError.OutOfMemory;
-        for (row.columns, 0..) |c, i| {
-            const base = if (std.mem.findScalar(u8, c, '.')) |dot| c[dot + 1 ..] else c;
-            names[i] = self.allocator.dupe(u8, base) catch return EngineError.OutOfMemory;
-        }
-        return names;
+    /// The value of an expression that reads no row.
+    pub fn constant(self: *Database, gpa: Allocator, expr: *const ast_mod.Expr) EngineError!Value {
+        const row: Row = .{ .columns = &.{}, .values = &.{}, .allocator = gpa };
+        return evalExpr(self.io, gpa, expr, &row, &self.catalog) catch |err| evalError(err);
     }
 
     /// Duplicate row values.
@@ -4152,64 +3812,6 @@ pub const Database = struct {
             vals[i] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
         }
         return vals;
-    }
-
-    /// Duplicate a slice of values (for working set copies).
-    fn dupeRowValuesSlice(self: *Database, values: []const Value) EngineError![]Value {
-        return self.dupeRowValues(values);
-    }
-
-    /// Duplicate column names.
-    fn dupeColNames(self: *Database, names: []const []const u8) EngineError![]const []const u8 {
-        const result = self.allocator.alloc(
-            []const u8,
-            names.len,
-        ) catch return EngineError.OutOfMemory;
-        for (names, 0..) |n, i| {
-            result[i] = self.allocator.dupe(u8, n) catch return EngineError.OutOfMemory;
-        }
-        return result;
-    }
-
-    /// Build a scan over a materialized CTE result.
-    fn buildCteScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        ops: *OperatorChain,
-        source_mat: *MaterializedOp,
-    ) EngineError!RowIterator {
-        // Create a new MaterializedOp that reads from the same data
-        // We duplicate all the data since each MaterializedOp owns its data
-        const num_cols = source_mat.col_names.len;
-        const num_rows = source_mat.rows.len;
-
-        // Duplicate column names (apply scan alias if present)
-        const col_names = self.allocator.alloc(
-            []const u8,
-            num_cols,
-        ) catch return EngineError.OutOfMemory;
-        for (source_mat.col_names, 0..) |c, i| {
-            col_names[i] = scanColumn(self.allocator, scan, c) catch
-                return EngineError.OutOfMemory;
-        }
-
-        // Duplicate all rows
-        const rows = self.allocator.alloc([]Value, num_rows) catch return EngineError.OutOfMemory;
-        for (source_mat.rows, 0..) |src_vals, r| {
-            const vals = self.allocator.alloc(
-                Value,
-                src_vals.len,
-            ) catch return EngineError.OutOfMemory;
-            for (src_vals, 0..) |v, c| {
-                vals[c] = v.dupe(self.allocator) catch return EngineError.OutOfMemory;
-            }
-            rows[r] = vals;
-        }
-
-        const mat_op = self.allocator.create(MaterializedOp) catch return EngineError.OutOfMemory;
-        mat_op.* = MaterializedOp.init(self.allocator, col_names, rows);
-        ops.materialized = mat_op;
-        return mat_op.iterator();
     }
 
     /// What a column has in rows that are older than the column. That is NULL: ALTER TABLE writes a
@@ -4880,7 +4482,7 @@ pub const Database = struct {
     fn childChain(self: *Database, ops: *OperatorChain) EngineError!*OperatorChain {
         const child = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
         child.* = .{
-            .cte_materialized = ops.cte_materialized,
+            .common = ops.common,
             .activity_tracker = ops.activity_tracker,
             .outer_row = ops.outer_row,
             .locking_clauses = ops.locking_clauses,
@@ -7462,7 +7064,7 @@ pub const Database = struct {
     };
 
     /// The error of an expression for an error in a query inside it.
-    fn subqueryError(err: anyerror) executor_mod.EvalError {
+    pub fn subqueryError(err: anyerror) executor_mod.EvalError {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidValue => error.InvalidValue,
@@ -7472,6 +7074,9 @@ pub const Database = struct {
             error.ColumnNotFound => error.ColumnNotFound,
             error.CardinalityViolation => error.CardinalityViolation,
             error.StorageError => error.StorageError,
+            error.InvalidArgument => error.InvalidArgument,
+            error.InvalidPattern => error.InvalidPattern,
+            error.UnsupportedPattern => error.UnsupportedPattern,
             else => error.UnsupportedExpression,
         };
     }
@@ -20003,39 +19608,6 @@ test "view persistence across close and reopen" {
     }
 
     std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
-}
-
-// ── Recursive CTE depth limit test ───────────────────
-
-test "recursive CTE: depth limit caps at 1000 iterations" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/test_eng_rcte_depth.db", .{dir_path});
-    var db = try createTestDb(testing.allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    // Recursive CTE with no termination condition — relies on depth limit.
-    // Each iteration produces one row: n+1. Without limit, infinite.
-    // With limit of 1000, we get anchor (1) + 1000 recursive rows = 1001 total.
-    var r = try db.execSQL(
-        "WITH RECURSIVE inf(n) AS (" ++
-            "SELECT 1 UNION ALL SELECT n + 1 FROM inf" ++
-            ") SELECT COUNT(*) AS cnt FROM inf",
-    );
-    defer r.close(testing.allocator);
-
-    try testing.expect(r.rows != null);
-    var row = (try r.rows.?.next()) orelse return error.ExpectedRow;
-    defer row.deinit();
-    try testing.expect(row.values[0] == .integer);
-    // anchor produces 1 row, then 1000 iterations each producing 1 row = 1001
-    try testing.expectEqual(@as(i64, 1001), row.values[0].integer);
 }
 
 test "recursive CTE: single anchor row with immediate termination" {

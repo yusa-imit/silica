@@ -567,9 +567,7 @@ pub const MatchRecognizeSpec = struct {
     define: []const DefineItem = &.{},
 };
 
-/// A single CTE definition in a WITH clause.
-/// CYCLE clause for recursive CTEs (SQL:1999).
-/// Detects when recursion revisits a previously seen row (cycle detection).
+/// CYCLE of a WITH query that reads itself: it ends the way of a row that comes again.
 pub const CycleClause = struct {
     /// Columns to track for cycle detection (e.g., "id")
     columns: []const []const u8,
@@ -579,8 +577,16 @@ pub const CycleClause = struct {
     cycle_value: *const Expr,
     /// Value assigned to cycle_column when no cycle (default)
     no_cycle_value: *const Expr,
+    /// The column of USING, with the rows on the way.
+    path_column: ?[]const u8 = null,
+
+    /// How many columns the clause adds to those of the query.
+    pub fn columnCount(clause: CycleClause) usize {
+        return if (clause.path_column == null) 1 else 2;
+    }
 };
 
+/// One query of WITH.
 pub const CteDefinition = struct {
     /// CTE name (used as table reference in main query)
     name: []const u8,

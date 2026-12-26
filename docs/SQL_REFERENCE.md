@@ -447,7 +447,24 @@ WITH RECURSIVE subordinates AS (
     INNER JOIN subordinates s ON e.manager_id = s.id
 )
 SELECT * FROM subordinates;
+
+-- The same for data with circles in it
+WITH RECURSIVE reachable(id) AS (
+    SELECT 1
+    UNION ALL
+    SELECT l.target FROM links l JOIN reachable r ON l.source = r.id
+) CYCLE id SET is_cycle USING path
+SELECT id, path FROM reachable WHERE NOT is_cycle;
 ```
+
+The last SELECT of a recursive query runs again and again, and reads the rows that the run before
+gave, until there are no new ones. UNION leaves out the rows that were there before, and UNION ALL
+keeps them. The query can name itself only once, in the FROM of the last SELECT, and has no
+aggregates, ORDER BY or LIMIT there. A LIMIT of the statement around it ends the recursion too. One
+with more than a million rows fails with `RecursionTooLong`; see `Database.recursion_rows_max`.
+
+`CYCLE columns SET mark [TO value DEFAULT value] [USING path]` marks a row whose columns were there
+already on the way to it, and does not go on from there.
 
 ### Set Operations
 

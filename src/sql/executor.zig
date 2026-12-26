@@ -4450,6 +4450,8 @@ pub const ExecError = EvalError || error{
     StorageError,
     ExecutionError,
     LockConflict,
+    /// A WITH query that reads itself has more rows than there is room for.
+    RecursionTooLong,
 };
 
 /// The Volcano-model iterator interface.
@@ -7511,6 +7513,19 @@ pub const DistinctOp = struct {
 
 // ── Set Operation Operator ──────────────────────
 
+/// Gives the values of a row the types that they share with those of another query.
+pub fn giveTypes(row: *Row, types: []const ?ast.TypeName) ExecError!void {
+    if (types.len == 0) return;
+    for (row.values, types) |*value, maybe_type| {
+        const type_name = maybe_type orelse continue;
+        const target: cast.Target = .fromAst(type_name.data_type, type_name.modifier);
+        if (value.* == .null_value or cast.isOfType(value.*, target.column_type)) continue;
+        const converted = try cast.cast(row.allocator, value.*, target, .assignment);
+        value.free(row.allocator);
+        value.* = converted;
+    }
+}
+
 /// Executes UNION, UNION ALL, INTERSECT, EXCEPT between two row iterators.
 /// For UNION/INTERSECT/EXCEPT, uses a hash set of the keys of the rows for dedup.
 pub const SetOpOp = struct {
@@ -7552,21 +7567,8 @@ pub const SetOpOp = struct {
     fn nextLeft(self: *SetOpOp) ExecError!?Row {
         var row = try self.left.next() orelse return null;
         errdefer row.deinit();
-        try self.shareTypes(&row);
+        try giveTypes(&row, self.types);
         return row;
-    }
-
-    /// Give the values of a row the types that they share with the other side.
-    fn shareTypes(self: *SetOpOp, row: *Row) ExecError!void {
-        if (self.types.len == 0) return;
-        for (row.values, self.types) |*value, maybe_type| {
-            const type_name = maybe_type orelse continue;
-            const target: cast.Target = .fromAst(type_name.data_type, type_name.modifier);
-            if (value.* == .null_value or cast.isOfType(value.*, target.column_type)) continue;
-            const converted = try cast.cast(row.allocator, value.*, target, .assignment);
-            value.free(row.allocator);
-            value.* = converted;
-        }
     }
 
     /// Materialize all rows from the right side into a hash set.
@@ -7575,7 +7577,7 @@ pub const SetOpOp = struct {
         while (try self.right.next()) |right| {
             var row = right;
             defer row.deinit();
-            try self.shareTypes(&row);
+            try giveTypes(&row, self.types);
             const key = try self.rowKey(&row);
             self.allocated_keys.append(self.allocator, key) catch return ExecError.OutOfMemory;
             right_set.put(self.allocator, key, {}) catch return ExecError.OutOfMemory;
@@ -7618,7 +7620,7 @@ pub const SetOpOp = struct {
         row.allocator.free(row.columns);
         row.columns = names;
         errdefer row.deinit();
-        try self.shareTypes(&row);
+        try giveTypes(&row, self.types);
         return row;
     }
 

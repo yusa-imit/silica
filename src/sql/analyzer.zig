@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const rewrite = @import("rewrite.zig");
+const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
@@ -468,7 +469,13 @@ pub const Analyzer = struct {
     ) []const ColumnInfo {
         const ctes_len = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
-        for (stmt.ctes) |*cte| self.analyzeCte(cte, stmt.recursive);
+        for (stmt.ctes, 0..) |*cte, i| {
+            for (stmt.ctes[0..i]) |other| if (std.mem.eql(u8, cte.name, other.name)) {
+                const text = "WITH has two queries with the name '{s}'";
+                self.addError(.invalid_expression, text, .{cte.name});
+            };
+            self.analyzeCte(cte, stmt.recursive);
+        }
 
         // There is one LIMIT for all rows, so it cannot read them. The tables are not there yet.
         assert(self.currentTables().len == 0);
@@ -478,7 +485,11 @@ pub const Analyzer = struct {
         self.analyzeSelectBody(stmt);
         const columns = self.outputColumns(stmt);
         // Its first SELECT gives the columns. The ones after it read them.
-        if (recursive_cte) |cte| self.addCte(cte, columns);
+        if (recursive_cte) |cte| {
+            var inner = cte.*;
+            inner.cycle = null; // Its columns are there once the recursion is over.
+            self.addCte(&inner, columns);
+        }
 
         var next = stmt.set_operation;
         while (next) |set_operation| : (next = set_operation.right.set_operation) {
@@ -1388,7 +1399,13 @@ pub const Analyzer = struct {
         const columns = columns: {
             if (!self.openScope()) return;
             defer self.closeScope();
-            const reads_itself = is_recursive and cte.select.set_operation != null;
+            const reads_itself = is_recursive and with_query.readsItself(cte);
+            if (reads_itself) if (with_query.mistake(cte)) |text| {
+                self.addError(.invalid_expression, "WITH query '{s}': {s}", .{ cte.name, text });
+            };
+            if (cte.cycle != null and !reads_itself) {
+                self.addError(.invalid_expression, "CYCLE needs a query that reads itself", .{});
+            }
             if (cte.select.ctes.len > 0) {
                 self.addError(.invalid_expression, "WITH cannot be used inside WITH yet", .{});
             }
@@ -1409,20 +1426,50 @@ pub const Analyzer = struct {
             const args = .{ cte.name, columns.len, cte.column_names.len };
             self.addError(.column_count_mismatch, text, args);
         }
-        const cycle_columns: usize = if (cte.cycle == null) 0 else 1;
-        const result = arena.alloc(ColumnInfo, columns.len + cycle_columns) catch return;
+        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
+        const result = arena.alloc(ColumnInfo, columns.len + cycle_count) catch return;
         for (result[0..columns.len], columns, 0..) |*to, column, i| to.* = .{
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
             .column_type = column.column_type,
             .flags = .{},
         };
-        if (cte.cycle) |cycle| result[columns.len] = .{
-            .name = cycle.cycle_column,
-            .column_type = .untyped,
-            .flags = .{},
-        };
+        if (cte.cycle) |cycle| {
+            self.checkCycle(cte, &cycle, result[0..columns.len]);
+            result[columns.len] = .{
+                .name = cycle.cycle_column,
+                .column_type = .untyped,
+                .flags = .{},
+            };
+            if (cycle.path_column) |path| {
+                result[columns.len + 1] = .{ .name = path, .column_type = .array, .flags = .{} };
+            }
+        }
         self.ctes.append(self.allocator, .{ .name = cte.name, .columns = result }) catch
             self.addError(.invalid_expression, "out of memory", .{});
+    }
+
+    fn checkCycle(
+        self: *Analyzer,
+        cte: *const ast.CteDefinition,
+        cycle: *const ast.CycleClause,
+        columns: []const ColumnInfo,
+    ) void {
+        for (cycle.columns) |name| {
+            if (hasColumn(columns, name)) continue;
+            const text = "WITH query '{s}' has no column '{s}' for CYCLE";
+            self.addError(.column_not_found, text, .{ cte.name, name });
+        }
+        for ([_]?[]const u8{ cycle.cycle_column, cycle.path_column }) |new| {
+            const name = new orelse continue;
+            if (!hasColumn(columns, name)) continue;
+            const text = "WITH query '{s}' has a column '{s}' already";
+            self.addError(.ambiguous_column, text, .{ cte.name, name });
+        }
+    }
+
+    fn hasColumn(columns: []const ColumnInfo, name: []const u8) bool {
+        for (columns) |column| if (std.ascii.eqlIgnoreCase(column.name, name)) return true;
+        return false;
     }
 
     // ── Table Reference Resolution ───────────────────

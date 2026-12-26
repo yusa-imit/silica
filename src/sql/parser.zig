@@ -662,27 +662,7 @@ pub const Parser = struct {
 
         const select_ptr = self.arena.create(ast.SelectStmt, select) catch return error.OutOfMemory;
 
-        // Optional CYCLE clause: CYCLE col [, col ...] SET cycle_col TO val DEFAULT val
-        var cycle: ?ast.CycleClause = null;
-        if (self.match(.kw_cycle)) {
-            var cycle_cols = std.ArrayListUnmanaged([]const u8).empty;
-            while (true) {
-                cycle_cols.append(a, try self.expectIdentifier()) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
-            }
-            _ = try self.expect(.kw_set);
-            const cycle_col_name = try self.expectIdentifier();
-            _ = try self.expect(.kw_to);
-            const cycle_val_expr = try self.parseExpr(0);
-            _ = try self.expect(.kw_default);
-            const no_cycle_val_expr = try self.parseExpr(0);
-            cycle = .{
-                .columns = cycle_cols.toOwnedSlice(a) catch return error.OutOfMemory,
-                .cycle_column = cycle_col_name,
-                .cycle_value = cycle_val_expr,
-                .no_cycle_value = no_cycle_val_expr,
-            };
-        }
+        const cycle = if (self.match(.kw_cycle)) try self.parseCycleClause() else null;
 
         return .{
             .name = name,
@@ -692,6 +672,35 @@ pub const Parser = struct {
             else
                 &.{},
             .cycle = cycle,
+        };
+    }
+
+    /// column [, ...] SET mark [TO value DEFAULT value] [USING path], after CYCLE.
+    fn parseCycleClause(self: *Parser) Error!ast.CycleClause {
+        const a = self.alloc();
+        var columns: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try columns.append(a, try self.expectIdentifier());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.kw_set);
+        const mark = try self.expectIdentifier();
+        const has_values = self.match(.kw_to);
+        const repeated = if (has_values)
+            try self.parseExpr(0)
+        else
+            try self.arena.create(ast.Expr, .{ .boolean_literal = true });
+        if (has_values) _ = try self.expect(.kw_default);
+        const not_repeated = if (has_values)
+            try self.parseExpr(0)
+        else
+            try self.arena.create(ast.Expr, .{ .boolean_literal = false });
+        return .{
+            .columns = columns.items,
+            .cycle_column = mark,
+            .cycle_value = repeated,
+            .no_cycle_value = not_repeated,
+            .path_column = if (self.match(.kw_using)) try self.expectIdentifier() else null,
         };
     }
 

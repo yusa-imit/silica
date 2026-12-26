@@ -16,6 +16,7 @@ const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
 const select_plan = @import("select_plan.zig");
+const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
 const ColumnType = catalog_mod.ColumnType;
@@ -906,7 +907,7 @@ pub const Planner = struct {
         const alloc = self.arena.allocator();
         const ctes = try alloc.alloc(CtePlan, stmt.ctes.len);
         for (ctes, stmt.ctes) |*to, *cte| {
-            const is_recursive = stmt.recursive and cte.select.set_operation != null;
+            const is_recursive = stmt.recursive and with_query.readsItself(cte);
             const node = try select_plan.planQuery(
                 self,
                 cte.select,
@@ -937,7 +938,8 @@ pub const Planner = struct {
     ) PlanError!void {
         const alloc = self.arena.allocator();
         const own = try planColumns(alloc, node);
-        const columns = try alloc.alloc(ColumnRef, own.len + @intFromBool(cte.cycle != null));
+        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
+        const columns = try alloc.alloc(ColumnRef, own.len + cycle_count);
         for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
             .table = cte.name,
             .column = if (i < cte.column_names.len) cte.column_names[i] else column.column,
@@ -945,6 +947,9 @@ pub const Planner = struct {
         };
         if (cte.cycle) |cycle| {
             columns[own.len] = .{ .table = cte.name, .column = cycle.cycle_column };
+            if (cycle.path_column) |path| {
+                columns[own.len + 1] = .{ .table = cte.name, .column = path, .col_type = .array };
+            }
         }
         try self.ctes.put(alloc, cte.name, columns);
     }

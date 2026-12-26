@@ -86,6 +86,7 @@ pub const pattern_test = @import("sql/pattern_test.zig");
 pub const text_function_test = @import("sql/text_function_test.zig");
 pub const time_function_test = @import("sql/time_function_test.zig");
 pub const typing_test = @import("sql/typing_test.zig");
+pub const with_query_test = @import("sql/with_query_test.zig");
 pub const arithmetic_test = @import("sql/arithmetic_test.zig");
 
 // Transaction modules

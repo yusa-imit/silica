@@ -100,7 +100,11 @@ pub fn planQuery(
     var sides = std.ArrayListUnmanaged(*const PlanNode).empty;
     var operations = std.ArrayListUnmanaged(ast.SetOpType).empty;
     try sides.append(arena, try SelectPlan.plan(planner, stmt, false));
-    if (recursive) |cte| try planner.addCte(cte, sides.items[0]);
+    if (recursive) |cte| {
+        var inner = cte.*;
+        inner.cycle = null; // Its columns are there once the recursion is over.
+        try planner.addCte(&inner, sides.items[0]);
+    }
     var next = stmt.set_operation;
     while (next) |operation| : (next = operation.right.set_operation) {
         try operations.append(arena, operation.op);
@@ -937,10 +941,10 @@ pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
     return query;
 }
 
-const Call = enum { aggregate, window };
+pub const Call = enum { aggregate, window };
 
 /// Whether an expression has an aggregate or a window function of its own query in it.
-fn contains(call: Call, expr: *const Expr) bool {
+pub fn contains(call: Call, expr: *const Expr) bool {
     const Calls = struct {
         call: Call,
 
