@@ -177,6 +177,22 @@ pub fn build(b: *std.Build) void {
     const kill_test_step = b.step("test-kill", "Kill sessions at random moments, compare with SQLite");
     kill_test_step.dependOn(&kill_at_random.step);
 
+    // Random statements, compared with PostgreSQL. Needs Python 3 and PostgreSQL.
+    const compare_postgres = b.addSystemCommand(&.{"python3"});
+    compare_postgres.addFileArg(b.path("tests/postgres/compare.py"));
+    compare_postgres.addArtifactArg(session_exe);
+    compare_postgres.addPassthruArgs();
+    const postgres_test_step = b.step("test-postgres", "Compare random statements with PostgreSQL");
+    postgres_test_step.dependOn(&compare_postgres.step);
+
+    // Statements of SQLite's collection, with their answers. Needs Python 3 and the network.
+    const run_sqllogictest = b.addSystemCommand(&.{"python3"});
+    run_sqllogictest.addFileArg(b.path("tests/postgres/sqllogictest.py"));
+    run_sqllogictest.addArtifactArg(session_exe);
+    run_sqllogictest.addPassthruArgs();
+    const sqllogictest_step = b.step("test-sqllogictest", "Run files of sqllogictest");
+    sqllogictest_step.dependOn(&run_sqllogictest.step);
+
     // Add lib-only test step for debugging
     const lib_test_step = b.step("test-lib", "Run library tests only");
     lib_test_step.dependOn(&run_lib_unit_tests.step);

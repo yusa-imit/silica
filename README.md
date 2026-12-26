@@ -337,6 +337,11 @@ Silica has comprehensive test coverage across all layers:
 - **Crash Recovery**: `zig build test-kill` kills processes at 200 random moments and compares what is
   left with SQLite. Other tests let every write and fsync fail, and open the files that a power cut
   can leave at every write
+- **PostgreSQL**: `zig build test-postgres` writes random statements, runs them in Silica and in a
+  PostgreSQL of this machine, and compares every answer. An error is counted apart from a wrong
+  answer, and CI fails on a single wrong one
+- **sqllogictest**: `zig build test-sqllogictest` runs files of SQLite's collection and compares the
+  answers. A query with syntax that Silica does not have counts as refused
 
 Run all tests:
 ```bash

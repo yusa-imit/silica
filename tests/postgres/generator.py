@@ -1,0 +1,1050 @@
+"""Random SQL in the dialect of Silica, and the same for PostgreSQL.
+
+A statement is a tree of nodes. Each node has the text for both databases, because the names of some
+types differ: an INTEGER of Silica is a BIGINT, a REAL a DOUBLE PRECISION, a BLOB a BYTEA. The tree
+also lets `smaller` find a short statement that still shows a difference.
+"""
+
+import random
+import re
+
+TYPES = {
+    "integer": ("INTEGER", "BIGINT"),
+    "real": ("REAL", "DOUBLE PRECISION"),
+    "numeric": ("NUMERIC", "NUMERIC"),
+    "text": ("TEXT", "TEXT"),
+    "boolean": ("BOOLEAN", "BOOLEAN"),
+    "date": ("DATE", "DATE"),
+    "timestamp": ("TIMESTAMP", "TIMESTAMP"),
+    "time": ("TIME", "TIME"),
+    "interval": ("INTERVAL", "INTERVAL"),
+    "integer[]": ("INTEGER[]", "BIGINT[]"),
+    "text[]": ("TEXT[]", "TEXT[]"),
+    "jsonb": ("JSONB", "JSONB"),
+}
+COLUMN_TYPES = (
+    ["integer"] * 4
+    + ["text"] * 3
+    + ["numeric", "real", "boolean", "date", "timestamp"]
+    + ["time", "interval", "integer[]", "text[]", "jsonb"]
+)
+
+# Few values, so that rows have some in common. No newline, ';' or '|': the answers are split there.
+VALUES = {
+    "integer": ["0", "1", "2", "3", "5", "10", "-1", "-7", "100", "4611686018427387904"],
+    "real": ["0", "1", "1.5", "-2.25", "0.1", "1e20", "1e-7", "3", "-1"],
+    "numeric": [
+        "0",
+        "1",
+        "1.0",
+        "2.50",
+        "-0.001",
+        "10",
+        "99999999999999999999.5",
+        "0.1",
+        "-3",
+        "7",
+    ],
+    "text": [
+        "",
+        "a",
+        "b",
+        "ab",
+        "B",
+        "a b",
+        "%",
+        "a_c",
+        "10",
+        "9",
+        "가나",
+        "é",
+        " x ",
+        "abcabc",
+        "null",
+        "it''s",
+    ],
+    "boolean": ["true", "false"],
+    "date": ["2024-02-29", "2023-12-31", "2024-01-01", "1969-07-20", "2000-01-01", "1582-10-15"],
+    "timestamp": [
+        "2024-02-29 23:59:59.5",
+        "2024-01-01 00:00:00",
+        "1969-07-20 20:17:40",
+        "2023-12-31 12:30:00.123456",
+        "2000-01-01 00:00:00",
+    ],
+    "time": ["00:00:00", "12:30:00", "23:59:59.999999", "06:07:08.5"],
+    "interval": [
+        "1 day",
+        "-1 day",
+        "2 hours",
+        "1 month",
+        "1 year 2 months 3 days 04:05:06.7",
+        "0 days",
+        "90 minutes",
+        "-00:00:01.5",
+    ],
+    "integer[]": ["{}", "{1}", "{1,2,3}", "{2,NULL,1}", "{3,3}", "{NULL}", "{10,-1}"],
+    "text[]": ["{}", "{a}", "{a,b}", "{b,NULL}", '{"a b","",c}', "{NULL}", "{B,a}"],
+    "jsonb": [
+        "null",
+        "true",
+        "1",
+        "1.50",
+        '"a"',
+        "[]",
+        "{}",
+        "[1, 2, 3]",
+        '{"a": 1}',
+        '{"a": {"b": [1, null]}, "c": "x"}',
+        '["a", "b"]',
+        '{"b": 2, "a": 1.0}',
+        "-7",
+    ],
+}
+
+COMPARISONS = ["=", "<>", "<", "<=", ">", ">="]
+
+
+class Node:
+    """`text` has {0}, {1}, ... for the children. `pg` is the text for PostgreSQL if it differs."""
+
+    __slots__ = ("type", "text", "pg", "children", "is_value")
+
+    def __init__(self, kind, text, children=(), pg=None, is_value=True):
+        self.type = kind
+        self.text = text
+        self.pg = text if pg is None else pg
+        self.children = list(children)
+        self.is_value = is_value
+
+    def sql(self, dialect):
+        text = self.pg if dialect else self.text
+        if not self.children:
+            return text.replace("{{", "{").replace("}}", "}")
+        return text.format(*(child.sql(dialect) for child in self.children))
+
+    def with_child(self, index, child):
+        children = list(self.children)
+        children[index] = child
+        return Node(self.type, self.text, children, self.pg, self.is_value)
+
+
+def quoted(text):
+    return text.replace("{", "{{").replace("}", "}}")
+
+
+def typed(kind, fmt):
+    """`fmt` with the name of the type in the place of TYPE."""
+    return fmt.replace("TYPE", TYPES[kind][0]), fmt.replace("TYPE", TYPES[kind][1])
+
+
+# What gives a value of a type: a text with places, and the types of the places. `int4` is a small
+# INTEGER where PostgreSQL has no BIGINT, and `nonzero` a number that is not 0. A third part is the
+# text for PostgreSQL.
+RULES = {
+    "integer": [
+        ("({0} + {1})", ["small", "small"]),
+        ("({0} - {1})", ["small", "small"]),
+        ("({0} * {1})", ["small", "small"]),
+        ("({0} / {1})", ["integer", "nonzero"]),
+        ("({0} % {1})", ["integer", "nonzero"]),
+        ("(- {0})", ["integer"]),
+        ("abs({0})", ["integer"]),
+        ("({0} & {1})", ["integer", "integer"]),
+        ("({0} | {1})", ["integer", "integer"]),
+        ("({0} << {1})", ["small", "position"]),
+        ("({0} >> {1})", ["integer", "position"]),
+        ("length({0})", ["text"]),
+        ("octet_length({0})", ["text"]),
+        ("ascii({0})", ["text"]),
+        ("strpos({0}, {1})", ["text", "text"]),
+        ("cardinality({0})", ["integer[]"]),
+        ("cardinality({0})", ["text[]"]),
+        ("array_length({0}, 1)", ["text[]"]),
+        ("array_position({0}, {1})", ["integer[]", "integer"]),
+        ("array_position({0}, {1})", ["text[]", "text"]),
+        ("({0} - {1})", ["date", "date"]),
+        ("CAST({0} AS INTEGER)", ["small_numeric"], "CAST({0} AS BIGINT)"),
+        ("CAST({0} AS INTEGER)", ["boolean"], "CAST(CAST({0} AS INT) AS BIGINT)"),
+        ("CAST({0} AS INTEGER)", ["small_real"], "CAST({0} AS BIGINT)"),
+        ("regexp_count({0}, {1})", ["text", "pattern"]),
+        ("mod({0}, {1})", ["integer", "nonzero"]),
+        ("(({0})[{1}])", ["integer[]", "int4"]),
+    ],
+    "numeric": [
+        ("({0} + {1})", ["numeric", "numeric"]),
+        ("({0} - {1})", ["numeric", "numeric"]),
+        ("({0} * {1})", ["small_numeric", "small_numeric"]),
+        ("({0} / {1})", ["numeric", "nonzero_numeric"]),
+        ("({0} % {1})", ["numeric", "nonzero_numeric"]),
+        ("(- {0})", ["numeric"]),
+        ("abs({0})", ["numeric"]),
+        ("({0} + {1})", ["integer", "numeric"]),
+        ("({0} * {1})", ["small_numeric", "small"]),
+        ("round({0}, {1})", ["numeric", "int4"]),
+        ("trunc({0}, {1})", ["numeric", "int4"]),
+        ("round({0})", ["numeric"]),
+        ("ceil({0})", ["numeric"]),
+        ("floor({0})", ["numeric"]),
+        ("sign({0})", ["numeric"]),
+        ("CAST({0} AS NUMERIC)", ["integer"]),
+        ("CAST({0} AS NUMERIC(20, 2))", ["small_numeric"]),
+        ("extract(year FROM {0})", ["timestamp"]),
+        ("extract(day FROM {0})", ["date"]),
+        ("extract(epoch FROM {0})", ["timestamp"]),
+        ("extract(dow FROM {0})", ["timestamp"]),
+        ("extract(epoch FROM {0})", ["interval"]),
+        ("extract(second FROM {0})", ["time"]),
+        ("extract(week FROM {0})", ["date"]),
+        ("extract(hour FROM {0})", ["interval"]),
+    ],
+    "real": [
+        ("({0} + {1})", ["real", "real"]),
+        ("({0} - {1})", ["real", "real"]),
+        ("({0} * {1})", ["real", "real"]),
+        ("({0} / {1})", ["real", "nonzero_real"]),
+        ("(- {0})", ["real"]),
+        ("abs({0})", ["real"]),
+        ("round({0})", ["real"]),
+        ("trunc({0})", ["real"]),
+        ("ceil({0})", ["real"]),
+        ("floor({0})", ["real"]),
+        ("sqrt(abs({0}))", ["real"]),
+        ("sign({0})", ["real"]),
+        ("CAST({0} AS REAL)", ["integer"], "CAST({0} AS DOUBLE PRECISION)"),
+        ("CAST({0} AS REAL)", ["numeric"], "CAST({0} AS DOUBLE PRECISION)"),
+        ("({0} + {1})", ["real", "integer"]),
+        ("({0} * {1})", ["real", "numeric"]),
+        ("ceil({0})", ["integer"]),
+        ("round({0})", ["integer"]),
+    ],
+    "text": [
+        ("({0} || {1})", ["text", "text"]),
+        ("({0} || {1})", ["text", "integer"]),
+        ("({0} || {1})", ["date", "text"]),
+        ("upper({0})", ["text"]),
+        ("lower({0})", ["text"]),
+        ("substr({0}, {1}, {2})", ["text", "int4", "count"]),
+        ("substr({0}, {1})", ["text", "int4"]),
+        ("left({0}, {1})", ["text", "int4"]),
+        ("right({0}, {1})", ["text", "int4"]),
+        ("repeat({0}, {1})", ["short", "count"]),
+        ("replace({0}, {1}, {2})", ["text", "text", "short"]),
+        ("trim({0})", ["text"]),
+        ("ltrim({0}, {1})", ["text", "text"]),
+        ("rtrim({0}, {1})", ["text", "text"]),
+        ("lpad({0}, {1}, {2})", ["text", "count", "text"]),
+        ("rpad({0}, {1})", ["text", "count"]),
+        ("reverse({0})", ["text"]),
+        ("split_part({0}, {1}, {2})", ["text", "text", "position"]),
+        ("concat({0}, {1}, {2})", ["text", "integer", "text"]),
+        ("concat_ws({0}, {1}, {2})", ["text", "text", "text"]),
+        # With the locale C, a word of PostgreSQL ends at any letter that is not in ASCII.
+        ("initcap(regexp_replace({0}, '[^ -~]', '', 'g'))", ["text"]),
+        ("translate({0}, {1}, {2})", ["text", "text", "text"]),
+        ("CAST({0} AS TEXT)", ["integer"]),
+        ("CAST({0} AS TEXT)", ["numeric"]),
+        ("CAST({0} AS TEXT)", ["boolean"]),
+        ("CAST({0} AS TEXT)", ["timestamp"]),
+        ("CAST({0} AS TEXT)", ["interval"]),
+        ("CAST({0} AS TEXT)", ["jsonb"]),
+        ("CAST({0} AS TEXT)", ["text[]"]),
+        ("CAST({0} AS TEXT)", ["time"]),
+        ("array_to_string({0}, {1})", ["text[]", "short"]),
+        ("array_to_string({0}, {1}, {2})", ["integer[]", "short", "short"]),
+        ("({0} ->> {1})", ["jsonb", "key"]),
+        ("({0} ->> {1})", ["jsonb", "int4"]),
+        ("jsonb_typeof({0})", ["jsonb"]),
+        ("regexp_replace({0}, {1}, {2}, 'g')", ["text", "pattern", "short"]),
+        ("md5({0})", ["text"]),
+        ("to_char({0}, 'YYYY-MM-DD HH24:MI:SS.US Dy Mon D')", ["timestamp"]),
+        ("(({0})[{1}])", ["text[]", "int4"]),
+        (
+            "overlay({0}, {1}, {2})",
+            ["text", "text", "position"],
+            "overlay({0} PLACING {1} FROM {2})",
+        ),
+        ("quote_literal({0})", ["text"]),
+        ("CAST({0} AS VARCHAR(3))", ["text"]),
+    ],
+    "boolean": [
+        ("({0} AND {1})", ["boolean", "boolean"]),
+        ("({0} OR {1})", ["boolean", "boolean"]),
+        ("(NOT {0})", ["boolean"]),
+        ("({0} IS TRUE)", ["boolean"]),
+        ("({0} IS NOT FALSE)", ["boolean"]),
+        ("({0} IS UNKNOWN)", ["boolean"]),
+        ("({0} IS NOT TRUE)", ["boolean"]),
+        ("({0} IS FALSE)", ["boolean"]),
+        ("({0} LIKE {1})", ["text", "like"]),
+        ("({0} NOT LIKE {1})", ["text", "like"]),
+        ("({0} ILIKE {1})", ["text", "like"]),
+        ("({0} ~ {1})", ["text", "pattern"]),
+        ("({0} !~* {1})", ["text", "pattern"]),
+        ("({0} = ANY({1}))", ["integer", "integer[]"]),
+        ("({0} <> ALL({1}))", ["text", "text[]"]),
+        ("({0} > ANY({1}))", ["integer", "integer[]"]),
+        ("({0} @> {1})", ["integer[]", "integer[]"]),
+        ("({0} @> {1})", ["jsonb", "jsonb"]),
+        ("({0} <@ {1})", ["text[]", "text[]"]),
+        ("({0} ? {1})", ["jsonb", "key"]),
+        ("starts_with({0}, {1})", ["text", "text"]),
+        ("({0} = {1})", ["integer", "numeric"]),
+        ("({0} < {1})", ["numeric", "real"]),
+        ("({0} >= {1})", ["date", "timestamp"]),
+        ("(({0}, {1}) = ({2}, {3}))", ["integer", "text", "integer", "text"]),
+        ("(({0}, {1}) < ({2}, {3}))", ["integer", "text", "integer", "text"]),
+    ],
+    "date": [
+        ("({0} + {1})", ["date", "int4"]),
+        ("({0} - {1})", ["date", "int4"]),
+        ("CAST({0} AS DATE)", ["timestamp"]),
+        ("make_date({0}, {1}, {2})", ["position", "position", "position"]),
+        ("make_date({0}, {1}, {2})", ["int4", "position", "position"]),
+    ],
+    "timestamp": [
+        ("({0} + {1})", ["timestamp", "interval"]),
+        ("({0} - {1})", ["timestamp", "interval"]),
+        ("CAST({0} AS TIMESTAMP)", ["date"]),
+        ("({0} + {1})", ["date", "interval"]),
+        ("({0} + {1})", ["date", "time"]),
+        ("date_trunc('month', {0})", ["timestamp"]),
+        ("date_trunc('week', {0})", ["timestamp"]),
+        ("date_trunc('hour', {0})", ["timestamp"]),
+    ],
+    "time": [
+        ("CAST({0} AS TIME)", ["timestamp"]),
+        ("({0} + {1})", ["time", "interval"]),
+        ("({0} - {1})", ["time", "interval"]),
+    ],
+    "interval": [
+        ("({0} - {1})", ["timestamp", "timestamp"]),
+        ("({0} + {1})", ["interval", "interval"]),
+        ("({0} - {1})", ["interval", "interval"]),
+        ("(- {0})", ["interval"]),
+        ("({0} * {1})", ["interval", "int4"]),
+        ("({0} - {1})", ["time", "time"]),
+        ("age({0}, {1})", ["timestamp", "timestamp"]),
+        ("CAST({0} AS INTERVAL)", ["time"]),
+    ],
+    "integer[]": [
+        ("ARRAY[{0}, {1}]", ["integer", "integer"]),
+        ("({0} || {1})", ["integer[]", "integer[]"]),
+        ("({0} || {1})", ["integer[]", "integer"]),
+        ("({0} || {1})", ["integer", "integer[]"]),
+        ("array_append({0}, {1})", ["integer[]", "integer"]),
+        ("array_prepend({0}, {1})", ["integer", "integer[]"]),
+        ("array_remove({0}, {1})", ["integer[]", "integer"]),
+        ("array_replace({0}, {1}, {2})", ["integer[]", "integer", "integer"]),
+        (
+            "array_positions({0}, {1})",
+            ["text[]", "text"],
+            "CAST(array_positions({0}, {1}) AS BIGINT[])",
+        ),
+    ],
+    "text[]": [
+        ("ARRAY[{0}, {1}]", ["text", "text"]),
+        ("({0} || {1})", ["text[]", "text[]"]),
+        ("({0} || {1})", ["text[]", "typed_text"]),
+        ("({0} || {1})", ["typed_text", "text[]"]),
+        ("array_append({0}, {1})", ["text[]", "text"]),
+        ("string_to_array({0}, {1})", ["text", "text"]),
+        ("array_remove({0}, {1})", ["text[]", "text"]),
+        ("CAST({0} AS TEXT[])", ["integer[]"]),
+    ],
+    "jsonb": [
+        ("({0} -> {1})", ["jsonb", "key"]),
+        ("({0} -> {1})", ["jsonb", "int4"]),
+        ("({0} || {1})", ["jsonb", "jsonb"]),
+        ("({0} #> {1})", ["jsonb", "text[]"]),
+        ("to_jsonb({0})", ["integer"]),
+        ("to_jsonb({0})", ["typed_text"]),
+        ("to_jsonb({0})", ["text[]"]),
+        ("to_jsonb({0})", ["timestamp"]),
+        ("jsonb_build_object('a', {0}, 'b', {1})", ["integer", "typed_text"]),
+        ("jsonb_build_array({0}, {1})", ["numeric", "boolean"]),
+        ("jsonb_strip_nulls({0})", ["jsonb"]),
+    ],
+}
+
+AGGREGATES = {
+    "integer": [
+        ("count(*)", []),
+        ("count({0})", ["any"]),
+        ("count(DISTINCT {0})", ["any"]),
+        ("min({0})", ["integer"]),
+        ("max({0})", ["integer"]),
+        ("bit_and({0})", ["integer"]),
+        ("bit_or({0})", ["integer"]),
+    ],
+    "numeric": [
+        ("sum({0})", ["integer"]),
+        ("avg({0})", ["integer"]),
+        ("sum({0})", ["numeric"]),
+        ("avg({0})", ["numeric"]),
+        ("min({0})", ["numeric"]),
+        ("sum(DISTINCT {0})", ["numeric"]),
+        ("CAST(var_pop({0}) AS NUMERIC(30, 6))", ["int4"]),
+        ("CAST(stddev({0}) AS NUMERIC(30, 6))", ["int4"]),
+    ],
+    "real": [
+        ("max({0})", ["real"]),
+        ("min({0})", ["real"]),
+        ("percentile_cont(0.5) WITHIN GROUP (ORDER BY {0})", ["real"]),
+        ("percentile_disc(0.3) WITHIN GROUP (ORDER BY {0})", ["real"]),
+        ("sum({0})", ["small_real"]),
+        ("avg({0})", ["small_real"]),
+        ("covar_pop({0}, {1})", ["small_real", "small_real"]),
+    ],
+    "text": [
+        ("min({0})", ["text"]),
+        ("max({0})", ["text"]),
+        ("string_agg({0}, ',' ORDER BY {1}, {0})", ["typed_text", "integer"]),
+    ],
+    "boolean": [("bool_and({0})", ["boolean"]), ("bool_or({0})", ["boolean"])],
+    "date": [("min({0})", ["date"]), ("max({0})", ["date"])],
+    "timestamp": [("min({0})", ["timestamp"]), ("max({0})", ["timestamp"])],
+    "time": [("max({0})", ["time"])],
+    "interval": [("max({0})", ["interval"]), ("sum({0})", ["interval"])],
+    "integer[]": [("array_agg({0} ORDER BY {0})", ["integer"]), ("max({0})", ["integer[]"])],
+    "text[]": [("array_agg({0} ORDER BY {0} DESC)", ["typed_text"])],
+    "jsonb": [("jsonb_agg({0} ORDER BY {0})", ["integer"])],
+}
+
+
+class Table:
+    def __init__(self, name, columns):
+        self.name = name
+        self.columns = columns  # Pairs of a name and a type.
+
+
+class Generator:
+    def __init__(self, seed):
+        self.random = random.Random(seed)
+        self.tables = []
+        self.names = 0
+
+    # ── Values ──
+
+    def literal(self, kind):
+        value = self.random.choice(VALUES[kind])
+        if kind in ("integer", "numeric"):
+            return (
+                Node(kind, f"({value})" if value[0] == "-" else value)
+                if len(value) < 9
+                else self.cast_literal(kind, value)
+            )
+        if kind == "boolean":
+            return Node(kind, value)
+        if kind == "text" and self.random.random() < 0.3:
+            return Node(kind, f"'{value}'")
+        return self.cast_literal(kind, value)
+
+    def cast_literal(self, kind, value):
+        text, pg = typed(kind, f"CAST('{quoted(value)}' AS TYPE)")
+        return Node(kind, text, (), pg)
+
+    def special(self, kind, depth, scope):
+        """A value for a place that does not take all values of a type."""
+        choose = self.random.choice
+        number = lambda values: Node("fixed", choose(values))
+        if kind == "small":
+            return self.small("integer", "1000", depth, scope)
+        if kind == "small_numeric":
+            return self.small("numeric", "1000000", depth, scope)
+        if kind == "small_real":
+            inner = self.expression("real", depth - 1, scope)
+            return Node("fixed", "(CASE WHEN abs({0}) < 1e9 THEN {0} END)", [inner])
+        if kind == "int4":
+            return number(["0", "1", "2", "3", "(-1)", "(-2)", "5"])
+        if kind == "count":
+            return number(["0", "1", "2", "3", "5"])
+        if kind == "position":
+            return number(["1", "2", "3", "4"])
+        if kind == "nonzero":
+            return number(["1", "2", "3", "(-2)", "7"])
+        if kind == "nonzero_numeric":
+            return number(["1", "2.0", "0.3", "(-7)", "1.25"])
+        if kind == "nonzero_real":
+            text, pg = typed("real", f"CAST('{choose(['2', '0.5', '-3', '7'])}' AS TYPE)")
+            return Node("fixed", text, (), pg)
+        if kind == "key":
+            return number(["'a'", "'b'", "'c'", "'z'", "''"])
+        if kind == "short":
+            return number(["''", "'x'", "'ab'", "','", "'가'"])
+        if kind == "like":
+            return number(
+                ["'%'", "'a%'", "'%b'", "'_'", "'%a_%'", "'a\\_c'", "''", "'%가%'", "'B%'"]
+            )
+        if kind == "pattern":
+            return number(
+                [
+                    "'a'",
+                    "'^a'",
+                    "'b$'",
+                    "'[a-c]+'",
+                    "'(a|b)b?'",
+                    "'.'",
+                    "'\\d'",
+                    "'x*'",
+                    "'\\s'",
+                    "'가'",
+                ]
+            )
+        if kind == "typed_text":
+            inner = self.expression("text", depth, scope)
+            return Node("fixed", "CAST({0} AS TEXT)", [inner])
+        if kind == "any":
+            return self.expression(choose(list(TYPES)), depth, scope)
+        raise KeyError(kind)
+
+    def small(self, kind, limit, depth, scope):
+        inner = self.expression(kind, depth - 1, scope)
+        return Node("fixed", "({0} % " + limit + ")", [inner])
+
+    def expression(self, kind, depth, scope):
+        columns = [column for column in scope if column.type == kind]
+        chance = self.random.random()
+        if depth <= 0 or chance < 0.25:
+            if columns and self.random.random() < 0.75:
+                return self.random.choice(columns)
+            return self.null(kind) if self.random.random() < 0.08 else self.literal(kind)
+        if chance < 0.40:
+            return self.generic(kind, depth, scope)
+        if kind == "boolean" and chance < 0.75:
+            return self.condition(depth, scope)
+        return self.rule(self.random.choice(RULES[kind]), kind, depth, scope)
+
+    def null(self, kind):
+        text, pg = typed(kind, "CAST(NULL AS TYPE)")
+        return Node(kind, text, (), pg)
+
+    def rule(self, rule, kind, depth, scope):
+        children = [self.argument(place, depth - 1, scope) for place in rule[1]]
+        return Node(kind, rule[0], children, rule[2] if len(rule) > 2 else None)
+
+    def argument(self, kind, depth, scope):
+        return (
+            self.expression(kind, depth, scope)
+            if kind in TYPES
+            else self.special(kind, depth, scope)
+        )
+
+    def generic(self, kind, depth, scope):
+        value = lambda: self.expression(kind, depth - 1, scope)
+        choice = self.random.randrange(8)
+        if choice == 0:
+            return Node(
+                kind,
+                "CASE WHEN {0} THEN {1} ELSE {2} END",
+                [self.expression("boolean", depth - 1, scope), value(), value()],
+            )
+        if choice == 1:
+            return Node(
+                kind,
+                "CASE WHEN {0} THEN {1} WHEN {2} THEN {3} END",
+                [
+                    self.expression("boolean", depth - 1, scope),
+                    value(),
+                    self.expression("boolean", depth - 1, scope),
+                    value(),
+                ],
+            )
+        if choice == 2:
+            return Node(kind, "coalesce({0}, {1})", [value(), value()])
+        if choice == 3:
+            return Node(kind, "nullif({0}, {1})", [value(), value()])
+        if choice == 4:
+            return Node(
+                kind,
+                self.random.choice(["greatest", "least"]) + "({0}, {1}, {2})",
+                [value(), value(), value()],
+            )
+        if choice == 5 and kind != "real":
+            text, pg = typed(kind, "CAST(CAST({0} AS TEXT) AS TYPE)")
+            return Node(kind, text, [value()], pg)
+        if choice == 6 and self.tables:
+            return self.scalar_subquery(kind, depth, scope)
+        subject = self.random.choice(["integer", "text"])
+        return Node(
+            kind,
+            "CASE {0} WHEN {1} THEN {2} ELSE {3} END",
+            [
+                self.expression(subject, depth - 1, scope),
+                self.expression(subject, 0, scope),
+                value(),
+                value(),
+            ],
+        )
+
+    def simple_condition(self, scope):
+        """A column and a value, as an index serves it, or two of them."""
+        column = self.random.choice(scope)
+        parts = [self.about(column)]
+        if self.random.random() < 0.4:
+            parts.append(self.about(self.random.choice([column, self.random.choice(scope)])))
+        joined = self.random.choice([" AND ", " AND ", " OR "]).join(
+            "{%d}" % i for i in range(len(parts))
+        )
+        return Node("boolean", f"({joined})", parts)
+
+    def about(self, column):
+        kind = column.type
+        value = lambda: self.literal(kind)
+        choice = self.random.randrange(8)
+        if choice < 4:
+            sides = [column, value()]
+            if choice == 3:
+                sides.reverse()
+            return Node(
+                "boolean", "{0} " + self.random.choice(COMPARISONS + ["=", "="]) + " {1}", sides
+            )
+        if choice == 4:
+            return Node("boolean", "{0} BETWEEN {1} AND {2}", [column, value(), value()])
+        if choice == 5:
+            return Node("boolean", "{0} IN ({1}, {2})", [column, value(), value()])
+        if choice == 6:
+            return Node("boolean", "{0} IS " + self.random.choice(["", "NOT "]) + "NULL", [column])
+        return Node("boolean", "{0} NOT IN ({1}, {2})", [column, value(), value()])
+
+    def condition(self, depth, scope):
+        if scope and self.random.random() < 0.3:
+            return self.simple_condition(scope)
+        kind = self.random.choice(COLUMN_TYPES)
+        value = lambda: self.expression(kind, depth - 1, scope)
+        choice = self.random.randrange(9)
+        if choice < 3:
+            return Node(
+                "boolean", "({0} " + self.random.choice(COMPARISONS) + " {1})", [value(), value()]
+            )
+        if choice == 3:
+            return Node(
+                "boolean", "({0} IS " + self.random.choice(["", "NOT "]) + "NULL)", [value()]
+            )
+        if choice == 4:
+            return Node(
+                "boolean",
+                "({0} " + self.random.choice(["", "NOT "]) + "BETWEEN {1} AND {2})",
+                [value(), value(), value()],
+            )
+        if choice == 5:
+            return Node(
+                "boolean",
+                "({0} " + self.random.choice(["", "NOT "]) + "IN ({1}, {2}, {3}))",
+                [value(), value(), value(), value()],
+            )
+        if choice == 6:
+            return Node(
+                "boolean",
+                "({0} IS " + self.random.choice(["", "NOT "]) + "DISTINCT FROM {1})",
+                [value(), value()],
+            )
+        if not self.tables:
+            return Node("boolean", "({0} = {1})", [value(), value()])
+        table, alias, inner = self.source()
+        condition = self.expression("boolean", depth - 1, inner + scope)
+        if choice == 7:
+            return Node(
+                "boolean",
+                self.random.choice(["", "NOT "])
+                + "EXISTS (SELECT 1 FROM "
+                + table.name
+                + " "
+                + alias
+                + " WHERE {0})",
+                [condition],
+            )
+        found = self.expression(kind, 0, inner)
+        return Node(
+            "boolean",
+            "({0} "
+            + self.random.choice(["", "NOT "])
+            + "IN (SELECT {1} FROM "
+            + table.name
+            + " "
+            + alias
+            + " WHERE {2}))",
+            [value(), found, condition],
+        )
+
+    def source(self):
+        table = self.random.choice(self.tables)
+        self.names += 1
+        alias = f"s{self.names}"
+        return table, alias, [Node(kind, f"{alias}.{name}") for name, kind in table.columns]
+
+    def scalar_subquery(self, kind, depth, scope):
+        table, alias, inner = self.source()
+        condition = self.expression("boolean", depth - 1, inner + scope)
+        rule = self.random.choice(AGGREGATES[kind])
+        children = [self.argument(place, 0, inner) for place in rule[1]]
+        fmt = rule[0]
+        return Node(
+            kind,
+            "(SELECT "
+            + fmt
+            + " FROM "
+            + table.name
+            + " "
+            + alias
+            + " WHERE {"
+            + str(len(children))
+            + "})",
+            children + [condition],
+        )
+
+    # ── Statements ──
+
+    def create_tables(self):
+        statements = []
+        for name in ("t", "u"):
+            columns = [("id", "integer")]
+            for i in range(self.random.randint(3, 6)):
+                columns.append((f"c{i}", self.random.choice(COLUMN_TYPES)))
+            table = Table(name, columns)
+            extra = self.constraints(columns)
+            texts = []
+            for side in (0, 1):
+                parts = [f"{column} {TYPES[kind][side]}" for column, kind in columns]
+                parts[0] += " PRIMARY KEY"
+                texts.append(f"CREATE TABLE {name} ({', '.join(parts + extra)})")
+            statements.append(Node("run", texts[0], (), texts[1]))
+            for _ in range(self.random.randint(0, 2)):
+                column, kind = self.random.choice(columns[1:])
+                self.names += 1
+                if "[]" not in kind and kind != "jsonb":
+                    statements.append(
+                        Node("run", f"CREATE INDEX i{self.names} ON {name} ({column})")
+                    )
+            if self.random.random() < 0.5:
+                rows = [self.row(table, i) for i in range(1, self.random.randint(2, 14))]
+                statements.append(
+                    Node(
+                        "run",
+                        f"INSERT INTO {name} VALUES "
+                        + ", ".join("{%d}" % i for i in range(len(rows))),
+                        rows,
+                    )
+                )
+            else:
+                for i in range(1, self.random.randint(2, 25)):
+                    statements.append(
+                        Node("run", f"INSERT INTO {name} VALUES {{0}}", [self.row(table, i)])
+                    )
+            self.tables.append(table)
+        return statements
+
+    def constraints(self, columns):
+        """Constraints that some of the rows break."""
+        parts = []
+        if self.random.random() < 0.3:
+            simple = [name for name, kind in columns if "[]" not in kind]
+            names = self.random.sample(simple, min(len(simple), self.random.randint(1, 2)))
+            parts.append(f"UNIQUE ({', '.join(names)})")
+        if self.random.random() < 0.3:
+            numbers = [name for name, kind in columns if kind in ("integer", "numeric", "real")]
+            name = self.random.choice(numbers)
+            operator = self.random.choice(COMPARISONS)
+            parts.append(f"CHECK ({name} {operator} {self.random.choice(['0', '1', '3'])})")
+        return parts
+
+    def row(self, table, number):
+        values = []
+        for name, kind in table.columns:
+            if name == "id":
+                values.append(Node("fixed", str(number)))
+            else:
+                values.append(self.null(kind) if self.random.random() < 0.2 else self.literal(kind))
+        return Node("fixed", "(" + ", ".join("{%d}" % i for i in range(len(values))) + ")", values)
+
+    def from_clause(self, depth):
+        """A node with the tables, and their columns."""
+        table, alias, scope = self.source()
+        node = Node("from", f"{table.name} {alias}")
+        for _ in range(self.random.choice([0, 0, 1, 1, 2])):
+            table, alias, columns = self.source()
+            name = table.name
+            join = self.random.choice(
+                ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "CROSS JOIN", "LEFT JOIN"]
+            )
+            if join == "CROSS JOIN":
+                node = Node("from", "{0} CROSS JOIN " + f"{name} {alias}", [node])
+            else:
+                kind = self.random.choice(["integer", "integer", "text"])
+                ours = [column for column in scope if column.type == kind] or scope[:1]
+                theirs = [column for column in columns if column.type == ours[0].type] or columns[
+                    :1
+                ]
+                if ours[0].type != theirs[0].type:
+                    ours, theirs = scope[:1], columns[:1]
+                on = Node(
+                    "on", "({0} = {1})", [self.random.choice(ours), self.random.choice(theirs)]
+                )
+                if join != "FULL JOIN" and self.random.random() < 0.3:
+                    on = self.expression("boolean", depth, scope + columns)
+                node = Node("from", "{0} " + join + f" {name} {alias} ON {{1}}", [node, on])
+            scope = scope + columns
+        return node, scope
+
+    def select(self, depth, kinds=None):
+        """A SELECT and the types of its columns."""
+        source, scope = self.from_clause(depth)
+        kinds = kinds or [
+            self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 4))
+        ]
+        style = self.random.random()
+        # PostgreSQL 16 takes a column that WHERE compares with a constant for that constant, and
+        # a constant key as well, even where another grouping set has NULL in its place.
+        has_sets = 0.70 <= style < 0.88 and self.random.random() < 0.2
+        choose = self.random.choice
+        children = [source]
+
+        def add(node):
+            children.append(node)
+            return "{%d}" % (len(children) - 1)
+
+        where = ""
+        if not has_sets and self.random.random() < 0.7:
+            condition = (
+                self.simple_condition(scope)
+                if self.random.random() < 0.4
+                else self.expression("boolean", depth, scope)
+            )
+            where = " WHERE " + add(condition)
+        tail = ""
+        if style < 0.55:
+            columns = [add(self.expression(kind, depth, scope)) for kind in kinds]
+            head = "SELECT " + self.random.choice(["", "", "", "DISTINCT "])
+        elif style < 0.70:
+            columns = [add(self.aggregate(kind, depth, scope)) for kind in kinds]
+            head = "SELECT "
+        elif style < 0.88:
+            keys = [
+                (
+                    self.random.choice(scope)
+                    if has_sets
+                    else self.expression(self.random.choice(COLUMN_TYPES), choose([0, 1]), scope)
+                )
+                for _ in range(2 if has_sets else choose([1, 2]))
+            ]
+            keys = [key for key in keys if mentions_column(key)]
+            places = [add(key) for key in keys]
+            columns = []
+            for kind in kinds:
+                same = [i for i, key in enumerate(keys) if key.type == kind]
+                columns.append(
+                    places[same[0]]
+                    if same and self.random.random() < 0.6
+                    else add(self.aggregate(kind, depth, scope))
+                )
+            head = "SELECT "
+            if places:
+                sets = ["ROLLUP ({}, {})", "CUBE ({}, {})", "GROUPING SETS (({}), ({}), ())"]
+                tail = " GROUP BY " + (
+                    choose(sets).format(*places) if has_sets else ", ".join(places)
+                )
+            if self.random.random() < 0.3:
+                tail += " HAVING " + add(
+                    Node(
+                        "boolean",
+                        "({0} > {1})",
+                        [self.aggregate("integer", depth, scope), self.literal("integer")],
+                    )
+                )
+        else:
+            columns = [add(self.window(kind, depth, scope)) for kind in kinds]
+            head = "SELECT "
+        self.names += 1
+        names = [f"r{self.names}_{i}" for i in range(len(columns))]
+        text = (
+            head
+            + ", ".join(f"{column} AS {name}" for column, name in zip(columns, names))
+            + " FROM {0}"
+            + where
+            + tail
+        )
+        return Node("select", text, children), kinds, names
+
+    def aggregate(self, kind, depth, scope):
+        rule = self.random.choice(AGGREGATES[kind])
+        children = [self.argument(place, depth - 1, scope) for place in rule[1]]
+        if self.random.random() < 0.15:
+            children.append(self.expression("boolean", depth - 1, scope))
+            return Node("fixed", rule[0] + " FILTER (WHERE {%d})" % (len(children) - 1), children)
+        return Node("fixed", rule[0], children)
+
+    def window(self, kind, depth, scope):
+        ids = [column for column in scope if column.text.endswith(".id")]
+        order = ", ".join("{%d}" for _ in ids)
+        children = [
+            self.expression(kind, depth - 1, scope),
+            self.expression(self.random.choice(COLUMN_TYPES), 0, scope),
+            self.expression(self.random.choice(["integer", "text", "date", "numeric"]), 0, scope),
+        ]
+        first = len(children)
+        children += ids
+        order = order % tuple(range(first, first + len(ids)))
+        partition = self.random.choice(["", "PARTITION BY {1} "])
+        direction = self.random.choice(["", " DESC", " NULLS FIRST", " DESC NULLS LAST"])
+        frame = self.random.choice(
+            [
+                "",
+                "",
+                " ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+                " ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+                " ROWS 2 PRECEDING",
+            ]
+        )
+        over = f" OVER ({partition}ORDER BY {{2}}{direction}, {order}"
+        choices = [
+            "lag({0})",
+            "lead({0}, 2)",
+            "first_value({0})",
+            "last_value({0})",
+            "nth_value({0}, 2)",
+        ]
+        if kind == "text":
+            children[0] = Node("fixed", "CAST({0} AS TEXT)", [children[0]])
+        if kind == "integer":
+            choices += [
+                "row_number()",
+                "rank()",
+                "dense_rank()",
+                "ntile(3)",
+                "count({0})",
+                "max({0})",
+                "min({0})",
+            ]
+        if kind in ("text", "date", "timestamp", "numeric", "interval"):
+            choices += ["max({0})", "min({0})"]
+        if kind == "numeric":
+            choices += ["sum({0})", "avg({0})"]
+        function = self.random.choice(choices)
+        if not function.startswith(("first", "last", "nth", "count", "max", "min", "sum", "avg")):
+            frame = ""
+        return Node("fixed", function + over + frame + ")", children)
+
+    def query(self):
+        depth = self.random.choice([1, 2, 2, 3])
+        node, kinds, names = self.select(depth)
+        style = self.random.random()
+        if style < 0.15:
+            other, _, _ = self.select(depth - 1, kinds)
+            operator = self.random.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])
+            node = Node("select", "{0} " + operator + " {1}", [node, other])
+        elif style < 0.25:
+            self.names += 1
+            scope = [Node(kind, f"q{self.names}.{name}") for kind, name in zip(kinds, names)]
+            condition = self.expression("boolean", 1, scope)
+            text = f"SELECT * FROM ({{0}}) q{self.names} WHERE {{1}}"
+            if self.random.random() < 0.5:
+                text = f"WITH q{self.names} AS ({{0}}) SELECT * FROM q{self.names} WHERE {{1}}"
+            node = Node("select", text, [node, condition])
+        if self.random.random() < 0.5:
+            places = list(range(1, len(kinds) + 1))
+            self.random.shuffle(places)
+            keys = ", ".join(
+                f"{place}"
+                + self.random.choice(["", " DESC", " NULLS FIRST", " DESC NULLS LAST", " ASC"])
+                for place in places
+            )
+            text = "{0} ORDER BY " + keys
+            if self.random.random() < 0.4:
+                text += f" LIMIT {self.random.randint(0, 5)}" + self.random.choice(
+                    ["", " OFFSET 1", " OFFSET 3"]
+                )
+            node = Node("ordered", text, [node])
+        return node
+
+    def change(self):
+        node = self.plain_change()
+        if self.random.random() < 0.4:
+            return Node(
+                "returning", node.text + " RETURNING *", node.children, node.pg + " RETURNING *"
+            )
+        return node
+
+    def plain_change(self):
+        table = self.random.choice(self.tables)
+        scope = [Node(kind, name) for name, kind in table.columns]
+        choice = self.random.random()
+        condition = (
+            self.simple_condition(scope)
+            if self.random.random() < 0.6
+            else self.expression("boolean", 2, scope)
+        )
+        if choice < 0.35:
+            columns = self.random.sample(table.columns[1:], self.random.randint(1, 2))
+            children = [condition] + [self.expression(kind, 2, scope) for _, kind in columns]
+            sets = ", ".join(f"{name} = {{{i}}}" for i, (name, _) in enumerate(columns, 1))
+            return Node("run", f"UPDATE {table.name} SET {sets} WHERE {{0}}", children)
+        if choice < 0.5:
+            return Node("run", f"DELETE FROM {table.name} WHERE {{0}}", [condition])
+        row = self.row(table, self.random.randint(1, 20))
+        text = f"INSERT INTO {table.name} VALUES {{0}}"
+        if choice < 0.8:
+            return Node("run", text + " ON CONFLICT (id) DO NOTHING", [row])
+        name, kind = self.random.choice(table.columns[1:])
+        value = self.expression(
+            kind,
+            1,
+            [Node(k, f"{table.name}.{n}") for n, k in table.columns]
+            + [Node(k, f"excluded.{n}") for n, k in table.columns],
+        )
+        return Node("run", text + f" ON CONFLICT (id) DO UPDATE SET {name} = {{1}}", [row, value])
+
+    def session(self, count):
+        statements = self.create_tables()
+        for _ in range(count):
+            chance = self.random.random()
+            if chance < 0.02:
+                statements.append(Node("run", "BEGIN"))
+                statements += [self.change() for _ in range(self.random.randint(1, 4))]
+                statements.append(Node("run", self.random.choice(["COMMIT", "ROLLBACK"])))
+            elif chance < 0.2:
+                statements.append(self.change())
+                table = self.random.choice(self.tables)
+                statements.append(Node("select", f"SELECT * FROM {table.name}"))
+            else:
+                statements.append(self.query())
+        return statements
+
+
+def mentions_column(node):
+    return bool(re.fullmatch(r"\w+\.\w+", node.text)) or any(
+        mentions_column(child) for child in node.children
+    )
+
+
+def smaller(node):
+    """Statements like this one with a part that is simpler. Each has one change."""
+    for index, child in enumerate(node.children):
+        for part in simpler(child):
+            yield node.with_child(index, part)
+
+
+def simpler(node):
+    """What can stand in the place of the node."""
+    if node.type in TYPES:
+        for descendant in descendants(node):
+            if descendant.type == node.type:
+                yield descendant
+        if node.children:
+            yield Generator(1).null(node.type)
+            for value in VALUES[node.type][:4]:
+                text, pg = typed(node.type, f"CAST('{quoted(value)}' AS TYPE)")
+                yield Node(node.type, text, (), pg)
+    elif (
+        node.type == "fixed"
+        and len(node.children) == 1
+        and node.children[0].type in TYPES
+        and "(" == node.text[0]
+    ):
+        yield node.children[0]
+    yield from smaller(node)
+
+
+def descendants(node):
+    for child in node.children:
+        yield child
+        yield from descendants(child)
