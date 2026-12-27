@@ -47,7 +47,7 @@
 
 ```bash
 # Clone repository
-git clone https://github.com/yusa-imit/silica
+git clone --branch v2.0.0 https://github.com/yusa-imit/silica
 cd silica
 
 # Build release binary

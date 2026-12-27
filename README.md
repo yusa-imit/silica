@@ -119,10 +119,11 @@ one waits until the first has ended its transaction.
 
 ## The Program
 
-It needs Zig 0.17.1 or a later 0.17.x. There are no packages for `apt` or `brew`.
+The [releases](https://github.com/yusa-imit/silica/releases) have it for Linux, macOS and Windows. There are
+no packages for `apt` or `brew`. To build it, you need Zig 0.17.1 or a later 0.17.x:
 
 ```bash
-git clone https://github.com/yusa-imit/silica.git
+git clone --branch v2.0.0 https://github.com/yusa-imit/silica.git
 cd silica
 zig build -Doptimize=safe
 sudo cp zig-out/bin/silica /usr/local/bin/
