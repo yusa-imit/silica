@@ -186,6 +186,7 @@ pub fn main(init: std.process.Init) !void {
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
     const stderr = &stderr_writer.interface;
     const stdout = &stdout_writer.interface;
+    has_color = Io.File.stderr().isTty(io) catch false;
 
     // Skip argv[0] (program name)
     const all_args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -206,25 +207,19 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    if (arg_parser.getBool("help", false)) {
-        printUsage(stdout);
+    const wants_help = arg_parser.getBool("help", false);
+    if (!wants_help and arg_parser.getBool("version", false)) {
+        stdout.print("silica {s}\n", .{version}) catch {};
         stdout.flush() catch {};
         return;
     }
-
-    if (arg_parser.getBool("version", false)) {
-        stdout.print("silica {s}\n", .{version}) catch {};
+    if (wants_help or arg_parser.positional.items.len == 0) {
+        printUsage(stdout);
         stdout.flush() catch {};
         return;
     }
 
     // First positional argument is either "server" or database path
-    if (arg_parser.positional.items.len == 0) {
-        printUsage(stdout);
-        stdout.flush() catch {};
-        return;
-    }
-
     const first_arg = arg_parser.positional.items[0];
 
     // Check if running in server mode
@@ -250,24 +245,14 @@ pub fn main(init: std.process.Init) !void {
     };
     defer db.close();
 
-    // Launch TUI mode if --tui flag is set
-    if (arg_parser.getBool("tui", false)) {
-        tui_mod.run(io, allocator, &db, db_path) catch {
-            printError(stderr, "TUI initialization failed.");
-            stderr.flush() catch {};
-            std.process.exit(1);
-        };
-        return;
-    }
+    if (arg_parser.getBool("tui", false)) return runTui(io, allocator, &db, db_path, stderr);
 
-    // Print banner
-    stdout.print("Silica v{s} — interactive SQL shell\n", .{version}) catch {};
-    stdout.print("Database: {s}\n", .{db_path}) catch {};
-    stdout.writeAll("Type .help for usage hints, .quit to exit.\n\n") catch {};
-    stdout.flush() catch {};
+    // Somebody who types. A file or another program gets the answers and nothing around them.
+    const stdin = Io.File.stdin();
+    const is_interactive = stdin.isTty(io) catch false;
+    if (is_interactive) printBanner(stdout, db_path);
 
     // Simple stdin-based REPL loop
-    const stdin = Io.File.stdin();
     var stdin_buf: [8192]u8 = undefined;
     var reader = stdin.reader(io, &stdin_buf);
 
@@ -277,7 +262,7 @@ pub fn main(init: std.process.Init) !void {
     defer input_buf.deinit(allocator);
 
     var is_continuation = false;
-    var show_timer = true; // Default: show query execution time
+    var show_timer = is_interactive; // Default: show query execution time to somebody who types
     var show_headers = true; // Default: show column headers
     var csv_separator: []const u8 = ","; // Default CSV separator
     var null_display: []const u8 = "NULL"; // Default NULL display string
@@ -302,18 +287,21 @@ pub fn main(init: std.process.Init) !void {
     var log_file: ?Io.File = null;
     defer if (log_file) |f| f.close(io);
 
-    while (true) {
-        const prompt = if (is_continuation) continue_prompt else main_prompt;
-        stdout.writeAll(prompt) catch {};
-        stdout.flush() catch {};
+    var has_failed = false;
+    read: while (true) {
+        if (is_interactive) {
+            stdout.writeAll(if (is_continuation) continue_prompt else main_prompt) catch {};
+            stdout.flush() catch {};
+        }
 
         const has_line = readLine(&reader.interface, &line_buf) catch {
             printError(stderr, "Failed to read input.");
             stderr.flush() catch {};
+            has_failed = true;
             break;
         };
         if (!has_line) {
-            stdout.writeAll("\nBye!\n") catch {};
+            if (is_interactive) stdout.writeAll("\nBye!\n") catch {};
             stdout.flush() catch {};
             break;
         }
@@ -348,7 +336,11 @@ pub fn main(init: std.process.Init) !void {
             stdout.flush() catch {};
             stderr.flush() catch {};
             switch (result) {
-                .quit => break,
+                .quit => {
+                    if (is_interactive) stdout.writeAll("Bye!\n") catch {};
+                    stdout.flush() catch {};
+                    break;
+                },
                 .reopen => |new_path| {
                     defer allocator.free(new_path);
                     reopenDatabase(init, &db, &db_path, new_path, stdout, stderr);
@@ -374,31 +366,59 @@ pub fn main(init: std.process.Init) !void {
             .output_file = output_file,
             .output_buf = &output_file_buf,
         };
-        while (statements.next()) |statement| execRouted(
-            io,
-            allocator,
-            &db,
-            statement,
-            mode,
-            show_timer,
-            show_stats,
-            show_headers,
-            csv_separator,
-            null_display,
-            &last_rows_affected,
-            log_file,
-            show_eqp,
-            route,
-            stdout,
-            stderr,
-        );
-        stderr.flush() catch {};
+        while (statements.next()) |statement| {
+            if (execRouted(
+                io,
+                allocator,
+                &db,
+                statement,
+                mode,
+                show_timer,
+                show_stats,
+                show_headers,
+                csv_separator,
+                null_display,
+                &last_rows_affected,
+                log_file,
+                show_eqp,
+                route,
+                stdout,
+                stderr,
+            )) continue;
+            stderr.flush() catch {};
+            has_failed = true;
+            if (bail_on_error and !is_interactive) break :read;
+        }
         const rest = statements.rest();
         input_buf.replaceRangeAssumeCapacity(0, input_buf.items.len - rest.len, "");
         is_continuation = input_buf.items.len > 0;
     }
     if (is_continuation) printError(stderr, unterminated_statement);
     stderr.flush() catch {};
+    if (is_interactive or !(has_failed or is_continuation)) return;
+    db.close(); // `exit` does not run what is deferred.
+    std.process.exit(1);
+}
+
+fn runTui(
+    io: Io,
+    allocator: std.mem.Allocator,
+    db: *Database,
+    db_path: []const u8,
+    stderr: anytype,
+) void {
+    tui_mod.run(io, allocator, db, db_path) catch {
+        printError(stderr, "TUI initialization failed.");
+        stderr.flush() catch {};
+        std.process.exit(1);
+    };
+}
+
+fn printBanner(stdout: anytype, db_path: []const u8) void {
+    stdout.print("Silica v{s} — interactive SQL shell\n", .{version}) catch {};
+    stdout.print("Database: {s}\n", .{db_path}) catch {};
+    stdout.writeAll("Type .help for usage hints, .quit to exit.\n\n") catch {};
+    stdout.flush() catch {};
 }
 
 /// Read the next line, of any length, without its '\n'. False at the end of the input.
@@ -469,7 +489,8 @@ const ExecRoute = struct {
     output_buf: []u8,
 };
 
-/// Execute SQL, sending output to the .once file, the .output file, or stdout.
+/// Execute SQL, sending output to the .once file, the .output file, or stdout. Returns whether it
+/// has worked.
 fn execRouted(
     io: Io,
     allocator: std.mem.Allocator,
@@ -487,7 +508,7 @@ fn execRouted(
     route: ExecRoute,
     stdout: anytype,
     stderr: anytype,
-) void {
+) bool {
     std.debug.assert(sql.len > 0);
     std.debug.assert(route.once_buf.len > 0);
     const target: ?Io.File = route.once_file.* orelse route.output_file;
@@ -495,7 +516,7 @@ fn execRouted(
     // Streaming, because the file can have the output of a statement before.
     var file_writer = if (target) |f| f.writerStreaming(io, buf) else undefined;
     const out = if (target != null) &file_writer.interface else stdout;
-    _ = execAndDisplay(
+    const has_worked = execAndDisplay(
         io,
         allocator,
         db,
@@ -518,6 +539,7 @@ fn execRouted(
         f.close(io);
         route.once_file.* = null;
     }
+    return has_worked;
 }
 
 // ── SQL Execution ─────────────────────────
@@ -1330,7 +1352,7 @@ fn printSQLError(writer: anytype, sql: []const u8, err: silica.parser.ParseError
     var line_end = err.token.start;
     while (line_end < sql.len and sql[line_end] != '\n') : (line_end += 1) {}
 
-    sailor.color.writeStyled(writer, sailor.color.semantic.err, "error") catch {};
+    writeRed(writer, "error");
     writer.print(" (line {d}, col {d}): {s}\n", .{ line_num, col_num, err.message }) catch {};
 
     if (line_start < sql.len) {
@@ -1342,7 +1364,7 @@ fn printSQLError(writer: anytype, sql: []const u8, err: silica.parser.ParseError
         for (0..col_num - 1) |_| {
             writer.writeAll(" ") catch {};
         }
-        sailor.color.writeStyled(writer, sailor.color.semantic.err, "^") catch {};
+        writeRed(writer, "^");
         writer.writeAll("\n") catch {};
     }
 }
@@ -1906,14 +1928,10 @@ fn handleDotCommand(
     stderr: anytype,
 ) DotCommandResult {
     if (std.mem.eql(u8, cmd, ".quit") or std.mem.eql(u8, cmd, ".exit")) {
-        stdout.writeAll("Bye!\n") catch {};
         return .quit;
     } else if (std.mem.eql(u8, cmd, ".version")) {
         stdout.print("Silica v{s}\n", .{version}) catch {};
         stdout.print("Zig {s}\n", .{builtin.zig_version_string}) catch {};
-        stdout.writeAll("Dependencies:\n") catch {};
-        stdout.writeAll("  sailor v2.0.0\n") catch {};
-        stdout.writeAll("  zuda v2.0.1\n") catch {};
     } else if (std.mem.eql(u8, cmd, ".clear")) {
         // Clear screen using ANSI escape codes: ESC[2J (clear) + ESC[H (home cursor)
         stdout.writeAll("\x1b[2J\x1b[H") catch {};
@@ -2562,8 +2580,16 @@ fn describeOpenError(err: anyerror) []const u8 {
     };
 }
 
+/// Whether an error is red. In a file the color would be nothing but strange characters.
+var has_color = true;
+
+fn writeRed(writer: anytype, text: []const u8) void {
+    if (!has_color) return writer.writeAll(text) catch {};
+    sailor.color.writeStyled(writer, sailor.color.semantic.err, text) catch {};
+}
+
 fn printError(writer: anytype, message: []const u8) void {
-    sailor.color.writeStyled(writer, sailor.color.semantic.err, "error") catch {};
+    writeRed(writer, "error");
     writer.writeAll(": ") catch {};
     writer.writeAll(message) catch {};
     writer.writeAll("\n") catch {};
@@ -3047,7 +3073,7 @@ test "handleDotCommand quit" {
     );
     try std.testing.expectEqual(DotCommandResult.quit, result);
     const output = w.buffered();
-    try std.testing.expect(std.mem.find(u8, output, "Bye!") != null);
+    try std.testing.expectEqualStrings("", output);
 }
 
 test "handleDotCommand clear" {
@@ -4244,7 +4270,7 @@ test "an output file has the results of all statements and the dump" {
     var err: Io.Writer = .fixed(&err_buf);
     var rows_affected: u64 = 0;
     for ([_][]const u8{ "SELECT 11111 AS a", "SELECT 2 AS b", "CREATE TABLE t (x)" }) |sql| {
-        execRouted(
+        try std.testing.expect(execRouted(
             io,
             std.testing.allocator,
             &db,
@@ -4261,7 +4287,7 @@ test "an output file has the results of all statements and the dump" {
             route,
             &out,
             &err,
-        );
+        ));
     }
     dumpDatabase(io, &db, file, &once_file, &out, &err);
     once_file = try tmp.dir.createFile(io, "once.txt", .{});
@@ -10006,11 +10032,10 @@ test "handleDotCommand .version shows version info" {
     try std.testing.expectEqual(DotCommandResult.ok, result);
 
     const output = w.buffered();
-    try std.testing.expect(std.mem.find(u8, output, "Silica") != null);
-    try std.testing.expect(std.mem.find(u8, output, "Zig") != null);
-    try std.testing.expect(std.mem.find(u8, output, "Dependencies:") != null);
-    try std.testing.expect(std.mem.find(u8, output, "sailor v2.0.0") != null);
-    try std.testing.expect(std.mem.find(u8, output, "zuda v2.0.1") != null);
+    try std.testing.expectEqualStrings(
+        "Silica v" ++ version ++ "\nZig " ++ builtin.zig_version_string ++ "\n",
+        output,
+    );
 }
 
 test "handleDotCommand .help includes .version" {

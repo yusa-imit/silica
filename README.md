@@ -133,7 +133,11 @@ The shell reads statements from the terminal or from a file:
 ```bash
 silica mydb.db
 silica mydb.db < examples/quickstart.sql
+echo 'SELECT * FROM users;' | silica --csv mydb.db > users.csv
 ```
+
+If nobody types, it writes the answers and nothing else. It goes on after a statement that fails, unless
+`.bail on` comes before, and ends with the exit code 1.
 
 The server serves one file. It ignores the name of the user and of the database:
 

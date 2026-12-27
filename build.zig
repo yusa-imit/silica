@@ -175,6 +175,14 @@ pub fn build(b: *std.Build) void {
     // four rows, 'one' + 'first;\n  -- not a comment\n\n  last  ' + 'three' + 'four'
     shell_test.addCheck(.{ .expect_stdout_match = "rows_left,characters\n4,47\n" });
     shell_test.addCheck(.{ .expect_stderr_match = "it has no ';'" });
+    shell_test.expectExitCode(1);
+    // A program that reads the answers gets nothing else
+    const pipe_test = b.addRunArtifact(cli_exe);
+    pipe_test.setName("shell test without a terminal");
+    pipe_test.addArgs(&.{ ":memory:", "--csv" });
+    pipe_test.setStdIn(.{ .bytes = "SELECT 1 AS a, 'x' AS b;\nSELECT 2 AS c;\n.quit\nSELECT 3;\n" });
+    pipe_test.expectStdOutEqual("a,b\n1,x\nc\n2\n");
+    pipe_test.expectStdErrEqual("");
 
     const examples_step = b.step("test-examples", "Run the examples, which must not fail");
     addExamples(b, mod, cli_exe, examples_step);
@@ -182,6 +190,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(examples_step);
     test_step.dependOn(&shell_test.step);
+    test_step.dependOn(&pipe_test.step);
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
     test_step.dependOn(&run_reopen_tests.step);

@@ -15,8 +15,8 @@
         },
         .synod = .{
             // Nor are the servers of a group in one of synod.
-            .url = "https://github.com/yusa-imit/synod/archive/a0f7fda26af63dcbc45559e81ddedd14af94611d.tar.gz",
-            .hash = "synod-0.5.0-yMxxP-2rIgBsxhQNwD7DCTDuY62bUQmHWEdBUXbhuBbt",
+            .url = "https://github.com/yusa-imit/synod/archive/edeafe2d6c207c77b459891af4f9ed12cd47f095.tar.gz",
+            .hash = "synod-0.5.0-yMxxP-CzIgA4Yjw6lUGaCA2aGB6rpqqrWblMki-6K1t_",
         },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
