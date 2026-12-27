@@ -82,14 +82,22 @@ const Test = struct {
 
     /// The server says why it does not start.
     fn expectRefusal(self: *Test, id: u32, nodes: ?[]const u8, reason: []const u8) !void {
+        return self.expectEnd(try self.arguments(id, nodes), 1, reason);
+    }
+
+    /// `code`: what the program exits with. `says` is a part of what it prints.
+    fn expectEnd(self: *Test, argv: []const []const u8, code: u8, says: []const u8) !void {
         const result = try std.process.run(self.arena, self.io, .{
-            .argv = try self.arguments(id, nodes),
+            .argv = argv,
             .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
         });
-        if (result.term != .exited or result.term.exited != 1) return error.NotRefused;
-        if (std.mem.find(u8, result.stderr, reason) != null) return;
-        std.debug.print("expected \"{s}\" in: {s}\n", .{ reason, result.stderr });
-        return error.WrongReason;
+        const has_code = result.term == .exited and result.term.exited == code;
+        const text = if (code == 0) result.stdout else result.stderr;
+        if (has_code and std.mem.find(u8, text, says) != null) return;
+        std.debug.print("expected {d} and \"{s}\": {any} {s}{s}\n", .{
+            code, says, result.term, result.stdout, result.stderr,
+        });
+        return error.WrongEnd;
     }
 
     fn connect(self: *Test, id: u32) !Client {
@@ -254,6 +262,7 @@ fn runAll(self: *Test) !void {
     try self.expectFailure(1, "25006", "INSERT INTO t VALUES (6, 'six')");
     try self.kill(1);
     _ = try self.run(leader, "INSERT INTO t VALUES (6, 'six')");
+    try goAlone(self);
 
     try self.start(4, try std.fmt.allocPrint(arena, "{s},{s},+{s}", .{ two, three, four }));
     _ = try self.run(leader, try std.fmt.allocPrint(arena, "RAFT ADD {s}", .{four}));
@@ -272,4 +281,23 @@ fn runAll(self: *Test) !void {
         const rows = try self.run(id, "RAFT STATUS");
         if (rows.len != 3) return error.WrongServers;
     }
+}
+
+/// The first server, which is out of the group and not running, becomes one on its own.
+fn goAlone(self: *Test) !void {
+    const path = self.servers[0].path;
+    const shell = [_][]const u8{ self.exe, path };
+    try self.expectEnd(&shell, 1, "--raft-leave");
+    const leave = [_][]const u8{ self.exe, "--raft-leave", path };
+    try self.expectEnd(&leave, 0, "on its own now");
+    try self.expectEnd(&leave, 1, "not of a server that is one of a group");
+    const nowhere = try std.fmt.allocPrint(self.arena, "{s}-nowhere", .{path});
+    try self.expectEnd(&.{ self.exe, "--raft-leave", nowhere }, 1, "no such database");
+
+    try self.start(1, null);
+    try self.awaitValue(1, "SELECT string_agg(v, ' ') FROM t", "two three four five");
+    _ = try self.run(1, "INSERT INTO t VALUES (6, 'another')");
+    try self.kill(1);
+    // Its log would take the row back.
+    try self.expectRefusal(1, try self.address(1), "not the one that raft-dir belongs to");
 }

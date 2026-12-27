@@ -236,6 +236,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   baseline to zero in batches.
 
 ### Added
+- **Three servers with the same database.** `silica server --raft-nodes 1=...,2=...,3=... --raft-id 1` makes a
+  server one of a group. One of them takes the changes, and a commit is there when most of them have it on
+  their disks. If one is gone, the others go on, and no commit is lost that a client was told of. `RAFT STATUS`,
+  `RAFT ADD` and `RAFT REMOVE` look after the servers while they run, and `silica --raft-leave` takes a database
+  out of its group. `in_hot_standby` and `pg_is_in_recovery()` say whether another server takes the changes, so
+  that `target_session_attrs` of libpq works. See [Three Servers](docs/THREE_SERVERS.md).
 - **What drivers and dumps of PostgreSQL send first**: START TRANSACTION, END and ABORT, READ ONLY and READ WRITE
   transactions (a change in one that can only read fails with 25006), SET TRANSACTION, SET SESSION
   CHARACTERISTICS, SET LOCAL, SET NAMES, SET TIME ZONE, SET with a list, a number or DEFAULT, DISCARD ALL,

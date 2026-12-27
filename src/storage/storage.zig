@@ -240,6 +240,26 @@ pub const Storage = struct {
         self.next_transaction = first_transaction_id;
     }
 
+    /// The database is one on its own from now on. The others of the group go on without it.
+    pub fn leaveGroup(self: *Storage, io: Io) !void {
+        assert(self.quorum == null);
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        try pages.begin(.none);
+        errdefer if (pages.is_writing) pages.rollback();
+        var info = try readFileInfo(&pages);
+        if (info.servers_page != 0) try pages.free(info.servers_page);
+        info.servers_page = 0;
+        {
+            const page = try pages.edit(pages_mod.info_page_id);
+            defer pages.releaseEdit(page);
+            info.write(page.data);
+        }
+        pages.transaction.note_set(@splat(0));
+        try pages.commit();
+        try self.store.sync(io);
+    }
+
     pub const Facts = struct {
         page_size: u32,
         page_count: u32,

@@ -84,6 +84,21 @@ jobs:
       - name: Run files of sqllogictest
         run: timeout 600 zig build test-sqllogictest -Doptimize=ReleaseSafe
 
+  three-servers:
+    name: Three Servers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig (version from build.zig.zon)
+        uses: mlugg/setup-zig@v2
+        with:
+          cache-key: three-servers
+
+      - name: Add, remove, kill, freeze and cut off servers, and take their power away
+        run: zig build test-group -Doptimize=ReleaseSafe
+
   cross-compile:
     needs: build-and-test
     runs-on: ubuntu-latest

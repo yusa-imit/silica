@@ -32,6 +32,8 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Indexes** for `column = value`, and GIN indexes for `@>` and `@@`. PRIMARY KEY and UNIQUE have one.
 - **Server**: version 3 of PostgreSQL's protocol, with psql and the drivers for Python. See
   [What the Server Supports](docs/GETTING_STARTED.md#what-the-server-supports).
+- **Three servers** with the same database, that go on without one of them and lose no commit. See
+  [Three Servers](docs/THREE_SERVERS.md).
 - **Shell**: `silica mydb.db`, with `.dump`, `.backup` and `.import`, and a browser with
   `silica --tui mydb.db`.
 
@@ -42,8 +44,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
   REVOKE are read and change nothing.
 - **One writer at a time.** Reading never waits. But while a transaction that has changed something is
   open, the changes of all others wait up to five seconds and then fail.
-- **No replication, no failover, no recovery to a point in time.** There is code for parts of it that
-  nothing uses.
+- **No recovery to a point in time**, and no way to send the changes of one database to another one.
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `::` casts, `DATE '2026-01-31'` (write `CAST('2026-01-31' AS DATE)`),
@@ -200,6 +201,7 @@ not want to go back.
 | `zig build test-sqlite` | Compares random sessions with SQLite, with reopened files between them |
 | `zig build test-clients` | Uses the server through psql and libpq, also with many clients that move money at the same time |
 | `zig build test-kill` | Kills processes at 200 random moments and compares what is left with SQLite |
+| `zig build test-group` | Kills and freezes one of three servers, cuts it off and takes its power away, 100 times each, and compares what the clients were told with what is there |
 | `zig build bench` | Measures single operations. `tpcc` and `tpch` are small versions of these benchmarks |
 
 Other tests let every write and every fsync fail, and open the files that a power cut can leave at every
@@ -210,8 +212,8 @@ write.
 - [Known Issues](docs/KNOWN_ISSUES.md): what is wrong in the released versions, and how to look at a
   file of theirs
 - [Changelog](CHANGELOG.md)
-- [Getting Started](docs/GETTING_STARTED.md), [SQL Reference](docs/SQL_REFERENCE.md) and
-  [settings](docs/CONFIGURATION.md)
+- [Getting Started](docs/GETTING_STARTED.md), [SQL Reference](docs/SQL_REFERENCE.md),
+  [settings](docs/CONFIGURATION.md) and [Three Servers](docs/THREE_SERVERS.md)
 - [Architecture](docs/ARCHITECTURE_GUIDE.md)
 
 The [API Reference](docs/API_REFERENCE.md), the [Operations Guide](docs/OPERATIONS_GUIDE.md) and the

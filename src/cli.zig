@@ -128,6 +128,32 @@ fn runServer(
     };
 }
 
+/// For `--raft-leave`.
+fn leaveGroup(init: std.process.Init, stdout: anytype, stderr: anytype, path: []const u8) noreturn {
+    leaveGroupOf(init, path) catch |err| {
+        printError(stderr, switch (err) {
+            error.FileNotFound => "There is no such database.",
+            error.NotInGroup => "The database is not of a server that is one of a group.",
+            else => describeOpenError(err),
+        });
+        stderr.flush() catch {};
+        std.process.exit(1);
+    };
+    stdout.print("{s} is a database on its own now.\n", .{path}) catch {};
+    stdout.flush() catch {};
+    std.process.exit(0);
+}
+
+fn leaveGroupOf(init: std.process.Init, path: []const u8) !void {
+    const io = init.io;
+    try Io.Dir.cwd().access(io, path, .{}); // Opening it would make a new one.
+    var db = try Database.open(io, allocatorOf(init), path, .{ .is_of_group = true });
+    defer db.close();
+    const note = try db.storage.readNote(io);
+    if (std.mem.allEqual(u8, &note, 0)) return error.NotInGroup;
+    try db.storage.leaveGroup(io);
+}
+
 fn describeServerError(err: anyerror) []const u8 {
     return switch (err) {
         error.DataOfGroup,
@@ -213,10 +239,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var db_path = first_arg;
+    if (arg_parser.getBool("raft-leave", false)) leaveGroup(init, stdout, stderr, db_path);
 
     var mode = initialMode(&arg_parser, stderr);
 
-    // Open database
     var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch |e| {
         printError(stderr, describeOpenError(e));
         stderr.flush() catch {};
@@ -2525,7 +2551,8 @@ fn printUsage(writer: anytype) void {
 fn describeOpenError(err: anyerror) []const u8 {
     return switch (err) {
         error.DataOfGroup => "The database belongs to a server that is one of a group. " ++
-            "Start it with --raft-id and --raft-nodes.",
+            "Start it with --raft-id and --raft-nodes, or take it out of the group with " ++
+            "--raft-leave.",
         error.FileLocked => "Another process has the database open.",
         error.Corrupted, error.InvalidMagic => "The file is not a Silica database, or is damaged.",
         error.PathAlreadyExists => "The file of version 1 would be kept as <database>-v1, " ++

@@ -37,6 +37,11 @@ pub const definitions = [_]sailor.arg.FlagDef{
         .type = .string,
         .help = "Memory and disk for the log, 8 times the largest transaction (default: 128mb)",
     },
+    .{
+        .name = "raft-leave",
+        .type = .bool,
+        .help = "Take the database of a server out of its group for good, so that it opens alone",
+    },
 };
 
 /// What the other arguments say.
@@ -141,6 +146,8 @@ pub fn describe(err: anyerror) ?[]const u8 {
         error.DataOfOneServer => "The database has something in it that the others of the group " ++
             "do not have. Start this server alone in raft-nodes, and add the others with " ++
             "RAFT ADD.",
+        error.DataLeftGroup => "The database is not the one that raft-dir belongs to. If it is " ++
+            "to be one of a group again, begin with an empty raft-dir.",
         error.PagesTooSmall => "The pages of the database are too small for a group.",
         error.LogLost => "The database is of a server of a group, but raft-dir does not have " ++
             "its log. It cannot go on under its number: remove it with RAFT REMOVE, and add it " ++

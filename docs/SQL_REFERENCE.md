@@ -1225,6 +1225,7 @@ too many digits for the template is shown as `#`.
 | `current_user` | Current username | `current_user` → 'postgres' |
 | `current_database()` | Current database | `current_database()` → 'mydb' |
 | `gen_random_uuid()` | Generate UUID | `gen_random_uuid()` → 'a0eebc99-...' |
+| `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
 | `pg_table_size(table)` | Table size (bytes) | `pg_table_size('users')` → 8192 |
 
@@ -1434,6 +1435,16 @@ RESET lock_timeout;
 
 [Settings](CONFIGURATION.md) has the list of them. A few change what a session does, such as `lock_timeout`.
 Most are there because drivers and dumps of PostgreSQL set them.
+
+### Servers of a Group
+
+Only on [servers that have the same database](THREE_SERVERS.md), and not in PostgreSQL:
+
+```text
+RAFT STATUS;
+RAFT ADD 4=10.0.0.4:5433;
+RAFT REMOVE 1;
+```
 
 ---
 

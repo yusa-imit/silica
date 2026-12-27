@@ -45,6 +45,7 @@ how values are written.
 | `bytea_output` | `hex` |
 | `client_encoding`, `server_encoding` | `UTF8` |
 | `DateStyle` | `ISO`, with any order of day and month |
+| `in_hot_standby` | `on` if another one of [three servers](THREE_SERVERS.md) takes the changes |
 | `integer_datetimes` | `on` |
 | `IntervalStyle` | `postgres` |
 | `server_version`, `server_version_num` | `14.0`, `140000`: the PostgreSQL that the server is most like |

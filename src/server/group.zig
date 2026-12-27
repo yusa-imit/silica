@@ -116,6 +116,9 @@ pub const Clients = struct {
 pub const OpenError = error{
     /// The database has something in it that the others do not have.
     DataOfOneServer,
+    /// The log is of the time before the database left the group, or of another database. It would
+    /// take back what was changed since.
+    DataLeftGroup,
     /// The pages are too small for the list of the servers.
     PagesTooSmall,
 };
@@ -257,8 +260,17 @@ pub const Group = struct {
             error.FileNotFound => false,
             else => return err,
         };
-        if (!has_started and !is_alone and !try storage.isNew(io)) return error.DataOfOneServer;
+        if (try isOfOneServer(io, storage)) {
+            if (has_started) return error.DataLeftGroup;
+            if (!is_alone) return error.DataOfOneServer;
+        }
         return synod.group.first_nodes(gpa, io, dir, options.id, &options.nodes);
+    }
+
+    /// Whether somebody has changed the database without a group.
+    fn isOfOneServer(io: Io, storage: *Storage) !bool {
+        const position = try readPosition(io, storage);
+        return position.order(.zero) == .eq and !try storage.isNew(io);
     }
 
     fn openLog(self: *Group) !void {

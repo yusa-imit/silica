@@ -1,0 +1,121 @@
+# Three Servers
+
+Three servers can have the same database, on a machine each. They go on when one of the machines is gone,
+and lose nothing that a client was told is committed.
+
+## Start Them
+
+Each server gets its number and the list of all three. The databases have to be new:
+
+```bash
+NODES=1=10.0.0.1:5433,2=10.0.0.2:5433,3=10.0.0.3:5433
+silica server --host 10.0.0.1 --raft-nodes $NODES --raft-id 1 app.db   # on the first machine
+silica server --host 10.0.0.2 --raft-nodes $NODES --raft-id 2 app.db   # on the second
+silica server --host 10.0.0.3 --raft-nodes $NODES --raft-id 3 app.db   # on the third
+```
+
+One of them leads, and takes all changes. When a transaction commits, what it has changed goes to the
+others, and the client gets its answer when two of the three have that on their disks. If the leader
+goes, one of the others takes its place after about `--raft-timeout`, which is a second. The third one gets
+what it has missed when it is back.
+
+A group of five servers goes on without two of them. With two servers nothing is gained: they stop when one
+is gone.
+
+## Connect to Them
+
+Give libpq, psql or your driver all addresses, and it finds the one that takes changes:
+
+```bash
+psql "host=10.0.0.1,10.0.0.2,10.0.0.3 port=5433 target_session_attrs=read-write"
+```
+
+- **The leader** never gives an old answer: before a statement reads, the leader asks the others whether it
+  still leads.
+- **The other servers** can be read too, and are a little behind. `target_session_attrs=prefer-standby` goes
+  to one of them. `SHOW in_hot_standby` and `pg_is_in_recovery()` say where a session is. A change fails
+  there with SQLSTATE 25006.
+- **When another server comes to lead**, the old leader ends its connections, and clients have to connect
+  again. A client that was waiting for a COMMIT then cannot know whether it was done, as with any server
+  that is gone. So look before you repeat what must not happen twice.
+
+## What Is Different in a Group
+
+- **Nothing protects the port between the servers.** It is the one for clients plus 10,000, or the one
+  after an `@`, as in `1=10.0.0.1:5433@7000`. Who reaches it can change all data. Keep it in a network of
+  your own.
+- **A transaction can change about an eighth of `--raft-log-size`**, which is 15 MB with the usual 128mb. A
+  larger one fails with 54000. Copy much data in parts, or give all servers a larger log. It is in memory
+  too.
+- **A commit waits for two disks and the network, and a read for the network**, as the table shows. There is one
+  commit at a time, so more clients do not make more commits. Put what belongs together into one transaction.
+- **Settings** are those of each server. Give all of them the same `silica.conf`.
+- `--raft-name` has to differ between groups whose servers can reach each other.
+
+Statements per second, with all servers and clients on one cloud machine with 4 cores, so that the network costs
+nearly nothing:
+
+| | Three servers | One alone |
+|---|---|---|
+| INSERT of one row and commit, 1 client | 1,700 | 3,600 |
+| The same, 32 clients | 1,600 | 3,200 |
+| SELECT of one row by its key, 1 client | 5,900 | 21,000 |
+| The same, 32 clients | 65,000 | 113,000 |
+
+## Servers That Come and Go
+
+`RAFT STATUS` shows the servers, as the one that is asked sees them:
+
+```text
+app=> RAFT STATUS;
+ id |    address    |   role   | membership | is_this | is_there | log_index
+----+---------------+----------+------------+---------+----------+-----------
+  1 | 10.0.0.1:5433 | leader   | voter      | t       | t        |      1270
+  2 | 10.0.0.2:5433 | follower | voter      | f       | t        |      1270
+  3 | 10.0.0.3:5433 | follower | voter      | f       | f        |      1266
+```
+
+A new server starts with an empty database, the list of those that are there, and itself with a `+` in front.
+Then tell the one that leads:
+
+```bash
+silica server --host 10.0.0.4 --raft-id 4 \
+    --raft-nodes 1=10.0.0.1:5433,2=10.0.0.2:5433,3=10.0.0.3:5433,+4=10.0.0.4:5433 app.db
+```
+
+```sql
+RAFT ADD 4=10.0.0.4:5433;
+RAFT REMOVE 1;
+```
+
+The new one gets all data, and is a `voter` as soon as it has caught up. `RAFT REMOVE` takes a server out,
+also one that is gone for good, or the leader itself. It is refused if too few of the others are there to
+go on.
+
+- **`--raft-nodes` counts only at the first start.** From then on the group knows its servers. If one moves
+  to another address, `RAFT ADD` with its old number tells the others.
+- **A server that has lost its disk must not come back under its number**: it could agree to something for a
+  second time, and the group could lose commits. Remove it, and add it with a number that none has had.
+- The log of the group is in `app.db-raft`, or where `--raft-dir` says. It belongs to the database: a server
+  does not start with only one of them.
+
+## From One Server to Three, and Back
+
+**A database that you have already** becomes that of a group when its server starts alone in the list. Add the
+others as above, one after the other:
+
+```bash
+silica server --host 10.0.0.1 --raft-id 1 --raft-nodes 1=10.0.0.1:5433 app.db
+```
+
+**To take a database out of its group**, stop its server. The shell, `.backup` and a server without
+`--raft-nodes` can open it after this:
+
+```bash
+silica --raft-leave app.db
+```
+
+That is for good. If the server is to be one of the group again, delete the database and `app.db-raft`, and add
+it with a new number.
+So for a backup, stop one of the servers, copy `app.db` and `app.db-wal` to another place, start the server
+again, and use `--raft-leave` on the copy.
