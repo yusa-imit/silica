@@ -7,43 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- **The shell writes only answers if nobody types.** With statements from a file or another program, the
-  banner, the prompts and the times stood between them, also in `--csv` and `--json`. The exit code
-  is 1 if a statement has failed: it was always 0. Errors are red only in a terminal, and `.bail on` works
-  for such statements too.
-- **SET is a part of its transaction**, and ROLLBACK takes it back. SHOW gives one column with the name of the
-  setting, as in PostgreSQL, and prints a value in its biggest unit: `4MB` and not `4194304`. SHOW ALL has the
-  columns `name`, `setting` and `description`. A number for `work_mem` is in kilobytes and not in bytes.
-- RESET goes back to the value of `silica.conf`, as the documentation said, and not to the default. A line
-  of the file that cannot be used no longer keeps the ones after it from being read.
-- **Zig API**: `ConfigManager.registerParameter` is `register` and takes a `Definition`, and its errors are
-  `UnknownParameter`, `InvalidParameterValue` and `FixedParameter`.
-- **A number with a point or an exponent is a NUMERIC**, as in PostgreSQL. It was a REAL. `0.1 + 0.2`
-  is `0.3`, `1 / 3.0` is `0.33333333333333333333`, and `round(2.5)` is still 3. Programs that read
-  such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
-- `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
-  INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
-- **A condition is a BOOLEAN**, as in PostgreSQL. Any number but 0 and any text but the empty one was true,
-  so `DELETE FROM t WHERE id = 1 OR 2` deleted all rows, and `WHERE 'f'` took all. It is an error now, for
-  WHERE, ON, HAVING, WHEN, FILTER, CHECK, policies, AND, OR, NOT and `bool_and`. A text of the statement
-  such as `'f'` or `'yes'` is read as a BOOLEAN. For a column with 0 and 1, write `WHERE active <> 0`.
-- `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
-  of large numbers was wrong in the last ones.
-- `CREATE TEMP TABLE` is an error. It made a table like any other, which stayed.
-- `silica --version`, the shell and `version()` say the version of the package. The first two said 1.0.0
-  in version 1.0.1.
-- `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
-- **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
-  `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
-  `=` for JSON, as in PostgreSQL.
-- **`length` counts characters** and not bytes, as in PostgreSQL: `length('가나다')` is 3 and was 9.
-  `CHECK (length(name) <= 20)` lets longer names in now. `octet_length` counts bytes.
-- `decode` gives a BLOB, and `encode` takes one. Both were a text.
-- In a regular expression, `.` and `[^a]` match a newline, as in PostgreSQL. The flag `n` brings the old
-  behaviour back. The flag `s` is the default now.
-- `LIKE`, `ILIKE` and `SIMILAR TO` with a value that is no text are an error. They were false.
-- The JSON modes of the shell print a NUMERIC as a number. It was a string.
+## [2.0.0] - 2026-12-27
+
+**This version is experimental.** Do not keep data in it that you have nowhere else, and expect the file
+format to change again. The [README](README.md) says what works and what does not.
+
+**Versions 1.0.0 and 1.0.1 lose data**, even without a crash. [Known Issues](docs/KNOWN_ISSUES.md) has the
+list. Before you open a file of theirs with this version:
+
+1. Keep a copy, and leave room on the disk for a second file. The first `open` writes everything into a file
+   of the new format. The old one stays as `<database>-v1`, and v1.0.x cannot open the new one.
+2. Read the warnings of that `open`. It names the columns with values that do not fit their type, and
+   the constraints that have rows against them. v1.0.x took constraints without keeping them, so some
+   are not in the file at all: CHECK after the columns, and foreign keys. The second kind comes back with
+   `ALTER TABLE ... ADD FOREIGN KEY`.
+3. Look at the tables that v1.0.x has changed with DELETE, UPDATE or INSERT with a list of columns: it took
+   the wrong rows or columns for some of them, and no version can tell which.
+4. If texts have a quote, "A doubled quote" under "Changed: SQL" has the statement that repairs them.
+
+What is new, in short:
+
+- A commit survives a crash and a power cut. Pages and log are those of
+  [strata](https://github.com/yusa-imit/strata).
+- Every client of the server has its own transactions, and reading never waits.
+- [Three servers](docs/THREE_SERVERS.md) can hold the same database and go on when one is gone.
+- Statements are meant to give the answer of PostgreSQL 16 or an error. CI compares the two with random ones.
+- All constraints are kept, foreign keys too.
+- `UPDATE` and `DELETE` of one row by its PRIMARY KEY no longer read the whole table.
+
+### Changed: files and commits
 - **Commits survive a crash by default.** `OpenOptions.wal_mode` is `true` now, in the library, the
   shell and the server. Before, a commit was only in memory until the database was closed, and a
   process that was killed lost it. See "What a Commit Promises" in the README. What changes with it:
@@ -53,8 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The directory `<database>-wal` with the log is next to the database file while it is open and after
     a crash. A clean close deletes it. Keep the two together.
   - Statements can fail with `StorageError` when the disk is full.
+- **A file of v1.0.x is written anew when it is opened for the first time.** That takes as long as reading
+  a dump of it, and the disk needs room for both files. The old one stays as `<database>-v1`: v1.0.x does
+  not open the new one (`InvalidMagic`). If the file already has two rows with the same value in
+  a unique column, both stay, and a warning says so. `REINDEX` fails as long as there are such rows.
+  The same goes for the constraints that v1.0.x did not keep, see "Constraints are kept" below: the
+  file gets their indexes, and a warning if there are rows that break them. A CHECK of the whole table
+  is not in the file, so it has to be made again with the table.
+- **A database file can be open once at a time.** Opening it again, in the same or another process,
+  fails with `error.FileLocked` (in the shell: "Another process has the database open."). Before,
+  the rows of one of the two were lost without an error. The lock ends with `close` or with the
+  process. For several sessions in one process, see below.
 - **Pages, their cache and the log are those of [strata](https://github.com/yusa-imit/strata).** The
-  file has a new format, see "A file of v1.0.x" below. What comes with it:
+  file has a new format, see "A file of v1.0.x" above. What comes with it:
   - **CREATE, ALTER and DROP are a part of their transaction**, and ROLLBACK takes them back.
   - **Sessions**: with `OpenOptions.exclusive = false` in all of them, each `Database` that a process opens
     on a file has transactions of its own. Nobody waits for a session that only reads, and it does not
@@ -83,161 +86,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Transaction IDs have 64 bits.
 - A commit copies the log to the file when it has 1000 pages (`OpenOptions.write_back_pages`). The WAL
   file grew until `close`.
-- `COPY ... FROM` and `.import` commit all rows at once instead of one by one. A COPY that fails
-  leaves no rows; `.import` leaves out the rows that are rejected, as before.
-- **A database file can be open once at a time.** Opening it again, in the same or another process,
-  fails with `error.FileLocked` (in the shell: "Another process has the database open."). Before,
-  the rows of one of the two were lost without an error. The lock ends with `close` or with the
-  process. For several sessions in one process, see above.
-- A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
-  was `StorageError`.
+
+### Changed: SQL
+- **A condition is a BOOLEAN**, as in PostgreSQL. Any number but 0 and any text but the empty one was true,
+  so `DELETE FROM t WHERE id = 1 OR 2` deleted all rows, and `WHERE 'f'` took all. It is an error now, for
+  WHERE, ON, HAVING, WHEN, FILTER, CHECK, policies, AND, OR, NOT and `bool_and`. A text of the statement
+  such as `'f'` or `'yes'` is read as a BOOLEAN. For a column with 0 and 1, write `WHERE active <> 0`.
+- **A number with a point or an exponent is a NUMERIC**, as in PostgreSQL. It was a REAL. `0.1 + 0.2`
+  is `0.3`, `1 / 3.0` is `0.33333333333333333333`, and `round(2.5)` is still 3. Programs that read
+  such a result get `Value.numeric` instead of `Value.real`; `CAST(... AS REAL)` gives the old type.
+- **`length` counts characters** and not bytes, as in PostgreSQL: `length('가나다')` is 3 and was 9.
+  `CHECK (length(name) <= 20)` lets longer names in now. `octet_length` counts bytes.
+- **A JSON and a JSONB are values of their own.** Programs that read such a column get `Value.json` and
+  `Value.jsonb` instead of `Value.text`. In SQL, a text function needs `CAST(... AS TEXT)`, and there is no
+  `=` for JSON, as in PostgreSQL.
 - **A doubled quote in a string literal is one quote.** `'it''s'` was stored as `it''s`, with both
   quotes, and is `it's` now. Text that was stored before keeps its doubled quotes, so
   `WHERE a = 'it''s'` no longer finds it. For each TEXT column that can hold such text, run once:
   `UPDATE t SET a = replace(a, '''''', '''') WHERE a LIKE '%''''%'`. Text that a program bound as a
   parameter was stored right, so leave those columns out.
-- **A file of v1.0.x is written anew when it is opened for the first time.** That takes as long as reading
-  a dump of it, and the disk needs room for both files. The old one stays as `<database>-v1`: v1.0.x does
-  not open the new one (`InvalidMagic`). If the file already has two rows with the same value in
-  a unique column, both stay, and a warning says so. `REINDEX` fails as long as there are such rows.
-  The same goes for the constraints that v1.0.x did not keep, see "Constraints are kept" below: the
-  file gets their indexes, and a warning if there are rows that break them. A CHECK of the whole table
-  is not in the file, so it has to be made again with the table.
+- **SET is a part of its transaction**, and ROLLBACK takes it back. SHOW gives one column with the name of the
+  setting, as in PostgreSQL, and prints a value in its biggest unit: `4MB` and not `4194304`. SHOW ALL has the
+  columns `name`, `setting` and `description`. A number for `work_mem` is in kilobytes and not in bytes.
+- `avg` of an INTEGER is a NUMERIC, as in PostgreSQL. It was a REAL, which has 17 digits: the average
+  of large numbers was wrong in the last ones.
+- `ceil`, `floor`, `round`, `sign` and `trunc` of an INTEGER are a REAL, as in PostgreSQL: they were an
+  INTEGER, so `floor(7) / 2` is 3.5 and was 3. `round(5, 2)` is a NUMERIC.
+- `make_date`, `make_time` and `make_timestamp` give a DATE, TIME and TIMESTAMP. It was a text.
+- `decode` gives a BLOB, and `encode` takes one. Both were a text.
+- In a regular expression, `.` and `[^a]` match a newline, as in PostgreSQL. The flag `n` brings the old
+  behaviour back. The flag `s` is the default now.
+- `LIKE`, `ILIKE` and `SIMILAR TO` with a value that is no text are an error. They were false.
+- `CREATE TEMP TABLE` is an error. It made a table like any other, which stayed.
+- A second row with the same PRIMARY KEY fails with `UniqueConstraintViolation`, as with UNIQUE. It
+  was `StorageError`.
+- Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
 - `DROP INDEX` needs the name of the index. It took the name of a column too, and could drop the index
   behind a PRIMARY KEY.
 - The name of an index can be used once in a database, and `IF NOT EXISTS` is about that name. It was
   about the column, so a second index on a column was not made.
 - `USING HASH` and `USING GIST` make the same kind of index as `BTREE`.
-- Many rows of a UNIQUE column can be NULL, as in the SQL standard and in SQLite.
-- **Breaking (Zig API)**: `Database.storage` and `Database.pages` take the place of `pager`, `pool`, `wal`
+- `COPY ... FROM` and `.import` commit all rows at once instead of one by one. A COPY that fails
+  leaves no rows; `.import` leaves out the rows that are rejected, as before.
+- RESET goes back to the value of `silica.conf`, as the documentation said, and not to the default. A line
+  of the file that cannot be used no longer keeps the ones after it from being read.
+
+### Changed: the shell
+- **The shell writes only answers if nobody types.** With statements from a file or another program, the
+  banner, the prompts and the times stood between them, also in `--csv` and `--json`. The exit code
+  is 1 if a statement has failed: it was always 0. Errors are red only in a terminal, and `.bail on` works
+  for such statements too.
+- The JSON modes of the shell print a NUMERIC as a number. It was a string.
+- The shell's JSON modes print NaN and infinity as `null` (was `nan`, which is not JSON).
+- `silica --version`, the shell and `version()` say the version of the package. The first two said 1.0.0
+  in version 1.0.1.
+
+### Changed: the library
+- **Zig 0.17.1** is required (was 0.15.x).
+- `ConfigManager.registerParameter` is `register` and takes a `Definition`, and its errors are
+  `UnknownParameter`, `InvalidParameterValue` and `FixedParameter`.
+- `Database.storage` and `Database.pages` take the place of `pager`, `pool`, `wal`
   and `tm`, and trees and indexes work on `Pages`. `BTree.create`, `HashIndex.create` and `GIN.create`
   make a new tree or index. The root of a tree keeps its page for good.
-- **Zig 0.17.1** is now required (was 0.15.x); sailor v4.0.0, zuda v3.0.0. File formats, WAL format,
-  wire protocol and SQL behaviour are unchanged. `SELECT version()` reports `Zig 0.17`.
-- WAL frame checksums no longer depend on how std keeps its CRC32C state. Zig 0.17 has a second,
-  SSE4.2 version for x86-64 that would have changed them and made existing WAL files unreadable.
-- The shell's JSON modes print NaN and infinity as `null` (was `nan`, which is not JSON).
-- **Breaking (Zig API)**: `io: std.Io` is the first argument of `Database.open`, `Pager.init`,
+- `io: std.Io` is the first argument of `Database.open`, `Pager.init`,
   `Wal.init`, `LockManager.init`, `FileWatcher.init`, `Server.init`, `evalExpr`, `vacuumTable`,
   `TableStats.init`, the query operators that evaluate expressions and every replication object, which
   keep it; `TransactionManager` methods, `ConfigLoader.load`, `loadConfigFile` and `findConfigFile`
   take it per call. `MvccContext` has an `io` field. Calls on a `Database` are never cut short by a
   cancelation.
-- **Breaking (Zig API)**: `~/.config/silica/silica.conf` is found only when
+- `~/.config/silica/silica.conf` is found only when
   `OpenOptions.environ_map` is set, because a library can no longer read the environment by itself.
   The `silica` program sets it.
-- **Breaking (Zig API)**: `replication_transport.setReceiveTimeout` is gone; `receiveFrontendMessage`
-  and `receiveBackendMessage` take an `Io.Timeout` and return `error.Timeout` instead of
-  `error.WouldBlock`. A number split over two TCP segments no longer ends the stream.
-- **Line length** (plan 001 tidy part 2, final batch): wrapped or shortened every line over 100
-  bytes in `sql/engine.zig` (1,184 lines) and removed the last `line_length:` entry from
-  `tidy_baseline.txt`; the line-length baseline is now empty. Behaviour is unchanged.
-- **Line length** (plan 001 tidy part 2, batch 4): wrapped or shortened every line over 100 bytes
-  in 11 files (`server/connection`, `sql/conformance_test`, `sql/parser_fuzz`, `sql/pattern_match`,
-  `sql/tokenizer_fuzz`, `storage/gist_index`, `storage/hash_index`, `tx/jepsen_test`, `tx/mvcc`,
-  `tx/wal`, `tx/wal_fuzz`) and removed their `line_length:` entries from `tidy_baseline.txt`
-  (22 -> 11 files). `sql/pattern_match` gained three private helpers split out of oversized
-  functions; behaviour is unchanged.
-- **Line length** (plan 001 tidy part 2, batch 3): wrapped or shortened every line over 100 bytes
-  in 12 files (`config/file`, `replication/transport`, `server/server`, `server/wire`,
-  `sql/parser_error_tests`, `sql/selectivity`, `storage/fuzz`, `storage/overflow`,
-  `storage/page`, `tidy`, `tx/crash_test`, `tx/lock`) and removed their `line_length:` entries
-  from `tidy_baseline.txt` (34 -> 22 files).
-- **Line length** (plan 001 tidy part 2, batch 2): wrapped or shortened every line over 100 bytes
-  in 10 files (`sql/index_entry`, `sql/stats`, `sql/tokenizer`, `replication/integration_test`,
-  `replication/monitor`, `server/auth`, `storage/buffer_pool`, `storage/fsm`, `tx/vacuum`,
-  `util/regex`) and removed their `line_length:` entries from `tidy_baseline.txt` (44 -> 34 files).
-- **Line length** (plan 001 tidy part 2, batch 1): wrapped or shortened every line over 100 columns
-  in 16 files (replication, util, config, `sql/ast.zig`, `sql/bitmap.zig`, `sql/cost.zig`) and
-  removed their `line_length:` entries from `tidy_baseline.txt` (60 -> 44 files).
-- **Module headers** (stabilization): added the `//!` module doc comment to the 17 files that lacked
-  one (10 replication files converted from `//`, 7 new) and emptied that class from
-  `tidy_baseline.txt`.
-- **Repo hygiene** (plan 001 item 2, part 1): removed the empty, untracked `src/query/`
-  directory; added `README.md`, `LICENSE`, `docs` to `build.zig.zon` `.paths` so packaging
-  includes them. Scratch-DB-to-tmp-dir migration split into its own plan item (1,350+ literal
-  paths across 23 files — out of scope for one cycle).
-- **Repo hygiene** (plan 001 item 2, part 2, batch 1): test scratch DBs in
-  `storage/gist_index.zig`, `replication/integration_test.zig`, `tui.zig`, and
-  `replication/receiver.zig` now write into a `std.testing.tmpDir` instead of the repo root,
-  matching the existing pattern in `config/file.zig`/`tx/jepsen_test.zig`. ~19 files remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 2): test scratch DBs in `storage/fsm.zig` (7),
-  `tx/vacuum.zig` (11), and `server/server.zig` (12) now write into a `std.testing.tmpDir`
-  instead of the repo root — 30 occurrences, 3 files. `tx/jepsen_test.zig` needed no change
-  (already compliant). 15 files (~1,485 occurrences) remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 3): test scratch DBs in `storage/page.zig`
-  (19), `storage/overflow.zig` (13), and `storage/fuzz.zig` (12) now write into a
-  `std.testing.tmpDir` instead of the repo root — 44 occurrences, 3 files. 12 files
-  (~1,441 occurrences) remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 4): test scratch DBs in
-  `storage/hash_index.zig` (26) and `sql/conformance_test.zig` (28) now write into a
-  `std.testing.tmpDir` instead of the repo root — 54 occurrences, 2 files. 10 files
-  (~1,359 occurrences) remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 5): test scratch DBs in
-  `storage/gin_index.zig` (33) and `tx/wal_fuzz.zig` (21, the deferred paired-path variant) now
-  write into a `std.testing.tmpDir` instead of the repo root — 54 occurrences, 2 files. 8 files
-  (~1,329 occurrences) remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 6): test scratch DBs in
-  `storage/buffer_pool.zig` (33) and `tx/wal.zig` (38, including the paired-path and
-  two-database-file variants) now write into a `std.testing.tmpDir` instead of the repo root —
-  71 occurrences, 2 files. 6 files (~1,258 occurrences) remain.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 7): test scratch DBs in `storage/btree.zig`
-  (45, uniform pattern) and `sql/executor.zig` (65, including single-path, two/three-path, and
-  data+index-path variants) now write into a `std.testing.tmpDir` instead of the repo root —
-  110 occurrences, 2 files. 4 files (~1,148 occurrences) remain, largest `sql/engine.zig` (819).
-- **Repo hygiene** (plan 001 item 2, part 2, batch 8): test scratch DBs in
-  `server/connection.zig` (72, uniform single-path pattern) now write into a
-  `std.testing.tmpDir` instead of the repo root — 72 occurrences, 1 file. 3 files
-  (~1,076 occurrences) remain, largest `sql/engine.zig` (819).
-- **Repo hygiene** (plan 001 item 2, part 2, batch 9): test scratch DBs in `sql/catalog.zig`
-  (152, uniform single-path pattern via the shared `TestCatalog` helper) now write into a
-  `std.testing.tmpDir` instead of the repo root — 152 occurrences, 1 file. 2 files
-  (~924 occurrences) remain, largest `sql/engine.zig` (819).
-- **Repo hygiene** (plan 001 item 2, part 2, batch 10): test scratch DBs in `cli.zig` (105 — 98
-  uniform single-path occurrences plus 7 multi-path variants: backup source/dest, save-memory/
-  exists, save source/dest, open original/new) now write into a `std.testing.tmpDir` instead of
-  the repo root — 105 occurrences, 1 file. 1 file (~819 occurrences) remains: `sql/engine.zig`.
-- **Repo hygiene** (plan 001 item 2, part 2, batch 11 — final batch): test scratch DBs in
-  `sql/engine.zig` (819 occurrences across 6 variant shapes, including WAL-mode companion
-  `-wal` paths and CSV import/export `COPY` literals) now write into a `std.testing.tmpDir`
-  instead of the repo root. This completes the scratch-DB-to-tmp-dir sub-item — 0 files remain.
-- **`zig build tidy` step, part 1** (plan 001): new `src/tidy.zig` checker plus `zig build tidy`
-  target enforce function length (≤ 70 lines, ratchet baseline that may only shrink) and missing
-  `//!` module headers against a checked-in `tidy_baseline.txt` (58 function-length + 17
-  missing-header entries). A line ≤ 100 columns check is implemented but intentionally not yet
-  gated — the codebase has 3,521 pre-existing violations, addressed in part 2 alongside wiring
-  `tidy` as a `zig build test` dependency and the remaining ban-list checks.
-- **`zig build tidy` step, part 2, ban-list batch 1** (plan 001): `debug_print_in_lib` check —
-  flags `std.debug.print(` in library code, skipping test/fuzz-named harness files and in-file
-  top-level `test` blocks, ratcheted per-file by occurrence count via `tidy_baseline.txt`
-  (`server/server.zig` 8, `sql/engine.zig` 2, `tidy.zig` 3). Remaining ban-list checks and the
-  line-length reduction are unstarted.
-- **`zig build tidy` step, part 2, ban-list batch 2** (plan 001): `usize_in_disk_format` check —
-  flags a bare `usize` field inside a plain `struct` whose body defines both `pub fn serialize`
-  and `pub fn deserialize` (the repo's convention for an on-disk/wire-format type), skipping
-  test/fuzz-named harness files and `packed struct`s (already explicitly sized). The mechanical
-  scan found zero real hits — `PageHeader`/`DatabaseHeader`/`WalHeader`/`WalFrameHeader`/
-  `TupleHeader` already use `u8`/`u16`/`u32`/fixed-size arrays throughout — so no
-  `tidy_baseline.txt` entries were needed. Remaining ban-list checks (`catch unreachable`
-  without `SAFETY:`, `std.time.*` in lib) and the line-length reduction are still unstarted.
-- **`zig build tidy` step, part 2, ban-list batch 3** (plan 001): `catch_unreachable_no_safety`
-  check — flags a `catch unreachable` outside a top-level `test` block, in a non-harness file,
-  with no `SAFETY:` on its own line or within the 8 lines above it (the PR #143 blanket-comment
-  convention). Path-keyed shrink-only baseline: `sql/executor.zig` 18, `tidy.zig` 1 (self-match
-  on its own search string). Also split `resolveFunctionCallType` out of `planner.zig`'s
-  `resolveExprType`, which the PR #154 fmt pass had grown from 74 to 78 lines, past its
-  shrink-only tidy baseline; behavior unchanged. Remaining: `std.time.*` in lib and the
-  line-length reduction.
-- **`zig build tidy` step, part 2, ban-list batch 4** (plan 001): `std_time_in_lib` check —
-  flags `std.time.` outside a top-level `test` block in a non-harness file (library code takes
-  an injected clock). Path-keyed shrink-only baseline of 17 files / 54 sites, which the deferred
-  0.16 clock-migration item shrinks to zero (`tidy.zig` 3 is a self-match on its own search
-  string). This completes the ban list; remaining: line-length reduction and `test_step` wiring.
-- **`zig build tidy` step, part 2, line-length gate** (plan 001): `line_too_long` now ratchets
-  per file against `line_length:<path>:<max_line_count>` baseline entries (60 files, 3,620 long
-  lines at generation time; entries may only shrink), and `zig build tidy` is a hard dependency
-  of `zig build test`. A planted violation fails the build. Remaining: shrink the line-length
-  baseline to zero in batches.
 
 ### Added
 - **Three servers with the same database.** `silica server --raft-nodes 1=...,2=...,3=... --raft-id 1` makes a
@@ -264,22 +183,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `silica.Database`, `Value`, `Row`, `PreparedStatement`, `QueryResult` and `version` are at the top of
   the module.
 - `Database.backup(path)` writes a copy of the database to a new file, also of one in memory.
-- **WAL checkpoint retention callback** (`Wal.setRetentionCallback`/`clearRetentionCallback`,
-  plan 001 item 1) — `checkpoint()` now flushes committed pages to the main DB file
-  unconditionally, then defers WAL truncation when a registered callback reports a replica
-  still lagging behind the current LSN. Unwired (no caller yet) pending a future phase that
-  connects a real replication `SlotManager`.
-- **Configuration Hot-Reload** (Sessions 280-284)
-  - FileWatcher implementation with platform-specific backends (macOS kqueue, Linux inotify)
-  - Automatic configuration file monitoring for silica.conf hot-reload
-  - Thread-safe file watching with graceful shutdown support
-
-### Changed
-- **Dependency Updates**
-  - Migrated sailor from v2.7.0 → v2.9.0 (Session 277)
-    - v2.8.0: Cross-platform improvements (Windows ConPTY, Linux/macOS optimizations)
-    - v2.9.0: Developer experience & debugging tools (Widget Inspector, Advanced Profiling, Error Boundaries, Developer Console)
-  - All dependencies now at latest stable versions (sailor v2.9.0, zuda v2.0.4)
 
 ### Fixed
 - **`UPDATE` and `DELETE` use an index to find their rows.** They read the whole table, so changing one row
@@ -793,15 +696,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Index root page during a statement**: a DELETE that shrank an index left the catalog pointing at
   a freed page, after which INSERTs into the table failed. An INSERT of 200 rows in one statement
   could lose index entries.
-- **FileWatcher Platform Compatibility** (Session 283-284)
-  - Fixed FileWatcher tests to work correctly on all platforms
-  - Tests now skip gracefully on unsupported platforms (Windows)
-  - Improved test expectations to match actual implementation behavior
 - **Concurrent queries crashed the server** (#194): rows were read from the shared buffer pool after
   the statement had released its lock. A connection now holds the database until its result is
   closed. New for threads that share a `Database`: `Database.acquire`, needed to read rows.
 - **Prepared queries with parameters** crashed the server or compared with freed memory: the plan
   was freed before the rows were read.
+
+### Known issues
+- The server has no passwords, no TLS and no privileges. Whoever reaches its port can do everything.
+- One transaction writes at a time. The others wait for it up to five seconds, then they fail.
+- Indexes help only `=`. A range, ORDER BY or a join reads the whole table.
+- Error messages do not say which name or which place in the statement is wrong.
+- Casts with `::`, time zones, sequences, schemas, temporary tables and more of PostgreSQL are errors.
+  The README has the list.
+- In the library and the shell, COMMIT keeps what the other statements of a transaction have done if one
+  has failed. The server takes everything back, as PostgreSQL does.
+- On macOS a power cut can take the last commits. On Windows only the build is tested.
 
 ## [1.0.1] - 2026-05-09
 

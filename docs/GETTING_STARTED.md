@@ -13,10 +13,12 @@ it. CI runs the code on this page.
 
 ## Install
 
-Silica needs Zig 0.17.1 or a later 0.17.x from [ziglang.org](https://ziglang.org/download/).
+Download the archive for your system from the [releases](https://github.com/yusa-imit/silica/releases) and
+put the program `silica` where your system finds it. Or build it with Zig 0.17.1 or a later 0.17.x from
+[ziglang.org](https://ziglang.org/download/):
 
 ```bash
-git clone https://github.com/yusa-imit/silica.git
+git clone --branch v2.0.0 https://github.com/yusa-imit/silica.git
 cd silica
 zig build -Doptimize=safe
 sudo cp zig-out/bin/silica /usr/local/bin/

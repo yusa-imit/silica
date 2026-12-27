@@ -38,12 +38,11 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          if [ -d zig-out/lib ]; then
-            cp -r zig-out/lib/* dist/ 2>/dev/null || true
-          fi
-          if [ -d zig-out/bin ]; then
-            cp -r zig-out/bin/* dist/ 2>/dev/null || true
-          fi
+          cp README.md LICENSE CHANGELOG.md silica.conf.example dist/
+          for file in zig-out/bin/silica zig-out/bin/silica.exe; do
+            if [ -f "$file" ]; then cp "$file" dist/; fi
+          done
+          ls dist/silica dist/silica.exe 2>/dev/null | grep -q .
           cd dist && tar czf ../silica-${{ steps.get_version.outputs.VERSION }}-${{ matrix.target }}.tar.gz .
 
       - name: Upload artifact
@@ -69,26 +68,37 @@ jobs:
           find artifacts -name '*.tar.gz' -exec cp {} release/ \;
           cd release && sha256sum *.tar.gz > checksums.txt
 
+      - name: Write the notes
+        run: |
+          # What the changelog says before its lists, and what is still wrong.
+          page="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          awk -v head="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 { version = index($0, head) == 1; on = version; next }
+            index($0, "### ") == 1 { on = version && $0 == "### Known issues" }
+            on' CHANGELOG.md |
+            # A page of a release shows the end of a line as one, so paragraphs have to be one line.
+            awk '
+              /^(- |[0-9]+\. |#|$)/ || line == "" { if (NR > 1) print line; line = $0; next }
+              { sub(/^ +/, ""); line = line " " $0 }
+              END { print line }' |
+            sed -E "s|\]\(([A-Za-z_/]+\.md)|]($page/\1|g" > notes.md
+          grep -q . notes.md
+          echo "All changes are in the [changelog]($page/CHANGELOG.md)." >> notes.md
+          echo >> notes.md
+          cat >> notes.md <<'EOF'
+          ### Downloads
+
+          An archive has the program `silica` for one platform, and an example of its settings:
+
+          - `x86_64-linux-gnu` and `aarch64-linux-gnu`: Linux
+          - `x86_64-macos-none` (Intel) and `aarch64-macos-none` (Apple Silicon): macOS
+          - `x86_64-windows-msvc` and `aarch64-windows-msvc`: Windows
+
+          The tests run on Linux. `sha256sum -c checksums.txt` tells whether a download is whole.
+          EOF
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
           files: release/*
-          body: |
-            ## Downloads
-
-            Download the appropriate archive for your platform and extract it.
-
-            **Verify checksums** after download:
-            ```bash
-            sha256sum -c checksums.txt
-            ```
-
-            ## Supported Platforms
-
-            - `x86_64-linux-gnu`: Linux (x86-64)
-            - `aarch64-linux-gnu`: Linux (ARM64)
-            - `x86_64-macos-none`: macOS (Intel)
-            - `aarch64-macos-none`: macOS (Apple Silicon)
-            - `x86_64-windows-msvc`: Windows (x86-64)
-            - `aarch64-windows-msvc`: Windows (ARM64)
+          body_path: notes.md

@@ -1,7 +1,7 @@
 .{
     .name = .silica,
     .fingerprint = 0xeac51a4ea05a9705,
-    .version = "1.0.1",
+    .version = "2.0.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sailor = .{
@@ -9,14 +9,14 @@
             .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
         },
         .strata = .{
-            // The page store is not in a release yet.
-            .url = "https://github.com/yusa-imit/strata/archive/186b6c52ffc7098dec0ebd585a86c1efb5971b55.tar.gz",
-            .hash = "strata-0.6.0-eginAXxUIAAGohZDU7WcbsPS7ez08rr-HumDO5umDXuE",
+            // The commit of its release v0.7.0
+            .url = "https://github.com/yusa-imit/strata/archive/e3cd8f0cc7626d0393a13947edfd037847b072a8.tar.gz",
+            .hash = "strata-0.7.0-eginAcxUIACL0midq_uFuDzyomIpiY0bccnL0YGIYAZy",
         },
         .synod = .{
-            // Nor are the servers of a group in one of synod.
-            .url = "https://github.com/yusa-imit/synod/archive/edeafe2d6c207c77b459891af4f9ed12cd47f095.tar.gz",
-            .hash = "synod-0.5.0-yMxxP-CzIgA4Yjw6lUGaCA2aGB6rpqqrWblMki-6K1t_",
+            // The commit of its release v0.6.0
+            .url = "https://github.com/yusa-imit/synod/archive/761b0f634adff8ddf351c3e82c12002a80e6326d.tar.gz",
+            .hash = "synod-0.6.0-yMxxP4uzIgABQXU35-v4eKWm6BopFBwehQ3x2pWFo9P1",
         },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",
