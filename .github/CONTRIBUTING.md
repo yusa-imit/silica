@@ -350,7 +350,7 @@ Returns rows in insertion order: Alice, Bob, Charlie
 **Environment**
 - OS: macOS 14.2
 - Zig: 0.17.1
-- Silica: v1.0.0
+- Silica: v2.0.0
 ```
 
 ### Feature Requests
