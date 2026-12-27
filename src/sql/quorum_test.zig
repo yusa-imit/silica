@@ -1,0 +1,233 @@
+//! Tests of a database that two servers have (`storage/quorum.zig`), without the servers: what one
+//! commits, the other one gets at once, and now and then the other one leads.
+
+const std = @import("std");
+const strata = @import("strata");
+const engine = @import("engine.zig");
+const quorum_mod = @import("../storage/quorum.zig");
+const storage_mod = @import("../storage/storage.zig");
+
+const Database = engine.Database;
+const Io = std.Io;
+const Quorum = quorum_mod.Quorum;
+const Storage = storage_mod.Storage;
+const Transaction = strata.store.Transaction;
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+
+const Pair = struct {
+    members: [2]Member,
+    leader: usize = 0,
+    term: u64 = 1,
+    /// What the next commit comes to instead.
+    failure: ?Quorum.Error = null,
+
+    const Member = struct {
+        pair: *Pair,
+        index: usize,
+        /// Of a session that nobody uses, so that the storage stays open.
+        first: Database,
+        session: Database,
+
+        fn other(self: *Member) *Member {
+            return &self.pair.members[1 - self.index];
+        }
+    };
+
+    fn open(self: *Pair) !void {
+        self.* = .{ .members = undefined };
+        for (&self.members, 0..) |*member, index| {
+            member.pair = self;
+            member.index = index;
+            member.first = try Database.open(io, gpa, ":memory:", .{});
+            member.first.storage.quorum = .{ .context = member, .vtable = &.{
+                .leads = leads,
+                .awaitNewest = awaitNewest,
+                .begin = begin,
+                .commit = commit,
+            } };
+            member.session = try member.first.openSession(gpa, .{});
+        }
+    }
+
+    fn close(self: *Pair) void {
+        for (&self.members) |*member| {
+            member.session.close();
+            member.first.close();
+        }
+    }
+
+    /// The other one leads from now on.
+    fn turn(self: *Pair) void {
+        self.leader = 1 - self.leader;
+        self.term += 1;
+        for (&self.members) |*member| member.session.pages.expects_newest = false;
+    }
+
+    fn run(self: *Pair, index: usize, sql: []const u8) !void {
+        var result = try self.members[index].session.execSQL(sql);
+        result.close(gpa);
+    }
+
+    fn number(self: *Pair, index: usize, sql: []const u8) !i64 {
+        var result = try self.members[index].session.execSQL(sql);
+        defer result.close(gpa);
+        var row = (try result.rows.?.next()).?;
+        defer row.deinit();
+        return row.values[0].integer;
+    }
+
+    fn leads(context: *anyopaque) bool {
+        const member: *Member = @ptrCast(@alignCast(context));
+        return member.pair.leader == member.index;
+    }
+
+    fn awaitNewest(context: *anyopaque) Quorum.Error!void {
+        if (!leads(context)) return error.NotLeader;
+    }
+
+    fn begin(context: *anyopaque) Quorum.Error!u64 {
+        const member: *Member = @ptrCast(@alignCast(context));
+        if (!leads(context)) return error.NotLeader;
+        return member.pair.term;
+    }
+
+    fn commit(
+        context: *anyopaque,
+        transaction: *Transaction,
+        token: u64,
+    ) Quorum.Error!Quorum.Outcome {
+        const member: *Member = @ptrCast(@alignCast(context));
+        errdefer transaction.rollback(io);
+        if (token != member.pair.term) return error.CommitLost;
+        var record: std.ArrayList(u8) = .empty;
+        defer record.deinit(gpa);
+        const has_changed = transaction.write_changes(io, gpa, &record, 1 << 24) catch
+            return error.StorageFailed;
+        if (!has_changed) {
+            transaction.rollback(io);
+            return .unchanged;
+        }
+        if (member.pair.failure) |failure| {
+            member.pair.failure = null;
+            return failure;
+        }
+        applyTo(member.other().first.storage, record.items) catch return error.StorageFailed;
+        transaction.commit(io) catch return error.StorageFailed;
+        return .committed;
+    }
+
+    fn applyTo(storage: *Storage, record: []const u8) !void {
+        var transaction: Transaction = undefined;
+        try storage.store.begin_write(&transaction, io, .none);
+        errdefer transaction.rollback(io);
+        try transaction.apply_changes(io, record);
+        try transaction.commit(io);
+    }
+};
+
+test "servers that lead in turn change the same rows" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (id INTEGER PRIMARY KEY, n BIGINT)");
+    try pair.run(0, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    var expected: i64 = 0;
+    for (0..30) |round| {
+        const leader = pair.leader;
+        // Not as many transactions as before, so that their numbers do not go together.
+        for (0..round % 4 + 1) |_| {
+            try pair.run(leader, "BEGIN");
+            try pair.run(leader, "UPDATE t SET n = n + 1");
+            try pair.run(leader, "UPDATE t SET n = n + 1 WHERE id <> 2");
+            try pair.run(leader, "COMMIT");
+            expected += 5;
+        }
+        for (0..2) |index| {
+            try std.testing.expectEqual(expected, try pair.number(index, "SELECT sum(n) FROM t"));
+        }
+        pair.turn();
+    }
+}
+
+test "only the server that leads takes changes" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    try std.testing.expectError(error.ReadOnlyTransaction, pair.run(1, "INSERT INTO t VALUES (1)"));
+    try std.testing.expectError(error.ReadOnlyTransaction, pair.run(1, "CREATE TABLE u (id INT)"));
+    const standby = &pair.members[1].session;
+    try std.testing.expectEqualStrings("on", standby.settingValue("transaction_read_only").?);
+    try std.testing.expectEqualStrings("on", standby.settingValue("in_hot_standby").?);
+    try std.testing.expectEqual(0, try pair.number(1, "SELECT count(*) FROM t"));
+
+    // For drivers that look for the server that takes changes
+    const in_recovery = "SELECT CASE WHEN pg_is_in_recovery() THEN 1 ELSE 0 END";
+    for (0..2) |_| {
+        for (0..2) |index| {
+            const member = &pair.members[index];
+            try member.session.noteStandby();
+            const is_standby = index != pair.leader;
+            try std.testing.expectEqual(is_standby, member.session.config.isOn("in_hot_standby"));
+            const answer = try pair.number(index, in_recovery);
+            try std.testing.expectEqual(@intFromBool(is_standby), answer);
+        }
+        pair.turn();
+    }
+}
+
+test "only a server of the group opens its database" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var path_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/db", .{dir.sub_path});
+    {
+        var db = try Database.open(io, gpa, path, .{ .is_of_group = true });
+        defer db.close();
+        var result = try db.execSQL("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+        result.close(gpa);
+        var transaction: Transaction = undefined;
+        try db.storage.store.begin_write(&transaction, io, .none);
+        transaction.note_set(@splat(1));
+        errdefer transaction.rollback(io);
+        try transaction.commit(io);
+        try std.testing.expect(!try db.storage.isNew(io));
+    }
+    try std.testing.expectError(error.DataOfGroup, Database.open(io, gpa, path, .{}));
+    var db = try Database.open(io, gpa, path, .{ .is_of_group = true });
+    defer db.close();
+    var result = try db.execSQL("INSERT INTO t VALUES (1)");
+    result.close(gpa);
+}
+
+test "a transaction does not outlive the lead" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    try pair.run(0, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+
+    // Before the commit.
+    try pair.run(0, "BEGIN");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    pair.leader = 1;
+    pair.term += 1;
+    try std.testing.expectError(error.ReadOnlyTransaction, pair.run(0, "INSERT INTO t VALUES (2)"));
+    try pair.run(0, "ROLLBACK");
+    // Who has read as from the leader does not get anything older afterwards.
+    try std.testing.expectError(error.NotLeader, pair.number(0, "SELECT count(*) FROM t"));
+
+    // It has led again meanwhile.
+    pair.turn();
+    try pair.run(0, "BEGIN");
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    pair.term += 2;
+    try std.testing.expectError(error.SerializationFailure, pair.run(0, "COMMIT"));
+    try std.testing.expectEqual(0, try pair.number(0, "SELECT count(*) FROM t"));
+
+    // While the commit was on its way.
+    pair.failure = error.CommitUnknown;
+    try std.testing.expectError(error.CommitUnknown, pair.run(0, "INSERT INTO t VALUES (1)"));
+    try pair.run(0, "INSERT INTO t VALUES (1)");
+    try std.testing.expectEqual(1, try pair.number(1, "SELECT count(*) FROM t"));
+}

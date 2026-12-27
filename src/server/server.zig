@@ -1,5 +1,6 @@
 //! TCP server for Silica: accepts PostgreSQL wire protocol v3 connections and hands
-//! each one to a `Connection` backed by the shared `Database`.
+//! each one to a `Connection` backed by the shared `Database`. The server can be one of a group,
+//! see `group.zig`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,6 +14,8 @@ const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
 const wire = @import("wire.zig");
 const auth = @import("auth.zig");
+const group_mod = @import("group.zig");
+const Group = group_mod.Group;
 const log = std.log.scoped(.server);
 
 /// Read buffer of one connection. Larger messages are read straight into their payload.
@@ -20,6 +23,44 @@ const read_buffer_size = 8192;
 
 /// How many clients may wait at the same moment until the server takes them.
 const connections_waiting_max = 128;
+
+/// The clients that are connected.
+const Clients = struct {
+    io: Io,
+    mutex: Io.Mutex = .init,
+    list: std.DoublyLinkedList = .{},
+
+    /// Of the thread that serves it.
+    const Client = struct { node: std.DoublyLinkedList.Node = .{}, stream: net.Stream };
+
+    fn enter(self: *Clients, client: *Client) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.list.append(&client.node);
+    }
+
+    /// Before the stream is closed.
+    fn leave(self: *Clients, client: *Client) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.list.remove(&client.node);
+    }
+
+    /// `group_mod.Clients`. Their threads notice it as if the clients had gone.
+    fn drop(context: *anyopaque, how: group_mod.Clients.How) void {
+        const self: *Clients = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var next = self.list.first;
+        while (next) |node| : (next = node.next) {
+            const client: *Client = @fieldParentPtr("node", node);
+            client.stream.shutdown(self.io, switch (how) {
+                .after_answer => .recv,
+                .now => .both,
+            }) catch {}; // Then it is gone already.
+        }
+    }
+};
 
 /// Server represents a TCP server that accepts PostgreSQL wire protocol connections
 pub const Server = struct {
@@ -30,6 +71,10 @@ pub const Server = struct {
     listener: net.Server,
     /// Each connection has a session of its own on it.
     database: *Database,
+    group: ?*Group,
+    clients: *Clients,
+    /// Set when `start` has to return.
+    ended: *Io.Event,
     environ_map: ?*const std.process.Environ.Map,
     running: bool,
     max_connections: usize,
@@ -48,6 +93,8 @@ pub const Server = struct {
         auth_method: auth.AuthMethod = .trust, // Default to trust for development
         /// To find the per-user config file. Must outlive the server.
         environ_map: ?*const std.process.Environ.Map = null,
+        /// If the server is one of a group.
+        group: ?*const group_mod.Options = null,
     };
 
     /// Initialize a new server with the given configuration
@@ -60,12 +107,30 @@ pub const Server = struct {
         errdefer allocator.destroy(database);
         database.* = try Database.open(io, allocator, config.database_path, .{
             .environ_map = config.environ_map,
+            .is_of_group = config.group != null,
         });
         errdefer database.close();
 
         // Create the TCP listener
         var listener = try listener_mod.listen(io, address, connections_waiting_max);
         errdefer listener.deinit(io);
+
+        const clients = try allocator.create(Clients);
+        errdefer allocator.destroy(clients);
+        clients.* = .{ .io = io };
+        const ended = try allocator.create(Io.Event);
+        errdefer allocator.destroy(ended);
+        ended.* = .unset;
+        const group: ?*Group = if (config.group) |options|
+            try .open(allocator, io, database.storage, options, .{
+                .context = clients,
+                .dropFn = Clients.drop,
+                .ended = ended,
+            })
+        else
+            null;
+        errdefer if (group) |some| some.close();
+        database.pages.quorum = database.storage.quorum;
 
         // Initialize credential store
         var credentials = auth.CredentialStore.init(allocator);
@@ -87,6 +152,9 @@ pub const Server = struct {
             .address = listener.socket.address,
             .listener = listener,
             .database = database,
+            .group = group,
+            .clients = clients,
+            .ended = ended,
             .environ_map = config.environ_map,
             .running = false,
             .max_connections = config.max_connections,
@@ -100,16 +168,27 @@ pub const Server = struct {
     pub fn deinit(self: *Self) void {
         self.credentials.deinit();
         self.listener.deinit(self.io);
+        if (self.group) |group| group.close();
         self.database.close();
         self.allocator.destroy(self.database);
+        self.allocator.destroy(self.clients);
+        self.allocator.destroy(self.ended);
     }
 
-    /// Start the server and begin accepting connections
+    /// Serves clients until `stop`. `GroupFailed`: the server cannot be one of its group any more.
     pub fn start(self: *Self) !void {
         self.running = true;
+        if (self.group) |group| try group.start();
+        defer if (self.group) |group| group.stop();
+        var accepting = try self.io.concurrent(acceptClients, .{self});
+        defer _ = accepting.cancel(self.io) catch {};
         log.info("Silica server listening on {f}", .{self.address});
+        try self.ended.wait(self.io);
+        if (self.group) |group| if (group.failure.load(.acquire)) return error.GroupFailed;
+    }
 
-        while (self.running) {
+    fn acceptClients(self: *Self) !void {
+        while (true) {
             // Check connection limit
             const current_connections = self.active_connections.load(.acquire);
             if (current_connections >= self.max_connections) {
@@ -134,10 +213,10 @@ pub const Server = struct {
         }
     }
 
-    /// Stop the server gracefully
-    /// Sets running flag to false and waits for all active connections to finish
+    /// Lets `start` return. The clients that are there go on.
     pub fn stop(self: *Self) void {
         self.running = false;
+        self.ended.set(self.io);
     }
 
     /// Wait for all active connections to finish
@@ -191,9 +270,12 @@ pub const Server = struct {
     /// Handle a single client connection
     fn handleConnection(self: *Self, client: net.Stream) void {
         defer {
-            _ = self.active_connections.fetchSub(1, .release);
             client.close(self.io);
+            _ = self.active_connections.fetchSub(1, .release);
         }
+        var entry: Clients.Client = .{ .stream = client };
+        self.clients.enter(&entry);
+        defer self.clients.leave(&entry);
 
         // One reader for the whole connection: it may read ahead, so the bytes after the startup
         // message would be lost with a second one.
@@ -239,6 +321,7 @@ pub const Server = struct {
             return;
         };
         defer conn.deinit();
+        conn.group = self.group;
 
         // Process messages from the client
         self.processMessages(&conn, client, &stream_reader.interface) catch |err| {
@@ -278,6 +361,7 @@ pub const Server = struct {
                 log.info("{s} stays as it is: {t}", .{ entry.key_ptr.*, err });
             };
         }
+        try session.noteStandby();
         while (try session.config.takeReport()) |_| {} // They are all told now.
         var write_buf: Io.Writer.Allocating = .init(self.allocator);
         defer write_buf.deinit();

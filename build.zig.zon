@@ -10,8 +10,13 @@
         },
         .strata = .{
             // The page store is not in a release yet.
-            .url = "https://github.com/yusa-imit/strata/archive/3c3b8746eea2cf086b9b0e3356a7900385e087a0.tar.gz",
-            .hash = "strata-0.6.0-eginAXdOHwBBbHK8GZzV46hU1ViX7m-mlsOul4X_7IVz",
+            .url = "https://github.com/yusa-imit/strata/archive/186b6c52ffc7098dec0ebd585a86c1efb5971b55.tar.gz",
+            .hash = "strata-0.6.0-eginAXxUIAAGohZDU7WcbsPS7ez08rr-HumDO5umDXuE",
+        },
+        .synod = .{
+            // Nor are the servers of a group in one of synod.
+            .url = "https://github.com/yusa-imit/synod/archive/a0f7fda26af63dcbc45559e81ddedd14af94611d.tar.gz",
+            .hash = "synod-0.5.0-yMxxP-2rIgBsxhQNwD7DCTDuY62bUQmHWEdBUXbhuBbt",
         },
         .zuda = .{
             .url = "https://github.com/yusa-imit/zuda/archive/refs/tags/v3.0.0.tar.gz",

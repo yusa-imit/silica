@@ -361,6 +361,10 @@ pub const OpenOptions = struct {
     /// can take the last commits and damage the file; the end of the process alone does neither.
     /// No effect in memory.
     wal_mode: bool = true,
+    /// For a server that is one of a group (`src/server/group.zig`). Nobody else gets its database
+    /// open, as `error.DataOfGroup` says. A commit does not wait for the disk: the disks of most of
+    /// the servers have it already, in their log.
+    is_of_group: bool = false,
     /// Fail with `error.FileLocked` while another `Database` of this process has the file open. If
     /// all of them say `false`, they share the file: each is a session with transactions of its
     /// own. Another process can never open the file at the same time. The lock ends with `close` or
@@ -401,6 +405,12 @@ pub const EngineError = error{
     TransactionInProgress,
     /// The transaction can only read.
     ReadOnlyTransaction,
+    /// Another server of the group leads now, so that this one cannot say what is newest.
+    NotLeader,
+    /// Another server has come to lead, and nobody here knows whether it has this commit.
+    CommitUnknown,
+    /// The transaction has changed more than the log of a group takes at once.
+    TransactionTooLarge,
     /// SET, SHOW or RESET of a setting that does not exist.
     UnknownParameter,
     /// A setting has no such value, or silica does not support it.
@@ -481,7 +491,14 @@ fn rowError(err: executor_mod.ExecError) EngineError {
 
 /// The error of a statement for an error of the pages.
 fn storageError(err: anyerror) EngineError {
-    return if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
+    return switch (err) {
+        error.OutOfMemory => EngineError.OutOfMemory,
+        error.NotLeader => EngineError.NotLeader,
+        error.CommitLost => EngineError.SerializationFailure,
+        error.CommitUnknown => EngineError.CommitUnknown,
+        error.TransactionTooLarge => EngineError.TransactionTooLarge,
+        else => EngineError.StorageError,
+    };
 }
 
 /// Free the values of a row and the slice that holds them.
@@ -1153,6 +1170,7 @@ pub const Database = struct {
             .page_size = opts.page_size,
             .cache_pages = opts.cache_size,
             .is_durable = opts.wal_mode,
+            .is_of_group = opts.is_of_group,
             .is_exclusive = opts.exclusive,
             .write_back_pages = opts.write_back_pages,
         });
@@ -1185,6 +1203,7 @@ pub const Database = struct {
         const pages = try allocator.create(Pages);
         errdefer allocator.destroy(pages);
         pages.* = .ofStore(allocator, io, &storage.store);
+        pages.quorum = storage.quorum;
         var config = try sessionParameters(io, allocator, opts.environ_map);
         errdefer config.deinit();
         if (opts.lock_timeout_ms) |wait_ms| {
@@ -1600,6 +1619,34 @@ pub const Database = struct {
         }
     };
 
+    /// Whether the database can be changed here now: other servers may have it too, and then only
+    /// one of them does that.
+    fn takesChanges(self: *const Database) bool {
+        const quorum = self.pages.quorum orelse return true;
+        return quorum.leads();
+    }
+
+    /// Whether what the session reads may be older than what another server has.
+    pub fn isStandby(self: *const Database) bool {
+        return !self.takesChanges() or
+            (self.pages.quorum != null and !self.pages.expects_newest);
+    }
+
+    /// Lets the settings say what `isStandby` does, for clients that hear of each change.
+    pub fn noteStandby(self: *Database) error{OutOfMemory}!void {
+        const name = "in_hot_standby";
+        // From now on the client goes by it.
+        if (self.takesChanges()) self.pages.expects_newest = true;
+        const is_standby = self.isStandby();
+        if (self.config.isOn(name) == is_standby) return;
+        self.config.setFixed(name, if (is_standby) "on" else "off") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnknownParameter, error.InvalidParameterValue, error.FixedParameter => {
+                unreachable; // SAFETY: it is one of `parameters.all`.
+            },
+        };
+    }
+
     // ── Transactions ─────────────────────
 
     /// Begin an explicit transaction with the given isolation level.
@@ -1848,11 +1895,14 @@ pub const Database = struct {
 
     /// The value of a setting as SHOW prints it, valid until the next change.
     pub fn settingValue(self: *const Database, name: []const u8) ?[]const u8 {
+        if (std.ascii.eqlIgnoreCase(name, "in_hot_standby")) {
+            return if (self.isStandby()) "on" else "off";
+        }
         if (settings_mod.findOfTransaction(name)) |definition| {
             const txn = self.current_txn;
             if (definition.kind == .boolean) {
                 const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
-                return if (is_read_only) "on" else "off";
+                return if (is_read_only or !self.takesChanges()) "on" else "off";
             }
             return switch (if (txn) |current| current.isolation else self.isolation) {
                 .read_committed => "read committed",
@@ -2035,7 +2085,9 @@ pub const Database = struct {
         if (scope.access != .none) {
             const txn = self.current_txn;
             const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
-            if (is_read_only and scope.access != .read) return EngineError.ReadOnlyTransaction;
+            if (scope.access != .read and (is_read_only or !self.takesChanges())) {
+                return EngineError.ReadOnlyTransaction;
+            }
         }
         switch (scope.access) {
             .none => return,

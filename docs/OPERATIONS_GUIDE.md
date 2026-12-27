@@ -114,10 +114,6 @@ wal_level = replica
 fsync = on
 synchronous_commit = on
 wal_buffers = 16MB
-
-# Replication
-max_wal_senders = 10
-wal_keep_size = 1GB
 ```
 
 **Systemd service** (`/etc/systemd/system/silica.service`):
@@ -268,21 +264,6 @@ loading, because they are not in the dump.
 
 To put a copy back, delete the `-wal` directory next to the old database together with the database.
 After a crash it is still there. Silica sets the log of another database aside, but do not rely on it.
-
-#### 3. Base Backup (for Replication)
-
-**Use `silica-basebackup` to create replica-ready backup:**
-
-```bash
-# Take base backup from primary server
-silica-basebackup -h primary-host -p 5433 -D /var/lib/silica-replica -X stream
-
-# Options:
-#   -D: target directory for backup
-#   -X stream: stream WAL during backup (recommended)
-#   -z: compress backup with gzip
-#   -c fast: use fast checkpoint (less impact on primary)
-```
 
 ### Continuous Archiving & Point-in-Time Recovery (PITR)
 
@@ -465,27 +446,9 @@ FROM pg_locks
 GROUP BY locktype, mode;
 ```
 
-#### 3. Replication Monitoring (`pg_stat_replication`)
+#### 3. Replication Monitoring
 
-**View replication status (on primary):**
-
-```sql
-SELECT pid, application_name, client_addr, state,
-       sent_lsn, write_lsn, flush_lsn, replay_lsn,
-       sync_priority, sync_state
-FROM pg_stat_replication;
-```
-
-**Replication lag calculation:**
-
-```sql
--- Lag in bytes
-SELECT
-    application_name,
-    sent_lsn - replay_lsn AS lag_bytes,
-    EXTRACT(EPOCH FROM (NOW() - write_time)) AS lag_seconds
-FROM pg_stat_replication;
-```
+`RAFT STATUS` on the server that leads, see [Three Servers](THREE_SERVERS.md#servers-that-come-and-go).
 
 ### System Catalog Queries
 
@@ -578,7 +541,6 @@ grep "duration:" /var/log/silica/silica.log | \
 |--------|------------------|-------------------|--------|
 | Connection count | > 80% of max | > 95% of max | Investigate connection leaks |
 | Active query duration | > 1 minute | > 5 minutes | Analyze slow queries |
-| Replication lag | > 10 MB | > 100 MB | Check network, disk I/O |
 | Disk usage | > 80% | > 90% | Run VACUUM, expand disk |
 | Lock wait time | > 10 seconds | > 30 seconds | Investigate blocking locks |
 
@@ -928,165 +890,7 @@ ORDER BY pg_relation_size(indexrelid) DESC;
 
 ## Replication Setup
 
-### Architecture
-
-```
-┌─────────────┐       WAL Stream        ┌─────────────┐
-│   Primary   │ ────────────────────────>│   Replica   │
-│   (Master)  │                          │  (Standby)  │
-└─────────────┘                          └─────────────┘
-      │                                         │
-      │                                         │
-   Clients                                  Read-only
-  (Read/Write)                               Queries
-```
-
-### Primary Server Setup
-
-**1. Configure WAL archiving** (`/etc/silica/silica.conf`):
-
-```ini
-# Replication settings
-wal_level = replica
-max_wal_senders = 10
-wal_keep_size = 1GB
-
-# Synchronous replication (optional, slower but safer)
-synchronous_standby_names = 'replica1,replica2'
-synchronous_commit = on
-```
-
-**2. Create replication user:**
-
-```sql
-CREATE USER replicator WITH REPLICATION PASSWORD 'secure_password';
-```
-
-**3. Allow replica connections** (`pg_hba.conf` equivalent):
-
-```ini
-# Allow replication from replica servers
-host replication replicator 192.168.1.0/24 scram-sha-256
-```
-
-**4. Restart primary server:**
-
-```bash
-sudo systemctl restart silica
-```
-
-### Replica Server Setup
-
-**1. Take base backup from primary:**
-
-```bash
-# Create data directory
-sudo mkdir -p /var/lib/silica-replica
-sudo chown silica:silica /var/lib/silica-replica
-
-# Take base backup
-silica-basebackup -h primary-host -p 5433 \
-    -D /var/lib/silica-replica \
-    -U replicator -X stream
-```
-
-**2. Create `standby.signal` file:**
-
-```bash
-touch /var/lib/silica-replica/standby.signal
-```
-
-**3. Configure replica** (`/var/lib/silica-replica/silica.conf`):
-
-```ini
-# Connection to primary
-primary_conninfo = 'host=primary-host port=5433 user=replicator password=secure_password'
-
-# Hot standby (allow read-only queries)
-hot_standby = on
-
-# Restore command for WAL archiving
-restore_command = 'cp /backup/wal_archive/%f %p'
-```
-
-**4. Start replica:**
-
-```bash
-sudo systemctl start silica-replica
-```
-
-**5. Verify replication:**
-
-```sql
--- On primary:
-SELECT * FROM pg_stat_replication;
-
--- On replica:
-SELECT pg_is_in_recovery();  -- Should return 't' (true)
-```
-
-### Failover & Switchover
-
-#### Automatic Failover (Replica Promotion)
-
-**Trigger promotion on replica:**
-
-```bash
-# Promote replica to primary
-sudo silica-ctl promote -D /var/lib/silica-replica
-```
-
-**Result:**
-- Replica stops accepting WAL from old primary
-- Replica becomes new primary (read-write)
-- Old primary must be reconfigured as replica
-
-#### Controlled Switchover
-
-**1. Stop writes on primary:**
-
-```sql
--- Block new connections
-ALTER SYSTEM SET max_connections TO 0;
-SELECT pg_reload_conf();
-
--- Wait for active queries to finish
-SELECT * FROM pg_stat_activity WHERE state = 'active';
-```
-
-**2. Ensure replica is caught up:**
-
-```sql
--- On primary:
-SELECT sent_lsn FROM pg_stat_replication WHERE application_name = 'replica1';
-
--- On replica:
-SELECT replay_lsn FROM pg_stat_wal_receiver;
-
--- Wait until sent_lsn == replay_lsn
-```
-
-**3. Promote replica:**
-
-```bash
-sudo silica-ctl promote -D /var/lib/silica-replica
-```
-
-**4. Reconfigure old primary as replica:**
-
-```bash
-# Stop old primary
-sudo systemctl stop silica
-
-# Create standby.signal
-touch /var/lib/silica/standby.signal
-
-# Update primary_conninfo to point to new primary
-vi /var/lib/silica/silica.conf
-
-# Start as replica
-sudo systemctl start silica
-```
+This exists: see [Three Servers](THREE_SERVERS.md).
 
 ---
 
@@ -1182,31 +986,7 @@ work_mem = 4MB          # Down from 16MB
 max_connections = 50    # Down from 100
 ```
 
-#### 4. Replication Lag
-
-**Symptoms:**
-- Replica data is stale
-- High replication lag (> 100 MB)
-
-**Diagnosis:**
-
-```sql
--- On primary:
-SELECT
-    application_name,
-    sent_lsn - replay_lsn AS lag_bytes,
-    state
-FROM pg_stat_replication;
-```
-
-**Solutions:**
-
-- **Network bottleneck**: Check bandwidth, latency
-- **Disk I/O bottleneck**: Upgrade to SSD, increase IOPS
-- **Replica overload**: Scale out (add more replicas), offload reads
-- **WAL accumulation**: Increase `wal_keep_size` on primary
-
-#### 5. Deadlocks
+#### 4. Deadlocks
 
 **Symptoms:**
 - Error: "deadlock detected"

@@ -14,11 +14,13 @@ const btree = @import("btree.zig");
 const file_info = @import("file_info.zig");
 const page_mod = @import("page.zig");
 const pages_mod = @import("pages.zig");
+const quorum_mod = @import("quorum.zig");
 
 const Allocator = std.mem.Allocator;
 const FileInfo = file_info.FileInfo;
 const Io = std.Io;
 const Pages = pages_mod.Pages;
+const Quorum = quorum_mod.Quorum;
 const Store = strata.store.Store;
 const assert = std.debug.assert;
 const log = std.log.scoped(.storage);
@@ -31,6 +33,9 @@ pub const Options = struct {
     /// Whether a commit waits until it is on the disk. Without, a commit survives the end of the
     /// process, but not a power cut.
     is_durable: bool,
+    /// Whether a server of a group opens it. Others must not change what the servers agree on. A
+    /// commit survives a power cut only if `store.sync` was called after it.
+    is_of_group: bool = false,
     /// Whether no other session may have the file open.
     is_exclusive: bool,
     /// With this many changed pages in the log, a commit copies them to the file.
@@ -53,8 +58,12 @@ pub const Storage = struct {
     open_file: ?*OpenFile = null,
     /// The last session to close it ends it.
     session_count: std.atomic.Value(u32) = .init(1),
-    /// Only the session that has the transaction reads and changes it.
+    /// Only the session that has the transaction reads and changes this and the next one.
     next_transaction: u64,
+    /// `Pages.quorum_token` of the transaction before.
+    quorum_token: u64 = 0,
+    /// Set if other servers have the same data, before any session that uses it is opened.
+    quorum: ?Quorum = null,
 
     /// Opens or creates a database. Every `Storage` that is given out has to be closed.
     pub fn open(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
@@ -139,6 +148,9 @@ pub const Storage = struct {
             return if (err == error.WouldBlock) error.FileLocked else err;
         };
         errdefer self.store.close(io);
+        const note = try self.readNote(io);
+        const is_noted = !std.mem.allEqual(u8, &note, 0);
+        if (is_noted and !options.is_of_group) return error.DataOfGroup;
         try self.readInfo(io);
         return self;
     }
@@ -163,6 +175,7 @@ pub const Storage = struct {
             .cache_pages_max = cache_pages,
             .transaction_pages_max = cache_pages,
             .sync_policy = if (options.is_durable) .fsync else .none,
+            .is_commit_synced = !options.is_of_group,
             .write_back_bytes = write_back_bytes,
             .log_segment_bytes_max = write_back_bytes,
         };
@@ -180,9 +193,30 @@ pub const Storage = struct {
         var pages: Pages = .ofStore(self.gpa, io, &self.store);
         defer pages.deinit();
         if (pages.pageCount() <= pages_mod.info_page_id) return self.createDatabase(io);
+        self.next_transaction = (try readFileInfo(&pages)).next_transaction;
+    }
+
+    pub fn readFileInfo(pages: *Pages) !FileInfo {
         const page = try pages.view(pages_mod.info_page_id);
         defer pages.release(page);
-        self.next_transaction = (try FileInfo.read(page.data)).next_transaction;
+        return FileInfo.read(page.data);
+    }
+
+    /// Whether nothing was ever done in the database, so that any other new one with this page size
+    /// is the same.
+    pub fn isNew(self: *Storage, io: Io) !bool {
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        const info = try readFileInfo(&pages);
+        const is_empty = pages.pageCount() == pages_mod.schema_root_id + 1;
+        return is_empty and info.next_transaction == first_transaction_id;
+    }
+
+    /// Where the database is in the log of a group (`src/server/group.zig`), or zeros.
+    pub fn readNote(self: *Storage, io: Io) !strata.store.Note {
+        var snapshot = try self.store.begin_read(io);
+        defer snapshot.end(io);
+        return snapshot.note(io);
     }
 
     /// Makes a database without any tables out of an empty store, in one commit.
@@ -204,6 +238,26 @@ pub const Storage = struct {
         }
         try pages.commit();
         self.next_transaction = first_transaction_id;
+    }
+
+    /// The database is one on its own from now on. The others of the group go on without it.
+    pub fn leaveGroup(self: *Storage, io: Io) !void {
+        assert(self.quorum == null);
+        var pages: Pages = .ofStore(self.gpa, io, &self.store);
+        defer pages.deinit();
+        try pages.begin(.none);
+        errdefer if (pages.is_writing) pages.rollback();
+        var info = try readFileInfo(&pages);
+        if (info.servers_page != 0) try pages.free(info.servers_page);
+        info.servers_page = 0;
+        {
+            const page = try pages.edit(pages_mod.info_page_id);
+            defer pages.releaseEdit(page);
+            info.write(page.data);
+        }
+        pages.transaction.note_set(@splat(0));
+        try pages.commit();
+        try self.store.sync(io);
     }
 
     pub const Facts = struct {
@@ -235,17 +289,18 @@ pub const Storage = struct {
     /// An ID for the transaction that `pages` has just begun. No row in the database has it.
     pub fn takeTransactionId(self: *Storage, pages: *Pages) !u64 {
         assert(pages.is_writing);
+        var info = try readFileInfo(pages);
+        if (pages.quorum != null and pages.quorum_token != self.quorum_token) {
+            // Another server may have led since, and has taken some of those that were reserved.
+            self.next_transaction = @max(self.next_transaction, info.next_transaction);
+            self.quorum_token = pages.quorum_token;
+        }
         const id = self.next_transaction;
-        const reserved = reserved: {
-            const page = try pages.view(pages_mod.info_page_id);
-            defer pages.release(page);
-            break :reserved (try FileInfo.read(page.data)).next_transaction;
-        };
         // More than one if the transactions that reserved them were rolled back.
-        if (id >= reserved) {
+        if (id >= info.next_transaction) {
             const page = try pages.edit(pages_mod.info_page_id);
             defer pages.releaseEdit(page);
-            const info: FileInfo = .{ .next_transaction = id + transaction_id_block };
+            info.next_transaction = id + transaction_id_block;
             info.write(page.data);
         }
         self.next_transaction = id + 1;

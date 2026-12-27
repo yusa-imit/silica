@@ -851,91 +851,53 @@ UPDATE doctors SET on_call = FALSE WHERE id = 1;  -- SerializationFailure: run T
 
 ## Replication
 
-### Architecture
+Servers of a group have the same database, see [Three Servers](THREE_SERVERS.md) for how to use them.
+`src/server/group.zig` does it, with two packages: [synod](https://github.com/yusa-imit/synod) for the log that the
+servers agree on (Raft), and [strata](https://github.com/yusa-imit/strata) for the files of that log and for the
+database.
+
+**What goes into the log** is what a transaction has changed in the pages, not its statements. So a function
+such as `now()` or `random()` has one value on all servers, and a server that gets a change does not run any
+SQL. `Transaction.write_changes` of strata makes such a record, and `apply_changes` does the same to the
+pages of another server.
+
+**A commit** on the server that leads:
 
 ```
-┌─────────────────┐         ┌─────────────────┐
-│    Primary      │         │    Replica      │
-│                 │         │                 │
-│  ┌───────────┐  │         │  ┌───────────┐  │
-│  │ WAL Sender│──┼────────>│  │WAL Receiver│ │
-│  └───────────┘  │  TCP    │  └───────────┘  │
-│        │        │         │        │        │
-│  ┌───────────┐  │         │  ┌───────────┐  │
-│  │  WAL File │  │         │  │  WAL File │  │
-│  └───────────┘  │         │  └───────────┘  │
-│        │        │         │        │        │
-│  ┌───────────┐  │         │  ┌───────────┐  │
-│  │  Main DB  │  │         │  │  Main DB  │  │
-│  └───────────┘  │         │  └───────────┘  │
-└─────────────────┘         └─────────────────┘
-   Read-Write                   Read-Only
+session                    Group.commit              synod                    the others
+  │ COMMIT                      │                      │                         │
+  ├────────────────────────────>│ write_changes        │                         │
+  │                             ├─────────────────────>│ append ────────────────>│ write, sync
+  │  (its transaction           │                      │ write, sync             │
+  │   is still open)            │                      │<────────────────────────┤
+  │                             │        apply         │ most of them have it    │
+  │                             │<─────────────────────┤ ───────────────────────>│ apply_changes,
+  │                             │ commit the store     │                         │ commit the store
+  │<────────────────────────────┤                      │                         │
 ```
 
-### WAL Sender
+A store has one transaction at a time, so there is one commit on its way at a time too. If another server
+comes to lead and has something else at that place in the log, the transaction is rolled back and the client
+gets 40001. If nobody here can know, it gets 08007.
 
-**Purpose**: Stream WAL records from primary to replica.
+**The place in the log** is in the store, in a note of 32 bytes that a commit writes together with its pages.
+So a commit of the store need not wait for its disk: after a power cut, the server finds the note of an older
+commit, and applies the rest of the log again. The store waits for its disk before the log is cut off.
 
-**Location**: `src/replication/sender.zig` (700 lines)
+**A snapshot** is a copy of the database at some moment. A server that was away for longer than the log goes
+back gets one, and `Transaction.replace_all` makes it the database, while sessions go on reading the old one.
 
-**Protocol:**
+**Reads** on the leader ask the others first whether it still leads (`Quorum.awaitNewest`). One question
+stands for all sessions that wait at that moment. Reads on another server ask nobody.
 
-1. **Handshake**: Replica connects, sends `START_REPLICATION` command with LSN
-2. **Streaming**: Primary sends WAL frames as they are written
-3. **Keepalive**: Heartbeat messages every `wal_sender_timeout` seconds
-4. **Feedback**: Replica sends acknowledgments (write_lsn, flush_lsn, apply_lsn)
+**The list of servers** is on a page of the database (`src/server/servers.zig`), so it is a commit like any
+other, and a part of each snapshot.
 
-**WAL sender state machine:**
+`tests/group` stops the servers of a group in several ways while clients count, move money and change tables,
+and compares what they were told with what is there. One of the tests runs a server on a model of a disk
+that forgets what was not synced.
 
-```zig
-pub const WalSender = struct {
-    state: State,
-    replica_addr: std.net.Address,
-    start_lsn: u64,  // LSN to start streaming from
-    last_sent_lsn: u64,
-
-    pub const State = enum {
-        idle,
-        starting,
-        catchup,      // Sending historical WAL
-        streaming,    // Sending real-time WAL
-        stopping,
-    };
-
-    pub fn run(self: *WalSender) !void {
-        while (self.state != .stopping) {
-            switch (self.state) {
-                .starting => try self.sendHandshake(),
-                .catchup => try self.sendCatchupWal(),
-                .streaming => try self.streamRealtimeWal(),
-                else => {},
-            }
-        }
-    }
-};
-```
-
-### WAL Receiver
-
-**Purpose**: Receive WAL records from primary and apply them to replica.
-
-**Location**: `src/replication/receiver.zig` (650 lines)
-
-**Protocol:**
-
-1. **Connect**: Establish TCP connection to primary
-2. **Identify**: Send `IDENTIFY_SYSTEM` command
-3. **Start**: Send `START_REPLICATION` command with last applied LSN
-4. **Receive**: Read WAL frames from socket
-5. **Apply**: Write frames to local WAL file
-6. **Acknowledge**: Send feedback (write_lsn, flush_lsn, apply_lsn)
-
-**Hot standby:**
-
-With `hot_standby = on`, replica allows read-only queries:
-- Read-only transactions use snapshot from last applied LSN
-- Write transactions are rejected
-- Conflicts resolved by aborting replica queries (future: cancellation protocol)
+The code in `src/replication` is older. Nothing uses it.
 
 ---
 

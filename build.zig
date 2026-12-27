@@ -22,6 +22,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // synod dependency: the log that the servers of a group agree on
+    const synod_dep = b.dependency("synod", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    // The part that keeps its log on a disk, with the same strata as ours
+    const synod_strata_mod = synod_dep.module("synod_strata");
+    synod_strata_mod.addImport("strata", strata_dep.module("strata"));
+
     // Library module — Silica as an embeddable library
     const mod = b.addModule("silica", .{
         .root_source_file = b.path("src/main.zig"),
@@ -50,6 +59,9 @@ pub fn build(b: *std.Build) void {
     });
     cli_mod.addImport("sailor", sailor_dep.module("sailor"));
     cli_mod.addImport("silica", mod);
+    cli_mod.addImport("strata", strata_dep.module("strata"));
+    cli_mod.addImport("synod", synod_dep.module("synod"));
+    cli_mod.addImport("synod_strata", synod_strata_mod);
 
     const cli_exe = b.addExecutable(.{
         .name = "silica",
@@ -103,6 +115,9 @@ pub fn build(b: *std.Build) void {
     });
     cli_test_mod.addImport("sailor", sailor_dep.module("sailor"));
     cli_test_mod.addImport("silica", mod);
+    cli_test_mod.addImport("strata", strata_dep.module("strata"));
+    cli_test_mod.addImport("synod", synod_dep.module("synod"));
+    cli_test_mod.addImport("synod_strata", synod_strata_mod);
     const cli_unit_tests = b.addTest(.{
         .root_module = cli_test_mod,
     });
@@ -119,6 +134,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     server_test_mod.addImport("silica", mod);
+    server_test_mod.addImport("strata", strata_dep.module("strata"));
+    server_test_mod.addImport("synod", synod_dep.module("synod"));
+    server_test_mod.addImport("synod_strata", synod_strata_mod);
     const server_tests = b.addTest(.{
         .root_module = server_test_mod,
         .filters = test_filters,
@@ -206,6 +224,61 @@ pub fn build(b: *std.Build) void {
     run_clients.addPassthruArgs();
     const clients_test_step = b.step("test-clients", "Use the server through libpq and psql");
     clients_test_step.dependOn(&run_clients.step);
+
+    // Three servers of a group, which are killed, frozen, cut off and without power.
+    const group_failures = b.addExecutable(.{
+        .name = "group-failures",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/group/failures.zig"),
+            .target = target,
+            .optimize = .safe,
+        }),
+    });
+    // And one on a disk whose power can go off
+    const power_server = b.addExecutable(.{
+        .name = "power-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/group/power_server.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "silica-cli", .module = cli_mod },
+                .{ .name = "strata", .module = strata_dep.module("strata") },
+            },
+        }),
+    });
+    const group_turns = b.option(u32, "turns", "How often test-group stops it") orelse 100;
+    const group_step = b.step("test-group", "Stop three servers 100 times in each way");
+    const group_members = b.addExecutable(.{
+        .name = "group-members",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/group/members.zig"),
+            .target = target,
+            .optimize = .safe,
+        }),
+    });
+    const run_members = b.addRunArtifact(group_members);
+    run_members.addArtifactArg(cli_exe);
+    group_step.dependOn(&run_members.step);
+    var before: ?*std.Build.Step = &run_members.step;
+    for ([_][]const u8{ "kill", "freeze", "cut", "power", "slow" }) |failure| {
+        const run_failures = b.addRunArtifact(group_failures);
+        const is_power = std.mem.eql(u8, failure, "power");
+        run_failures.addArtifactArg(if (is_power) power_server else cli_exe);
+        // A turn takes much longer in a slow network
+        const is_slow = std.mem.eql(u8, failure, "slow");
+        const turns = if (is_slow) @max(1, group_turns / 10) else group_turns;
+        run_failures.addArgs(&.{ failure, b.fmt("{d}", .{turns}) });
+        // They take all of the machine
+        if (before) |step| run_failures.step.dependOn(step);
+        before = &run_failures.step;
+        group_step.dependOn(&run_failures.step);
+    }
+    const group_exes_step = b.step("group-tools", "Build the programs of test-group");
+    group_exes_step.dependOn(&b.addInstallArtifact(group_failures, .{}).step);
+    group_exes_step.dependOn(&b.addInstallArtifact(group_members, .{}).step);
+    group_exes_step.dependOn(&b.addInstallArtifact(power_server, .{}).step);
 
     // Statements of SQLite's collection, with their answers. Needs Python 3 and the network.
     const run_sqllogictest = b.addSystemCommand(&.{"python3"});

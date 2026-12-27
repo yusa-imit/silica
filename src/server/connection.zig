@@ -22,7 +22,9 @@ const Token = silica.tokenizer.Token;
 const Tokenizer = silica.tokenizer.Tokenizer;
 const Value = silica.executor.Value;
 const Column = silica.typing.Column;
+const Group = @import("group.zig").Group;
 const SessionState = @import("session.zig").SessionState;
+const raft_statement = @import("raft_statement.zig");
 const value_format = @import("value.zig");
 const Format = value_format.Format;
 const wire = @import("wire.zig");
@@ -98,6 +100,8 @@ const Command = enum {
     deallocate,
     /// Forgets them too, and the settings.
     discard,
+    /// For the group that the server is one of (`raft_statement.zig`).
+    raft,
     other,
 
     fn beginsOrEnds(self: Command) bool {
@@ -114,6 +118,7 @@ const Command = enum {
             if (token.type == .left_paren) continue;
             if (isWord(sql, token, "DEALLOCATE")) return .deallocate;
             if (isWord(sql, token, "DISCARD")) return .discard;
+            if (isWord(sql, token, "RAFT")) return .raft;
             if (isWord(sql, token, "START")) return .start;
             if (isWord(sql, token, "END")) return .commit;
             if (isWord(sql, token, "ABORT")) return .rollback;
@@ -159,6 +164,7 @@ const Command = enum {
             .set => "SET",
             .deallocate => "DEALLOCATE",
             .discard => "DISCARD ALL",
+            .raft => "RAFT",
             .savepoint, .other => message,
         };
         try (wire.CommandComplete{ .tag = tag }).write(writer);
@@ -169,6 +175,8 @@ pub const Connection = struct {
     allocator: Allocator,
     /// The session of this connection. No other connection uses it.
     db: *Database,
+    /// Set if the server is one of a group.
+    group: ?*Group = null,
     /// Whether the open transaction ends with the next Sync, because the client did not begin it.
     is_implicit: bool = false,
     /// Whether an error has put all statements out of effect until the client ends its transaction
@@ -337,6 +345,7 @@ pub const Connection = struct {
     }
 
     fn writeReady(self: *Connection, writer: *Writer) !void {
+        try self.db.noteStandby();
         while (try self.db.config.takeReport()) |setting| try writeSetting(writer, setting);
         const status = self.transactionStatus();
         if (status == .idle) self.closeAll(&self.portals); // They end with their transaction.
@@ -462,6 +471,7 @@ pub const Connection = struct {
             try self.deallocate(sql);
             return command.writeTag(writer, 0, "");
         }
+        if (command == .raft) return self.runRaft(sql, writer);
         if (command == .discard and self.db.current_txn == null) self.closeAll(&self.statements);
         var result = try self.db.execSQL(sql);
         defer result.close(self.allocator);
@@ -484,6 +494,47 @@ pub const Connection = struct {
         }
         const count = if (command == .select) row_count else result.rows_affected;
         try command.writeTag(writer, count, result.message);
+    }
+
+    fn runRaft(self: *Connection, sql: []const u8, writer: *Writer) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const statement: raft_statement.Statement = try .parse(sql);
+        const rows = try self.raftRows(gpa, &statement);
+        const columns = statement.columnsOf() orelse return Command.raft.writeTag(writer, 0, "");
+        try writeRowDescription(gpa, writer, columns, &.{});
+        const formats = try gpa.alloc(Format, columns.len);
+        @memset(formats, .text);
+        for (rows) |row| try writeRow(gpa, writer, row, columns, formats);
+        try Command.raft.writeTag(writer, rows.len, "");
+    }
+
+    fn raftRows(
+        self: *Connection,
+        arena: Allocator,
+        statement: *const raft_statement.Statement,
+    ) ![]const []const Value {
+        const group = self.group orelse return error.NotInGroup;
+        // A change is a transaction of its own.
+        if (statement.* != .status and self.db.current_txn != null) {
+            return error.TransactionInProgress;
+        }
+        return raft_statement.run(arena, group, statement);
+    }
+
+    fn writeRow(
+        arena: Allocator,
+        writer: *Writer,
+        values: []const Value,
+        columns: []const Column,
+        formats: []const Format,
+    ) !void {
+        const fields = try arena.alloc(?[]const u8, columns.len);
+        for (fields, values, columns, formats) |*field, value, column, format| {
+            field.* = try value_format.encode(arena, value, column.type, format);
+        }
+        try (wire.DataRow{ .columns = fields }).write(writer);
     }
 
     /// Writes the description of the rows and the rows. A column whose type nobody knows before has
@@ -538,8 +589,12 @@ pub const Connection = struct {
         statement.is_empty = (statements.next() orelse statements.last()) == null;
         const command: Command = .of(message.query);
         if (!statement.is_empty) try self.checkAborted(command);
-        const needs_database = !statement.is_empty and command != .deallocate;
+        const needs_database =
+            !statement.is_empty and command != .deallocate and command != .raft;
         if (needs_database) try self.readStatement(&statement, message.param_types);
+        if (command == .raft) {
+            statement.columns = (try raft_statement.Statement.parse(statement.query)).columnsOf();
+        }
 
         const own_name = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(own_name);
@@ -687,6 +742,10 @@ pub const Connection = struct {
             try self.endImplicit();
             self.closeAll(&self.statements);
         }
+        if (command == .raft) {
+            if (!is_in_block) try self.endImplicit();
+            return self.runRaftPortal(portal);
+        }
         // The statements up to the next Sync are one transaction.
         const is_alone = command.beginsOrEnds() or command == .discard;
         if (self.db.current_txn == null and !is_alone) {
@@ -718,6 +777,25 @@ pub const Connection = struct {
             .message = try arena.dupe(u8, result.message),
             .rows = rows.written(),
             .row_ends = row_ends.items,
+        };
+    }
+
+    fn runRaftPortal(self: *Connection, portal: *Portal) !Portal.Outcome {
+        const arena = portal.arena.allocator();
+        const statement: raft_statement.Statement = try .parse(portal.query);
+        const values = try self.raftRows(arena, &statement);
+        var rows: Writer.Allocating = .init(arena);
+        const row_ends = try arena.alloc(usize, values.len);
+        for (values, row_ends) |row, *end| {
+            try writeRow(arena, &rows.writer, row, portal.columns.?, portal.formats);
+            end.* = rows.written().len;
+        }
+        return .{
+            .command = .raft,
+            .rows_affected = 0,
+            .message = "",
+            .rows = rows.written(),
+            .row_ends = row_ends,
         };
     }
 
@@ -756,11 +834,7 @@ pub const Connection = struct {
             // The table can have changed since the client was told about the columns.
             if (row.values.len != columns.len) return error.UnexpectedRows;
             _ = arena.reset(.retain_capacity);
-            const fields = try arena.allocator().alloc(?[]const u8, columns.len);
-            for (fields, row.values, columns, portal.formats) |*field, value, column, format| {
-                field.* = try value_format.encode(arena.allocator(), value, column.type, format);
-            }
-            try (wire.DataRow{ .columns = fields }).write(&messages.writer);
+            try writeRow(arena.allocator(), &messages.writer, row.values, columns, portal.formats);
             try row_ends.append(messages.allocator, messages.written().len);
         }
     }

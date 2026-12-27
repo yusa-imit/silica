@@ -1483,6 +1483,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "pg_total_relation_size", gives(.integer) },
     .{ "current_setting", gives(.text) },
     .{ "set_config", gives(.text) },
+    .{ "pg_is_in_recovery", gives(.boolean) },
     .{ "txid_current", gives(.integer) },
     .{ "typeof", gives(.text) },
     .{ "version", gives(.text) },

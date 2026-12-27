@@ -226,6 +226,9 @@ mydb=> SELECT * FROM users;
 
 The server has one database, whatever name the client gives.
 
+Several servers can have the same database and go on when one of them is gone: see
+[Three Servers](THREE_SERVERS.md).
+
 ### Drivers
 
 Drivers of PostgreSQL can use the server, and need no password. Those that have been tried are psycopg 2

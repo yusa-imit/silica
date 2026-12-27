@@ -153,6 +153,16 @@ pub const ConfigManager = struct {
         setting.initial = initial;
     }
 
+    /// For a setting that says how the server is, so that only the program changes it.
+    pub fn setFixed(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
+        const index = self.indexOf(name) orelse return error.UnknownParameter;
+        const setting = &self.settings.items[index];
+        assert(setting.definition.is_fixed);
+        const session = try canonical(self.allocator, setting.definition, text);
+        // No transaction takes it back.
+        self.free(self.swap(index, .{ .index = index, .session = session, .local = null }));
+    }
+
     /// SET SESSION
     pub fn set(self: *ConfigManager, name: []const u8, text: []const u8) ConfigError!void {
         const index = self.indexOf(name) orelse return error.UnknownParameter;

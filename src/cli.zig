@@ -9,6 +9,7 @@ const silica = @import("silica");
 
 const tui_mod = @import("tui.zig");
 const server_mod = @import("server/server.zig");
+const raft_flags = @import("server/raft_flags.zig");
 
 const version = silica.version;
 
@@ -54,7 +55,7 @@ const CliFlags = [_]sailor.arg.FlagDef{
     .{ .name = "host", .type = .string, .help = "Server host (default: 127.0.0.1)" },
     .{ .name = "port", .short = 'p', .type = .string, .help = "Server port (default: 5433)" },
     .{ .name = "max-connections", .type = .string, .help = "Maximum connections (default: 100)" },
-};
+} ++ raft_flags.definitions;
 
 // ── Server Mode ──────────────────────────
 
@@ -82,6 +83,18 @@ fn runServer(
         std.process.exit(1);
     };
 
+    var problem: Io.Writer.Allocating = .init(init.arena.allocator());
+    const group = raft_flags.read(
+        init.arena.allocator(),
+        arg_parser,
+        .{ .database_path = db_path, .host = host, .port = port },
+        &problem.writer,
+    ) catch {
+        printError(stderr, problem.written());
+        stderr.flush() catch {};
+        std.process.exit(1);
+    };
+
     // Create server
     var server = server_mod.Server.init(init.io, allocatorOf(init), .{
         .host = host,
@@ -89,19 +102,9 @@ fn runServer(
         .max_connections = max_connections,
         .database_path = db_path,
         .environ_map = init.environ_map,
+        .group = if (group) |*options| options else null,
     }) catch |err| {
-        printError(stderr, switch (err) {
-            error.FileLocked,
-            error.Corrupted,
-            error.InvalidMagic,
-            error.PathAlreadyExists,
-            error.UnsupportedVersion,
-            => describeOpenError(err),
-            error.AddressInUse => "Another server listens on this port",
-            error.AddressUnavailable => "This machine does not have the address",
-            error.AccessDenied => "Access to the port or to the database is denied",
-            else => "Failed to initialize server",
-        });
+        printError(stderr, describeServerError(err));
         stderr.flush() catch {};
         std.process.exit(1);
     };
@@ -115,10 +118,55 @@ fn runServer(
     stdout.flush() catch {};
 
     // Start server (blocks until shutdown)
-    server.start() catch {
-        printError(stderr, "Server error");
+    server.start() catch |err| {
+        printError(stderr, switch (err) {
+            error.AddressInUse => "Another server listens on the port for the others of the group",
+            else => "Server error",
+        });
         stderr.flush() catch {};
         std.process.exit(1);
+    };
+}
+
+/// For `--raft-leave`.
+fn leaveGroup(init: std.process.Init, stdout: anytype, stderr: anytype, path: []const u8) noreturn {
+    leaveGroupOf(init, path) catch |err| {
+        printError(stderr, switch (err) {
+            error.FileNotFound => "There is no such database.",
+            error.NotInGroup => "The database is not of a server that is one of a group.",
+            else => describeOpenError(err),
+        });
+        stderr.flush() catch {};
+        std.process.exit(1);
+    };
+    stdout.print("{s} is a database on its own now.\n", .{path}) catch {};
+    stdout.flush() catch {};
+    std.process.exit(0);
+}
+
+fn leaveGroupOf(init: std.process.Init, path: []const u8) !void {
+    const io = init.io;
+    try Io.Dir.cwd().access(io, path, .{}); // Opening it would make a new one.
+    var db = try Database.open(io, allocatorOf(init), path, .{ .is_of_group = true });
+    defer db.close();
+    const note = try db.storage.readNote(io);
+    if (std.mem.allEqual(u8, &note, 0)) return error.NotInGroup;
+    try db.storage.leaveGroup(io);
+}
+
+fn describeServerError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.DataOfGroup,
+        error.FileLocked,
+        error.Corrupted,
+        error.InvalidMagic,
+        error.PathAlreadyExists,
+        error.UnsupportedVersion,
+        => describeOpenError(err),
+        error.AddressInUse => "Another server listens on this port",
+        error.AddressUnavailable => "This machine does not have the address",
+        error.AccessDenied => "Access to the port or to the database is denied",
+        else => raft_flags.describe(err) orelse "Failed to initialize server",
     };
 }
 
@@ -191,10 +239,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var db_path = first_arg;
+    if (arg_parser.getBool("raft-leave", false)) leaveGroup(init, stdout, stderr, db_path);
 
     var mode = initialMode(&arg_parser, stderr);
 
-    // Open database
     var db = Database.open(io, allocator, db_path, .{ .environ_map = init.environ_map }) catch |e| {
         printError(stderr, describeOpenError(e));
         stderr.flush() catch {};
@@ -2493,11 +2541,18 @@ fn printUsage(writer: anytype) void {
         \\  silica server mydb.db           Start server on 127.0.0.1:5433
         \\  silica server --port 5432 db    Start server on custom port
         \\
+        \\Three servers that have the same database, here the first one:
+        \\  silica server --host 10.0.0.1 --raft-id 1 \
+        \\      --raft-nodes 1=10.0.0.1:5433,2=10.0.0.2:5433,3=10.0.0.3:5433 db
+        \\
     ) catch {};
 }
 
 fn describeOpenError(err: anyerror) []const u8 {
     return switch (err) {
+        error.DataOfGroup => "The database belongs to a server that is one of a group. " ++
+            "Start it with --raft-id and --raft-nodes, or take it out of the group with " ++
+            "--raft-leave.",
         error.FileLocked => "Another process has the database open.",
         error.Corrupted, error.InvalidMagic => "The file is not a Silica database, or is damaged.",
         error.PathAlreadyExists => "The file of version 1 would be kept as <database>-v1, " ++
