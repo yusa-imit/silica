@@ -8000,7 +8000,8 @@ test "an import reads quotes, keeps blanks and names the lines that do not fit" 
         const has_quote_error = std.mem.find(u8, err.buffered(), "quote has no end") != null;
         if (text.ptr == rows.ptr) {
             try std.testing.expect(std.mem.find(u8, out.buffered(), "Imported 4 rows") != null);
-            try std.testing.expect(std.mem.find(u8, err.buffered(), "line 6: invalid") != null);
+            const message = "line 6: \"four\" is no integer";
+            try std.testing.expect(std.mem.find(u8, err.buffered(), message) != null);
             try std.testing.expect(std.mem.find(u8, err.buffered(), "line 7: it has 1") != null);
         } else {
             try std.testing.expect(has_quote_error);
