@@ -13,6 +13,7 @@ const tables = [_][]const u8{
     "INSERT INTO u VALUES (1, 1, '2026-01-02')",
     "CREATE TABLE g (a INTEGER, b INTEGER GENERATED ALWAYS AS (a + 1) STORED)",
     "CREATE VIEW v AS SELECT id, price FROM t WHERE price < 100 WITH CHECK OPTION",
+    "CREATE VIEW j AS SELECT t.id, u.at FROM t JOIN u ON u.t_id = t.id",
     "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
     "CREATE TRIGGER g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
     "CREATE ROLE r",
@@ -21,6 +22,7 @@ const tables = [_][]const u8{
     "CREATE POLICY p ON t USING (id > 0)",
 };
 
+const no_table = "\"v\" is a view, and not a table";
 const missing_table = "relation \"tt\" does not exist";
 
 /// A statement, the SQLSTATE of PostgreSQL for it, the message, and the rest of the statement from
@@ -78,6 +80,27 @@ test "a syntax error has its place" {
             "0A000",
             "temporary tables are not supported",
             "TEMP TABLE x (id INTEGER)",
+        },
+    });
+}
+
+test "a view is told from a table that does not exist" {
+    try expectFailures(&.{
+        .{ "TRUNCATE v", "42809", no_table, "v" },
+        .{ "DROP TABLE v", "42809", no_table, "v" },
+        .{ "ALTER TABLE v ADD COLUMN c INTEGER", "42809", no_table, "v ADD COLUMN c INTEGER" },
+        .{ "CREATE INDEX i ON v (id)", "42809", no_table, "v (id)" },
+        .{
+            "CREATE TRIGGER x AFTER INSERT ON v FOR EACH ROW AS 'SELECT 1'",
+            "42809",
+            no_table,
+            "v FOR EACH ROW AS 'SELECT 1'",
+        },
+        .{
+            "DELETE FROM j",
+            "55000",
+            "cannot change rows of view \"j\", which is more than a part of one table",
+            "j",
         },
     });
 }

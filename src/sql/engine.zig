@@ -3979,7 +3979,7 @@ pub const Database = struct {
             null
         else
             self.resolveUpdatableView(arena, &arena.arena, name) orelse
-                return self.noTable(name);
+                return self.noTarget(name);
 
         const table = self.catalog.getTable(if (view) |info| info.base_table else name) catch
             return self.noTable(name);
@@ -6777,7 +6777,17 @@ pub const Database = struct {
         return self.failAs(sqlstate, EngineError.TableAlreadyExists, name, text, .{name});
     }
 
+    /// Neither a table nor a view whose rows are those of one table.
+    fn noTarget(self: *Database, name: []const u8) EngineError {
+        if (!(self.catalog.viewExists(name) catch false)) return self.noTable(name);
+        const text = "cannot change rows of view \"{s}\", which is more than a part of one table";
+        return self.refuse("55000", name, text, .{name});
+    }
+
     pub fn noTable(self: *Database, name: []const u8) EngineError {
+        if (self.catalog.viewExists(name) catch false) {
+            return self.refuse("42809", name, "\"{s}\" is a view, and not a table", .{name});
+        }
         const text = "relation \"{s}\" does not exist";
         return self.fail(EngineError.TableNotFound, name, text, .{name});
     }
@@ -17373,7 +17383,7 @@ test "non-updatable view rejects INSERT (aggregates)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT count(*) FROM t1");
 
     const result = db.exec("INSERT INTO v1 VALUES (5)");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "non-updatable view rejects INSERT (DISTINCT)" {
@@ -17393,7 +17403,7 @@ test "non-updatable view rejects INSERT (DISTINCT)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT DISTINCT id FROM t1");
 
     const result = db.exec("INSERT INTO v1 VALUES (1)");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "non-updatable view rejects INSERT (GROUP BY)" {
@@ -17413,7 +17423,7 @@ test "non-updatable view rejects INSERT (GROUP BY)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT cat, count(*) FROM t1 GROUP BY cat");
 
     const result = db.exec("INSERT INTO v1 VALUES ('a', 1)");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "INSERT through updatable view with star columns" {
@@ -17742,7 +17752,7 @@ test "non-updatable view rejects INSERT (set operation / UNION)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT id FROM t1 UNION SELECT id FROM t2");
 
     const result = db.exec("INSERT INTO v1 VALUES (5)");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "non-updatable view rejects UPDATE (JOIN)" {
@@ -17765,7 +17775,7 @@ test "non-updatable view rejects UPDATE (JOIN)" {
     _ = try db.exec("CREATE VIEW v1 AS SELECT t1.id, t1.val FROM t1 JOIN t2 ON t1.id = t2.id");
 
     const result = db.exec("UPDATE v1 SET val = 20 WHERE id = 1");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "non-updatable view rejects DELETE (HAVING clause)" {
@@ -17788,7 +17798,7 @@ test "non-updatable view rejects DELETE (HAVING clause)" {
     );
 
     const result = db.exec("DELETE FROM v1 WHERE cat = 'a'");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 test "non-updatable view rejects INSERT (CTE)" {
@@ -17809,7 +17819,7 @@ test "non-updatable view rejects INSERT (CTE)" {
     _ = try db.exec("CREATE VIEW v1 AS WITH cte AS (SELECT id FROM t1) SELECT id FROM cte");
 
     const result = db.exec("INSERT INTO v1 VALUES (2)");
-    try testing.expectError(EngineError.TableNotFound, result);
+    try testing.expectError(EngineError.AnalysisError, result);
 }
 
 // ── Stabilization: set operation edge case tests ───────────────
