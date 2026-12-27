@@ -363,7 +363,7 @@ pub const Work = struct {
     fn define(self: *Work, worker: *Worker) !void {
         _ = self;
         // There is no table if nobody knows what became of the statements before.
-        worker.excused = "42000";
+        worker.excused = "42P01";
         while (worker.goesOn()) {
             _ = try worker.run("CREATE TABLE IF NOT EXISTS passing (id INTEGER PRIMARY KEY, t TEXT)");
             const rows = "INSERT INTO passing VALUES (1, repeat('p', 9000)), (2, 'q') " ++
