@@ -42,6 +42,8 @@ const cases = [_]Case{
     .{ .timestamp, .untyped, "2000-01-01 00:00:00", "0000000000000000" },
     .{ .timestamp, .untyped, "1969-12-31 23:59:59.999999", "fffca2fec4c81fff" },
     .{ .timestamp, .untyped, "2024-02-29 13:14:15.5", "0002b583ce0998e0" },
+    .{ .timestamptz, .untyped, "2000-01-01 00:00:00+00", "0000000000000000" },
+    .{ .timestamptz, .untyped, "2024-02-29 13:14:15.5+00", "0002b583ce0998e0" },
     .{ .interval, .untyped, "00:00:00", "00000000000000000000000000000000" },
     .{ .interval, .untyped, "1 mon 2 days 03:04:05.6", "00000002925e7b000000000200000001" },
     .{
@@ -111,6 +113,12 @@ const cases = [_]Case{
         "{\"2024-01-01 00:00:00\"}",
         "00000001000000000000045a0000000100000001000000080002b0d5d4e94000",
     },
+    .{
+        .array,
+        .timestamptz,
+        "{\"2024-01-01 00:00:00+00\"}",
+        "0000000100000000000004a00000000100000001000000080002b0d5d4e94000",
+    },
 };
 
 test "a value has the binary form that it has in PostgreSQL" {
@@ -151,14 +159,16 @@ test "a client can send types that silica does not have" {
     try expectText("abc", "abc", 0, .text);
     try expectText("abc", "abc", 869, .text); // An inet, which is only a text here
 
-    // All timestamps of silica are in UTC.
+}
+
+test "a client can send times of all time zones" {
     const zone = oid.timestamptz;
-    try expectText("2024-01-01 03:00:00", "2024-01-01 12:00:00+09", zone, .text);
-    try expectText("2024-01-01 17:30:00.5", "2024-01-01 12:00:00.5-05:30", zone, .text);
-    try expectText("2023-12-31 23:59:50", "2024-01-01 00:00:00+00:00:10", zone, .text);
-    try expectText("2024-01-01 12:00:00", "2024-01-01 12:00:00Z", zone, .text);
-    try expectText("2024-01-01 12:00:00", "2024-01-01 12:00:00", zone, .text);
-    try expectText("2024-01-01 00:00:00", "2024-01-01", zone, .text);
+    try expectText("2024-01-01 03:00:00+00", "2024-01-01 12:00:00+09", zone, .text);
+    try expectText("2024-01-01 17:30:00.5+00", "2024-01-01 12:00:00.5-05:30", zone, .text);
+    try expectText("2023-12-31 23:59:50+00", "2024-01-01 00:00:00+00:00:10", zone, .text);
+    try expectText("2024-01-01 12:00:00+00", "2024-01-01 12:00:00Z", zone, .text);
+    try expectText("2024-01-01 12:00:00+00", "2024-01-01 12:00:00", zone, .text);
+    try expectText("2024-01-01 00:00:00+00", "2024-01-01", zone, .text);
 }
 
 test "bytes that are no value of their type are an error" {
@@ -177,7 +187,7 @@ test "bytes that are no value of their type are an error" {
         .{ error.InvalidEncoding, "\xff", oid.text, .text },
         .{ error.UnsupportedBinaryType, "\x02\x20\x00\x04\x7f\x00\x00\x01", 869, .binary },
         .{ error.InvalidValue, "x", oid.int8, .text },
-        .{ error.InvalidValue, "2024-01-01 12:00:00+9", oid.timestamptz, .text },
+        .{ error.InvalidValue, "2024-01-01 12:00:00+", oid.timestamptz, .text },
         .{ error.InvalidBinaryValue, "\x00\x00\x00\x01", 1016, .binary },
     }) |refused| {
         errdefer std.log.err("{x} of the type {d}", .{ refused[1], refused[2] });

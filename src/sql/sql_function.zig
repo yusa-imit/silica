@@ -106,7 +106,8 @@ fn isAccepted(value: Value, parameter: cast.ColumnType) bool {
         .real => value == .integer or value == .numeric,
         // 2.5 is a REAL in this database and a NUMERIC in others.
         .numeric => value == .integer or value == .real,
-        .timestamp => value == .date,
+        .timestamp => value == .date or value == .timestamptz,
+        .timestamptz => value == .date or value == .timestamp,
         else => false,
     };
 }

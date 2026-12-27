@@ -61,7 +61,7 @@ CREATE TABLE table_name (
 A row names a row of another table, or of its own one. The columns that it names have to be the PRIMARY
 KEY, UNIQUE, or those of a unique index. Without a list of them it is the PRIMARY KEY. A row with NULL
 in one of its columns names none. The types have to be the same, or wider in the other table: an
-INTEGER can name a NUMERIC or a REAL, and a DATE a TIMESTAMP.
+INTEGER can name a NUMERIC or a REAL, a DATE a TIMESTAMP or a TIMESTAMPTZ, and these two each other.
 
 What happens to the rows that name a row, if it is deleted or gets another key:
 
@@ -772,8 +772,17 @@ other conversions; it fails if there is no result.
 |------|---------|-------|-------------|
 | `DATE` | 4 bytes | 4714 BC to 5874897 | Calendar date |
 | `TIME` | 8 bytes | 00:00:00 to 23:59:59.999999 | Time of day |
-| `TIMESTAMP` | 8 bytes | 4714 BC to 294246 | Date and time |
+| `TIMESTAMP` | 8 bytes | 4714 BC to 294246 | Date and time, without a time zone |
+| `TIMESTAMPTZ`, `TIMESTAMP WITH TIME ZONE` | 8 bytes | 4714 BC to 294246 | A moment, the same all over the world |
 | `INTERVAL` | 16 bytes | -178000000 to 178000000 years | Time span |
+
+`TIMESTAMPTZ` keeps the time in UTC, and shows it in UTC: `'2024-03-25 14:30:00+09'` is
+`2024-03-25 05:30:00+00`. A text without a time zone is in UTC too. The zone can be `+09`, `+0930`,
+`+09:30`, `Z`, `UTC` or `GMT`, and no other name. `TIMESTAMP` passes over a zone in a text, as in
+PostgreSQL. There is no `TIME WITH TIME ZONE`, and `SET TIME ZONE` takes only UTC.
+
+A number says how many digits the seconds have, and the rest is rounded: `TIMESTAMP(3)`,
+`TIMESTAMPTZ(0)`, `TIME(3)`, `INTERVAL(3)`. Without it there are six.
 
 A year before the year 1 has BC behind the date, or behind the time: `0044-03-15 BC`,
 `0044-03-15 10:00:00 BC`. There is no year 0.
@@ -783,14 +792,14 @@ A year before the year 1 has BC behind the date, or behind the time: `0044-03-15
 CREATE TABLE events (
     event_date DATE,
     event_time TIME,
-    created_at TIMESTAMP DEFAULT current_timestamp,
+    created_at TIMESTAMPTZ DEFAULT now(),
     duration INTERVAL
 );
 
 INSERT INTO events VALUES (
     '2024-03-25',
     '14:30:00',
-    current_timestamp,
+    '2024-03-25 14:30:00+09',
     CAST('2 hours 30 minutes' AS INTERVAL)
 );
 ```
@@ -956,7 +965,8 @@ type cannot hold and a division by zero are errors.
 | DATE − DATE | INTEGER, the days |
 | DATE ± INTEGER | DATE |
 | DATE or TIMESTAMP ± INTERVAL or TIME | TIMESTAMP |
-| TIMESTAMP − TIMESTAMP or DATE | INTERVAL |
+| TIMESTAMPTZ ± INTERVAL or TIME | TIMESTAMPTZ |
+| TIMESTAMP or TIMESTAMPTZ − one of them or DATE | INTERVAL |
 | TIME ± INTERVAL | TIME |
 | TIME − TIME, INTERVAL ± INTERVAL | INTERVAL |
 | INTERVAL or TIME `*` or `/` a number | INTERVAL |
@@ -1109,11 +1119,14 @@ functions give a REAL. An argument without a result, such as in `ln(0)` or `sqrt
 A field is one of `microseconds`, `milliseconds`, `second`, `minute`, `hour`, `day`, `week`, `month`,
 `quarter`, `year`, `decade`, `century` and `millennium`. `date_part` and `extract` also have `dow`
 (0 is Sunday), `isodow` (7 is Sunday), `doy`, `isoyear`, `julian` and `epoch`. Weeks are those of
-ISO 8601.
+ISO 8601. `date_trunc` and `generate_series` give a TIMESTAMP for a TIMESTAMP, and a TIMESTAMPTZ for a
+TIMESTAMPTZ and a DATE.
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `now()`, `current_timestamp` | When the transaction began, in UTC | `now()` → 2024-03-25 14:30:00.123456 |
+| `now()`, `current_timestamp` | When the transaction began, as a TIMESTAMPTZ | `now()` → 2024-03-25 14:30:00.123456+00 |
+| `localtimestamp` | The same as a TIMESTAMP | `localtimestamp` → 2024-03-25 14:30:00.123456 |
+| `current_timestamp(digits)` | With so many digits of the second. Also `localtimestamp(3)` | `current_timestamp(0)` → 2024-03-25 14:30:00+00 |
 | `current_date`, `current_time` | The parts of it | `current_date` → 2024-03-25 |
 | `clock_timestamp()` | The time now | Changes within a statement |
 | `date_trunc(field, time)` | Cut off what is smaller | `date_trunc('week', now())` |
@@ -1126,7 +1139,7 @@ ISO 8601.
 | `make_timestamp(y,m,d,h,min,s)` | A TIMESTAMP | `make_timestamp(2024,3,25,14,30,0)` |
 | `to_char(time, template)` | A text | `to_char(now(), 'YYYY-MM-DD')` |
 | `to_date(text, template)` | A DATE | `to_date('25 Mar 2024', 'DD Mon YYYY')` |
-| `to_timestamp(text, template)` | A TIMESTAMP | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
+| `to_timestamp(text, template)` | A TIMESTAMPTZ | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
 | `to_timestamp(seconds)` | Seconds since 1970 | `to_timestamp(1711377000)` |
 
 Templates have the patterns of PostgreSQL. The most common ones:

@@ -37,7 +37,7 @@ pub const Argument = enum {
     array,
     /// What can be in the array of the call.
     element,
-    /// DATE or TIMESTAMP.
+    /// DATE, TIMESTAMP or TIMESTAMPTZ.
     moment,
     /// The same, or TIME or INTERVAL.
     time,
@@ -102,13 +102,17 @@ pub const Argument = enum {
             .boolean => value == .boolean,
             .json => value == .json,
             .jsonb, .new_jsonb => value == .jsonb,
-            .moment => value == .date or value == .timestamp,
+            .moment => switch (value) {
+                .date, .timestamp, .timestamptz => true,
+                else => false,
+            },
             .time => switch (value) {
-                .date, .timestamp, .time, .interval => true,
+                .date, .timestamp, .timestamptz, .time, .interval => true,
                 else => false,
             },
             .shown => switch (value) {
-                .date, .timestamp, .time, .interval, .integer, .numeric, .real => true,
+                .date, .timestamp, .timestamptz, .time, .interval => true,
+                .integer, .numeric, .real => true,
                 else => false,
             },
         };

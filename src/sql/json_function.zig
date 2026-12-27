@@ -163,8 +163,15 @@ pub fn writeValue(gpa: Allocator, writer: *Writer, value: Value) (Writer.Error |
         else => false,
     };
     if (is_bare) return writer.writeAll(text);
-    if (value == .timestamp) text[std.mem.findScalar(u8, text, ' ').?] = 'T';
-    try json.writeString(writer, text);
+    const is_instant = value == .timestamp or value == .timestamptz;
+    if (is_instant) text[std.mem.findScalar(u8, text, ' ').?] = 'T';
+    if (value != .timestamptz) return json.writeString(writer, text);
+    // The minutes of the zone are always there: `2024-01-31T10:00:00+00:00`.
+    const zone_end = std.mem.findScalar(u8, text, '+').? + "+00".len;
+    const parts = [_][]const u8{ text[0..zone_end], ":00", text[zone_end..] };
+    const with_minutes = try std.mem.concat(gpa, u8, &parts);
+    defer gpa.free(with_minutes);
+    try json.writeString(writer, with_minutes);
 }
 
 /// Writes the columns of a table that a row has, as an object. False if it has none. PostgreSQL

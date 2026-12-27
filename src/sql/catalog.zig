@@ -73,6 +73,7 @@ pub const ColumnType = enum(u8) {
     jsonb = 0x0E,
     tsvector = 0x0F,
     tsquery = 0x10,
+    timestamptz = 0x11,
     /// Column has no explicit type declaration.
     untyped = 0x00,
 
@@ -93,7 +94,7 @@ pub const ColumnType = enum(u8) {
     fn comparisonClass(column_type: ColumnType) ColumnType {
         return switch (column_type) {
             .integer, .real, .numeric => .numeric,
-            .date, .timestamp => .timestamp,
+            .date, .timestamp, .timestamptz => .timestamp,
             else => column_type,
         };
     }
@@ -111,6 +112,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_date => .date,
         .type_time => .time,
         .type_timestamp => .timestamp,
+        .type_timestamptz => .timestamptz,
         .type_interval => .interval,
         .type_numeric, .type_decimal => .numeric,
         .type_uuid => .uuid,
@@ -138,7 +140,7 @@ pub const ConstraintFlags = packed struct(u8) {
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, and the type
-/// of the elements of an array. Zero stands for no limit.
+/// of the elements of an array. Zero stands for no limit. See `ast.TypeModifier`.
 pub const TypeModifier = struct {
     element: ColumnType = .untyped,
     length: u32 = 0,

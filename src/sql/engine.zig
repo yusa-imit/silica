@@ -19803,7 +19803,7 @@ test "NOW() and CURRENT_DATE() functions" {
 
     var row1 = (try r.rows.?.next()).?;
     defer row1.deinit();
-    try testing.expect(row1.values[0] == .timestamp);
+    try testing.expect(row1.values[0] == .timestamptz);
 
     // CURRENT_DATE() should return a non-null date
     var r2 = try db.exec("SELECT CURRENT_DATE()");
@@ -35902,8 +35902,8 @@ test "clock_timestamp() returns non-NULL timestamp" {
     if (try r.rows.?.next()) |*row_ptr| {
         var row = row_ptr.*;
         defer row.deinit();
-        try testing.expect(row.values[0] == .timestamp);
-        try testing.expect(row.values[0].timestamp > 0);
+        try testing.expect(row.values[0] == .timestamptz);
+        try testing.expect(row.values[0].timestamptz > 0);
     } else {
         return error.TestUnexpectedResult;
     }

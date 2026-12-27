@@ -16,6 +16,7 @@ TYPES = {
     "boolean": ("BOOLEAN", "BOOLEAN"),
     "date": ("DATE", "DATE"),
     "timestamp": ("TIMESTAMP", "TIMESTAMP"),
+    "timestamptz": ("TIMESTAMPTZ", "TIMESTAMPTZ"),
     "time": ("TIME", "TIME"),
     "interval": ("INTERVAL", "INTERVAL"),
     "integer[]": ("INTEGER[]", "BIGINT[]"),
@@ -25,7 +26,7 @@ TYPES = {
 COLUMN_TYPES = (
     ["integer"] * 4
     + ["text"] * 3
-    + ["numeric", "real", "boolean", "date", "timestamp"]
+    + ["numeric", "real", "boolean", "date", "timestamp", "timestamptz"]
     + ["time", "interval", "integer[]", "text[]", "jsonb"]
 )
 
@@ -71,6 +72,13 @@ VALUES = {
         "1969-07-20 20:17:40",
         "2023-12-31 12:30:00.123456",
         "2000-01-01 00:00:00",
+    ],
+    "timestamptz": [
+        "2024-02-29 23:59:59.5+00",
+        "2024-01-01 09:00:00+09",
+        "1969-07-20 20:17:40",
+        "2023-12-31 07:00:00.123456-05:30",
+        "2000-01-01 00:00:00Z",
     ],
     "time": ["00:00:00", "12:30:00", "23:59:59.999999", "06:07:08.5"],
     "interval": [
@@ -193,6 +201,8 @@ RULES = {
         ("extract(day FROM {0})", ["date"]),
         ("extract(epoch FROM {0})", ["timestamp"]),
         ("extract(dow FROM {0})", ["timestamp"]),
+        ("extract(epoch FROM {0})", ["timestamptz"]),
+        ("extract(hour FROM {0})", ["timestamptz"]),
         ("extract(epoch FROM {0})", ["interval"]),
         ("extract(second FROM {0})", ["time"]),
         ("extract(week FROM {0})", ["date"]),
@@ -246,6 +256,7 @@ RULES = {
         ("CAST({0} AS TEXT)", ["numeric"]),
         ("CAST({0} AS TEXT)", ["boolean"]),
         ("CAST({0} AS TEXT)", ["timestamp"]),
+        ("CAST({0} AS TEXT)", ["timestamptz"]),
         ("CAST({0} AS TEXT)", ["interval"]),
         ("CAST({0} AS TEXT)", ["jsonb"]),
         ("CAST({0} AS TEXT)", ["text[]"]),
@@ -258,6 +269,7 @@ RULES = {
         ("regexp_replace({0}, {1}, {2}, 'g')", ["text", "pattern", "short"]),
         ("md5({0})", ["text"]),
         ("to_char({0}, 'YYYY-MM-DD HH24:MI:SS.US Dy Mon D')", ["timestamp"]),
+        ("to_char({0}, 'DD Mon YY HH12:MI am TZ OF')", ["timestamptz"]),
         ("(({0})[{1}])", ["text[]", "int4"]),
         (
             "overlay({0}, {1}, {2})",
@@ -292,6 +304,8 @@ RULES = {
         ("({0} = {1})", ["integer", "numeric"]),
         ("({0} < {1})", ["numeric", "real"]),
         ("({0} >= {1})", ["date", "timestamp"]),
+        ("({0} = {1})", ["timestamp", "timestamptz"]),
+        ("({0} > {1})", ["timestamptz", "date"]),
         ("(({0}, {1}) = ({2}, {3}))", ["integer", "text", "integer", "text"]),
         ("(({0}, {1}) < ({2}, {3}))", ["integer", "text", "integer", "text"]),
     ],
@@ -299,6 +313,7 @@ RULES = {
         ("({0} + {1})", ["date", "int4"]),
         ("({0} - {1})", ["date", "int4"]),
         ("CAST({0} AS DATE)", ["timestamp"]),
+        ("CAST({0} AS DATE)", ["timestamptz"]),
         ("make_date({0}, {1}, {2})", ["position", "position", "position"]),
         ("make_date({0}, {1}, {2})", ["int4", "position", "position"]),
     ],
@@ -311,14 +326,31 @@ RULES = {
         ("date_trunc('month', {0})", ["timestamp"]),
         ("date_trunc('week', {0})", ["timestamp"]),
         ("date_trunc('hour', {0})", ["timestamp"]),
+        ("CAST({0} AS TIMESTAMP)", ["timestamptz"]),
+        ("CAST({0} AS TIMESTAMP(2))", ["timestamp"]),
+    ],
+    "timestamptz": [
+        ("({0} + {1})", ["timestamptz", "interval"]),
+        ("({0} - {1})", ["timestamptz", "interval"]),
+        ("({0} - {1})", ["timestamptz", "time"]),
+        ("CAST({0} AS TIMESTAMPTZ)", ["date"]),
+        ("CAST({0} AS TIMESTAMPTZ)", ["timestamp"]),
+        ("CAST({0} AS TIMESTAMPTZ(0))", ["timestamptz"]),
+        ("date_trunc('week', {0})", ["timestamptz"]),
+        ("date_trunc('month', {0})", ["date"]),
+        ("coalesce({0}, {1})", ["timestamp", "timestamptz"]),
+        ("greatest({0}, {1})", ["timestamptz", "date"]),
     ],
     "time": [
         ("CAST({0} AS TIME)", ["timestamp"]),
+        ("CAST({0} AS TIME)", ["timestamptz"]),
         ("({0} + {1})", ["time", "interval"]),
         ("({0} - {1})", ["time", "interval"]),
     ],
     "interval": [
         ("({0} - {1})", ["timestamp", "timestamp"]),
+        ("({0} - {1})", ["timestamptz", "timestamptz"]),
+        ("({0} - {1})", ["timestamp", "timestamptz"]),
         ("({0} + {1})", ["interval", "interval"]),
         ("({0} - {1})", ["interval", "interval"]),
         ("(- {0})", ["interval"]),
@@ -361,6 +393,7 @@ RULES = {
         ("to_jsonb({0})", ["typed_text"]),
         ("to_jsonb({0})", ["text[]"]),
         ("to_jsonb({0})", ["timestamp"]),
+        ("to_jsonb({0})", ["timestamptz"]),
         ("jsonb_build_object('a', {0}, 'b', {1})", ["integer", "typed_text"]),
         ("jsonb_build_array({0}, {1})", ["numeric", "boolean"]),
         ("jsonb_strip_nulls({0})", ["jsonb"]),
@@ -404,6 +437,7 @@ AGGREGATES = {
     "boolean": [("bool_and({0})", ["boolean"]), ("bool_or({0})", ["boolean"])],
     "date": [("min({0})", ["date"]), ("max({0})", ["date"])],
     "timestamp": [("min({0})", ["timestamp"]), ("max({0})", ["timestamp"])],
+    "timestamptz": [("min({0})", ["timestamptz"]), ("max({0})", ["timestamptz"])],
     "time": [("max({0})", ["time"])],
     "interval": [("max({0})", ["interval"]), ("sum({0})", ["interval"])],
     "integer[]": [("array_agg({0} ORDER BY {0})", ["integer"]), ("max({0})", ["integer[]"])],
@@ -929,7 +963,7 @@ class Generator:
                 "max({0})",
                 "min({0})",
             ]
-        if kind in ("text", "date", "timestamp", "numeric", "interval"):
+        if kind in ("text", "date", "timestamp", "timestamptz", "numeric", "interval"):
             choices += ["max({0})", "min({0})"]
         if kind == "numeric":
             choices += ["sum({0})", "avg({0})"]

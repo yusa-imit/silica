@@ -92,9 +92,12 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
         .blob => .{ .blob = try toBlob(gpa, value) },
         .boolean => .{ .boolean = try toBoolean(value, context) },
         .date => .{ .date = try toDate(value) },
-        .time => .{ .time = try toTime(value) },
-        .timestamp => .{ .timestamp = try toTimestamp(value) },
-        .interval => .{ .interval = try toInterval(value) },
+        .time => .{ .time = @intCast(roundedMicros(try toTime(value), target.modifier)) },
+        .timestamp => .{ .timestamp = try roundedMoment(try toTimestamp(value), target.modifier) },
+        .timestamptz => .{
+            .timestamptz = try roundedMoment(try toInstant(value), target.modifier),
+        },
+        .interval => .{ .interval = try toInterval(value, target.modifier) },
         .numeric => .{ .numeric = try toNumeric(value, target.modifier) },
         .uuid => .{ .uuid = switch (value) {
             .uuid => |bytes| bytes,
@@ -180,6 +183,7 @@ pub fn typeOf(value: Value) ColumnType {
         .date => .date,
         .time => .time,
         .timestamp => .timestamp,
+        .timestamptz => .timestamptz,
         .interval => .interval,
         .numeric => .numeric,
         .uuid => .uuid,
@@ -529,7 +533,7 @@ const micros_per_day: i64 = 24 * micros_per_hour;
 pub fn toDate(value: Value) Error!i32 {
     return switch (value) {
         .date => |days| days,
-        .timestamp => |micros| daysOf(micros),
+        .timestamp, .timestamptz => |micros| daysOf(micros),
         .text => |text| (try parseDateTime(text)).days,
         else => Error.TypeError,
     };
@@ -538,33 +542,63 @@ pub fn toDate(value: Value) Error!i32 {
 fn toTime(value: Value) Error!i64 {
     return switch (value) {
         .time => |micros| micros,
-        .timestamp => |micros| @mod(micros, micros_per_day),
+        .timestamp, .timestamptz => |micros| @mod(micros, micros_per_day),
         .interval => |interval| @mod(interval.micros, micros_per_day),
         .text => |text| try parseTime(text),
         else => Error.TypeError,
     };
 }
 
+/// A TIMESTAMP has no time zone. As in PostgreSQL, one in a text does not change it.
 pub fn toTimestamp(value: Value) Error!i64 {
     return switch (value) {
-        .timestamp => |micros| micros,
+        .timestamp, .timestamptz => |micros| micros,
         .date => |days| try midnight(days),
-        .text => |text| {
-            const parsed = try parseDateTime(text);
-            return std.math.add(i64, try midnight(parsed.days), parsed.micros) catch
-                Error.ValueOutOfRange;
-        },
+        .text => |text| (try parseDateTime(text)).timestamp(),
         else => Error.TypeError,
     };
 }
 
-fn toInterval(value: Value) Error!Value.Interval {
-    return switch (value) {
-        .interval => |interval| interval,
+/// The time in UTC of a TIMESTAMPTZ. UTC is also the zone of each value that names none, because
+/// it is the only one that a session can have.
+fn toInstant(value: Value) Error!i64 {
+    if (value != .text) return toTimestamp(value);
+    const parsed = try parseDateTime(value.text);
+    const offset = parsed.offset_s * micros_per_second;
+    const micros = std.math.sub(i64, try parsed.timestamp(), offset) catch
+        return Error.ValueOutOfRange;
+    return if (micros < day_first * micros_per_day) Error.ValueOutOfRange else micros;
+}
+
+fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
+    var interval: Value.Interval = switch (value) {
+        .interval => |given| given,
         .time => |micros| .{ .months = 0, .days = 0, .micros = micros },
         .text => |text| try parseInterval(text),
-        else => Error.TypeError,
+        else => return Error.TypeError,
     };
+    interval.micros = std.math.cast(i64, roundedMicros(interval.micros, modifier)) orelse
+        return Error.ValueOutOfRange;
+    return interval;
+}
+
+/// The microseconds with as many digits of the second as the type has. A half goes away from 0.
+fn roundedMicros(micros: i128, modifier: TypeModifier) i128 {
+    if (modifier.precision == 0) return micros;
+    const unit: i128 = @intCast(powerOfTen(second_digits_max - modifier.scale));
+    const half = @divTrunc(unit, 2);
+    const moved = if (micros < 0) micros - half else micros + half;
+    return moved - @rem(moved, unit);
+}
+
+/// The digits that a time can have after the point.
+pub const second_digits_max = 6;
+
+/// As in PostgreSQL, where the time is counted from the year 2000, a half goes away from that.
+fn roundedMoment(micros: i64, modifier: TypeModifier) Error!i64 {
+    const start = @as(i128, dateToDays(2000, 1, 1)) * micros_per_day;
+    return std.math.cast(i64, roundedMicros(micros - start, modifier) + start) orelse
+        Error.ValueOutOfRange;
 }
 
 /// The first and the last DATE, as in PostgreSQL: 4714-11-24 BC and 5874897-12-31.
@@ -583,32 +617,48 @@ pub fn daysOf(micros: i64) i32 {
     return @intCast(@divFloor(micros, micros_per_day));
 }
 
-const DateTime = struct { days: i32, micros: i64 };
+const DateTime = struct {
+    days: i32,
+    micros: i64,
+    /// How far the zone is ahead of UTC, in seconds. 0 without a zone.
+    offset_s: i64,
+
+    fn timestamp(self: DateTime) Error!i64 {
+        return std.math.add(i64, try midnight(self.days), self.micros) catch
+            Error.ValueOutOfRange;
+    }
+};
 
 /// `YYYY-MM-DD`, with or without a time and a time zone. AD or BC can be behind each of the three.
-/// As in PostgreSQL, a time zone does not change a value of a type that has none.
 fn parseDateTime(text: []const u8) Error!DateTime {
     var scanner: Scanner = .{ .text = trimmed(text) };
     var date = try scanner.date();
     if (date.year == 0) return Error.ValueOutOfRange;
     var era = scanner.era();
     var micros: i64 = 0;
+    var offset_s: i64 = 0;
     if (!scanner.isAtEnd()) {
-        if (!scanner.take('T') and !scanner.skipBlanks()) return Error.InvalidValue;
-        micros = try scanner.timeOfDay();
-        era = era orelse scanner.era();
-        if (!scanner.skipTimeZone()) return Error.InvalidValue;
+        const has_t = scanner.take('T');
+        const is_apart = has_t or scanner.skipBlanks();
+        const next = scanner.peek() orelse return Error.InvalidValue;
+        if (is_apart and std.ascii.isDigit(next)) {
+            micros = try scanner.timeOfDay();
+            era = era orelse scanner.era();
+        } else if (has_t or (next == '-' and !is_apart)) return Error.InvalidValue;
+        offset_s = try scanner.timeZone();
         era = era orelse scanner.era();
         if (!scanner.isAtEnd()) return Error.InvalidValue;
     }
     if (era == .bc) date.year = 1 - date.year;
-    return .{ .days = try dayOf(date.year, date.month, date.day), .micros = micros };
+    const days = try dayOf(date.year, date.month, date.day);
+    return .{ .days = days, .micros = micros, .offset_s = offset_s };
 }
 
 fn parseTime(text: []const u8) Error!i64 {
     var scanner: Scanner = .{ .text = trimmed(text) };
     const micros = try scanner.timeOfDay();
-    if (!scanner.skipTimeZone() or !scanner.isAtEnd()) return Error.InvalidValue;
+    _ = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
+    if (!scanner.isAtEnd()) return Error.InvalidValue;
     return micros;
 }
 
@@ -893,19 +943,34 @@ const Scanner = struct {
         return minutes * micros_per_minute + seconds * micros_per_second + millionths;
     }
 
-    /// `Z`, or a sign with `HH`, `HHMM` or `HH:MM`, if there is one. False if it is not complete.
-    fn skipTimeZone(scanner: *Scanner) bool {
-        _ = scanner.skipBlanks();
-        if (scanner.isAtEnd() or scanner.take('Z') or scanner.take('z')) return true;
-        if (scanner.peek() != '+' and scanner.peek() != '-') return false;
-        scanner.at += 1;
-        const start = scanner.at;
-        _ = scanner.digits(1, 4) orelse return false;
-        if (scanner.at - start == 3) return false;
-        if (scanner.at - start <= 2 and scanner.take(':')) {
-            _ = scanner.digits(2, 2) orelse return false;
+    /// How many seconds the zone is ahead of UTC. It is a sign with `HH`, `HHMM`, `HH:MM` or
+    /// `HH:MM:SS`, or a name of UTC. 0 if there is none.
+    fn timeZone(scanner: *Scanner) Error!i64 {
+        var ahead = scanner.*;
+        _ = ahead.skipBlanks();
+        if (ahead.peek() != '+' and ahead.peek() != '-') {
+            const name = ahead.word();
+            for ([_][]const u8{ "Z", "UTC", "GMT", "Zulu" }) |utc| {
+                if (std.ascii.eqlIgnoreCase(name, utc)) scanner.* = ahead;
+            }
+            return 0;
         }
-        return true;
+        const is_behind = ahead.takeSign();
+        const start = ahead.at;
+        var hours = ahead.digits(1, 4) orelse return Error.InvalidValue;
+        var minutes: i64 = 0;
+        var seconds: i64 = 0;
+        if (ahead.at - start > 2) {
+            minutes = @rem(hours, 100);
+            hours = @divTrunc(hours, 100);
+        } else if (ahead.take(':')) {
+            minutes = ahead.digits(2, 2) orelse return Error.InvalidValue;
+            if (ahead.take(':')) seconds = ahead.digits(2, 2) orelse return Error.InvalidValue;
+        }
+        if (hours > 15 or minutes > 59 or seconds > 59) return Error.ValueOutOfRange;
+        scanner.* = ahead;
+        const offset_s = (hours * 60 + minutes) * 60 + seconds;
+        return if (is_behind) -offset_s else offset_s;
     }
 };
 
@@ -1066,7 +1131,8 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .blob => |bytes| std.fmt.allocPrint(gpa, "\\x{x}", .{bytes}),
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
-        .timestamp => |v| formatTimestamp(gpa, v),
+        .timestamp => |v| formatTimestamp(gpa, v, ""),
+        .timestamptz => |v| formatTimestamp(gpa, v, "+00"),
         .interval => |v| formatInterval(gpa, v),
         .numeric => |v| formatNumeric(gpa, v),
         .uuid => |v| formatUuid(gpa, v),
@@ -1122,10 +1188,13 @@ pub fn formatTime(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
     );
 }
 
-pub fn formatTimestamp(gpa: Allocator, micros: i64) error{OutOfMemory}![]u8 {
+/// The zone comes before the BC of a year before the year 1.
+fn formatTimestamp(gpa: Allocator, micros: i64, zone: []const u8) error{OutOfMemory}![]u8 {
     const time = try formatTime(gpa, @mod(micros, micros_per_day));
     defer gpa.free(time);
-    return formatDay(gpa, daysOf(micros), " ", time);
+    const with_zone = try std.mem.concat(gpa, u8, &.{ time, zone });
+    defer gpa.free(with_zone);
+    return formatDay(gpa, daysOf(micros), " ", with_zone);
 }
 
 /// Such as `1 year 2 mons 3 days 04:05:06`.
@@ -1194,6 +1263,7 @@ pub fn toExpr(arena: Allocator, value: Value) error{OutOfMemory}!ast.Expr {
         .date => .type_date,
         .time => .type_time,
         .timestamp => .type_timestamp,
+        .timestamptz => .type_timestamptz,
         .interval => .type_interval,
         .numeric => .type_numeric,
         .uuid => .type_uuid,

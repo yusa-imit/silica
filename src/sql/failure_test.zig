@@ -85,7 +85,6 @@ test "a syntax error has its place" {
 }
 
 test "a type that is not there is named" {
-    const with_zone = "types with a time zone are not supported";
     const own = " is there, but no column or value can have it yet";
     try expectFailures(&.{
         .{
@@ -104,16 +103,16 @@ test "a type that is not there is named" {
         .{ "SELECT CAST(1 AS money)", "0A000", "type money is not supported", "money)" },
         .{ "CREATE TABLE n (c CHAR(3))", "0A000", "type CHAR is not supported", "CHAR(3))" },
         .{
-            "CREATE TABLE n (at TIMESTAMPTZ)",
+            "CREATE TABLE n (at TIMETZ)",
             "0A000",
-            "type TIMESTAMPTZ is not supported",
-            "TIMESTAMPTZ)",
+            "type TIMETZ is not supported",
+            "TIMETZ)",
         },
         .{
-            "CREATE TABLE n (at TIMESTAMP WITH TIME ZONE)",
+            "CREATE TABLE n (at TIME WITH TIME ZONE)",
             "0A000",
-            with_zone,
-            "TIMESTAMP WITH TIME ZONE)",
+            "TIME WITH TIME ZONE is not supported",
+            "TIME WITH TIME ZONE)",
         },
         .{ "CREATE TABLE n (kind e)", "0A000", "type \"e\"" ++ own, "e)" },
         .{ "SELECT CAST('a' AS d)", "0A000", "type \"d\"" ++ own, "d)" },

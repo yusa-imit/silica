@@ -254,7 +254,8 @@ pub const ArrayOpsOpClass = struct {
         const tag = data[0];
         return switch (tag) {
             0x00 => 1, // null
-            0x01, 0x02, 0x07, 0x08 => blk: { // integer/real/time/timestamp: 8-byte payload
+            // integer/real/time/timestamp/timestamptz: 8-byte payload
+            0x01, 0x02, 0x07, 0x08, 0x13 => blk: {
                 if (data.len < 9) return error.InvalidKey;
                 break :blk 9;
             },
@@ -294,7 +295,8 @@ pub const ArrayOpsOpClass = struct {
                 }
                 break :blk pos;
             },
-            0x0F, 0x10 => blk: { // tsvector/tsquery: u32 len prefix + bytes
+            // tsvector/tsquery/json/jsonb: u32 len prefix + bytes
+            0x0F, 0x10, 0x11, 0x12 => blk: {
                 if (data.len < 5) return error.InvalidKey;
                 const len = std.mem.readInt(u32, data[1..5], .little);
                 if (data.len < 5 + @as(usize, len)) return error.InvalidKey;

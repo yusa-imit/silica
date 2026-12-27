@@ -464,7 +464,8 @@ const Partition = struct {
             return .{ .integer = if (is_down) a -| b else a +| b };
         }
         switch (key) {
-            .integer, .real, .numeric, .date, .time, .timestamp, .interval => {},
+            .integer, .real, .numeric => {},
+            .date, .time, .timestamp, .timestamptz, .interval => {},
             else => return error.TypeError,
         }
         return arithmetic.apply(if (is_down) .subtract else .add, key, offset);

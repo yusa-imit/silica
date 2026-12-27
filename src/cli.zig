@@ -15,6 +15,7 @@ const version = silica.version;
 
 const executor = silica.executor;
 const Value = executor.Value;
+const cast = silica.cast;
 const Row = executor.Row;
 const Database = silica.engine.Database;
 const QueryResult = silica.engine.QueryResult;
@@ -773,7 +774,7 @@ fn valueToText(allocator: std.mem.Allocator, val: Value, null_display: []const u
         .boolean => |v| allocator.dupe(u8, if (v) "TRUE" else "FALSE") catch null,
         .date => |v| executor.formatDate(allocator, v) catch null,
         .time => |v| executor.formatTime(allocator, v) catch null,
-        .timestamp => |v| executor.formatTimestamp(allocator, v) catch null,
+        .timestamp, .timestamptz => cast.format(allocator, val) catch null,
         .interval => |v| executor.formatInterval(allocator, v) catch null,
         .numeric => |v| executor.formatNumeric(allocator, v) catch null,
         .uuid => |v| executor.formatUuid(allocator, v) catch null,
@@ -973,8 +974,8 @@ fn writeJsonValue(obj: anytype, key: []const u8, val: Value, allocator: std.mem.
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
-        .timestamp => |v| {
-            const s = executor.formatTimestamp(allocator, v) catch return;
+        .timestamp, .timestamptz => {
+            const s = cast.format(allocator, val) catch return;
             defer allocator.free(s);
             obj.addString(key, s) catch {};
         },
@@ -2595,8 +2596,9 @@ const sql_keywords = [_][]const u8{
     "GLOB",       "ANY",         "ROW",          "ISOLATION",     "READ",
     "COMMITTED",  "REPEATABLE",  "SERIALIZABLE", "PRAGMA",        "SHOW",
     "RESET",      "DATE",        "TIME",         "TIMESTAMP",     "INTERVAL",
-    "NUMERIC",    "DECIMAL",     "UUID",         "SERIAL",        "BIGSERIAL",
-    "ARRAY",      "JSON",        "JSONB",        "TSVECTOR",      "TSQUERY",
+    "NUMERIC",    "DECIMAL",     "UUID",         "TIMESTAMPTZ",   "SERIAL",
+    "BIGSERIAL",  "ARRAY",       "JSON",         "JSONB",         "TSVECTOR",
+    "TSQUERY",
 };
 
 // ── Tests ────────────────────────────

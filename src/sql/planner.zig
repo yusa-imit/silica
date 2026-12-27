@@ -35,6 +35,7 @@ pub const ValueType = enum {
     date,
     time,
     timestamp,
+    timestamptz,
     interval,
     numeric,
     uuid,
@@ -55,6 +56,7 @@ pub const ValueType = enum {
             .date => .date,
             .time => .time,
             .timestamp => .timestamp,
+            .timestamptz => .timestamptz,
             .interval => .interval,
             .numeric => .numeric,
             .uuid => .uuid,
@@ -77,6 +79,7 @@ pub const ValueType = enum {
             .date => .date,
             .time => .time,
             .timestamp => .timestamp,
+            .timestamptz => .timestamptz,
             .interval => .interval,
             .numeric => .numeric,
             .uuid => .uuid,
@@ -452,6 +455,7 @@ fn columnTypeToOid(ct: ColumnType) i32 {
         .date => 1082, // DATE
         .time => 1083, // TIME
         .timestamp => 1114, // TIMESTAMP
+        .timestamptz => 1184, // TIMESTAMPTZ
         .interval => 1186, // INTERVAL
         .numeric => 1700, // NUMERIC
         .uuid => 2950, // UUID
@@ -1042,7 +1046,7 @@ pub const Planner = struct {
                         .{
                             .table = "pg_stat_activity",
                             .column = "query_start",
-                            .col_type = .timestamp,
+                            .col_type = .timestamptz,
                         },
                     ) catch return error.OutOfMemory;
                     cols.append(
@@ -1050,7 +1054,7 @@ pub const Planner = struct {
                         .{
                             .table = "pg_stat_activity",
                             .column = "state_change",
-                            .col_type = .timestamp,
+                            .col_type = .timestamptz,
                         },
                     ) catch return error.OutOfMemory;
                     columns = cols.toOwnedSlice(alloc) catch return error.OutOfMemory;

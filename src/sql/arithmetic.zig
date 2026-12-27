@@ -46,7 +46,7 @@ pub fn typeBeside(operator: Operator, value: Value) ?ColumnType {
     return switch (value) {
         .integer, .real, .numeric => cast.typeOf(value),
         .date => if (operator == .subtract) .date else null,
-        .time, .timestamp, .interval => switch (operator) {
+        .time, .timestamp, .timestamptz, .interval => switch (operator) {
             .add => .interval,
             .subtract => cast.typeOf(value),
             .multiply, .divide => .real,
@@ -127,10 +127,15 @@ fn sum(a: Value, b: Value) Error!?Value {
     switch (a) {
         .date => |days| switch (b) {
             .integer => |count| return try dateOf(@as(i128, days) + count),
-            .time, .interval => return try moved(try cast.midnight(days), asInterval(b).?),
+            .time, .interval => return .{
+                .timestamp = try moved(try cast.midnight(days), asInterval(b).?),
+            },
             else => return null,
         },
-        .timestamp => |micros| return try moved(micros, asInterval(b) orelse return null),
+        .timestamp, .timestamptz => |micros| {
+            const result = try moved(micros, asInterval(b) orelse return null);
+            return if (a == .timestamp) .{ .timestamp = result } else .{ .timestamptz = result };
+        },
         .time => |micros| return if (b == .interval) timeOf(micros, b.interval.micros) else null,
         .interval => |interval| {
             if (b != .interval) return null;
@@ -148,9 +153,12 @@ fn difference(a: Value, b: Value) Error!Value {
     };
     switch (b) {
         .date => |days| return difference(a, .{ .timestamp = try cast.midnight(days) }),
-        .timestamp => |micros| {
-            if (a != .timestamp) return error.TypeError;
-            return .{ .interval = try between(a.timestamp, micros) };
+        .timestamp, .timestamptz => |micros| {
+            const later = switch (a) {
+                .timestamp, .timestamptz => |later| later,
+                else => return error.TypeError,
+            };
+            return .{ .interval = try between(later, micros) };
         },
         .time => |micros| if (a == .time) {
             return .{ .interval = .{ .months = 0, .days = 0, .micros = a.time - micros } };
@@ -181,7 +189,7 @@ fn timeOf(micros: i64, moved_by: i64) Value {
 }
 
 /// First the months, which keep the day where they can, then the days, then the time.
-fn moved(micros: i64, by: Interval) Error!Value {
+fn moved(micros: i64, by: Interval) Error!i64 {
     var days: i64 = cast.daysOf(micros);
     const time = @mod(micros, micros_per_day);
     if (by.months != 0) days = try addMonths(@intCast(days), by.months);
@@ -189,7 +197,7 @@ fn moved(micros: i64, by: Interval) Error!Value {
     if (days < cast.day_first or days > cast.day_last) return error.ValueOutOfRange;
     const result = @as(i128, days) * micros_per_day + time + by.micros;
     if (result < cast.day_first * micros_per_day) return error.ValueOutOfRange;
-    return .{ .timestamp = std.math.cast(i64, result) orelse return error.ValueOutOfRange };
+    return std.math.cast(i64, result) orelse error.ValueOutOfRange;
 }
 
 /// The same day of another month, or the last day of a month that is shorter.

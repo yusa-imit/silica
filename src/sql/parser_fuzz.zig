@@ -750,7 +750,7 @@ test "fuzz: CREATE TABLE with many columns and constraints" {
             try randomIdentifier(&sb, random, 8);
             try sb.append(" ");
             const types = [_][]const u8{
-                "INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN", "VARCHAR", "TIMESTAMP", "JSON",
+                "INTEGER", "TEXT", "REAL", "BLOB", "BOOLEAN", "VARCHAR", "TIMESTAMPTZ", "JSON",
             };
             try sb.append(types[random.intRangeLessThan(usize, 0, types.len)]);
             if (random.boolean()) {

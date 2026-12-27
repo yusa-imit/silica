@@ -257,12 +257,26 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "tm - iv",
         "tm + '1 hour'",
     } },
-    .{ .timestamp, .untyped, &.{
+    .{ .timestamptz, .untyped, &.{
         "current_timestamp",
-        "date_trunc('hour', ts)",
+        "current_timestamp(3)",
+        "date_trunc('hour', tz)",
         "date_trunc('month', d)",
-        "make_timestamp(2024, 1, 2, 3, 4, 5)",
         "now()",
+        "to_timestamp(0)",
+        "coalesce(ts, tz)",
+        "greatest(tz, d)",
+        "max(tz)",
+        "tz + iv",
+        "iv + tz",
+        "tz - tm",
+        "CAST(ts AS TIMESTAMP WITH TIME ZONE)",
+        "tz",
+    } },
+    .{ .timestamp, .untyped, &.{
+        "date_trunc('hour', ts)",
+        "localtimestamp",
+        "make_timestamp(2024, 1, 2, 3, 4, 5)",
         "d + iv",
         "ts + iv",
         "ts - iv",
@@ -281,6 +295,10 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
         "ts - ts",
         "ts - d",
         "d - ts",
+        "tz - tz",
+        "tz - ts",
+        "ts - tz",
+        "d - tz",
         "ts - '2024-01-01'",
         "tm - tm",
         "iv * 2",
@@ -342,14 +360,15 @@ const expressions = [_]struct { ColumnType, ColumnType, []const []const u8 }{
 test "an expression has the type that its values have" {
     var session = try Session.init(&.{
         \\CREATE TABLE t (
-        \\    id INTEGER, r REAL, name TEXT, d DATE, tm TIME, ts TIMESTAMP, iv INTERVAL,
+        \\    id INTEGER, r REAL, name TEXT, d DATE, tm TIME, ts TIMESTAMP, tz TIMESTAMPTZ,
+        \\    iv INTERVAL,
         \\    n NUMERIC(10,2), u UUID, b BLOB, ok BOOLEAN, a INTEGER[], j JSON
         \\)
         ,
         \\INSERT INTO t VALUES (
         \\    1, 0.1, 'x', '2024-02-29', '13:14:15.5', '2024-02-29 13:14:15.123456',
-        \\    '1 mon 2 days 03:04:05', 12.5, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', x'6162', true,
-        \\    '{1,2,3}', '{"a":1}'
+        \\    '2024-02-29 13:14:15.123456+09', '1 mon 2 days 03:04:05', 12.5,
+        \\    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', x'6162', true, '{1,2,3}', '{"a":1}'
         \\)
     });
     defer session.deinit();
