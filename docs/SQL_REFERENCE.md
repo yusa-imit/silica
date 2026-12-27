@@ -197,7 +197,7 @@ INSERT INTO users (id, username, email) VALUES
 
 -- From SELECT
 INSERT INTO archived_users
-SELECT * FROM users WHERE last_login < current_timestamp - CAST('1 year' AS INTERVAL);
+SELECT * FROM users WHERE last_login < current_timestamp - INTERVAL '1 year';
 
 -- With RETURNING
 INSERT INTO users (username, email)
@@ -245,7 +245,7 @@ DELETE FROM table_name
 **Examples:**
 ```sql
 DELETE FROM users WHERE id = 1;
-DELETE FROM posts WHERE created_at < current_timestamp - CAST('1 year' AS INTERVAL);
+DELETE FROM posts WHERE created_at < current_timestamp - INTERVAL '1 year';
 DELETE FROM users WHERE id IN (SELECT user_id FROM banned_users);
 
 -- With RETURNING
@@ -473,7 +473,7 @@ SELECT * FROM cte_name;
 ```sql
 -- Basic CTE
 WITH active_users AS (
-    SELECT * FROM users WHERE last_login > current_timestamp - CAST('1 day' AS INTERVAL)
+    SELECT * FROM users WHERE last_login > current_timestamp - INTERVAL '1 day'
 )
 SELECT * FROM active_users;
 
@@ -483,7 +483,7 @@ WITH
         SELECT user_id, COUNT(*) as count FROM posts GROUP BY user_id ORDER BY count DESC LIMIT 10
     ),
     recent_posts AS (
-        SELECT * FROM posts WHERE created_at > current_timestamp - CAST('1 week' AS INTERVAL)
+        SELECT * FROM posts WHERE created_at > current_timestamp - INTERVAL '1 week'
     )
 SELECT a.user_id, u.username, a.count
 FROM top_authors a
@@ -690,6 +690,36 @@ COMMIT;  -- Only alice committed
 
 ## Data Types
 
+### Casts and Literals
+
+Three ways to write the same cast, and a fourth one for a text:
+
+```sql
+SELECT CAST(views AS TEXT), views::TEXT, text(views) FROM posts;
+SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
+```
+
+`::` binds closer than any operator: `-'3'::INTEGER` is `-('3'::INTEGER)`. As a function, only `date`,
+`timestamptz`, `text`, `int2`, `int4`, `int8`, `float4`, `float8`, `bool`, `bytea`, `uuid`, `json`, `jsonb`,
+`tsvector` and `tsquery` can stand there. An `INTERVAL` can have its unit after a whole number:
+`INTERVAL '3' DAY`.
+
+| Literal | |
+|---------|---|
+| `'it''s'` | A text. A backslash is a backslash. |
+| `E'one\ntwo'` | A text with escapes: `\b`, `\f`, `\n`, `\r`, `\t`, `\\`, `\'`, the bytes `\101` and `\x41`, and the characters `\u0041` and `\U0001F600` |
+| `$$it's$$`, `$body$it's$body$` | A text in which each character stands for itself |
+| `42`, `1_000_000`, `0x1F` | An INTEGER, or a NUMERIC if it has more digits |
+| `1.5`, `.5`, `1e3` | A NUMERIC |
+| `X'48656C'` | A BLOB. In PostgreSQL this is a bit string. |
+| `TRUE`, `FALSE`, `NULL` | |
+
+A name can have letters of all languages, digits, `_` and `$`. In quotes it can have anything: `"order"`.
+
+A result column without an alias has the name of the column or the function in it, also through a cast:
+`count(*)::INTEGER` is `count`. A cast of something without a name has the one of the type, and the rest
+is `?column?`.
+
 ### Numeric Types
 
 | Type | Storage | Range | Description |
@@ -800,7 +830,7 @@ INSERT INTO events VALUES (
     '2024-03-25',
     '14:30:00',
     '2024-03-25 14:30:00+09',
-    CAST('2 hours 30 minutes' AS INTERVAL)
+    INTERVAL '2 hours 30 minutes'
 );
 ```
 
@@ -1318,7 +1348,7 @@ SELECT ...;
 CREATE VIEW active_users AS
 SELECT id, username, email
 FROM users
-WHERE last_login > current_timestamp - CAST('1 day' AS INTERVAL);
+WHERE last_login > current_timestamp - INTERVAL '1 day';
 ```
 
 There are no materialized views. `CREATE TABLE ... AS SELECT` keeps the rows of a query.

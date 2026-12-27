@@ -275,7 +275,7 @@ test "the statement gives the types of its parameters" {
         \\D S g
         \\S
         \\=> 1 ; t 20 25 1082 701 16 ; n ; 1 ; t 25 1082 20 701 ; n ; 1 ; t 20 20 1082 1082 16 20
-        \\.. 20 ; T id:20 ; 1 ; t 20 25 1082 25 ; T ?column?:20 coalesce:25 ?column?:1082 ; 1 ; 1
+        \\.. 20 ; T id:20 ; 1 ; t 20 25 1082 25 ; T ?column?:20 coalesce:25 case:1082 ; 1 ; 1
         \\.. ; t 21 25 ; T id:20 ; 1 ; t 20 ; T name:25 d:1082 ; Z I
     );
 }
@@ -552,7 +552,7 @@ test "the last format counts for all columns, and an unknown one for none" {
         \\D P
         \\E
         \\S
-        \\=> 1 ; 2 ; T ?column?:16:b ?column?:25:b ?column?:25:b ?column?:1082:b ; D
+        \\=> 1 ; 2 ; T ?column?:16:b ?column?:25:b ?column?:25:b date:1082:b ; D
         \\.. x01|x61|x78|x0000223e ; C SELECT 1 ; Z I
         \\B ~~~x~0,1
         \\E

@@ -243,11 +243,52 @@ pub const ResultColumn = union(enum) {
 
 /// The name of a result column that has no alias.
 pub fn outputName(expr: *const Expr) []const u8 {
+    return ownName(expr) orelse switch (expr.*) {
+        .cast => |conversion| typeName(conversion),
+        .case_expr => "case",
+        .paren => |inner| outputName(inner),
+        .subquery => |query| switch (query.columns[0]) {
+            .expr => |column| outputName(column.value),
+            else => "?column?",
+        },
+        else => "?column?",
+    };
+}
+
+/// The name that also a CAST around the expression has, as in PostgreSQL.
+fn ownName(expr: *const Expr) ?[]const u8 {
     return switch (expr.*) {
         .column_ref => |name| name.name,
-        .function_call => |call| if (call.is_operator) "?column?" else call.name,
+        .function_call => |call| if (call.is_operator) null else call.name,
         .window_function => |call| call.name,
-        else => "?column?",
+        .ordered_set_agg => |call| call.name,
+        .cast => |conversion| conversion.function orelse ownName(conversion.expr),
+        .array_subscript => |subscript| ownName(subscript.array),
+        .paren => |inner| ownName(inner),
+        .case_expr => |case| if (case.else_expr) |value| ownName(value) else null,
+        .array_constructor => "array",
+        .row_constructor => "row",
+        .exists => |exists| if (exists.negated) null else "exists",
+        .subquery => |query| switch (query.columns[0]) {
+            .expr => |column| column.alias orelse ownName(column.value),
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// The name of PostgreSQL for the type of a CAST. An INTEGER has 64 bits here.
+fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
+    var element = conversion.target_type;
+    if (element == .type_array) element = conversion.modifier.element orelse .type_text;
+    return switch (element) {
+        .type_integer, .type_int, .type_serial, .type_bigserial => "int8",
+        .type_real => "float8",
+        .type_blob => "bytea",
+        .type_boolean => "bool",
+        .type_decimal => "numeric",
+        .type_varchar => "varchar",
+        else => |other| @tagName(other)["type_".len..],
     };
 }
 
@@ -363,6 +404,8 @@ pub const Expr = union(enum) {
         expr: *const Expr,
         target_type: DataType,
         modifier: TypeModifier = .{},
+        /// The name of the type if it is written as a function: `date(at)`.
+        function: ?[]const u8 = null,
     },
     /// Parenthesized expression
     paren: *const Expr,

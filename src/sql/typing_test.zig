@@ -428,6 +428,13 @@ test "a parameter has the type of what it is used with" {
         .{ &.{ .numeric, .text }, "UPDATE t SET n = $1 WHERE name <> $2" },
         .{ &.{.integer}, "DELETE FROM t WHERE id IN (SELECT id FROM t AS s WHERE s.id = $1)" },
         .{ &.{ .text, .integer }, "SELECT id FROM t WHERE id = $2 AND name = $1 OR id < $2" },
+        .{ &.{ .integer, .date }, "SELECT $1::int, $2::date" },
+        .{ &.{ .interval, .interval }, "SELECT now() + $1, $2 + now()" },
+        .{ &.{ .timestamptz, .timestamptz }, "SELECT now() - $1, $2 - now()" },
+        .{ &.{ .date, .date }, "SELECT d - $1, $2 - d FROM t" },
+        .{ &.{ .interval, .time }, "SELECT TIME '10:00' + $1, TIME '10:00' - $2" },
+        .{ &.{ .interval, .real, .real }, "SELECT i - $1, i * $2, i / $3 FROM (SELECT " ++
+            "INTERVAL '1 day' AS i) s" },
     }) |case| {
         errdefer std.log.err("{s}", .{case[1]});
         var arena: ast.AstArena = .init(allocator);

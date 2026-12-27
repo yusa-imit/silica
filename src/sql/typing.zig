@@ -1011,9 +1011,8 @@ const Typing = struct {
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
-                // A date plus something can be a number or an interval.
-                if (isNumber(b.column_type)) self.give(left, b);
-                if (isNumber(a.column_type)) self.give(right, a);
+                if (besideParameter(op, b.column_type)) |target| self.give(left, target);
+                if (besideParameter(op, a.column_type)) |target| self.give(right, target);
                 return arithmeticType(op, a, b);
             },
             .equal,
@@ -1203,6 +1202,21 @@ fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
             return if (isDuration(left) or isDuration(right)) plain(.interval) else untyped;
         },
         else => untyped,
+    };
+}
+
+/// The type of a parameter beside a value of a type, as in PostgreSQL. Null for a date plus
+/// something, which can be a number or an interval.
+fn besideParameter(op: ast.BinaryOp, column_type: ColumnType) ?Target {
+    if (isNumber(column_type)) return plain(column_type);
+    if (op != .add and op != .subtract) {
+        return if (column_type == .interval and op != .modulo) plain(.real) else null;
+    }
+    return switch (column_type) {
+        .timestamp, .timestamptz, .time => plain(if (op == .add) .interval else column_type),
+        .interval => plain(.interval),
+        .date => if (op == .add) null else plain(.date),
+        else => null,
     };
 }
 

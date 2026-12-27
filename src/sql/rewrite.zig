@@ -122,6 +122,8 @@ pub fn equal(context: anytype, comptime T: type, a: T, b: T) bool {
         },
         .@"struct" => |info| {
             inline for (info.field_names, info.field_types) |name, Field| {
+                // `date(at)` is the same as `at::date`.
+                if (comptime std.mem.eql(u8, name, "function")) continue;
                 const x = @field(a, name);
                 const y = @field(b, name);
                 const is_name = comptime Field == []const u8 and std.mem.eql(u8, name, "name");
