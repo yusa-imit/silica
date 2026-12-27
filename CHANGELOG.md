@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **An error says which name is wrong, and where.** `SELECT nme FROM t` said "the statement has a name that
+  does not exist or types that do not fit", and says `column "nme" does not exist` now. The shell shows the
+  line with a mark under the place, and clients of the server get the place too. A syntax error has the word
+  where it is and what was expected there. A row that breaks a rule is told with its table, the column or
+  the key, and the CHECK.
+- The SQLSTATE is the one of PostgreSQL in more cases. A name that does not exist gave 42000 in a query, and
+  a column that is missing in GROUP BY gave 0A000.
+- **Zig API**: `Database.failure` gives this message for the error that the last statement has returned.
+  `prepare` returns the same errors as `exec`, and not `InvalidSql` for all of them.
+- A function that does not exist, a wrong number of arguments and `text + integer` are an error before the
+  statement runs. If no row was there to compute, they were passed over.
+- A view where a table is needed, and a view whose rows cannot be changed, are told as such. They were
+  `TableNotFound`, and are `AnalysisError` in Zig.
+
 ## [2.0.0] - 2026-12-27
 
 **This version is experimental.** Do not keep data in it that you have nowhere else, and expect the file

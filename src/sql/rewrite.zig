@@ -175,6 +175,24 @@ const Plain = struct {
     }
 };
 
+/// The first name in an expression, or the text of a literal. It says where a statement has the
+/// expression, see `failure.positionOf`.
+pub fn nameIn(expr: *const Expr) ?[]const u8 {
+    return switch (expr.*) {
+        .column_ref => |name| name.prefix orelse name.name,
+        .string_literal => |text| text,
+        .function_call => |call| call.name,
+        .ordered_set_agg => |call| call.name,
+        .window_function => |call| call.name,
+        .paren => |inner| nameIn(inner),
+        .cast => |conversion| nameIn(conversion.expr),
+        .unary_op => |operation| nameIn(operation.operand),
+        .binary_op => |operation| nameIn(operation.left) orelse nameIn(operation.right),
+        .array_subscript => |subscript| nameIn(subscript.array),
+        else => null,
+    };
+}
+
 test "map reaches the expressions in every clause of a query" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

@@ -159,7 +159,7 @@ test "CREATE TRIGGER refuses what cannot run" {
         "CREATE TRIGGER bad AFTER INSERT ON t FOR EACH STATEMENT WHEN (NEW.x = 1) AS 'SELECT 1'",
     );
     try session.expectError(
-        error.AnalysisError,
+        error.TableNotFound,
         "CREATE TRIGGER bad AFTER INSERT ON nothing FOR EACH ROW AS 'SELECT 1'",
     );
     try session.expectError(
@@ -167,7 +167,7 @@ test "CREATE TRIGGER refuses what cannot run" {
         "CREATE TRIGGER bad AFTER INSERT ON v FOR EACH ROW AS 'SELECT 1'",
     );
     try session.expectError(
-        error.AnalysisError,
+        error.ColumnNotFound,
         "CREATE TRIGGER bad AFTER UPDATE OF typo ON t FOR EACH ROW AS 'SELECT 1'",
     );
     try session.expectError(

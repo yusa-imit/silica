@@ -9,6 +9,8 @@ const TokenType = tokenizer.TokenType;
 const Tokenizer = tokenizer.Tokenizer;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const failure_mod = @import("failure.zig");
+const Failure = failure_mod.Failure;
 
 /// Parser error information.
 pub const ParseError = struct {
@@ -130,52 +132,85 @@ pub const Parser = struct {
         ) catch return error.OutOfMemory;
     }
 
+    /// What to tell the user after `ParseFailed`. `gpa` owns the message.
+    pub fn failure(self: *const Parser, gpa: Allocator) Allocator.Error!Failure {
+        // The errors before the last one are from readings of the text that were given up.
+        const last = self.errors.last() orelse
+            ParseError{ .message = "", .token = self.peek() };
+        const position = @min(last.token.start, self.source.len);
+        const is_syntax = last.message.len == 0 or
+            std.mem.startsWith(u8, last.message, expected_text);
+        if (!is_syntax) return .{
+            .sqlstate = if (std.mem.find(u8, last.message, "not supported") != null)
+                "0A000"
+            else
+                "42601",
+            .message = try gpa.dupe(u8, last.message),
+            .position = position,
+        };
+
+        if (last.token.type == .eof) return .{
+            .sqlstate = "42601",
+            .message = try std.fmt.allocPrint(gpa, "syntax error at end of input{s}{s}", .{
+                if (last.message.len > 0) ": " else "",
+                last.message,
+            }),
+            .position = position,
+        };
+        const near = failure_mod.shortened(self.lexeme(last.token));
+        const mistake: []const u8 = if (last.token.type != .invalid)
+            "syntax error"
+        else switch (near[0]) {
+            '\'' => "quoted string without an end",
+            '"' => "quoted name without an end",
+            '/' => "comment without an end",
+            else => "syntax error",
+        };
+        const wanted = if (last.token.type == .invalid) "" else last.message;
+        return .{
+            .sqlstate = "42601",
+            .message = try std.fmt.allocPrint(gpa, "{s} at or near \"{s}\"{s}{s}", .{
+                mistake,
+                near,
+                if (wanted.len > 0) ": " else "",
+                wanted,
+            }),
+            .position = position,
+        };
+    }
+
+    const expected_text = "expected ";
+
     fn expectedTokenMsg(tt: TokenType) []const u8 {
         return switch (tt) {
             .left_paren => "expected '('",
             .right_paren => "expected ')'",
+            .left_bracket => "expected '['",
+            .right_bracket => "expected ']'",
             .comma => "expected ','",
             .semicolon => "expected ';'",
-            .kw_from => "expected 'FROM'",
-            .kw_into => "expected 'INTO'",
-            .kw_values => "expected 'VALUES'",
-            .kw_table => "expected 'TABLE'",
-            .kw_set => "expected 'SET'",
-            .kw_on => "expected 'ON'",
-            .kw_as => "expected 'AS'",
-            .kw_then => "expected 'THEN'",
-            .kw_end => "expected 'END'",
-            .kw_by => "expected 'BY'",
-            .kw_key => "expected 'KEY'",
-            .kw_null => "expected 'NULL'",
-            .kw_not => "expected 'NOT'",
-            .kw_exists => "expected 'EXISTS'",
-            .kw_action => "expected 'ACTION'",
-            .kw_rowid => "expected 'ROWID'",
-            .kw_join => "expected 'JOIN'",
-            .kw_between => "expected 'BETWEEN'",
-            .kw_and => "expected 'AND'",
-            .kw_references => "expected 'REFERENCES'",
-            .kw_index => "expected 'INDEX'",
-            .kw_savepoint => "expected 'SAVEPOINT'",
-            .kw_delete => "expected 'DELETE'",
-            .kw_update => "expected 'UPDATE'",
-            .kw_begin => "expected 'BEGIN'",
-            .kw_commit => "expected 'COMMIT'",
-            .kw_rollback => "expected 'ROLLBACK'",
-            .kw_explain => "expected 'EXPLAIN'",
-            .kw_vacuum => "expected 'VACUUM'",
-            .kw_reindex => "expected 'REINDEX'",
-            .kw_select => "expected 'SELECT'",
-            .kw_insert => "expected 'INSERT'",
-            .kw_over => "expected 'OVER'",
-            .kw_row => "expected 'ROW'",
-            .identifier => "expected identifier",
             .equals => "expected '='",
+            .identifier => "expected identifier",
             .integer_literal => "expected integer",
-            else => "unexpected token",
+            .string_literal => "expected a text in single quotes",
+            else => expected_words.get(tt),
         };
     }
+
+    /// For each keyword, such as "expected 'FROM'".
+    const expected_words = words: {
+        @setEvalBranchQuota(100_000);
+        var messages: std.EnumArray(TokenType, []const u8) = .initFill("");
+        for (std.enums.values(TokenType)) |tt| {
+            const name = @tagName(tt);
+            if (name.len < 4 or name[0] != 'k' or name[1] != 'w' or name[2] != '_') continue;
+            var word: [name.len - 3]u8 = undefined;
+            for (&word, name[3..]) |*upper, letter| upper.* = std.ascii.toUpper(letter);
+            const whole = word;
+            messages.set(tt, expected_text ++ "'" ++ whole ++ "'");
+        }
+        break :words messages;
+    };
 
     /// Expect an identifier or a keyword used as an identifier.
     fn expectIdentifier(self: *Parser) Error![]const u8 {

@@ -15,10 +15,6 @@ reported. On macOS and Windows, CI only checks the build.
 A GIN index has room for a few dozen different elements, and for one element in about 500 rows. An INSERT
 that goes over that fails. Drop the index then: queries work without it.
 
-### Error messages do not name the place
-
-`syntax error` and `no such column` do not say which word or which column is meant.
-
 ## In v1.0.0 and v1.0.1
 
 All of these are fixed in v2.0.0. The first `open` with v2.0.0 writes such a file anew, with all its indexes,

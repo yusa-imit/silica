@@ -73,29 +73,42 @@ pub fn resolve(
 ) EngineError!ForeignKey {
     const references = &definition.references;
     if (std.mem.eql(u8, references.table, child.name)) {
-        return resolveIn(gpa, child, child, definition);
+        return resolveIn(db, gpa, child, child, definition);
     }
-    const parent = db.catalog.getTable(references.table) catch |err|
-        return Database.catalogError(err);
+    const parent = try db.openTable(references.table);
     defer parent.deinit(db.allocator);
-    return resolveIn(gpa, child, &parent, definition);
+    return resolveIn(db, gpa, child, &parent, definition);
 }
 
 fn resolveIn(
+    db: *Database,
     gpa: Allocator,
     child: *const TableInfo,
     parent: *const TableInfo,
     definition: ast.ForeignKey,
 ) EngineError!ForeignKey {
+    const invalid = EngineError.InvalidForeignKey;
     const references = &definition.references;
     const named = if (references.columns.len > 0)
         references.columns
     else
-        try primaryKey(gpa, parent) orelse return EngineError.InvalidForeignKey;
+        try primaryKey(gpa, parent) orelse {
+            const text = "\"{s}\" has no PRIMARY KEY, so REFERENCES has to name columns";
+            return db.failAs("42704", invalid, references.table, text, .{references.table});
+        };
+    try checkNames(db, child, definition.columns);
+    try checkNames(db, parent, named);
     const child_places = try placesOf(gpa, child, definition.columns);
     const parent_places = try placesOf(gpa, parent, named);
-    if (child_places.len != parent_places.len) return EngineError.InvalidForeignKey;
-    if (uniqueIndex(parent, parent_places) == null) return EngineError.InvalidForeignKey;
+    if (child_places.len != parent_places.len) {
+        const text = "a foreign key has {d} columns, and names {d} of \"{s}\"";
+        const args = .{ child_places.len, parent_places.len, references.table };
+        return db.fail(invalid, references.table, text, args);
+    }
+    if (uniqueIndex(parent, parent_places) == null) {
+        const text = "the columns that a foreign key names are no PRIMARY KEY or UNIQUE of \"{s}\"";
+        return db.fail(invalid, references.table, text, .{references.table});
+    }
 
     const changes_child = references.on_update != .no_action and references.on_update != .restrict;
     const clears_child =
@@ -104,10 +117,17 @@ fn resolveIn(
     const parent_columns = try gpa.alloc([]const u8, child_places.len);
     for (columns, parent_columns, child_places, parent_places) |*name, *parent_name, from, to| {
         const column = &child.columns[from];
-        if (!canName(column, &parent.columns[to])) return EngineError.TypeMismatch;
+        const wanted = &parent.columns[to];
+        if (!canName(column, wanted)) {
+            const text = "column \"{s}\" is {t}, and cannot name \"{s}\" of \"{s}\", which is {t}";
+            return db.fail(EngineError.TypeMismatch, column.name, text, .{
+                column.name, column.column_type, wanted.name, parent.name, wanted.column_type,
+            });
+        }
         // The action could not write it.
         if (column.flags.is_generated and (changes_child or clears_child)) {
-            return EngineError.AnalysisError;
+            const text = "a foreign key cannot change column \"{s}\", which is a generated column";
+            return db.refuse("42601", column.name, text, .{column.name});
         }
         name.* = try gpa.dupe(u8, column.name);
         parent_name.* = try gpa.dupe(u8, parent.columns[to].name);
@@ -129,6 +149,16 @@ fn primaryKey(gpa: Allocator, table: *const TableInfo) Allocator.Error!?[]const 
         if (constraint == .primary_key) return constraint.primary_key;
     }
     return null;
+}
+
+fn checkNames(db: *Database, table: *const TableInfo, names: []const []const u8) EngineError!void {
+    for (names, 0..) |name, i| {
+        if (table.columnIndex(name) == null) return db.noColumn(table.name, name);
+        for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(name, other)) {
+            const text = "column \"{s}\" appears twice in a foreign key";
+            return db.fail(EngineError.InvalidForeignKey, name, text, .{name});
+        };
+    }
 }
 
 /// The places of columns in their table. None can be there twice.
@@ -299,7 +329,45 @@ pub const Reference = struct {
         row: []const Value,
     ) EngineError!void {
         const key = try self.keyOfChild(db, gpa, row) orelse return;
-        if (!try self.hasParent(db, key)) return EngineError.ForeignKeyViolation;
+        if (!try self.hasParent(db, key)) return self.noParent(db, gpa, row);
+    }
+
+    /// The error for a row of the child.
+    pub fn noParent(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        row: []const Value,
+    ) EngineError {
+        const values = try gpa.alloc(Value, self.places.len);
+        for (values, self.places) |*value, place| value.* = row[place];
+        const text = "foreign key of \"{s}\": \"{s}\" has no row with {f}";
+        const args = .{ self.child.name, self.parent.name, try self.keyText(gpa, values) };
+        return db.fail(EngineError.ForeignKeyViolation, "", text, args);
+    }
+
+    /// The error for a row of the parent that has to stay.
+    pub fn isNamed(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        row: []const Value,
+    ) EngineError {
+        const values = try gpa.alloc(Value, self.places.len);
+        for (values, 0..) |*value, i| value.* = row[self.index.columnAt(i)];
+        const text = "foreign key of \"{s}\": it still names the row of \"{s}\" with {f}";
+        const args = .{ self.child.name, self.parent.name, try self.keyText(gpa, values) };
+        return db.fail(EngineError.ForeignKeyViolation, "", text, args);
+    }
+
+    fn keyText(
+        self: *const Reference,
+        gpa: Allocator,
+        values: []const Value,
+    ) Allocator.Error!engine.KeyText {
+        const names = try gpa.alloc([]const u8, values.len);
+        for (names, 0..) |*name, i| name.* = self.parent.columns[self.index.columnAt(i)].name;
+        return .init(gpa, names, values);
     }
 };
 
@@ -548,13 +616,26 @@ pub fn openTable(db: *Database, name: []const u8) EngineError!?TableInfo {
     };
 }
 
-/// Refuse to drop a table while another one names it.
-pub fn checkDrop(db: *Database, table: *const TableInfo) EngineError!void {
+/// Refuse to drop a table while another one names it. `name` is the one in the statement.
+pub fn checkDrop(db: *Database, name: []const u8, table: *const TableInfo) EngineError!void {
     var naming: Naming = .{ .db = db, .parent = table };
     defer naming.close();
     while (try naming.next()) |_| {
-        if (!std.mem.eql(u8, naming.child.?.name, table.name)) return EngineError.DependentObjects;
+        const child = naming.child.?.name;
+        if (std.mem.eql(u8, child, table.name)) continue;
+        return isNeeded(db, name, "table", name, child);
     }
+}
+
+fn isNeeded(
+    db: *Database,
+    part: []const u8,
+    comptime kind: []const u8,
+    name: []const u8,
+    child: []const u8,
+) EngineError {
+    const text = "a foreign key of \"{s}\" needs the " ++ kind ++ " \"{s}\"";
+    return db.fail(EngineError.DependentObjects, part, text, .{ child, name });
 }
 
 /// Tell the parents of a table that only the foreign keys in `rest` are left.
@@ -583,10 +664,12 @@ pub fn forget(
 /// the tables, whatever their rows are.
 pub fn checkTruncate(db: *Database, names: []const []const u8) EngineError!void {
     for (names) |name| {
-        const table = db.catalog.getTable(name) catch |err| return Database.catalogError(err);
+        const table = try db.openTable(name);
         defer table.deinit(db.allocator);
         for (table.children) |child| {
-            if (!hasTable(names, child)) return EngineError.DependentObjects;
+            if (hasTable(names, child)) continue;
+            const text = "a foreign key of \"{s}\" names rows of \"{s}\", TRUNCATE both together";
+            return db.failAs("0A000", EngineError.DependentObjects, name, text, .{ child, name });
         }
     }
 }
@@ -600,7 +683,8 @@ pub fn checkDropColumn(
     var naming: Naming = .{ .db = db, .parent = table };
     defer naming.close();
     while (try naming.next()) |key| {
-        if (Database.hasName(key.parent_columns, column)) return EngineError.DependentObjects;
+        if (!Database.hasName(key.parent_columns, column)) continue;
+        return isNeeded(db, column, "column", column, naming.child.?.name);
     }
 }
 
@@ -609,11 +693,13 @@ pub fn checkDropIndex(
     db: *Database,
     gpa: Allocator,
     rest: *const TableInfo,
+    index_name: []const u8,
 ) EngineError!void {
     var naming: Naming = .{ .db = db, .parent = rest };
     defer naming.close();
     while (try naming.next()) |key| {
         const places = try placesOf(gpa, rest, key.parent_columns);
-        if (uniqueIndex(rest, places) == null) return EngineError.DependentObjects;
+        if (uniqueIndex(rest, places) != null) continue;
+        return isNeeded(db, index_name, "index", index_name, naming.child.?.name);
     }
 }

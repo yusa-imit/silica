@@ -851,12 +851,37 @@ pub const Planner = struct {
     schema: SchemaProvider,
     /// The columns of the WITH queries that can be read here.
     ctes: std.StringHashMapUnmanaged([]const ColumnRef) = .empty,
+    /// Why the statement has no plan, after an error.
+    mistake: ?Mistake = null,
+
+    pub const Mistake = struct {
+        sqlstate: *const [5:0]u8,
+        /// The part of the statement that is wrong. Empty if it is not one part.
+        part: []const u8,
+        message: []const u8,
+    };
 
     pub fn init(arena: *ast.AstArena, schema: SchemaProvider) Planner {
         return .{
             .arena = arena,
             .schema = schema,
         };
+    }
+
+    /// The error for a statement that breaks a rule. `part` can be null.
+    pub fn refuse(
+        self: *Planner,
+        sqlstate: *const [5:0]u8,
+        part: ?[]const u8,
+        comptime format: []const u8,
+        args: anytype,
+    ) PlanError {
+        self.mistake = .{
+            .sqlstate = sqlstate,
+            .part = part orelse "",
+            .message = try std.fmt.allocPrint(self.arena.allocator(), format, args),
+        };
+        return error.InvalidPlan;
     }
 
     /// Plan a top-level SQL statement.

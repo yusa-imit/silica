@@ -1,0 +1,525 @@
+//! What the user is told about a statement that fails: which name is wrong, and where.
+
+const std = @import("std");
+const failure = @import("failure.zig");
+const Session = @import("answer_test.zig").Session;
+const allocator = std.testing.allocator;
+
+const tables = [_][]const u8{
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER CHECK (price > 0))",
+    "CREATE TABLE u (id INTEGER, t_id INTEGER REFERENCES t (id), at DATE)",
+    "CREATE UNIQUE INDEX t_name ON t (name)",
+    "INSERT INTO t VALUES (1, 'Ann', 10), (2, 'Bob', 20)",
+    "INSERT INTO u VALUES (1, 1, '2026-01-02')",
+    "CREATE TABLE g (a INTEGER, b INTEGER GENERATED ALWAYS AS (a + 1) STORED)",
+    "CREATE VIEW v AS SELECT id, price FROM t WHERE price < 100 WITH CHECK OPTION",
+    "CREATE VIEW j AS SELECT t.id, u.at FROM t JOIN u ON u.t_id = t.id",
+    "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
+    "CREATE TRIGGER g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
+    "CREATE ROLE r",
+    "CREATE TYPE e AS ENUM ('a', 'b')",
+    "CREATE DOMAIN d AS TEXT",
+    "CREATE POLICY p ON t USING (id > 0)",
+};
+
+const no_table = "\"v\" is a view, and not a table";
+const missing_table = "relation \"tt\" does not exist";
+
+/// A statement, the SQLSTATE of PostgreSQL for it, the message, and the rest of the statement from
+/// the place of the mistake on. Null if the message has none.
+const Case = struct { []const u8, []const u8, []const u8, ?[]const u8 };
+
+fn expectFailures(cases: []const Case) !void {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+
+    var failed: usize = 0;
+    for (cases) |case| {
+        const sql, const sqlstate, const message, const rest = case;
+        const found = session.failureOf(sql) catch |err| {
+            std.debug.print("{s}\n  {t}\n", .{ sql, err });
+            failed += 1;
+            continue;
+        };
+        const found_rest = if (found.position) |at| sql[at..] else null;
+        const is_place_right = if (rest) |wanted|
+            found_rest != null and std.mem.eql(u8, wanted, found_rest.?)
+        else
+            found_rest == null;
+        if (std.mem.eql(u8, sqlstate, found.sqlstate) and
+            std.mem.eql(u8, message, found.message) and is_place_right) continue;
+        failed += 1;
+        std.debug.print("{s}\n  {s} {s}\n  at: {?s}\n", .{
+            sql, found.sqlstate, found.message, found_rest,
+        });
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "a syntax error has its place" {
+    try expectFailures(&.{
+        .{
+            "DELETE FROM t WEHRE id = 1",
+            "42601",
+            "syntax error at or near \"WEHRE\": expected ';' or the end of the statement",
+            "WEHRE id = 1",
+        },
+        .{ "SELECT * FROM", "42601", "syntax error at end of input: expected identifier", "" },
+        .{
+            "SELECT id,\n  name FORM t",
+            "42601",
+            "syntax error at or near \"t\": expected ';' or the end of the statement",
+            "t",
+        },
+        .{ "SELECT 'abc", "42601", "quoted string without an end at or near \"'abc\"", "'abc" },
+        .{ "SELECT \"abc", "42601", "quoted name without an end at or near \"\"abc\"", "\"abc" },
+        .{ "SELECT 1 /* abc", "42601", "comment without an end at or near \"/* abc\"", "/* abc" },
+        .{ "", "42601", "there is no statement", null },
+        .{
+            "CREATE TEMP TABLE x (id INTEGER)",
+            "0A000",
+            "temporary tables are not supported",
+            "TEMP TABLE x (id INTEGER)",
+        },
+    });
+}
+
+test "a view is told from a table that does not exist" {
+    try expectFailures(&.{
+        .{ "TRUNCATE v", "42809", no_table, "v" },
+        .{ "DROP TABLE v", "42809", no_table, "v" },
+        .{ "ALTER TABLE v ADD COLUMN c INTEGER", "42809", no_table, "v ADD COLUMN c INTEGER" },
+        .{ "CREATE INDEX i ON v (id)", "42809", no_table, "v (id)" },
+        .{
+            "CREATE TRIGGER x AFTER INSERT ON v FOR EACH ROW AS 'SELECT 1'",
+            "42809",
+            no_table,
+            "v FOR EACH ROW AS 'SELECT 1'",
+        },
+        .{
+            "DELETE FROM j",
+            "55000",
+            "cannot change rows of view \"j\", which is more than a part of one table",
+            "j",
+        },
+    });
+}
+
+test "a name that does not exist has its place" {
+    try expectFailures(&.{
+        .{ "SELECT nme FROM t", "42703", "column \"nme\" does not exist", "nme FROM t" },
+        .{ "SELECT t.nme FROM t", "42703", "column t.nme does not exist", "t.nme FROM t" },
+        .{
+            "SELECT x.id FROM t",
+            "42P01",
+            "missing FROM-clause entry for table \"x\"",
+            "x.id FROM t",
+        },
+        .{ "SELECT * FROM tt", "42P01", missing_table, "tt" },
+        .{
+            "SELECT id FROM t JOIN u ON t.id = u.t_id",
+            "42702",
+            "column reference \"id\" is ambiguous",
+            "id FROM t JOIN u ON t.id = u.t_id",
+        },
+        .{
+            "DELETE FROM t WHERE idd = 1",
+            "42703",
+            "column \"idd\" does not exist",
+            "idd = 1",
+        },
+        .{
+            "UPDATE t SET nme = 'x'",
+            "42703",
+            "column \"nme\" of relation \"t\" does not exist",
+            "nme = 'x'",
+        },
+        .{
+            "INSERT INTO t (id, nme) VALUES (3, 'x')",
+            "42703",
+            "column \"nme\" of relation \"t\" does not exist",
+            "nme) VALUES (3, 'x')",
+        },
+        .{
+            "INSERT INTO t (id, id) VALUES (3, 4)",
+            "42701",
+            "column \"id\" specified more than once",
+            "id) VALUES (3, 4)",
+        },
+        .{ "INSERT INTO tt VALUES (1)", "42P01", missing_table, "tt VALUES (1)" },
+        .{ "UPDATE tt SET a = 1", "42P01", missing_table, "tt SET a = 1" },
+        .{ "DELETE FROM tt", "42P01", missing_table, "tt" },
+        .{ "DROP TABLE tt", "42P01", missing_table, "tt" },
+        .{ "ALTER TABLE tt DROP COLUMN a", "42P01", missing_table, "tt DROP COLUMN a" },
+        .{
+            "ALTER TABLE t DROP COLUMN nme",
+            "42703",
+            "column \"nme\" of relation \"t\" does not exist",
+            "nme",
+        },
+        .{ "CREATE INDEX i ON tt (a)", "42P01", missing_table, "tt (a)" },
+        .{
+            "CREATE INDEX i ON t (nme)",
+            "42703",
+            "column \"nme\" of relation \"t\" does not exist",
+            "nme)",
+        },
+        .{ "DROP INDEX i", "42704", "index \"i\" does not exist", "i" },
+        .{ "DROP VIEW w", "42P01", "view \"w\" does not exist", "w" },
+        .{ "DROP FUNCTION h", "42883", "function \"h\" does not exist", "h" },
+        .{ "TRUNCATE tt", "42P01", missing_table, "tt" },
+        .{ "EXPLAIN SELECT nme FROM t", "42703", "column \"nme\" does not exist", "nme FROM t" },
+        .{
+            "SELECT (SELECT nme FROM u) FROM t",
+            "42703",
+            "column \"nme\" does not exist",
+            "nme FROM u) FROM t",
+        },
+        // The first name is right, and only the second one is wrong.
+        .{
+            "SELECT name FROM t WHERE nme = name",
+            "42703",
+            "column \"nme\" does not exist",
+            "nme = name",
+        },
+    });
+}
+
+test "each kind of object has its own words" {
+    try expectFailures(&.{
+        .{ "DROP TYPE x", "42704", "type \"x\" does not exist", "x" },
+        .{ "DROP DOMAIN x", "42704", "domain \"x\" does not exist", "x" },
+        .{ "DROP TRIGGER x", "42704", "trigger \"x\" does not exist", "x" },
+        .{ "ALTER TRIGGER x DISABLE", "42704", "trigger \"x\" does not exist", "x DISABLE" },
+        .{ "DROP ROLE x", "42704", "role \"x\" does not exist", "x" },
+        .{ "ALTER ROLE x WITH LOGIN", "42704", "role \"x\" does not exist", "x WITH LOGIN" },
+        .{ "DROP POLICY x ON t", "42704", "policy \"x\" does not exist", "x ON t" },
+        .{
+            "CREATE FUNCTION f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
+            "42723",
+            "function \"f\" already exists",
+            "f(x INTEGER) RETURNS INTEGER AS 'SELECT x'",
+        },
+        .{
+            "CREATE TRIGGER g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
+            "42710",
+            "trigger \"g\" already exists",
+            "g AFTER INSERT ON u FOR EACH ROW AS 'SELECT 1'",
+        },
+        .{ "CREATE ROLE r", "42710", "role \"r\" already exists", "r" },
+        .{ "CREATE TYPE e AS ENUM ('a')", "42710", "type \"e\" already exists", "e AS ENUM ('a')" },
+        .{ "CREATE DOMAIN d AS TEXT", "42710", "domain \"d\" already exists", "d AS TEXT" },
+        .{ "CREATE VIEW t AS SELECT 1", "42P07", "relation \"t\" already exists", "t AS SELECT 1" },
+        .{ "CREATE VIEW v AS SELECT 1", "42P07", "relation \"v\" already exists", "v AS SELECT 1" },
+        .{
+            "CREATE POLICY p ON t USING (id = 1)",
+            "42710",
+            "policy \"p\" already exists",
+            "p ON t USING (id = 1)",
+        },
+    });
+}
+
+test "a function that does not exist is refused without a row" {
+    try expectFailures(&.{
+        .{
+            "SELECT foo(id) FROM t WHERE id > 5",
+            "42883",
+            "function foo does not exist",
+            "foo(id) FROM t WHERE id > 5",
+        },
+        .{
+            "SELECT upper(name, 1) FROM t",
+            "42883",
+            "function upper does not take 2 arguments",
+            "upper(name, 1) FROM t",
+        },
+        .{
+            "SELECT sum(id, 1) FROM t",
+            "42883",
+            "function sum does not take 2 arguments",
+            "sum(id, 1) FROM t",
+        },
+        .{
+            "SELECT row_number() FROM t",
+            "42P20",
+            "window function row_number needs an OVER clause",
+            "row_number() FROM t",
+        },
+        .{
+            "SELECT upper(name) OVER () FROM t",
+            "42809",
+            "upper is neither a window function nor an aggregate function",
+            "upper(name) OVER () FROM t",
+        },
+        .{
+            "SELECT sum(id) OVER w FROM t",
+            "42704",
+            "window \"w\" does not exist",
+            "w FROM t",
+        },
+    });
+}
+
+test "a rule of groups is told with the column that breaks it" {
+    try expectFailures(&.{
+        .{
+            "SELECT name, count(*) FROM u JOIN t ON t.id = t_id GROUP BY at",
+            "42803",
+            "column \"name\" has to be in GROUP BY or in an aggregate function",
+            "name, count(*) FROM u JOIN t ON t.id = t_id GROUP BY at",
+        },
+        .{
+            "SELECT 1 FROM t WHERE count(*) > 1",
+            "42803",
+            "an aggregate function cannot be in WHERE",
+            "count(*) > 1",
+        },
+        .{
+            "SELECT max(count(*)) FROM t",
+            "42803",
+            "an aggregate function cannot be in the arguments of an aggregate function",
+            "count(*)) FROM t",
+        },
+        .{
+            "SELECT 1 FROM t GROUP BY id HAVING row_number() OVER () > 1",
+            "42P20",
+            "a window function cannot be in HAVING",
+            "row_number() OVER () > 1",
+        },
+        .{
+            "SELECT id FROM t ORDER BY 5",
+            "42P10",
+            "ORDER BY position 5 is not in the SELECT list, which ends at 1",
+            null,
+        },
+        .{
+            "SELECT DISTINCT id FROM t ORDER BY name",
+            "42P10",
+            "ORDER BY of SELECT DISTINCT can only have what is in the SELECT list",
+            "name",
+        },
+        .{
+            "SELECT sum(*) FROM t",
+            "42883",
+            "sum cannot have *, only count(*) can",
+            "sum(*) FROM t",
+        },
+    });
+}
+
+test "a name that is there already has its place" {
+    try expectFailures(&.{
+        .{
+            "CREATE TABLE t (a INTEGER)",
+            "42P07",
+            "relation \"t\" already exists",
+            "t (a INTEGER)",
+        },
+        .{
+            "CREATE TABLE t AS SELECT 1",
+            "42P07",
+            "relation \"t\" already exists",
+            "t AS SELECT 1",
+        },
+        .{
+            "CREATE TABLE x (a INTEGER, a TEXT)",
+            "42701",
+            "column \"a\" specified more than once",
+            "a TEXT)",
+        },
+        .{
+            "CREATE INDEX t_name ON t (id)",
+            "42P07",
+            "relation \"t_name\" already exists",
+            "t_name ON t (id)",
+        },
+        .{
+            "ALTER TABLE t ADD COLUMN name TEXT",
+            "42701",
+            "column \"name\" of relation \"t\" already exists",
+            "name TEXT",
+        },
+        .{
+            "SELECT 1 FROM t, t",
+            "42712",
+            "table name \"t\" specified more than once",
+            "t",
+        },
+    });
+}
+
+test "a message has the types that do not fit" {
+    try expectFailures(&.{
+        .{ "SELECT 1 FROM u WHERE at = 5", "42883", "cannot compare date with integer", "at = 5" },
+        .{
+            "SELECT 1 FROM t WHERE id",
+            "42804",
+            "a condition must be type boolean, not type integer",
+            "id",
+        },
+        .{
+            "INSERT INTO t VALUES (3)",
+            "42601",
+            "a new row needs 3 values, not 1",
+            null,
+        },
+        .{
+            "INSERT INTO t VALUES ('abc', 'x', 1)",
+            "22P02",
+            "\"abc\" is no integer, which column \"id\" needs",
+            null,
+        },
+        .{
+            "INSERT INTO t VALUES (true, 'x', 1)",
+            "42804",
+            "column \"id\" is integer, and the value is boolean",
+            null,
+        },
+        .{ "SELECT name * 2 FROM t", "42883", "cannot compute text * integer", "name * 2 FROM t" },
+        .{
+            "SELECT CASE WHEN t.id = 1 THEN name ELSE at END FROM t, u",
+            "42804",
+            "values that need one type have different ones, as in CASE, COALESCE, VALUES or UNION",
+            null,
+        },
+        .{ "SELECT 1 LIMIT -1", "2201W", "LIMIT and OFFSET cannot be negative, as -1 is", null },
+        .{
+            "SELECT 1 UNION SELECT 1, 2",
+            "42601",
+            "each query of a set operation must have the same number of columns, not 1 and 2",
+            null,
+        },
+    });
+}
+
+test "a row that breaks a rule is named" {
+    try expectFailures(&.{
+        .{
+            "INSERT INTO t VALUES (3, NULL, 5)",
+            "23502",
+            "NULL in column \"name\" of \"t\", which is NOT NULL",
+            null,
+        },
+        .{
+            "INSERT INTO t VALUES (2, 'x', 5)",
+            "23505",
+            "duplicate key: \"t\" has a row with (id)=(2) already",
+            null,
+        },
+        .{
+            "UPDATE t SET name = 'Ann' WHERE id = 2",
+            "23505",
+            "duplicate key: \"t\" has a row with (name)=(Ann) already, and the index \"t_name\" " ++
+                "allows only one",
+            null,
+        },
+        .{
+            "INSERT INTO t VALUES (3, 'x', -5)",
+            "23514",
+            "a row of \"t\" violates CHECK (price > 0)",
+            null,
+        },
+        .{
+            "INSERT INTO u VALUES (2, 7, NULL)",
+            "23503",
+            "foreign key of \"u\": \"t\" has no row with (id)=(7)",
+            null,
+        },
+        .{
+            "DELETE FROM t WHERE id = 1",
+            "23503",
+            "foreign key of \"u\": it still names the row of \"t\" with (id)=(1)",
+            null,
+        },
+        .{ "DROP TABLE t", "2BP01", "a foreign key of \"u\" needs the table \"t\"", "t" },
+        .{
+            "INSERT INTO g (a, b) VALUES (1, 2)",
+            "428C9",
+            "column \"b\" is a generated column, which takes no value",
+            "b) VALUES (1, 2)",
+        },
+        .{
+            "UPDATE v SET price = 100",
+            "44000",
+            "a new row violates the CHECK OPTION of the view \"v\"",
+            null,
+        },
+    });
+}
+
+test "a place in a text that the user has not written is left out" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER)",
+        "CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW AS 'INSERT INTO gone VALUES (1)'",
+    });
+    defer session.deinit();
+    const found = try session.failureOf("INSERT INTO t VALUES (1)");
+    try std.testing.expectEqualStrings("relation \"gone\" does not exist", found.message);
+    try std.testing.expectEqual(null, found.position);
+}
+
+test "a message is not the one of a statement before" {
+    var session: Session = try .init(&.{});
+    defer session.deinit();
+    _ = try session.failureOf("SELECT a");
+    const code = error.AnalysisError;
+    const message = "column \"a\" does not exist";
+    try std.testing.expectEqualStrings(message, session.db.failure(code).message);
+    try session.run("SELECT 1");
+    const general = failure.describe(code).message;
+    try std.testing.expectEqualStrings(general, session.db.failure(code).message);
+}
+
+test "a long name fits into the message" {
+    var session: Session = try .init(&.{});
+    defer session.deinit();
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(allocator);
+    try sql.appendSlice(allocator, "SELECT \"");
+    for (0..900) |_| try sql.appendSlice(allocator, "한");
+    try sql.appendSlice(allocator, "\"");
+    const found = try session.failureOf(sql.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(found.message));
+    try std.testing.expect(std.mem.startsWith(u8, found.message, "column \"한한"));
+    try std.testing.expectEqual(8, found.position);
+}
+
+fn expectPlace(expected: []const u8, statement: []const u8, position: usize) !void {
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try failure.writePlace(&writer, statement, position);
+    try std.testing.expectEqualStrings(expected, writer.buffered());
+}
+
+test "the place is shown below its line" {
+    try expectPlace(
+        \\LINE 1: SELECT nme FROM t
+        \\               ^
+        \\
+    , "SELECT nme FROM t", 7);
+    try expectPlace(
+        \\LINE 2:   nme
+        \\          ^
+        \\
+    , "SELECT\n  nme\nFROM t", 9);
+    // A character of Korean is two columns wide.
+    try expectPlace(
+        \\LINE 1: SELECT '한글', nme
+        \\                       ^
+        \\
+    , "SELECT '한글', nme", 17);
+    // The end of the text.
+    try expectPlace(
+        \\LINE 1: SELECT
+        \\              ^
+        \\
+    , "SELECT", 6);
+    const digits: [100]u8 = @splat('1');
+    try expectPlace(
+        "LINE 1: ..." ++ digits[0..50] ++ "x" ++ digits[0..29] ++ "...\n" ++
+            @as([61]u8, @splat(' ')) ++ "^\n",
+        digits ++ "x" ++ digits,
+        100,
+    );
+}

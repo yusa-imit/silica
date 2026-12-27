@@ -574,7 +574,7 @@ fn execAndDisplay(
     if (log_file) |f| logQuery(io, f, sql);
 
     var result = db.exec(sql_to_execute) catch |err| {
-        printError(stderr, silica.failure.describe(err).message);
+        printFailure(stderr, &db.failure(err), sql_to_execute);
         return false;
     };
     defer result.close(allocator);
@@ -591,7 +591,7 @@ fn execAndDisplay(
         null_display,
         stdout,
     ) catch |err| {
-        printError(stderr, silica.failure.describe(err).message);
+        printError(stderr, db.failure(err).message);
         return false;
     };
 
@@ -1084,10 +1084,9 @@ fn processSQL(
     var stmt_count: usize = 0;
     while (true) {
         const stmt = sql_parser.parseStatement() catch {
-            for (sql_parser.errors.items) |err| {
-                printSQLError(stderr, sql, err);
-            }
-            return;
+            const failure = sql_parser.failure(arena.allocator()) catch
+                return printError(stderr, "Out of memory.");
+            return printFailure(stderr, &failure, sql);
         };
 
         if (stmt == null) break;
@@ -1335,38 +1334,11 @@ fn printStmtInfoSession(writer: anytype, stmt: silica.ast.Stmt) void {
 
 // ── Error Formatting ────────────────────────
 
-fn printSQLError(writer: anytype, sql: []const u8, err: silica.parser.ParseError) void {
-    var line_num: usize = 1;
-    var col_num: usize = 1;
-    var line_start: usize = 0;
-    for (sql[0..@min(err.token.start, sql.len)], 0..) |c, i| {
-        if (c == '\n') {
-            line_num += 1;
-            col_num = 1;
-            line_start = i + 1;
-        } else {
-            col_num += 1;
-        }
-    }
-
-    var line_end = err.token.start;
-    while (line_end < sql.len and sql[line_end] != '\n') : (line_end += 1) {}
-
-    writeRed(writer, "error");
-    writer.print(" (line {d}, col {d}): {s}\n", .{ line_num, col_num, err.message }) catch {};
-
-    if (line_start < sql.len) {
-        writer.writeAll("  ") catch {};
-        writer.writeAll(sql[line_start..line_end]) catch {};
-        writer.writeAll("\n") catch {};
-
-        writer.writeAll("  ") catch {};
-        for (0..col_num - 1) |_| {
-            writer.writeAll(" ") catch {};
-        }
-        writeRed(writer, "^");
-        writer.writeAll("\n") catch {};
-    }
+/// Say why a statement has failed, and show the place in it if there is one.
+fn printFailure(writer: anytype, failure: *const silica.failure.Failure, sql: []const u8) void {
+    printError(writer, failure.message);
+    const position = failure.position orelse return;
+    silica.failure.writePlace(writer, sql, position) catch {};
 }
 
 // ── Dot Commands ─────────────────────────
@@ -1600,7 +1572,7 @@ fn showTableSchema(db: *Database, table_name: []const u8, stdout: anytype, stder
     defer dump.deinit();
     dump.writeSchema(table_name) catch |err| printError(stderr, switch (err) {
         error.TableNotFound => "Table not found.",
-        else => silica.failure.describe(err).message,
+        else => db.failure(err).message,
     });
 }
 
@@ -1629,7 +1601,7 @@ fn dumpDatabase(
             error.WriteFailed => "the output cannot be written",
             error.TypeMismatch => "the column has a value of another type, see typeof(column)",
             error.NameNotSupported => "a grant to a role with a colon in its name",
-            else => silica.failure.describe(err).message,
+            else => db.failure(err).message,
         };
         printError(stderr, "The dump is not complete. It stops here:");
         stderr.print("  {s}: {s}\n", .{ dump.object, message }) catch {};
@@ -1812,7 +1784,7 @@ fn importCsvFile(
             error.InvalidCsv => "A quote has no end, or the lines end in different ways. " ++
                 "No row was imported",
             error.OutOfMemory => "Out of memory while importing. No row was imported",
-            else => csvInsertErrorMessage(err),
+            else => db.failure(err).message,
         });
         if (err == error.InvalidCsv) stderr.print("  in line {d}\n", .{reader.line}) catch {};
         if (is_own_transaction) _ = db.exec("ROLLBACK;") catch {};
@@ -1868,7 +1840,10 @@ fn importCsvRows(
             record,
         );
         var result = db.exec(sql) catch |err| {
-            const message = csvInsertErrorMessage(err);
+            const message = switch (err) {
+                error.TableNotFound => "Table not found. Create the table first",
+                else => db.failure(err).message,
+            };
             stderr.print("Error importing line {d}: {s}\n", .{ reader.line, message }) catch {};
             stderr.print("SQL: {s}\n", .{sql}) catch {};
             continue;
@@ -1886,15 +1861,6 @@ fn csvReadErrorMessage(err: anyerror) []const u8 {
         error.AccessDenied => "Access denied. Check file permissions",
         error.FileTooBig, error.StreamTooLong => "CSV file too large (max 100 MB)",
         else => "Failed to read CSV file",
-    };
-}
-
-/// Map a failed CSV row INSERT to the message shown to the user.
-fn csvInsertErrorMessage(err: anyerror) []const u8 {
-    return switch (err) {
-        error.TableNotFound => "Table not found. Create the table first",
-        error.UniqueConstraintViolation => "Duplicate key error. Row already exists",
-        else => silica.failure.describe(err).message,
     };
 }
 
@@ -8034,7 +8000,8 @@ test "an import reads quotes, keeps blanks and names the lines that do not fit" 
         const has_quote_error = std.mem.find(u8, err.buffered(), "quote has no end") != null;
         if (text.ptr == rows.ptr) {
             try std.testing.expect(std.mem.find(u8, out.buffered(), "Imported 4 rows") != null);
-            try std.testing.expect(std.mem.find(u8, err.buffered(), "line 6: invalid") != null);
+            const message = "line 6: \"four\" is no integer";
+            try std.testing.expect(std.mem.find(u8, err.buffered(), message) != null);
             try std.testing.expect(std.mem.find(u8, err.buffered(), "line 7: it has 1") != null);
         } else {
             try std.testing.expect(has_quote_error);
@@ -11734,21 +11701,6 @@ test "csvReadErrorMessage - maps known errors and falls back" {
     try std.testing.expectEqualStrings(
         "Failed to read CSV file",
         csvReadErrorMessage(error.Unexpected),
-    );
-}
-
-test "csvInsertErrorMessage - maps known errors and falls back" {
-    try std.testing.expectEqualStrings(
-        "Table not found. Create the table first",
-        csvInsertErrorMessage(error.TableNotFound),
-    );
-    try std.testing.expectEqualStrings(
-        "Duplicate key error. Row already exists",
-        csvInsertErrorMessage(error.UniqueConstraintViolation),
-    );
-    try std.testing.expectEqualStrings(
-        silica.failure.describe(error.ValueOutOfRange).message,
-        csvInsertErrorMessage(error.ValueOutOfRange),
     );
 }
 

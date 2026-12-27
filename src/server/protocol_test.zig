@@ -186,7 +186,12 @@ const Client = struct {
             },
             'E', 'N' => while (try reader.takeByte() != 'C') {
                 _ = try reader.takeSentinel(0);
-            } else try writer.print(" {s}", .{try reader.takeSentinel(0)}),
+            } else {
+                try writer.print(" {s}", .{try reader.takeSentinel(0)});
+                _ = try reader.takeSentinel(0); // The message.
+                if (try reader.takeByte() != 'P') return;
+                try writer.print(" at {s}", .{try reader.takeSentinel(0)});
+            },
             else => try std.testing.expectEqual(0, payload.len),
         }
     }
@@ -299,6 +304,24 @@ test "text is not taken for a number or for NULL" {
     );
 }
 
+test "an error has the place of the mistake in the text of the client" {
+    try expectTranscript(
+        \\Q SELECT nme
+        \\=> E 42703 at 8 ; Z I
+        \\Q SELECT 1; SELECT nme
+        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; E 42703 at 18 ; Z I
+        \\Q SELECT '한글', nme
+        \\=> E 42703 at 14 ; Z I
+        \\Q SELECT 1 FORM t
+        \\=> E 42601 at 15 ; Z I
+        \\Q SELECT 1/0
+        \\=> E 22012 ; Z I
+        \\P ~SELECT  nme~
+        \\S
+        \\=> E 42703 at 9 ; Z I
+    );
+}
+
 test "nothing runs after an error until Sync" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
@@ -321,7 +344,7 @@ test "nothing runs after an error until Sync" {
         \\D P
         \\E
         \\S
-        \\=> E 42000 ; Z I
+        \\=> E 42P01 at 15 ; Z I
         \\P ~INSERT INTO t VALUES ($1)~
         \\B ~~~6,7~
         \\E
@@ -515,7 +538,7 @@ test "names of statements and portals" {
         \\=> C DEALLOCATE ; Z I
         \\P a~SELECT 1; SELECT 2~
         \\S
-        \\=> E 42601 ; Z I
+        \\=> E 42601 at 11 ; Z I
         \\B ~a~~~7
         \\S
         \\=> E 26000 ; Z I

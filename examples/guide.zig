@@ -51,6 +51,27 @@ fn namesFrom(gpa: std.mem.Allocator, db: *silica.Database, balance: i64) ![]cons
     return names.toOwnedSlice(gpa);
 }
 
+/// Runs a statement and prints why it has failed.
+fn tryStatement(db: *silica.Database, sql: []const u8) !void {
+    var result = db.exec(sql) catch |err| {
+        const why = db.failure(err);
+        std.debug.print("{s}: {s}\n", .{ why.sqlstate, why.message });
+        return err;
+    };
+    result.close(db.allocator);
+}
+
+test "a statement tells why it fails" {
+    var db = try silica.Database.open(testing.io, testing.allocator, ":memory:", .{});
+    defer db.close();
+    try tryStatement(&db, "CREATE TABLE accounts (id INTEGER PRIMARY KEY)");
+    const sql = "SELECT nme FROM accounts";
+    const err = error.AnalysisError;
+    try testing.expectError(err, db.exec(sql));
+    try testing.expectEqualStrings("column \"nme\" does not exist", db.failure(err).message);
+    try testing.expectEqualStrings("nme FROM accounts", sql[db.failure(err).position.?..]);
+}
+
 test "money moves as a whole or not at all" {
     const gpa = testing.allocator;
     var db = try silica.Database.open(testing.io, gpa, ":memory:", .{});

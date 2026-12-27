@@ -94,7 +94,7 @@ test "a foreign key needs a PRIMARY KEY or UNIQUE of the same types" {
         .{ "DROP TABLE c1", "" },
         .{ "DROP INDEX nokey_a", "" },
         .{ "CREATE VIEW v AS SELECT * FROM nokey", "" },
-        .{ "CREATE TABLE c2 (x INTEGER REFERENCES v (a))", error.TableNotFound },
+        .{ "CREATE TABLE c2 (x INTEGER REFERENCES v (a))", error.AnalysisError },
         .{ "CREATE TABLE u (a INTEGER UNIQUE, b INTEGER, c TEXT, UNIQUE (b, c))", "" },
         .{ "CREATE TABLE c3 (x INTEGER REFERENCES u)", error.InvalidForeignKey },
         .{

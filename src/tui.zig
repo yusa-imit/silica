@@ -726,7 +726,7 @@ const App = struct {
         self.clearResults();
         const start = Io.Clock.awake.now(self.io);
         const failure: ?silica.failure.Failure =
-            if (self.runStatement()) null else |err| silica.failure.describe(err);
+            if (self.runStatement()) null else |err| self.db.failure(err);
         const elapsed: u64 = @intCast(start.untilNow(self.io, .awake).toMilliseconds());
         if (failure) |reason| {
             self.clearResults(); // A part of an answer looks like a whole one.
@@ -4272,7 +4272,7 @@ test "the result pane has all rows of a statement or its error" {
         .{ .sql = "INSERT INTO t VALUES (1), (0), (2)", .rows = 0, .message = "3 row(s) affected" },
         .{ .sql = "SELECT a FROM t", .rows = 3, .message = "3 row(s) returned" },
         .{ .sql = "SELECT 10 / a FROM t", .rows = 0, .message = "division by zero" },
-        .{ .sql = "SELECT a FROM t t t", .rows = 0, .message = "syntax error" },
+        .{ .sql = "SELECT b FROM t", .rows = 0, .message = "column \"b\" does not exist" },
     };
     for (cases) |case| {
         app.input_text.clearRetainingCapacity();

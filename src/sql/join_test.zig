@@ -96,7 +96,7 @@ test "a view with joins in parentheses, and a query that reads itself in one" {
         "CREATE VIEW v AS SELECT a.x AS p, c.x AS q FROM a, b RIGHT JOIN c ON b.x = c.x",
     );
     try session.expect("SELECT * FROM v ORDER BY 1, 2", "1|1;1|9;2|1;2|9");
-    try session.expectError(error.TableNotFound, "DELETE FROM v");
+    try session.expectError(error.AnalysisError, "DELETE FROM v");
     try session.expect(
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL " ++
             "SELECT r.n + 1 FROM (r CROSS JOIN b) WHERE r.n < 3) SELECT n FROM r ORDER BY n",

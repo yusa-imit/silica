@@ -94,7 +94,10 @@ pub fn planQuery(
     recursive: ?*const ast.CteDefinition,
 ) PlanError!*const PlanNode {
     if (stmt.set_operation == null) return SelectPlan.plan(planner, stmt, true);
-    if (stmt.distinct and stmt.distinct_on.len > 0) return error.InvalidPlan;
+    if (stmt.distinct and stmt.distinct_on.len > 0) {
+        const text = "DISTINCT ON in a set operation is not supported";
+        return planner.refuse("0A000", rewrite.nameIn(stmt.distinct_on[0]), text, .{});
+    }
 
     const arena = planner.arena.allocator();
     var sides = std.ArrayListUnmanaged(*const PlanNode).empty;
@@ -149,11 +152,11 @@ fn orderSetOperation(
     rows: *const PlanNode,
 ) PlanError!*const PlanNode {
     const arena = planner.arena.allocator();
-    if (stmt.with_ties and stmt.order_by.len == 0) return error.InvalidPlan;
+    if (stmt.with_ties and stmt.order_by.len == 0) return refuseTies(planner);
     const columns = try planner_mod.planColumns(arena, rows);
     const items = try arena.dupe(ast.OrderByItem, stmt.order_by);
     for (items) |*item| {
-        const place = try placeInResult(columns, rewrite.bare(item.expr));
+        const place = try placeInResult(planner, columns, rewrite.bare(item.expr));
         item.expr = try planner.arena.create(Expr, .{ .column_ref = try placeName(arena, place) });
     }
 
@@ -171,22 +174,58 @@ fn orderSetOperation(
     } });
 }
 
-fn placeInResult(columns: []const ColumnRef, expr: *const Expr) PlanError!usize {
-    if (expr.* == .integer_literal) return placeOfNumber(expr.integer_literal, columns.len);
-    if (expr.* != .column_ref or expr.column_ref.prefix != null) return error.InvalidPlan;
-    var found: ?usize = null;
-    for (columns, 0..) |column, i| {
-        if (!std.ascii.eqlIgnoreCase(column.column, expr.column_ref.name)) continue;
-        if (found != null) return error.InvalidPlan;
-        found = i;
-    }
-    return found orelse error.InvalidPlan;
+fn refuseTies(planner: *Planner) PlanError {
+    return planner.refuse("42601", null, "WITH TIES needs an ORDER BY", .{});
 }
 
+fn placeInResult(
+    planner: *Planner,
+    columns: []const ColumnRef,
+    expr: *const Expr,
+) PlanError!usize {
+    if (expr.* == .integer_literal) {
+        return placeOfNumber(planner, .order_by, expr.integer_literal, columns.len);
+    }
+    if (expr.* != .column_ref or expr.column_ref.prefix != null) {
+        const text = "ORDER BY of a set operation needs a column of the result";
+        return planner.refuse("0A000", rewrite.nameIn(expr), text, .{});
+    }
+    const name = expr.column_ref.name;
+    var found: ?usize = null;
+    for (columns, 0..) |column, i| {
+        if (!std.ascii.eqlIgnoreCase(column.column, name)) continue;
+        if (found != null) return refuseAmbiguous(planner, name);
+        found = i;
+    }
+    return found orelse
+        planner.refuse("42703", name, "column \"{s}\" does not exist", .{name});
+}
+
+fn refuseAmbiguous(planner: *Planner, name: []const u8) PlanError {
+    const text = "more than one column of the result has the name \"{s}\"";
+    return planner.refuse("42702", name, text, .{name});
+}
+
+/// A clause whose items can stand for a column of the result.
+const Clause = enum {
+    group_by,
+    order_by,
+
+    fn text(self: Clause) []const u8 {
+        return if (self == .group_by) "GROUP BY" else "ORDER BY";
+    }
+};
+
 /// The column that a number in ORDER BY or GROUP BY stands for.
-fn placeOfNumber(number: i64, columns_len: usize) PlanError!usize {
-    if (number < 1 or number > columns_len) return error.InvalidPlan;
-    return @intCast(number - 1);
+fn placeOfNumber(
+    planner: *Planner,
+    clause: Clause,
+    number: i64,
+    columns_len: usize,
+) PlanError!usize {
+    if (number >= 1 and number <= columns_len) return @intCast(number - 1);
+    const text = "{s} position {d} is not in the SELECT list, which ends at {d}";
+    return planner.refuse("42P10", null, text, .{ clause.text(), number, columns_len });
 }
 
 /// The tables of FROM, or of a part of it.
@@ -201,7 +240,7 @@ fn planJoin(
     left: *const PlanNode,
     join: ast.JoinClause,
 ) PlanError!*const PlanNode {
-    if (join.on_condition) |condition| try refuseCalls(condition);
+    if (join.on_condition) |condition| try refuseCalls(planner, condition, "ON");
     const is_product = join.join_type == .cross and join.on_condition == null;
     if (is_product and join.table.* == .joined and !keepsRight(join.table.joined.joins)) {
         // `a, b JOIN c` has the rows of `a, b` joined to `c`. That way, each table has all tables
@@ -255,8 +294,8 @@ const SelectPlan = struct {
             .is_whole = is_whole,
             .input = try planner_mod.planColumns(arena, from),
         };
-        if (is_whole and stmt.with_ties and stmt.order_by.len == 0) return error.InvalidPlan;
-        if (stmt.where) |condition| try refuseCalls(condition);
+        if (is_whole and stmt.with_ties and stmt.order_by.len == 0) return refuseTies(planner);
+        if (stmt.where) |condition| try refuseCalls(planner, condition, "WHERE");
 
         self.outputs = try self.expandOutputs();
         self.is_grouped = self.hasGroups();
@@ -353,12 +392,13 @@ const SelectPlan = struct {
     fn resolveItem(
         self: *const SelectPlan,
         item: *const Expr,
-        clause: enum { group_by, order_by },
+        clause: Clause,
     ) PlanError!*const Expr {
         const expr = rewrite.bare(item);
         switch (expr.*) {
             .integer_literal => |number| {
-                return self.outputs[try placeOfNumber(number, self.outputs.len)].expr;
+                const count = self.outputs.len;
+                return self.outputs[try placeOfNumber(self.planner, clause, number, count)].expr;
             },
             .float_literal,
             .numeric_literal,
@@ -366,12 +406,12 @@ const SelectPlan = struct {
             .blob_literal,
             .boolean_literal,
             .null_literal,
-            => return error.InvalidPlan,
+            => return self.refuseConstant(clause),
             .unary_op => |operation| {
                 // -1 is a number and no place.
                 const operand = rewrite.bare(operation.operand).*;
                 if (operation.op == .negate and operand == .integer_literal) {
-                    return error.InvalidPlan;
+                    return self.refuseConstant(clause);
                 }
                 return expr;
             },
@@ -384,11 +424,18 @@ const SelectPlan = struct {
         }
     }
 
+    fn refuseConstant(self: *const SelectPlan, clause: Clause) PlanError {
+        const text = "a constant in {s} has to be the number of a column";
+        return self.planner.refuse("42601", null, text, .{clause.text()});
+    }
+
     fn findOutput(self: *const SelectPlan, name: []const u8) PlanError!?*const Expr {
         var found: ?*const Expr = null;
         for (self.outputs) |output| {
             if (!std.ascii.eqlIgnoreCase(output.name(), name)) continue;
-            if (found) |expr| if (!self.same(expr, output.expr)) return error.InvalidPlan;
+            if (found) |expr| if (!self.same(expr, output.expr)) {
+                return refuseAmbiguous(self.planner, name);
+            };
             found = output.expr;
         }
         return found;
@@ -423,7 +470,10 @@ const SelectPlan = struct {
             },
             .cube => |items| {
                 const keys = try self.addKeys(items);
-                if (keys.len > cube_keys_max) return error.InvalidPlan;
+                if (keys.len > cube_keys_max) {
+                    const text = "CUBE has room for {d} columns, not {d}";
+                    return self.planner.refuse("54011", null, text, .{ cube_keys_max, keys.len });
+                }
                 var mask = @as(u32, 1) << @intCast(keys.len);
                 while (mask > 0) {
                     mask -= 1;
@@ -449,7 +499,7 @@ const SelectPlan = struct {
 
     fn addKey(self: *SelectPlan, item: *const Expr) PlanError!usize {
         const expr = try self.resolveItem(item, .group_by);
-        try refuseCalls(expr);
+        try refuseCalls(self.planner, expr, "GROUP BY");
         return self.findKey(expr) orelse self.appendKey(expr);
     }
 
@@ -492,13 +542,17 @@ const SelectPlan = struct {
         const slot = try self.newSlot("agg", self.aggregates.items.len);
         const call = switch (source.*) {
             .function_call => |call| try self.aggregateCall(call, slot.column_ref.name),
-            .ordered_set_agg => |call| try orderedSetCall(call, slot.column_ref.name),
+            .ordered_set_agg => |call| try self.orderedSetCall(call, slot.column_ref.name),
             else => unreachable, // The caller has only these two.
         };
-        for (call.args) |arg| try refuseCalls(arg);
-        for (call.order_by) |item| try refuseCalls(item.expr);
-        if (call.filter) |condition| try refuseCalls(condition);
-        if (!self.readsInput(source)) return error.UnsupportedStatement;
+        const place = "the arguments of an aggregate function";
+        for (call.args) |arg| try refuseCalls(self.planner, arg, place);
+        for (call.order_by) |item| try refuseCalls(self.planner, item.expr, place);
+        if (call.filter) |condition| try refuseCalls(self.planner, condition, "FILTER");
+        if (!self.readsInput(source)) {
+            const text = "an aggregate function over the rows of an outer query is not supported";
+            return self.planner.refuse("0A000", rewrite.nameIn(source), text, .{});
+        }
         try self.aggregates.append(
             self.arena,
             .{ .source = source, .slot = slot, .call = call },
@@ -515,17 +569,22 @@ const SelectPlan = struct {
         if (func == .grouping) return self.groupingCall(call, name);
         if (call.args.len == 1 and isStar(call.args[0])) {
             // count(t.*) leaves out the rows that a LEFT JOIN has filled with NULL.
-            if (func != .count or call.args[0].column_ref.prefix != null) return error.InvalidPlan;
-            if (call.distinct or call.order_by.len > 0) return error.InvalidPlan;
+            const is_plain = !call.distinct and call.order_by.len == 0;
+            if (func != .count or call.args[0].column_ref.prefix != null or !is_plain) {
+                return self.refuseStar(call.name);
+            }
             return .{ .func = .count_star, .alias = name, .filter = call.filter_clause };
         }
-        const width = func.argsLen() orelse return error.InvalidPlan;
-        if (call.args.len != width) return error.InvalidPlan;
-        for (call.args) |arg| if (isStar(arg)) return error.InvalidPlan;
+        try self.checkWidth(call.name, call.args.len, func.argsLen());
+        for (call.args) |arg| if (isStar(arg)) return self.refuseStar(call.name);
         if (call.distinct) for (call.order_by) |item| {
             for (call.args) |arg| {
                 if (self.same(arg, item.expr)) break;
-            } else return error.InvalidPlan;
+            } else {
+                const text = "ORDER BY of {s} with DISTINCT can only have its argument";
+                const part = rewrite.nameIn(item.expr);
+                return self.planner.refuse("42P10", part, text, .{call.name});
+            }
         };
         return .{
             .func = func,
@@ -537,31 +596,69 @@ const SelectPlan = struct {
         };
     }
 
+    fn refuseStar(self: *const SelectPlan, name: []const u8) PlanError {
+        const text = "{s} cannot have *, only count(*) can";
+        return self.planner.refuse("42883", name, text, .{name});
+    }
+
+    /// Null for `wanted` stands for a function that needs another way to be called.
+    fn checkWidth(
+        self: *const SelectPlan,
+        name: []const u8,
+        count: usize,
+        wanted: ?usize,
+    ) PlanError!void {
+        const width = wanted orelse {
+            const text = "{s} needs WITHIN GROUP (ORDER BY ...)";
+            return self.planner.refuse("42883", name, text, .{name});
+        };
+        if (count == width) return;
+        const text = "function {s} does not take {d} arguments";
+        return self.planner.refuse("42883", name, text, .{ name, count });
+    }
+
     fn groupingCall(
         self: *SelectPlan,
         call: @FieldType(Expr, "function_call"),
         name: []const u8,
     ) PlanError!PlanNode.AggregateExpr {
         // The bits of the answer have to fit.
-        if (call.args.len == 0 or call.args.len > 31) return error.InvalidPlan;
-        if (call.distinct or call.filter_clause != null) return error.InvalidPlan;
+        if (call.args.len == 0 or call.args.len > 31) {
+            const text = "GROUPING takes 1 to 31 arguments, not {d}";
+            return self.planner.refuse("54023", call.name, text, .{call.args.len});
+        }
+        if (call.distinct or call.filter_clause != null) {
+            const text = "GROUPING has no DISTINCT and no FILTER";
+            return self.planner.refuse("42601", call.name, text, .{});
+        }
         const keys = try self.arena.alloc(usize, call.args.len);
-        for (keys, call.args) |*key, arg| key.* = self.findKey(arg) orelse return error.InvalidPlan;
+        for (keys, call.args) |*key, arg| key.* = self.findKey(arg) orelse {
+            const text = "an argument of GROUPING has to be one of GROUP BY";
+            return self.planner.refuse("42803", rewrite.nameIn(arg) orelse call.name, text, .{});
+        };
         return .{ .func = .grouping, .keys = keys, .alias = name };
     }
 
     fn orderedSetCall(
+        self: *const SelectPlan,
         call: @FieldType(Expr, "ordered_set_agg"),
         name: []const u8,
     ) PlanError!PlanNode.AggregateExpr {
-        const func = planner_mod.aggFuncFromName(call.name) orelse return error.InvalidPlan;
-        const width: usize = switch (func) {
+        const func = planner_mod.aggFuncFromName(call.name);
+        const width: usize = switch (func orelse .count) {
             .mode => 0,
             .percentile_cont, .percentile_disc => 1,
-            else => return error.InvalidPlan,
+            else => {
+                const text = "{s} is no function for WITHIN GROUP";
+                return self.planner.refuse("42809", call.name, text, .{call.name});
+            },
         };
-        if (call.args.len != width or call.order_by.len != 1) return error.InvalidPlan;
-        return .{ .func = func, .args = call.args, .order_by = call.order_by, .alias = name };
+        try self.checkWidth(call.name, call.args.len, width);
+        if (call.order_by.len != 1) {
+            const text = "WITHIN GROUP takes 1 expression, not {d}";
+            return self.planner.refuse("42883", call.name, text, .{call.order_by.len});
+        }
+        return .{ .func = func.?, .args = call.args, .order_by = call.order_by, .alias = name };
     }
 
     /// False if all columns in the call belong to a query around this one. Then the aggregate
@@ -605,7 +702,10 @@ const SelectPlan = struct {
                 },
                 .ordered_set_agg => return select.addAggregate(from),
                 .window_function => |call| {
-                    if (self.clause != .others) return error.InvalidPlan;
+                    if (self.clause != .others) {
+                        const place = if (self.clause == .having) "HAVING" else "a window function";
+                        return refuseWindow(select.planner, call.name, place);
+                    }
                     return select.addWindow(call);
                 },
                 .column_ref => |name| return select.readColumn(name, from),
@@ -628,18 +728,24 @@ const SelectPlan = struct {
             // `a` alone is a whole row in row_to_json(a).
             for (self.input) |column| {
                 if (name.prefix != null) break;
-                if (std.ascii.eqlIgnoreCase(column.table, name.name)) return error.InvalidPlan;
+                if (std.ascii.eqlIgnoreCase(column.table, name.name)) return self.noKey(name);
             }
             return from;
         };
-        if (!self.dependsOnKey(place)) return error.InvalidPlan;
+        if (!self.dependsOnKey(place)) return self.noKey(name);
         const key = self.keys.items[try self.appendKey(from)];
         return key.slot orelse from;
     }
 
+    fn noKey(self: *const SelectPlan, name: ast.Name) PlanError {
+        const text = "column \"{s}{s}{s}\" has to be in GROUP BY or in an aggregate function";
+        const args = .{ name.prefix orelse "", if (name.prefix != null) "." else "", name.name };
+        return self.planner.refuse("42803", name.prefix orelse name.name, text, args);
+    }
+
     fn addWindow(self: *SelectPlan, call: ast.WindowFunctionExpr) PlanError!*const Expr {
         const merged = try self.withNamedWindow(call);
-        try checkWindowCall(merged);
+        try self.checkWindowCall(merged);
         var reader: Reader = .{ .select = self, .clause = .in_window };
         const own = try rewrite.map(self.arena, &reader, ast.WindowFunctionExpr, merged);
         const source = try self.newExpr(.{ .window_function = own });
@@ -665,25 +771,34 @@ const SelectPlan = struct {
             merged.frame = definition.frame;
             return merged;
         }
-        return error.InvalidPlan;
+        return self.planner.refuse("42704", name, "window \"{s}\" does not exist", .{name});
     }
 
-    fn checkWindowCall(call: ast.WindowFunctionExpr) PlanError!void {
+    fn checkWindowCall(self: *const SelectPlan, call: ast.WindowFunctionExpr) PlanError!void {
+        if (call.distinct) {
+            const text = "DISTINCT in a window function is not supported";
+            return self.planner.refuse("0A000", call.name, text, .{});
+        }
         const func = planner_mod.aggFuncFromName(call.name) orelse {
-            const own = planner_mod.WindowFunc.fromName(call.name) orelse return error.InvalidPlan;
+            const own = planner_mod.WindowFunc.fromName(call.name) orelse {
+                const text = "{s} is neither a window function nor an aggregate function";
+                return self.planner.refuse("42809", call.name, text, .{call.name});
+            };
             const args = own.argsLen();
-            if (call.args.len < args.min or call.args.len > args.max) return error.InvalidPlan;
-            if (call.distinct or call.filter_clause != null) return error.InvalidPlan;
-            return;
+            if (call.args.len < args.min or call.args.len > args.max) {
+                const text = "function {s} does not take {d} arguments";
+                const count = call.args.len;
+                return self.planner.refuse("42883", call.name, text, .{ call.name, count });
+            }
+            if (call.filter_clause == null) return;
+            const text = "FILTER is only for aggregate functions, and {s} is none";
+            return self.planner.refuse("0A000", call.name, text, .{call.name});
         };
-        // PostgreSQL has no DISTINCT in window functions either.
-        if (call.distinct) return error.InvalidPlan;
         if (call.args.len == 1 and isStar(call.args[0])) {
             if (func == .count and call.args[0].column_ref.prefix == null) return;
-            return error.InvalidPlan;
+            return self.refuseStar(call.name);
         }
-        const width = func.argsLen() orelse return error.InvalidPlan;
-        if (call.args.len != width) return error.InvalidPlan;
+        try self.checkWidth(call.name, call.args.len, func.argsLen());
     }
 
     fn resolveClauses(self: *SelectPlan) PlanError!Clauses {
@@ -768,7 +883,10 @@ const SelectPlan = struct {
     ) PlanError!void {
         if (!self.stmt.distinct) return;
         if (distinct_on.len == 0) {
-            for (keys) |key| if (!self.isOutput(key.source)) return error.InvalidPlan;
+            for (keys) |key| if (!self.isOutput(key.source)) {
+                const text = "ORDER BY of SELECT DISTINCT can only have what is in the SELECT list";
+                return self.planner.refuse("42P10", rewrite.nameIn(key.source), text, .{});
+            };
             return;
         }
         // The first row of each group is the one that stays, so the groups have to come first.
@@ -778,7 +896,10 @@ const SelectPlan = struct {
         for (distinct_on) |expr| {
             for (keys[0..leading]) |key| {
                 if (self.same(key.source, expr)) break;
-            } else return error.InvalidPlan;
+            } else {
+                const text = "ORDER BY has to begin with the expressions of DISTINCT ON";
+                return self.planner.refuse("42P10", rewrite.nameIn(expr), text, .{});
+            }
         }
     }
 
@@ -992,6 +1113,13 @@ pub fn contains(call: Call, expr: *const Expr) bool {
 }
 
 /// WHERE, ON, GROUP BY and the arguments of aggregates have neither.
-fn refuseCalls(expr: *const Expr) PlanError!void {
-    if (contains(.aggregate, expr) or contains(.window, expr)) return error.InvalidPlan;
+fn refuseCalls(planner: *Planner, expr: *const Expr, place: []const u8) PlanError!void {
+    if (contains(.window, expr)) return refuseWindow(planner, rewrite.nameIn(expr), place);
+    if (!contains(.aggregate, expr)) return;
+    const text = "an aggregate function cannot be in {s}";
+    return planner.refuse("42803", rewrite.nameIn(expr), text, .{place});
+}
+
+fn refuseWindow(planner: *Planner, part: ?[]const u8, place: []const u8) PlanError {
+    return planner.refuse("42P20", part, "a window function cannot be in {s}", .{place});
 }
