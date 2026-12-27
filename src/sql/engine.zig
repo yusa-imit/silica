@@ -4113,7 +4113,8 @@ pub const Database = struct {
     }
 
     /// Without a column list, the values are for the columns in their order. Rows can leave out
-    /// the columns that fill themselves.
+    /// the columns that fill themselves. If there are none, they can leave out the last ones, as in
+    /// PostgreSQL.
     fn insertTargetsByPosition(
         self: *Database,
         arena: Allocator,
@@ -4122,19 +4123,22 @@ pub const Database = struct {
         values_count: usize,
     ) EngineError![]const u16 {
         const has_serial_values = values_count >= columns.len;
+        var has_own_values = false;
         var targets: std.ArrayList(u16) = .empty;
         for (columns) |column| {
             const index = column.index orelse return self.computedColumn(column.name);
             const flags = table.columns[index].flags;
+            if (flags.is_generated or flags.autoincrement) has_own_values = true;
             if (flags.is_generated) continue;
             if (flags.autoincrement and !has_serial_values) continue;
             try targets.append(arena, index);
         }
-        if (values_count > targets.items.len) {
+        const count = targets.items.len;
+        if (values_count > count and values_count <= columns.len) {
             const text = "a generated column of \"{s}\" takes no value, name the other columns";
             return self.fail(EngineError.GeneratedColumnViolation, "", text, .{table.name});
         }
-        return targets.items;
+        return if (has_own_values) targets.items else targets.items[0..@min(values_count, count)];
     }
 
     fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {

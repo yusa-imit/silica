@@ -936,13 +936,17 @@ pub const Analyzer = struct {
         }
 
         for (rows) |row| {
+            if (row.len != rows[0].len) {
+                const text = "the rows of VALUES differ in length";
+                return self.addError(.column_count_mismatch, text, .{});
+            }
             self.checkValueCount(table, columns, row.len);
             for (row) |value| self.analyzeExpr(value);
         }
     }
 
     /// A new row has a value for each column that is named. Without names, the columns that fill
-    /// themselves can be left out.
+    /// themselves can be left out, or if there are none, the last ones.
     fn checkValueCount(
         self: *Analyzer,
         table: *const TableInfo,
@@ -952,12 +956,16 @@ pub const Analyzer = struct {
         const wanted = if (columns) |names| names.len else table.columns.len;
         if (count == wanted) return;
         if (columns == null) {
+            if (count > wanted) {
+                const text = "\"{s}\" has {d} columns, and a new row {d} values";
+                return self.addError(.column_count_mismatch, text, .{ table.name, wanted, count });
+            }
             var own_count: usize = 0;
             for (table.columns) |column| {
                 const fills_itself = column.flags.autoincrement or column.flags.is_generated;
                 own_count += @intFromBool(!fills_itself);
             }
-            if (count == own_count) return;
+            if (count == own_count or own_count == wanted) return;
         }
         const text = "a new row needs {d} values, not {d}";
         self.addError(.column_count_mismatch, text, .{ wanted, count });
@@ -2211,7 +2219,7 @@ test "INSERT with wrong column count" {
 
     var analyzer = try parseAndAnalyze(
         allocator,
-        "INSERT INTO users VALUES (1);",
+        "INSERT INTO users VALUES (1, 'a', 2);",
         schema.provider(),
     );
     defer analyzer.deinit();

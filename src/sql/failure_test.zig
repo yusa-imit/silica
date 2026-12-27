@@ -359,9 +359,21 @@ test "a message has the types that do not fit" {
             "id",
         },
         .{
-            "INSERT INTO t VALUES (3)",
+            "INSERT INTO t VALUES (3, 'c', 3, 4)",
             "42601",
-            "a new row needs 3 values, not 1",
+            "\"t\" has 3 columns, and a new row 4 values",
+            null,
+        },
+        .{
+            "INSERT INTO t VALUES (3, 'c', 3), (4, 'd')",
+            "42601",
+            "the rows of VALUES differ in length",
+            null,
+        },
+        .{
+            "INSERT INTO t (id, name) VALUES (3)",
+            "42601",
+            "a new row needs 2 values, not 1",
             null,
         },
         .{
