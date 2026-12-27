@@ -102,6 +102,14 @@ pub const all = [_]Definition{
         .is_reported = true,
     },
     .{
+        .name = "in_hot_standby",
+        .kind = .boolean,
+        .default = "off",
+        .description = "Whether another server of the group is the one that takes changes",
+        .is_fixed = true,
+        .is_reported = true,
+    },
+    .{
         .name = "integer_datetimes",
         .kind = .boolean,
         .default = "on",

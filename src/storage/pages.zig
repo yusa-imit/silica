@@ -21,11 +21,13 @@ const std = @import("std");
 const strata = @import("strata");
 const buffer_pool_mod = @import("buffer_pool.zig");
 const page_mod = @import("page.zig");
+const quorum_mod = @import("quorum.zig");
 
 const Allocator = std.mem.Allocator;
 const BufferPool = buffer_pool_mod.BufferPool;
 const Io = std.Io;
 const PageHeader = page_mod.PageHeader;
+const Quorum = quorum_mod.Quorum;
 const Store = strata.store.Store;
 const Transaction = strata.store.Transaction;
 const assert = std.debug.assert;
@@ -86,6 +88,13 @@ pub const Pages = struct {
     /// How many bytes of a page belong to the caller.
     page_size: u32,
     backing: Backing,
+    /// Set if other servers have the same data.
+    quorum: ?Quorum = null,
+    /// Of the transaction, for `quorum`.
+    quorum_token: u64 = 0,
+    /// Whether what was read here came from the server that leads, or was said to. Then nothing
+    /// older may follow, even if another server leads now.
+    expects_newest: bool = false,
     source: Source = .idle,
     /// Valid while `is_writing`.
     transaction: Transaction = undefined,
@@ -168,9 +177,10 @@ pub const Pages = struct {
             .old_file => |pool| return .{ .id = id, .data = (try pool.fetchPage(id)).data },
             .store => |store| store,
         };
-        const page = if (self.readsTransaction())
-            try self.transaction.read(self.io, id)
-        else switch (self.source) {
+        const page = if (self.readsTransaction()) page: {
+            try self.checkLeading();
+            break :page try self.transaction.read(self.io, id);
+        } else switch (self.source) {
             .lease => |lease| try lease.snapshot.read(self.io, id),
             .transaction => return error.TransactionEnded,
             .idle => page: {
@@ -218,7 +228,16 @@ pub const Pages = struct {
 
     /// The last commit, to be released by the caller.
     pub fn newestLease(self: *Pages) !*Lease {
+        assert(!self.is_writing);
+        try self.awaitNewest();
         return newLease(self, self.backing.store);
+    }
+
+    /// A server that does not lead lets others read too, and is a little behind.
+    fn awaitNewest(self: *Pages) !void {
+        const quorum = self.quorum orelse return;
+        if (quorum.leads()) self.expects_newest = true;
+        if (self.expects_newest) try quorum.awaitNewest();
     }
 
     fn newLease(self: *Pages, store: *Store) !*Lease {
@@ -274,6 +293,14 @@ pub const Pages = struct {
     fn checkWriting(self: *const Pages) !void {
         if (self.backing == .old_file or !self.is_writing) return error.NoTransaction;
         if (self.source == .lease) return error.NoTransaction;
+        try self.checkLeading();
+    }
+
+    /// Otherwise the transaction cannot be committed any more, and what the new leader has changed
+    /// waits for its end.
+    fn checkLeading(self: *const Pages) !void {
+        const quorum = self.quorum orelse return;
+        if (!quorum.leads()) return error.NotLeader;
     }
 
     // ── Adding and freeing ───────────────
@@ -300,7 +327,13 @@ pub const Pages = struct {
     /// for it up to `timeout`, then `Timeout`.
     pub fn begin(self: *Pages, timeout: Io.Timeout) !void {
         assert(!self.is_writing);
+        try self.checkLeading();
         try self.backing.store.begin_write(&self.transaction, self.io, timeout);
+        errdefer self.transaction.rollback(self.io);
+        if (self.quorum) |quorum| {
+            self.quorum_token = try quorum.begin();
+            self.expects_newest = true;
+        }
         self.is_writing = true;
         self.transaction_count += 1;
     }
@@ -316,6 +349,13 @@ pub const Pages = struct {
     /// them is left, and there is no transaction.
     pub fn commit(self: *Pages) !void {
         assert(self.is_writing);
+        if (self.quorum) |quorum| {
+            self.is_writing = false;
+            const outcome = try quorum.commit(&self.transaction, self.quorum_token);
+            // It has read what was there when it began, and nobody else has looked at that.
+            if (outcome == .unchanged) try self.awaitNewest();
+            return;
+        }
         self.transaction.commit(self.io) catch |err| {
             self.rollback();
             return err;

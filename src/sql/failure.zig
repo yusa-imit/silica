@@ -12,7 +12,7 @@ pub const Failure = struct {
 
 pub fn describe(err: anyerror) Failure {
     const failure = describeStatement(err) orelse describeTransaction(err) orelse
-        describeSetting(err) orelse describeClient(err) orelse
+        describeSetting(err) orelse describeClient(err) orelse describeGroup(err) orelse
         Failure{ .sqlstate = "XX000", .message = "internal error" };
     assert(failure.message.len > 0);
     return failure;
@@ -207,6 +207,60 @@ fn describeClient(err: anyerror) ?Failure {
     };
 }
 
+/// The errors of a server that is one of a group (`src/server/group.zig`).
+fn describeGroup(err: anyerror) ?Failure {
+    return switch (err) {
+        error.NotLeader => .{
+            .sqlstate = "57P01",
+            .message = "this server does not lead its group, connect to the one that does",
+        },
+        error.CommitLost => .{
+            .sqlstate = "40001",
+            .message = "another server leads now and does not have the transaction, repeat it",
+        },
+        error.CommitUnknown => .{
+            .sqlstate = "08007",
+            .message = "another server leads now, and may have the transaction or not",
+        },
+        error.TransactionTooLarge => .{
+            .sqlstate = "54000",
+            .message = "the transaction has changed more than raft-log-size allows",
+        },
+        error.NotInGroup => .{
+            .sqlstate = "55000",
+            .message = "the server is not one of a group",
+        },
+        error.InvalidNodes, error.InvalidNumber => .{
+            .sqlstate = "22023",
+            .message = "a server has to be written like this: 4=10.0.0.4:5433",
+        },
+        error.TooManyNodes => .{ .sqlstate = "54000", .message = "the group has no room for more" },
+        error.AddressTaken => .{
+            .sqlstate = "42710",
+            .message = "another server of the group has this address",
+        },
+        error.NumberUsed => .{
+            .sqlstate = "42710",
+            .message = "a new server needs a number that is higher than all before",
+        },
+        error.NodeLeaving => .{ .sqlstate = "55000", .message = "the server is about to go" },
+        error.UnknownNode => .{ .sqlstate = "42704", .message = "the group has no such server" },
+        error.NoMajority => .{
+            .sqlstate = "55000",
+            .message = "without it, most of the servers that stay would not be there",
+        },
+        error.Timeout => .{
+            .sqlstate = "55P03",
+            .message = "another transaction did not end in time",
+        },
+        error.StorageFailed => .{
+            .sqlstate = "58030",
+            .message = "reading or writing the database file failed",
+        },
+        else => null,
+    };
+}
+
 test "an error has the code of PostgreSQL" {
     const expected = [_]struct { anyerror, []const u8 }{
         .{ error.ParseError, "42601" },
@@ -227,6 +281,7 @@ test "an error has the code of PostgreSQL" {
         .{ error.PortalNotFound, "34000" },
         .{ error.PortalDone, "55000" },
         .{ error.ParameterCountMismatch, "07001" },
+        .{ error.CommitUnknown, "08007" },
         .{ error.Unexpected, "XX000" },
     };
     for (expected) |pair| try std.testing.expectEqualStrings(pair[1], describe(pair[0]).sqlstate);

@@ -2234,6 +2234,7 @@ const SystemFunction = enum {
     current_schema,
     current_setting,
     current_user,
+    pg_is_in_recovery,
     set_config,
     txid_current,
     version,
@@ -2266,6 +2267,12 @@ fn systemFunction(
         .current_user, .current_database => .{ .text = try allocator.dupe(u8, "silica") },
         .current_schema => .{ .text = try allocator.dupe(u8, "public") },
         .clock_timestamp => .{ .timestamp = Io.Clock.real.now(io).toMicroseconds() },
+        // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
+        .pg_is_in_recovery => {
+            const evaluator = SubqueryEvaluator.of(catalog) catch return .{ .boolean = false };
+            const is_standby = evaluator.setting_fn(evaluator.ptr, "in_hot_standby").?;
+            return .{ .boolean = std.mem.eql(u8, is_standby, "on") };
+        },
         .txid_current => {
             const transaction = if (catalog) |cat| cat.transaction else 0;
             // A transaction that has changed nothing has no ID.
