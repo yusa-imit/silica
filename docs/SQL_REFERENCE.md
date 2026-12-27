@@ -698,7 +698,7 @@ COMMIT;  -- Only alice committed
 | `INT`, `BIGINT`, `INT8`, `INT4` | 8 bytes | -2^63 to 2^63-1 | Other names of INTEGER |
 | `SMALLINT`, `INT2` | 8 bytes | -2^63 to 2^63-1 | Other names of INTEGER (no size difference) |
 | `REAL` | 8 bytes | IEEE 754 | 64-bit floating point |
-| `DOUBLE PRECISION`, `FLOAT8`, `FLOAT` | 8 bytes | IEEE 754 | Other names of REAL |
+| `DOUBLE PRECISION`, `FLOAT8`, `FLOAT`, `FLOAT4` | 8 bytes | IEEE 754 | Other names of REAL |
 | `NUMERIC(p, s)` | Variable | Exact decimal | Fixed-point (precision, scale) |
 | `DECIMAL(p, s)` | Variable | Exact decimal | Alias for NUMERIC |
 

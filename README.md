@@ -24,7 +24,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Types**: INTEGER (64 bits), REAL, NUMERIC, BOOLEAN, TEXT, VARCHAR, BLOB, DATE, TIME, TIMESTAMP,
   INTERVAL, UUID, JSON, JSONB, TSVECTOR, TSQUERY and arrays.
 - **Constraints**: PRIMARY KEY, UNIQUE, NOT NULL, CHECK, foreign keys with their actions, defaults,
-  generated columns, domains.
+  generated columns.
 - **Schema**: views that can be written to, triggers and functions in SQL, row-level security policies,
   CREATE TABLE AS, and ALTER TABLE for columns, defaults and NOT NULL.
 - **Transactions**: BEGIN, COMMIT, ROLLBACK and savepoints. A commit survives a crash, see
@@ -48,9 +48,10 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `::` casts, `DATE '2026-01-31'` (write `CAST('2026-01-31' AS DATE)`),
-  time zones, temporary tables, sequences, schemas, materialized views, enum types, indexes
-  on an expression or with a WHERE, ADD CONSTRAINT and changing the type of a column, UPDATE with FROM,
-  DELETE with USING, PREPARE, COMMENT, LISTEN, `information_schema` and most of `pg_catalog`.
+  time zones, temporary tables, sequences, schemas, materialized views, columns of an enum type or
+  a domain, `CHAR(n)`, indexes on an expression or with a WHERE, ADD CONSTRAINT and changing the type
+  of a column, UPDATE with FROM, DELETE with USING, PREPARE, COMMENT, LISTEN, `information_schema`
+  and most of `pg_catalog`.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
   what the others did. The server undoes all of them, as PostgreSQL does.
 - **No interface for C** or other languages. They can use the server.

@@ -84,6 +84,48 @@ test "a syntax error has its place" {
     });
 }
 
+test "a type that is not there is named" {
+    const with_zone = "types with a time zone are not supported";
+    const own = " is there, but no column or value can have it yet";
+    try expectFailures(&.{
+        .{
+            "CREATE TABLE n (id INTERGER)",
+            "42704",
+            "type \"INTERGER\" does not exist",
+            "INTERGER)",
+        },
+        .{
+            "ALTER TABLE t ADD COLUMN c \"in teger\" NOT NULL",
+            "42704",
+            "type \"in teger\" does not exist",
+            "\"in teger\" NOT NULL",
+        },
+        .{ "SELECT CAST(1 AS strng)", "42704", "type \"strng\" does not exist", "strng)" },
+        .{ "SELECT CAST(1 AS money)", "0A000", "type money is not supported", "money)" },
+        .{ "CREATE TABLE n (c CHAR(3))", "0A000", "type CHAR is not supported", "CHAR(3))" },
+        .{
+            "CREATE TABLE n (at TIMESTAMPTZ)",
+            "0A000",
+            "type TIMESTAMPTZ is not supported",
+            "TIMESTAMPTZ)",
+        },
+        .{
+            "CREATE TABLE n (at TIMESTAMP WITH TIME ZONE)",
+            "0A000",
+            with_zone,
+            "TIMESTAMP WITH TIME ZONE)",
+        },
+        .{ "CREATE TABLE n (kind e)", "0A000", "type \"e\"" ++ own, "e)" },
+        .{ "SELECT CAST('a' AS d)", "0A000", "type \"d\"" ++ own, "d)" },
+        .{
+            "CREATE TABLE n (id INTEGER, )",
+            "42601",
+            "syntax error at or near \")\": expected something after ','",
+            ")",
+        },
+    });
+}
+
 test "a view is told from a table that does not exist" {
     try expectFailures(&.{
         .{ "TRUNCATE v", "42809", no_table, "v" },

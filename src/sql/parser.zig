@@ -16,7 +16,12 @@ const Failure = failure_mod.Failure;
 pub const ParseError = struct {
     message: []const u8,
     token: Token,
+    sqlstate: *const [5:0]u8 = syntax_error,
 };
+
+const syntax_error = "42601";
+const not_supported = "0A000";
+const no_such_type = "42704";
 
 /// Recursive descent SQL parser.
 /// Produces a typed AST from a token stream. Uses arena allocation for all AST nodes.
@@ -132,6 +137,28 @@ pub const Parser = struct {
         ) catch return error.OutOfMemory;
     }
 
+    /// Give up at a token that is right in PostgreSQL, or at a name that nothing has.
+    fn refuse(
+        self: *Parser,
+        token: Token,
+        sqlstate: *const [5:0]u8,
+        comptime format: []const u8,
+        args: anytype,
+    ) Error {
+        const message = std.fmt.allocPrint(self.alloc(), format, args) catch
+            return error.OutOfMemory;
+        const mistake: ParseError = .{ .message = message, .token = token, .sqlstate = sqlstate };
+        self.errors.append(self.infra_alloc, mistake) catch return error.OutOfMemory;
+        return error.ParseFailed;
+    }
+
+    /// The name that stands for a type and is none that the parser knows, after `ParseFailed`.
+    pub fn unknownType(self: *const Parser) ?[]const u8 {
+        const last = self.errors.last() orelse return null;
+        const is_type = std.mem.eql(u8, last.sqlstate, no_such_type);
+        return if (is_type) self.nameOf(last.token) else null;
+    }
+
     /// What to tell the user after `ParseFailed`. `gpa` owns the message.
     pub fn failure(self: *const Parser, gpa: Allocator) Allocator.Error!Failure {
         // The errors before the last one are from readings of the text that were given up.
@@ -141,10 +168,7 @@ pub const Parser = struct {
         const is_syntax = last.message.len == 0 or
             std.mem.startsWith(u8, last.message, expected_text);
         if (!is_syntax) return .{
-            .sqlstate = if (std.mem.find(u8, last.message, "not supported") != null)
-                "0A000"
-            else
-                "42601",
+            .sqlstate = last.sqlstate,
             .message = try gpa.dupe(u8, last.message),
             .position = position,
         };
@@ -213,15 +237,17 @@ pub const Parser = struct {
     };
 
     /// Expect an identifier or a keyword used as an identifier.
+    /// The name that a token stands for, without its quotes.
+    fn nameOf(self: *const Parser, token: Token) []const u8 {
+        const text = self.lexeme(token);
+        return if (token.type == .quoted_identifier) text[1 .. text.len - 1] else text;
+    }
+
     fn expectIdentifier(self: *Parser) Error![]const u8 {
         const t = self.peek();
         if (t.type == .identifier or t.type == .quoted_identifier) {
             _ = self.advance();
-            const text = self.lexeme(t);
-            if (t.type == .quoted_identifier) {
-                return text[1 .. text.len - 1];
-            }
-            return text;
+            return self.nameOf(t);
         }
         // Allow type keywords as identifiers (common in SQL)
         if (t.type.isKeyword()) {
@@ -307,6 +333,14 @@ pub const Parser = struct {
             return .{ .reset = .{ .parameter = null, .is_discard = true } };
         }
         try self.addError(t, "expected statement");
+        return error.ParseFailed;
+    }
+
+    /// Between the elements of a list in parentheses. After a comma, another one has to come.
+    fn matchComma(self: *Parser) Error!bool {
+        if (!self.match(.comma)) return false;
+        if (!self.check(.right_paren)) return true;
+        try self.addError(self.peek(), "expected something after ','");
         return error.ParseFailed;
     }
 
@@ -1373,8 +1407,7 @@ pub const Parser = struct {
 
         if (self.check(.kw_natural)) {
             const text = "NATURAL JOIN is not supported, name the columns with ON";
-            try self.addError(self.peek(), text);
-            return error.ParseFailed;
+            return self.refuse(self.peek(), not_supported, text, .{});
         }
 
         if (self.match(.kw_inner)) {
@@ -1730,8 +1763,8 @@ pub const Parser = struct {
         }
         if (self.check(.kw_temp) or self.check(.kw_temporary)) {
             // A table that stays would be a surprise
-            try self.addError(self.peek(), "temporary tables are not supported");
-            return error.ParseFailed;
+            const text = "temporary tables are not supported";
+            return self.refuse(self.peek(), not_supported, text, .{});
         }
         if (self.check(.kw_type)) {
             return .{ .create_type = try self.parseCreateType() };
@@ -1805,7 +1838,7 @@ pub const Parser = struct {
             } else {
                 columns.append(a, try self.parseColumnDef()) catch return error.OutOfMemory;
             }
-            if (!self.match(.comma)) break;
+            if (!try self.matchComma()) break;
         }
 
         _ = try self.expect(.right_paren);
@@ -1838,6 +1871,11 @@ pub const Parser = struct {
         const name = try self.expectIdentifier();
 
         const type_name = try self.parseTypeName();
+        // A column can do without a type, but not with a name that is none
+        const has_name = self.check(.identifier) or self.check(.quoted_identifier);
+        if (type_name == null and has_name and !self.checkWord("generated")) {
+            return self.noType("");
+        }
 
         var constraints = std.ArrayListUnmanaged(ast.ColumnConstraint).empty;
         while (self.peekIsColumnConstraint()) {
@@ -1898,8 +1936,14 @@ pub const Parser = struct {
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
     /// none.
     fn parseTypeName(self: *Parser) Error!?ast.TypeName {
+        const start = self.peek();
         const data_type = self.matchDataType() orelse return null;
         if (data_type == .type_array) return .{ .data_type = .type_array };
+        const has_time = data_type == .type_time or data_type == .type_timestamp;
+        if (has_time and self.matchWords(&.{ "with", "time", "zone" })) {
+            const text = "types with a time zone are not supported";
+            return self.refuse(start, not_supported, text, .{});
+        }
 
         var modifier: ast.TypeModifier = .{};
         if (self.check(.left_paren)) modifier = try self.parseTypeModifier(data_type);
@@ -1924,9 +1968,43 @@ pub const Parser = struct {
         .{ "int8", .type_integer },
         .{ "float", .type_real },
         .{ "float8", .type_real },
+        .{ "float4", .type_real },
+        .{ "dec", .type_decimal },
+        .{ "serial4", .type_serial },
+        .{ "smallserial", .type_serial },
+        .{ "serial2", .type_serial },
+        .{ "serial8", .type_bigserial },
         .{ "bool", .type_boolean },
         .{ "bytea", .type_blob },
     });
+
+    /// Types of PostgreSQL that are not there.
+    const missing_types = std.StaticStringMapWithEql(
+        void,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(blk: {
+        const names = "timestamptz timetz char character bpchar nchar name money bit varbit xml " ++
+            "inet cidr macaddr macaddr8 oid regclass jsonpath point line lseg box path polygon " ++
+            "circle int4range int8range numrange daterange tsrange tstzrange void record";
+        var words = std.mem.tokenizeScalar(u8, names, ' ');
+        var pairs: []const struct { []const u8 } = &.{};
+        while (words.next()) |word| pairs = pairs ++ .{.{word}};
+        break :blk pairs;
+    });
+
+    /// What to say where a type has to come and none does.
+    fn noType(self: *Parser, expected: []const u8) Error {
+        const token = self.peek();
+        if (token.type != .identifier and token.type != .quoted_identifier) {
+            try self.addError(token, expected);
+            return error.ParseFailed;
+        }
+        const name = self.nameOf(token);
+        if (missing_types.has(name)) {
+            return self.refuse(token, not_supported, "type {s} is not supported", .{name});
+        }
+        return self.refuse(token, no_such_type, "type \"{s}\" does not exist", .{name});
+    }
 
     fn matchDataType(self: *Parser) ?ast.DataType {
         if (dataTypeOf(self.peek().type)) |data_type| {
@@ -3065,7 +3143,7 @@ pub const Parser = struct {
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const col = try self.expectIdentifier();
                 column_names.append(a, col) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
+                if (!try self.matchComma()) break;
             }
             _ = try self.expect(.right_paren);
         }
@@ -3160,10 +3238,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_domain);
         const name = try self.expectIdentifier();
         _ = try self.expect(.kw_as);
-        const base_type = try self.parseDataType() orelse {
-            try self.addError(self.peek(), "expected data type after AS");
-            return error.ParseFailed;
-        };
+        const base_type = try self.parseDataType() orelse
+            return self.noType("expected data type after AS");
 
         var constraint: ?*const ast.Expr = null;
         if (self.match(.kw_check)) {
@@ -3207,15 +3283,13 @@ pub const Parser = struct {
         var params = std.ArrayListUnmanaged(ast.FunctionParam).empty;
         while (!self.check(.right_paren) and !self.check(.eof)) {
             const param_name = try self.expectIdentifier();
-            const param_type = try self.parseDataType() orelse {
-                try self.addError(self.peek(), "expected data type for parameter");
-                return error.ParseFailed;
-            };
+            const param_type = try self.parseDataType() orelse
+                return self.noType("expected data type for parameter");
             params.append(
                 a,
                 .{ .name = param_name, .data_type = param_type },
             ) catch return error.OutOfMemory;
-            if (!self.match(.comma)) break;
+            if (!try self.matchComma()) break;
         }
         _ = try self.expect(.right_paren);
 
@@ -3259,10 +3333,8 @@ pub const Parser = struct {
 
         // RETURNS SETOF type_name
         if (self.match(.kw_setof)) {
-            const element_type = try self.parseDataType() orelse {
-                try self.addError(self.peek(), "expected data type after SETOF");
-                return error.ParseFailed;
-            };
+            const element_type = try self.parseDataType() orelse
+                return self.noType("expected data type after SETOF");
             return .{ .setof = element_type };
         }
 
@@ -3272,26 +3344,22 @@ pub const Parser = struct {
             var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
             while (!self.check(.right_paren) and !self.check(.eof)) {
                 const col_name = try self.expectIdentifier();
-                const col_type = try self.parseDataType() orelse {
-                    try self.addError(self.peek(), "expected data type for column");
-                    return error.ParseFailed;
-                };
+                const col_type = try self.parseDataType() orelse
+                    return self.noType("expected data type for column");
                 columns.append(a, .{
                     .name = col_name,
                     .data_type = col_type,
                     .constraints = &.{},
                 }) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
+                if (!try self.matchComma()) break;
             }
             _ = try self.expect(.right_paren);
             return .{ .table = columns.toOwnedSlice(a) catch return error.OutOfMemory };
         }
 
         // RETURNS type_name (scalar)
-        const scalar_type = try self.parseDataType() orelse {
-            try self.addError(self.peek(), "expected return type after RETURNS");
-            return error.ParseFailed;
-        };
+        const scalar_type = try self.parseDataType() orelse
+            return self.noType("expected return type after RETURNS");
         return .{ .scalar = scalar_type };
     }
 
@@ -3311,12 +3379,10 @@ pub const Parser = struct {
         var param_types = std.ArrayListUnmanaged(ast.DataType).empty;
         if (self.match(.left_paren)) {
             while (!self.check(.right_paren) and !self.check(.eof)) {
-                const ptype = try self.parseDataType() orelse {
-                    try self.addError(self.peek(), "expected data type");
-                    return error.ParseFailed;
-                };
+                const ptype = try self.parseDataType() orelse
+                    return self.noType("expected data type");
                 param_types.append(a, ptype) catch return error.OutOfMemory;
-                if (!self.match(.comma)) break;
+                if (!try self.matchComma()) break;
             }
             _ = try self.expect(.right_paren);
         }
@@ -4496,10 +4562,8 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
         const expr = try self.parseExpr(0);
         _ = try self.expect(.kw_as);
-        const target = try self.parseTypeName() orelse {
-            try self.addError(self.peek(), "expected type name in CAST");
-            return error.ParseFailed;
-        };
+        const target = try self.parseTypeName() orelse
+            return self.noType("expected type name in CAST");
         _ = try self.expect(.right_paren);
 
         return self.arena.create(ast.Expr, .{ .cast = .{
