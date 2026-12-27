@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prepare` returns the same errors as `exec`, and not `InvalidSql` for all of them.
 - A function that does not exist, a wrong number of arguments and `text + integer` are an error before the
   statement runs. If no row was there to compute, they were passed over.
+- INSERT without a list of columns can leave out the last ones, as in PostgreSQL: they get their defaults. It
+  was an error. A table with a SERIAL or a generated column needs a value for each other column, as before.
 - A view where a table is needed, and a view whose rows cannot be changed, are told as such. They were
   `TableNotFound`, and are `AnalysisError` in Zig.
 

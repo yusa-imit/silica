@@ -44,6 +44,31 @@ test "the SELECT of an INSERT does not see the new rows" {
     try session.expect("SELECT count(*), max(x) FROM n", "8|8");
 }
 
+test "a new row can leave out the last columns" {
+    var session = try Session.init(&.{
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none', n INTEGER)",
+        "CREATE VIEW names AS SELECT id, name FROM f",
+        "INSERT INTO f VALUES (1)",
+        "INSERT INTO f VALUES (2, 'b'), (3, NULL)",
+        "INSERT INTO f SELECT 4",
+        "INSERT INTO names VALUES (5)",
+        "MERGE INTO f USING (SELECT 6 AS i) AS s ON f.id = s.i " ++
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.i)",
+        "CREATE TABLE s (id SERIAL, a INTEGER, b INTEGER)",
+        "INSERT INTO s VALUES (1, 2)",
+    });
+    defer session.deinit();
+    try session.expect(
+        "SELECT * FROM f ORDER BY id",
+        "1|none|NULL;2|b|NULL;3|NULL|NULL;4|none|NULL;5|none|NULL;6|none|NULL",
+    );
+    try session.expectError(error.AnalysisError, "INSERT INTO f SELECT 7, 'g', 7, 7");
+    try session.expectError(error.AnalysisError, "INSERT INTO f VALUES (7), (8, 'h')");
+    // The column that fills itself can be left out here, so one value could mean two columns
+    try session.expect("SELECT * FROM s", "1|1|2");
+    try session.expectError(error.AnalysisError, "INSERT INTO s VALUES (1)");
+}
+
 test "the rows of a SELECT become values of the columns" {
     var session = try Session.init(&.{
         "CREATE TABLE d (day DATE, at TIMESTAMP, n INTEGER, s VARCHAR(3))",

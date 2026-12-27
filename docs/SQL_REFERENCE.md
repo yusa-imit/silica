@@ -177,6 +177,10 @@ VALUES (...)
 RETURNING column1, column2, ...;
 ```
 
+Without a list of columns, the values are for the columns in their order. The last ones can be left out
+and get their defaults. In a table with a SERIAL or a generated column, those are the ones to leave out:
+give a value for each of the others, or name the columns.
+
 The query of `INSERT ... SELECT` runs to its end before the first row is written, so it can read the
 same table. If one of the rows cannot be written, none is.
 
