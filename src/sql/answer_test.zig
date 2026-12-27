@@ -2496,7 +2496,7 @@ test "generate_series steps through numbers and times" {
         },
         .{
             "CAST('2024-03-01' AS DATE), CAST('2024-02-29' AS DATE), '-12 hours'",
-            "2024-03-01 00:00:00;2024-02-29 12:00:00;2024-02-29 00:00:00",
+            "2024-03-01 00:00:00+00;2024-02-29 12:00:00+00;2024-02-29 00:00:00+00",
         },
     };
     var buffer: [256]u8 = undefined;

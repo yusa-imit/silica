@@ -246,6 +246,10 @@ pub const Dump = struct {
                 if (modifier.precision == 0) return;
                 try self.out.print("({d}, {d})", .{ modifier.precision, modifier.scale });
             },
+            .time, .timestamp, .timestamptz, .interval => {
+                try self.writeUpper(@tagName(column_type));
+                if (modifier.precision > 0) try self.out.print("({d})", .{modifier.scale});
+            },
             .untyped => unreachable,
             else => try self.writeUpper(@tagName(column_type)),
         }
@@ -835,9 +839,15 @@ test "a dump makes values of all types again" {
         \\INSERT INTO limits VALUES ('abcde', 12345678.9, '{1,NULL,-3}', '{abc,"a,b"}',
         \\  '{"NULL",NULL,"","a\"b"}', ARRAY[1, 2]);
         \\INSERT INTO limits (f) VALUES (ARRAY['1', '2']), ('{}');
+        \\CREATE TABLE times (z TIMESTAMPTZ, a TIMESTAMPTZ(0), b TIMESTAMP(3), c TIME(6),
+        \\  d INTERVAL(1), e TIMESTAMPTZ(2)[]);
+        \\INSERT INTO times VALUES ('2024-02-29 08:59:59.123456+09', '1999-12-31 23:59:59.5',
+        \\  '0044-03-15 10:00:00.0004 BC', '10:00:00.5', '1 day 00:00:01.25',
+        \\  '{"2024-01-01 00:00:00.126",NULL}');
         \\CREATE TABLE anything (x);
         \\INSERT INTO anything VALUES (1), (1.5), ('1'), (NULL), (X'01'), (FALSE),
         \\  (ARRAY['a', 'b']), (CAST('2024-01-31' AS DATE)),
+        \\  (CAST('2024-01-31 10:00+09' AS TIMESTAMPTZ)),
         \\  (CAST('1.50' AS NUMERIC)), (CAST('1 day' AS INTERVAL)),
         \\  (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)),
         \\  (CAST(-9223372036854775808 AS INTEGER));

@@ -1110,8 +1110,8 @@ const Typing = struct {
             .second => if (types.len > 1) types[1] else untyped,
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
             .truncated => {
-                const is_duration = types.len > 1 and isDuration(types[1].column_type);
-                return plain(if (is_duration) .interval else .timestamp);
+                const time = if (types.len > 1) types[1].column_type else .untyped;
+                return plain(if (isDuration(time)) .interval else instantOf(time));
             },
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
@@ -1166,11 +1166,28 @@ fn common(a: Target, b: Target) Target {
             if (a.column_type == wider or b.column_type == wider) return plain(wider);
         }
     }
-    const is_moment = a.column_type == .date or a.column_type == .timestamp;
-    if (is_moment and (b.column_type == .date or b.column_type == .timestamp)) {
-        return plain(.timestamp);
+    if (isMoment(a.column_type) and isMoment(b.column_type)) {
+        const has_zone = a.column_type == .timestamptz or b.column_type == .timestamptz;
+        return plain(if (has_zone) .timestamptz else .timestamp);
     }
     return a;
+}
+
+fn isMoment(column_type: ColumnType) bool {
+    return switch (column_type) {
+        .date, .timestamp, .timestamptz => true,
+        else => false,
+    };
+}
+
+/// What a function that has a TIMESTAMP and a TIMESTAMPTZ gives for a type. As in PostgreSQL, a
+/// DATE is the second one there. A text of the statement is the first one, where PostgreSQL wants a
+/// CAST.
+fn instantOf(column_type: ColumnType) ColumnType {
+    return switch (column_type) {
+        .date, .timestamptz => .timestamptz,
+        else => .timestamp,
+    };
 }
 
 fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
@@ -1197,7 +1214,7 @@ fn sumType(left: ColumnType, right: ColumnType) ?Target {
             .time, .interval => plain(.timestamp),
             else => null,
         },
-        .timestamp => plain(.timestamp),
+        .timestamp, .timestamptz => plain(left),
         // Beside a text of the statement, which is an interval then.
         .time => if (right == .interval or right == .untyped) plain(.time) else null,
         .interval => if (right == .interval or right == .untyped) plain(.interval) else null,
@@ -1210,20 +1227,20 @@ fn differenceType(left: ColumnType, right: ColumnType) Target {
         .date => switch (right) {
             .date, .untyped => plain(.integer),
             .integer => plain(.date),
-            .timestamp => plain(.interval),
+            .timestamp, .timestamptz => plain(.interval),
             .time, .interval => plain(.timestamp),
             else => untyped,
         },
-        .timestamp => switch (right) {
-            .date, .timestamp, .untyped => plain(.interval),
-            .time, .interval => plain(.timestamp),
+        .timestamp, .timestamptz => switch (right) {
+            .date, .timestamp, .timestamptz, .untyped => plain(.interval),
+            .time, .interval => plain(left),
             else => untyped,
         },
         .time => if (right == .interval) plain(.time) else plain(.interval),
         .interval => plain(.interval),
         else => switch (right) {
             .date => plain(.integer),
-            .timestamp, .time, .interval => plain(.interval),
+            .timestamp, .timestamptz, .time, .interval => plain(.interval),
             else => untyped,
         },
     };
@@ -1236,8 +1253,7 @@ fn isDuration(column_type: ColumnType) bool {
 fn seriesType(arguments: []const Target) Target {
     var target = untyped;
     for (arguments) |argument| target = common(target, withoutLimits(argument));
-    const is_time = target.column_type == .date or target.column_type == .timestamp;
-    return if (is_time) plain(.timestamp) else target;
+    return if (isMoment(target.column_type)) plain(instantOf(target.column_type)) else target;
 }
 
 fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) Target {
@@ -1404,19 +1420,20 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "upper", gives(.text) },
     // Dates and times
     .{ "age", gives(.interval) },
-    .{ "clock_timestamp", gives(.timestamp) },
+    .{ "clock_timestamp", gives(.timestamptz) },
     .{ "current_date", gives(.date) },
     .{ "current_time", gives(.time) },
-    .{ "current_timestamp", gives(.timestamp) },
+    .{ "current_timestamp", gives(.timestamptz) },
     .{ "date_part", gives(.real) },
     .{ "date_trunc", .truncated },
     .{ "extract", gives(.numeric) },
+    .{ "localtimestamp", gives(.timestamp) },
     .{ "make_date", gives(.date) },
     .{ "make_time", gives(.time) },
     .{ "make_timestamp", gives(.timestamp) },
-    .{ "now", gives(.timestamp) },
+    .{ "now", gives(.timestamptz) },
     .{ "to_date", gives(.date) },
-    .{ "to_timestamp", gives(.timestamp) },
+    .{ "to_timestamp", gives(.timestamptz) },
     // Arrays
     .{ "array_append", .first },
     .{ "array_cat", .first },

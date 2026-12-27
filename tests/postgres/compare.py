@@ -70,6 +70,7 @@ def ask_postgres(psql, statements):
     lines = [
         "\\set VERBOSITY verbose",
         "SET client_min_messages = error;",
+        "SET timezone = 'UTC';",
         "SET statement_timeout = '10s';",
         "DROP SCHEMA public CASCADE;",
         "CREATE SCHEMA public;",

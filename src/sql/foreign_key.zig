@@ -192,7 +192,8 @@ fn canName(child: *const ColumnInfo, parent: *const ColumnInfo) bool {
     return switch (parent.column_type) {
         .numeric => child.column_type == .integer,
         .real => child.column_type == .integer or child.column_type == .numeric,
-        .timestamp => child.column_type == .date,
+        .timestamp => child.column_type == .date or child.column_type == .timestamptz,
+        .timestamptz => child.column_type == .date or child.column_type == .timestamp,
         else => false,
     };
 }

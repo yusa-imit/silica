@@ -371,37 +371,43 @@ test "to_timestamp reads times" {
     try expectCases(&.{
         .{
             "to_timestamp('2024-05-15T10:20:30.5', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS')",
-            "2024-05-15 10:20:30.5",
+            "2024-05-15 10:20:30.5+00",
         },
         .{
             "to_timestamp('2024-05-15 10:20:30.05', 'YYYY-MM-DD HH24:MI:SS.MS')",
-            "2024-05-15 10:20:30.05",
+            "2024-05-15 10:20:30.05+00",
         },
         .{
             "to_timestamp('2024-05-15 10:20:30.123456', 'YYYY-MM-DD HH24:MI:SS.US')",
-            "2024-05-15 10:20:30.123456",
+            "2024-05-15 10:20:30.123456+00",
         },
         .{
             "to_timestamp('2024-05-15 10:20:30.12', 'YYYY-MM-DD HH24:MI:SS.FF3')",
-            "2024-05-15 10:20:30.12",
+            "2024-05-15 10:20:30.12+00",
         },
-        .{ "to_timestamp('2024-05-15 01:20 PM', 'YYYY-MM-DD HH12:MI AM')", "2024-05-15 13:20:00" },
+        .{
+            "to_timestamp('2024-05-15 01:20 PM', 'YYYY-MM-DD HH12:MI AM')",
+            "2024-05-15 13:20:00+00",
+        },
         .{
             "to_timestamp('2024-05-15 12:20 a.m.', 'YYYY-MM-DD HH:MI P.M.')",
-            "2024-05-15 00:20:00",
+            "2024-05-15 00:20:00+00",
         },
         .{ "to_timestamp('2024-05-15 13:20 PM', 'YYYY-MM-DD HH12:MI AM')", error.ValueOutOfRange },
         .{ "to_timestamp('2024-05-15 24:20', 'YYYY-MM-DD HH24:MI')", error.ValueOutOfRange },
         .{ "to_timestamp('2024-05-15 10:60', 'YYYY-MM-DD HH24:MI')", error.ValueOutOfRange },
-        .{ "to_timestamp('2024-05-15 40000', 'YYYY-MM-DD SSSS')", "2024-05-15 11:06:40" },
+        .{ "to_timestamp('2024-05-15 40000', 'YYYY-MM-DD SSSS')", "2024-05-15 11:06:40+00" },
         .{
             "to_timestamp('2024-05-15 10:20 +09:30', 'YYYY-MM-DD HH24:MI TZH:TZM')",
-            "2024-05-15 00:50:00",
+            "2024-05-15 00:50:00+00",
         },
-        .{ "to_timestamp('2024-05-15 10:20-05', 'YYYY-MM-DD HH24:MITZH')", "2024-05-15 15:20:00" },
+        .{
+            "to_timestamp('2024-05-15 10:20-05', 'YYYY-MM-DD HH24:MITZH')",
+            "2024-05-15 15:20:00+00",
+        },
         .{ "to_timestamp('2024-05-15 UTC', 'YYYY-MM-DD TZ')", error.InvalidArgument },
-        .{ "to_timestamp(1700000000.123456)", "2023-11-14 22:13:20.123456" },
-        .{ "to_timestamp(-1.5)", "1969-12-31 23:59:58.5" },
+        .{ "to_timestamp(1700000000.123456)", "2023-11-14 22:13:20.123456+00" },
+        .{ "to_timestamp(-1.5)", "1969-12-31 23:59:58.5+00" },
         .{ "to_timestamp(NULL)", "NULL" },
     });
 }

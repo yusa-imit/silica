@@ -82,7 +82,6 @@ const dateToDays = cast.dateToDays;
 const daysToDate = cast.daysToDate;
 pub const formatDate = cast.formatDate;
 pub const formatTime = cast.formatTime;
-pub const formatTimestamp = cast.formatTimestamp;
 pub const formatInterval = cast.formatInterval;
 pub const formatNumeric = cast.formatNumeric;
 pub const formatUuid = cast.formatUuid;
@@ -603,6 +602,7 @@ pub const Value = union(enum) {
     date: i32, // days since epoch (1970-01-01)
     time: i64, // microseconds since midnight
     timestamp: i64, // microseconds since epoch
+    timestamptz: i64, // the same, in UTC
     interval: Interval, // composite: months + days + microseconds
     numeric: Numeric, // fixed-point decimal
     uuid: [16]u8, // 128-bit UUID
@@ -664,7 +664,7 @@ pub const Value = union(enum) {
             },
             .date => |av| switch (b) {
                 .date => |bv| std.math.order(av, bv),
-                .timestamp => |bv| {
+                .timestamp, .timestamptz => |bv| {
                     // Convert date to timestamp (midnight) and compare
                     const a_ts = @as(i128, av) * MICROS_PER_DAY;
                     return std.math.order(a_ts, bv);
@@ -675,8 +675,8 @@ pub const Value = union(enum) {
                 .time => |bv| std.math.order(av, bv),
                 else => .lt, // time < text/blob/bool
             },
-            .timestamp => |av| switch (b) {
-                .timestamp => |bv| std.math.order(av, bv),
+            .timestamp, .timestamptz => |av| switch (b) {
+                .timestamp, .timestamptz => |bv| std.math.order(av, bv),
                 .date => |bv| {
                     // Convert date to timestamp (midnight) and compare
                     const b_ts = @as(i128, bv) * MICROS_PER_DAY;
@@ -743,7 +743,7 @@ pub const Value = union(enum) {
             .boolean => |v| if (v) @as(i64, 1) else 0,
             .text => |v| std.fmt.parseInt(i64, v, 10) catch null,
             .date => |v| @as(i64, v), // days as integer
-            .time, .timestamp => |v| v, // microseconds as integer
+            .time, .timestamp, .timestamptz => |v| v, // microseconds as integer
             .interval => |v| v.micros, // total microseconds component
             .numeric => |v| {
                 const whole = numeric_math.rounded(v, 0, .toward_zero) catch return null;
@@ -761,7 +761,7 @@ pub const Value = union(enum) {
             .boolean => |v| if (v) @as(f64, 1.0) else 0.0,
             .text => |v| std.fmt.parseFloat(f64, v) catch null,
             .date => |v| @floatFromInt(v),
-            .time, .timestamp => |v| @floatFromInt(v),
+            .time, .timestamp, .timestamptz => |v| @floatFromInt(v),
             .interval => |v| @floatFromInt(v.micros),
             .numeric => |v| cast.realOfNumeric(v),
             else => null,
@@ -946,7 +946,7 @@ fn serializedValueSize(v: Value) usize {
         .boolean => s += 1,
         .date => s += 4,
         .time => s += 8,
-        .timestamp => s += 8,
+        .timestamp, .timestamptz => s += 8,
         .interval => s += 16,
         .numeric => s += 17,
         .uuid => s += 16,
@@ -1010,8 +1010,8 @@ fn serializeValue(buf: []u8, start: usize, v: Value) usize {
             std.mem.writeInt(i64, buf[pos..][0..8], t, .little);
             pos += 8;
         },
-        .timestamp => |ts| {
-            buf[pos] = 0x08;
+        .timestamp, .timestamptz => |ts| {
+            buf[pos] = if (v == .timestamp) 0x08 else 0x13;
             pos += 1;
             std.mem.writeInt(i64, buf[pos..][0..8], ts, .little);
             pos += 8;
@@ -1145,15 +1145,14 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
             const val = std.mem.readInt(i32, data[pos..][0..4], .little);
             return .{ .value = .{ .date = val }, .bytes_read = pos + 4 - start };
         },
-        0x07 => { // time
+        0x07, 0x08, 0x13 => {
             if (pos + 8 > data.len) return error.InvalidRowData;
-            const val = std.mem.readInt(i64, data[pos..][0..8], .little);
-            return .{ .value = .{ .time = val }, .bytes_read = pos + 8 - start };
-        },
-        0x08 => { // timestamp
-            if (pos + 8 > data.len) return error.InvalidRowData;
-            const val = std.mem.readInt(i64, data[pos..][0..8], .little);
-            return .{ .value = .{ .timestamp = val }, .bytes_read = pos + 8 - start };
+            const micros = std.mem.readInt(i64, data[pos..][0..8], .little);
+            return .{ .value = switch (tag) {
+                0x07 => .{ .time = micros },
+                0x08 => .{ .timestamp = micros },
+                else => .{ .timestamptz = micros },
+            }, .bytes_read = pos + 8 - start };
         },
         0x09 => { // interval
             if (pos + 16 > data.len) return error.InvalidRowData;
@@ -2227,6 +2226,18 @@ fn transactionTime(io: Io, catalog: ?*const Catalog) i64 {
     return time orelse Io.Clock.real.now(io).toMicroseconds();
 }
 
+/// The functions that give this time, by their type.
+const clock_functions = std.StaticStringMapWithEql(
+    cast.ColumnType,
+    std.ascii.eqlIgnoreCase,
+).initComptime(.{
+    .{ "current_date", .date },
+    .{ "current_time", .time },
+    .{ "current_timestamp", .timestamptz },
+    .{ "localtimestamp", .timestamp },
+    .{ "now", .timestamptz },
+});
+
 /// The functions that tell about the server and the session.
 const SystemFunction = enum {
     clock_timestamp,
@@ -2266,7 +2277,7 @@ fn systemFunction(
         .version => .{ .text = try allocator.dupe(u8, version_text) },
         .current_user, .current_database => .{ .text = try allocator.dupe(u8, "silica") },
         .current_schema => .{ .text = try allocator.dupe(u8, "public") },
-        .clock_timestamp => .{ .timestamp = Io.Clock.real.now(io).toMicroseconds() },
+        .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
         .pg_is_in_recovery => {
             const evaluator = SubqueryEvaluator.of(catalog) catch return .{ .boolean = false };
@@ -2353,6 +2364,7 @@ const special_functions = names: {
         "pg_table_size",     "pg_total_relation_size", "pg_database_size", "to_tsvector",
         "gen_random_uuid",   "to_tsquery",             "ts_rank",          "ts_rank_cd",
         "ts_headline",       "row_to_json",            "row_to_jsonb",     "random",
+        "localtimestamp",
     };
     var pairs: [names.len]struct { []const u8 } = undefined;
     for (&pairs, names) |*pair, name| pair.* = .{name};
@@ -2479,6 +2491,7 @@ fn evalBuiltin(
             .date => "date",
             .time => "time",
             .timestamp => "timestamp",
+            .timestamptz => "timestamptz",
             .interval => "interval",
             .numeric => "numeric",
             .uuid => "uuid",
@@ -2492,17 +2505,10 @@ fn evalBuiltin(
         return Value{ .text = allocator.dupe(u8, type_name) catch return EvalError.OutOfMemory };
     }
 
-    // Temporal functions
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_date")) {
-        return .{ .date = cast.daysOf(transactionTime(io, catalog)) };
-    }
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_time")) {
-        return .{ .time = @mod(transactionTime(io, catalog), MICROS_PER_DAY) };
-    }
-    if (std.ascii.eqlIgnoreCase(fc.name, "current_timestamp") or
-        std.ascii.eqlIgnoreCase(fc.name, "now"))
-    {
-        return .{ .timestamp = transactionTime(io, catalog) };
+    if (clock_functions.get(fc.name)) |column_type| {
+        if (fc.args.len != 0) return error.TypeError;
+        const now: Value = .{ .timestamptz = transactionTime(io, catalog) };
+        return cast.cast(allocator, now, .{ .column_type = column_type }, .explicit);
     }
 
     if (std.ascii.eqlIgnoreCase(fc.name, "num_nulls")) {
@@ -5030,8 +5036,7 @@ fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
             const micros = @as(i64, days) *% MICROS_PER_DAY;
             hasher.update(std.mem.asBytes(&micros));
         },
-        .timestamp => |micros| hasher.update(std.mem.asBytes(&micros)),
-        .time => |micros| hasher.update(std.mem.asBytes(&micros)),
+        .time, .timestamp, .timestamptz => |micros| hasher.update(std.mem.asBytes(&micros)),
         .interval => |interval| {
             const micros = intervalMicros(interval); // '1 day' is equal to '24:00:00'.
             hasher.update(std.mem.asBytes(&micros));
@@ -11197,12 +11202,12 @@ pub const StatActivityScanOp = struct {
         row_values[5] = .{ .text = activity.state };
 
         if (activity.query_start) |qs| {
-            row_values[6] = .{ .timestamp = qs };
+            row_values[6] = .{ .timestamptz = qs };
         } else {
             row_values[6] = .null_value;
         }
 
-        row_values[7] = .{ .timestamp = activity.state_change };
+        row_values[7] = .{ .timestamptz = activity.state_change };
 
         return Row{
             .values = row_values,
@@ -14330,10 +14335,10 @@ test "to_timestamp parses ISO datetime string" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .timestamp);
+    try std.testing.expect(result == .timestamptz);
     // Verify it matches the expected timestamp
     const expected_ts = parseTimestampString("2024-01-15 10:30:00").?;
-    try std.testing.expectEqual(expected_ts, result.timestamp);
+    try std.testing.expectEqual(expected_ts, result.timestamptz);
 }
 
 test "to_timestamp parses date with different format" {
@@ -14348,10 +14353,10 @@ test "to_timestamp parses date with different format" {
 
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
-    try std.testing.expect(result == .timestamp);
+    try std.testing.expect(result == .timestamptz);
     // Expected timestamp for 2024-01-15 00:00:00
     const expected_ts = parseTimestampString("2024-01-15 00:00:00").?;
-    try std.testing.expectEqual(expected_ts, result.timestamp);
+    try std.testing.expectEqual(expected_ts, result.timestamptz);
 }
 
 test "to_timestamp with NULL text returns NULL" {
@@ -17228,8 +17233,8 @@ test "clock_timestamp() returns timestamp value (not null)" {
     const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
     defer result.free(allocator);
 
-    try std.testing.expect(result == .timestamp);
-    try std.testing.expect(result.timestamp > 0);
+    try std.testing.expect(result == .timestamptz);
+    try std.testing.expect(result.timestamptz > 0);
 }
 
 test "txid_current() with null catalog returns fallback stub value 1" {

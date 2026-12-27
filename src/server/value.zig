@@ -85,6 +85,7 @@ pub fn oidOf(target: Target) i32 {
         .date => oid.date,
         .time => oid.time,
         .timestamp => oid.timestamp,
+        .timestamptz => oid.timestamptz,
         .interval => oid.interval,
         .numeric => oid.numeric,
         .uuid => oid.uuid,
@@ -114,7 +115,8 @@ pub fn typeOf(type_oid: i32) Target {
         oid.text, oid.varchar, oid.bpchar, oid.name => .text,
         oid.date => .date,
         oid.time => .time,
-        oid.timestamp, oid.timestamptz => .timestamp,
+        oid.timestamp => .timestamp,
+        oid.timestamptz => .timestamptz,
         oid.interval => .interval,
         oid.numeric => .numeric,
         oid.uuid => .uuid,
@@ -204,7 +206,7 @@ fn writeBinary(
             try writer.writeInt(i32, since_2000, .big);
         },
         .time => |micros| try writer.writeInt(i64, micros, .big),
-        .timestamp => |micros| {
+        .timestamp, .timestamptz => |micros| {
             const since_2000 = std.math.sub(i64, micros, micros_to_2000) catch
                 return error.ValueOutOfRange;
             try writer.writeInt(i64, since_2000, .big);
@@ -302,39 +304,8 @@ pub fn decode(arena: Allocator, bytes: []const u8, type_oid: i32, format: Format
     const target = typeOf(type_oid);
     return switch (target.column_type) {
         .text, .untyped => .{ .text = try checkedText(bytes) },
-        .timestamp => if (type_oid == oid.timestamptz)
-            .{ .timestamp = try readTimestampWithZone(bytes) }
-        else
-            cast.cast(arena, .{ .text = bytes }, target, .explicit),
         else => cast.cast(arena, .{ .text = bytes }, target, .explicit),
     };
-}
-
-/// `2024-01-02 03:04:05.6+07:30` as the time in UTC, which is the zone of all timestamps here.
-fn readTimestampWithZone(text: []const u8) Error!i64 {
-    const trimmed = std.mem.trim(u8, text, " ");
-    // The signs in the date come before its end.
-    const date_len = "2000-01-01".len;
-    if (trimmed.len <= date_len) return cast.toTimestamp(.{ .text = trimmed });
-    if (std.mem.endsWith(u8, trimmed, "Z")) {
-        return cast.toTimestamp(.{ .text = trimmed[0 .. trimmed.len - 1] });
-    }
-    const sign_at = std.mem.findAnyPos(u8, trimmed, date_len, "+-") orelse
-        return cast.toTimestamp(.{ .text = trimmed });
-    const local = try cast.toTimestamp(.{ .text = trimmed[0..sign_at] });
-
-    var offset_s: i64 = 0;
-    var parts = std.mem.splitScalar(u8, trimmed[sign_at + 1 ..], ':');
-    for ([_]i64{ 60 * 60, 60, 1 }) |unit_s| {
-        const part = parts.next() orelse break;
-        if (part.len != 2) return error.InvalidValue;
-        const number = std.fmt.parseInt(u8, part, 10) catch return error.InvalidValue;
-        if (number >= 60) return error.InvalidValue;
-        offset_s += number * unit_s;
-    }
-    if (parts.next() != null) return error.InvalidValue;
-    const offset = offset_s * 1_000_000;
-    return if (trimmed[sign_at] == '+') local - offset else local + offset;
 }
 
 fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
@@ -380,7 +351,8 @@ fn readBinary(arena: Allocator, bytes: []const u8, type_oid: i32) Error!Value {
             const micros = std.math.add(i64, since_2000, micros_to_2000) catch
                 return error.ValueOutOfRange;
             if (micros < cast.day_first * micros_per_day) return error.ValueOutOfRange;
-            return .{ .timestamp = micros };
+            if (type_oid == oid.timestamp) return .{ .timestamp = micros };
+            return .{ .timestamptz = micros };
         },
         oid.interval => {
             if (bytes.len != 16) return invalid;

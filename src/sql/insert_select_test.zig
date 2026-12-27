@@ -145,7 +145,7 @@ test "PostgreSQL's names of the types" {
     try session.run("CREATE TABLE o (a SMALLINT, b TIMESTAMP WITHOUT TIME ZONE, c INT2)");
     try session.run("INSERT INTO o VALUES (3, '2024-01-01 10:00', 4)");
     try session.expect("SELECT * FROM o", "3|2024-01-01 10:00:00|4");
-    try session.expectError(error.ParseError, "CREATE TABLE m (a TIMESTAMP WITH TIME ZONE)");
+    try session.expectError(error.ParseError, "CREATE TABLE m (a TIME WITH TIME ZONE)");
     try session.expectError(error.ParseError, "CREATE TABLE m (a DOUBLE)");
     try session.expectError(error.ParseError, "CREATE TABLE m (a CHARACTER VARIED)");
     // They are no keywords.

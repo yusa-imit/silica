@@ -37,6 +37,7 @@ pub fn format(gpa: Allocator, value: Value, template_text: []const u8) Error!Val
         .gpa = gpa,
         .parts = if (interval) |span| .ofInterval(span) else .ofTimestamp(timestamp),
         .days = if (interval == null) cast.daysOf(timestamp) else null,
+        .zone_name = if (value == .timestamp) "" else "UTC",
     };
     errdefer writer.text.deinit(gpa);
     var template: Template = .{ .text = template_text };
@@ -52,6 +53,8 @@ const Writer = struct {
     parts: Parts,
     /// The day of a time. An interval has none, and patterns that ask for it are errors.
     days: ?i32,
+    /// As in PostgreSQL, a TIMESTAMP has no zone, and a DATE is a TIMESTAMPTZ here.
+    zone_name: []const u8,
     text: std.ArrayList(u8) = .empty,
 
     fn append(self: *Writer, field: Field) Error!void {
@@ -73,8 +76,7 @@ const Writer = struct {
             .roman_month => {
                 try self.appendName(roman_months[@intCast(parts.month - 1)], 4, field);
             },
-            // All times are in UTC here. PostgreSQL has no name for the zone of a TIMESTAMP.
-            .zone_name => try self.appendStyled("UTC", style),
+            .zone_name => try self.appendStyled(self.zone_name, style),
             .zone_offset => {
                 try self.text.appendSlice(self.gpa, if (field.has_fill) "+00" else "+0");
             },

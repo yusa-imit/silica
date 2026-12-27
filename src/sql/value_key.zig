@@ -33,7 +33,7 @@ pub fn append(gpa: Allocator, key: *std.ArrayList(u8), value: Value) Allocator.E
         .real => |real| try appendInteger(gpa, key, orderedBits(real)),
         .boolean => |is_true| try key.append(gpa, @intFromBool(is_true)),
         .date => |days| try appendInteger(gpa, key, days),
-        .time, .timestamp => |micros| try appendInteger(gpa, key, micros),
+        .time, .timestamp, .timestamptz => |micros| try appendInteger(gpa, key, micros),
         .interval => |duration| try appendInteger(gpa, key, executor.intervalMicros(duration)),
         .uuid => |uuid| try key.appendSlice(gpa, &uuid),
         .text, .blob, .tsvector, .tsquery, .json => |bytes| try appendBytes(gpa, key, bytes),

@@ -10,6 +10,7 @@
 //! Two sessions inside one process are not enough. Silica keeps some state per process, and a
 //! test that opens a file twice in a row can pass although a second program would find it broken.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const silica = @import("silica");
 const Database = silica.engine.Database;
@@ -41,10 +42,13 @@ pub fn main(init: std.process.Init) !void {
     const script =
         try Io.Dir.cwd().readFileAlloc(io, args[2], init.arena.allocator(), .unlimited);
 
-    var db = try Database.open(io, init.gpa, args[1], options);
+    // As the shell. The allocator that finds mistakes keeps the memory between the rows of a large
+    // result, until Linux has no room for another mapping.
+    const gpa = if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
+    var db = try Database.open(io, gpa, args[1], options);
     var statements = std.mem.tokenizeScalar(u8, script, '\n');
     while (statements.next()) |sql| {
-        try execute(&db, init.gpa, sql, &stdout.interface);
+        try execute(&db, gpa, sql, &stdout.interface);
         try stdout.interface.flush();
     }
 

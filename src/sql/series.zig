@@ -30,7 +30,10 @@ pub const Series = struct {
             return .{ .stop = .null_value, .step = .null_value, .is_down = false, .value = null };
         }
         const is_time = isMoment(start) or isMoment(stop);
-        const type_of_values = if (is_time) .timestamp else try numberType(&.{ start, stop, by });
+        const type_of_values = if (is_time)
+            momentType(start, stop)
+        else
+            try numberType(&.{ start, stop, by });
         const values: cast.Target = .{ .column_type = type_of_values };
         const steps: cast.Target = if (is_time) .{ .column_type = .interval } else values;
         const zero: Value = if (is_time) .{ .text = "0 days" } else .{ .integer = 0 };
@@ -65,11 +68,18 @@ pub const Series = struct {
 };
 
 fn isMoment(value: Value) bool {
-    return value == .date or value == .timestamp;
+    return value == .date or value == .timestamp or value == .timestamptz;
+}
+
+/// Dates make a series of TIMESTAMPTZ, as in PostgreSQL.
+fn momentType(start: Value, stop: Value) cast.ColumnType {
+    const has_zone = start == .timestamptz or stop == .timestamptz;
+    const has_none = start == .timestamp or stop == .timestamp;
+    return if (has_none and !has_zone) .timestamp else .timestamptz;
 }
 
 /// The widest type of the numbers.
-fn numberType(values: []const Value) Error!@FieldType(cast.Target, "column_type") {
+fn numberType(values: []const Value) Error!cast.ColumnType {
     assert(values.len > 0);
     var has_numeric = false;
     var has_real = false;

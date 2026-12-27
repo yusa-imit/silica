@@ -1937,16 +1937,14 @@ pub const Parser = struct {
     /// none.
     fn parseTypeName(self: *Parser) Error!?ast.TypeName {
         const start = self.peek();
-        const data_type = self.matchDataType() orelse return null;
+        var data_type = self.matchDataType() orelse return null;
         if (data_type == .type_array) return .{ .data_type = .type_array };
-        const has_time = data_type == .type_time or data_type == .type_timestamp;
-        if (has_time and self.matchWords(&.{ "with", "time", "zone" })) {
-            const text = "types with a time zone are not supported";
-            return self.refuse(start, not_supported, text, .{});
-        }
 
         var modifier: ast.TypeModifier = .{};
         if (self.check(.left_paren)) modifier = try self.parseTypeModifier(data_type);
+        if (start.type == .kw_time or start.type == .kw_timestamp) {
+            data_type = try self.parseTimeZone(start, data_type);
+        }
         const is_array = self.match(.left_bracket);
         if (is_array) _ = try self.expect(.right_bracket);
         if (!is_array and !self.match(.kw_array)) {
@@ -1954,6 +1952,14 @@ pub const Parser = struct {
         }
         modifier.element = data_type;
         return .{ .data_type = .type_array, .modifier = modifier };
+    }
+
+    /// What can stand after `TIME(3)` and `TIMESTAMP(3)`.
+    fn parseTimeZone(self: *Parser, start: Token, data_type: ast.DataType) Error!ast.DataType {
+        if (self.matchWords(&.{ "without", "time", "zone" })) return data_type;
+        if (!self.matchWords(&.{ "with", "time", "zone" })) return data_type;
+        if (data_type == .type_timestamp) return .type_timestamptz;
+        return self.refuse(start, not_supported, "TIME WITH TIME ZONE is not supported", .{});
     }
 
     /// The names that PostgreSQL has for the same types.
@@ -1976,6 +1982,7 @@ pub const Parser = struct {
         .{ "serial8", .type_bigserial },
         .{ "bool", .type_boolean },
         .{ "bytea", .type_blob },
+        .{ "timestamptz", .type_timestamptz },
     });
 
     /// Types of PostgreSQL that are not there.
@@ -1983,9 +1990,9 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timestamptz timetz char character bpchar nchar name money bit varbit xml " ++
-            "inet cidr macaddr macaddr8 oid regclass jsonpath point line lseg box path polygon " ++
-            "circle int4range int8range numrange daterange tsrange tstzrange void record";
+        const names = "timetz char character bpchar nchar name money bit varbit xml inet cidr " ++
+            "macaddr macaddr8 oid regclass jsonpath point line lseg box path polygon circle " ++
+            "int4range int8range numrange daterange tsrange tstzrange void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
         while (words.next()) |word| pairs = pairs ++ .{.{word}};
@@ -2009,8 +2016,6 @@ pub const Parser = struct {
     fn matchDataType(self: *Parser) ?ast.DataType {
         if (dataTypeOf(self.peek().type)) |data_type| {
             _ = self.advance();
-            const has_time = data_type == .type_time or data_type == .type_timestamp;
-            if (has_time) _ = self.matchWords(&.{ "without", "time", "zone" });
             return data_type;
         }
         if (self.matchWords(&.{ "double", "precision" })) return .type_real;
@@ -2081,6 +2086,12 @@ pub const Parser = struct {
                     "expected NUMERIC(precision, scale) with a precision of 1 to 38 and a scale " ++
                         "that is not greater",
                 );
+            },
+            .type_time, .type_timestamp, .type_timestamptz, .type_interval => {
+                // PostgreSQL also takes more digits than there are.
+                const digits: u8 = @intCast(@min(first, cast.second_digits_max));
+                if (second == null) return .{ .precision = 2 + digits, .scale = digits };
+                try self.addError(start, "expected the number of digits of the seconds");
             },
             else => try self.addError(start, "this type has no length or precision"),
         }
@@ -4269,7 +4280,7 @@ pub const Parser = struct {
             .{ .name = "current_time", .function = "current_time" },
             .{ .name = "current_timestamp", .function = "current_timestamp" },
             .{ .name = "localtime", .function = "current_time" },
-            .{ .name = "localtimestamp", .function = "current_timestamp" },
+            .{ .name = "localtimestamp", .function = "localtimestamp" },
             .{ .name = "current_user", .function = "current_user" },
             .{ .name = "session_user", .function = "current_user" },
             .{ .name = "current_schema", .function = "current_schema" },
@@ -4279,6 +4290,37 @@ pub const Parser = struct {
             if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry.function;
         }
         return null;
+    }
+
+    /// The type of the functions of the clock that can have a number of digits.
+    fn clockType(name: []const u8) ?ast.DataType {
+        const functions = [_]struct { []const u8, ast.DataType }{
+            .{ "current_time", .type_time },
+            .{ "current_timestamp", .type_timestamptz },
+            .{ "localtime", .type_time },
+            .{ "localtimestamp", .type_timestamp },
+        };
+        for (functions) |entry| if (std.ascii.eqlIgnoreCase(entry[0], name)) return entry[1];
+        return null;
+    }
+
+    /// The rest of `CURRENT_TIMESTAMP(3)`, as `CAST(CURRENT_TIMESTAMP AS TIMESTAMPTZ(3))`.
+    fn parseClockDigits(
+        self: *Parser,
+        name: []const u8,
+        data_type: ast.DataType,
+    ) Error!*const ast.Expr {
+        const digits: u8 = @intCast(@min(try self.parseTypeNumber(), cast.second_digits_max));
+        _ = try self.expect(.right_paren);
+        const call = try self.arena.create(ast.Expr, .{ .function_call = .{
+            .name = functionWithoutParens(name).?,
+            .args = &.{},
+        } });
+        return self.arena.create(ast.Expr, .{ .cast = .{
+            .expr = call,
+            .target_type = data_type,
+            .modifier = .{ .precision = 2 + digits, .scale = digits },
+        } });
     }
 
     /// The first part of `EXTRACT(YEAR FROM time)`, as a text.
@@ -4296,6 +4338,9 @@ pub const Parser = struct {
         const name_token = self.advance();
         const name = self.lexeme(name_token);
         _ = try self.expect(.left_paren);
+        if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
+            return self.parseClockDigits(name, data_type);
+        };
 
         var distinct = false;
         var args = std.ArrayListUnmanaged(*const ast.Expr).empty;

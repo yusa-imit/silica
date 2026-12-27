@@ -383,8 +383,8 @@ FROM pg_stat_activity;
 | `client_addr` | TEXT | Client IP address |
 | `query` | TEXT | Current query text |
 | `state` | TEXT | Backend state (active, idle, idle in transaction) |
-| `query_start` | TIMESTAMP | Query start time |
-| `state_change` | TIMESTAMP | Last state change time |
+| `query_start` | TIMESTAMPTZ | Query start time |
+| `state_change` | TIMESTAMPTZ | Last state change time |
 
 **Common queries:**
 

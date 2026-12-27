@@ -27,6 +27,7 @@ pub const DataType = enum {
     type_date,
     type_time,
     type_timestamp,
+    type_timestamptz,
     type_interval,
     type_numeric,
     type_decimal,
@@ -41,7 +42,8 @@ pub const DataType = enum {
 };
 
 /// What a type has beside its name: `VARCHAR(length)`, `NUMERIC(precision, scale)`, `element[]`.
-/// Zero stands for no limit.
+/// Zero stands for no limit. `TIMESTAMP(3)` is one for the seconds, and has the same as the
+/// `NUMERIC(5, 3)` that they are.
 pub const TypeModifier = struct {
     element: ?DataType = null,
     length: u32 = 0,

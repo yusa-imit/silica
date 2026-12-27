@@ -1,8 +1,7 @@
 //! The functions for dates, times and intervals, as PostgreSQL has them.
 //!
-//! PostgreSQL gives a TIMESTAMP WITH TIME ZONE for some of them. There is no such type here, and
-//! the result is the TIMESTAMP in UTC. A text in the statement counts as a TIMESTAMP, where
-//! PostgreSQL wants a CAST: `date_part('year', '2024-05-15')`.
+//! A text in the statement counts as a TIMESTAMP, where PostgreSQL wants a CAST:
+//! `date_part('year', '2024-05-15')`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -57,11 +56,11 @@ fn ofTimes(
     return .{ .arguments = arguments, .required = arguments.len, .call = Wrapper.call };
 }
 
-/// The microseconds of a DATE or a TIMESTAMP.
+/// The microseconds of a DATE, a TIMESTAMP or a TIMESTAMPTZ.
 pub fn timestampOf(value: Value) Error!i64 {
     return switch (value) {
         .date => |days| try cast.midnight(days),
-        .timestamp => |micros| micros,
+        .timestamp, .timestamptz => |micros| micros,
         else => unreachable,
     };
 }
@@ -98,35 +97,41 @@ const Field = enum {
     isoyear,
     julian,
     epoch,
+    /// How far the time zone is ahead of UTC, in seconds, and the hours and minutes of that.
+    timezone,
+    timezone_hour,
+    timezone_minute,
 
     const names = std.StaticStringMap(Field).initComptime(.{
-        .{ "microsecond", .microseconds },  .{ "microseconds", .microseconds },
-        .{ "us", .microseconds },           .{ "usec", .microseconds },
-        .{ "usecs", .microseconds },        .{ "millisecond", .milliseconds },
-        .{ "milliseconds", .milliseconds }, .{ "ms", .milliseconds },
-        .{ "msec", .milliseconds },         .{ "msecs", .milliseconds },
-        .{ "s", .second },                  .{ "sec", .second },
-        .{ "secs", .second },               .{ "second", .second },
-        .{ "seconds", .second },            .{ "m", .minute },
-        .{ "min", .minute },                .{ "mins", .minute },
-        .{ "minute", .minute },             .{ "minutes", .minute },
-        .{ "h", .hour },                    .{ "hr", .hour },
-        .{ "hrs", .hour },                  .{ "hour", .hour },
-        .{ "hours", .hour },                .{ "d", .day },
-        .{ "day", .day },                   .{ "days", .day },
-        .{ "w", .week },                    .{ "week", .week },
-        .{ "weeks", .week },                .{ "mon", .month },
-        .{ "mons", .month },                .{ "month", .month },
-        .{ "months", .month },              .{ "qtr", .quarter },
-        .{ "quarter", .quarter },           .{ "y", .year },
-        .{ "yr", .year },                   .{ "yrs", .year },
-        .{ "year", .year },                 .{ "years", .year },
-        .{ "decade", .decade },             .{ "decades", .decade },
-        .{ "century", .century },           .{ "centuries", .century },
-        .{ "millennium", .millennium },     .{ "millennia", .millennium },
-        .{ "dow", .dow },                   .{ "isodow", .isodow },
-        .{ "doy", .doy },                   .{ "isoyear", .isoyear },
-        .{ "julian", .julian },             .{ "epoch", .epoch },
+        .{ "microsecond", .microseconds },        .{ "microseconds", .microseconds },
+        .{ "us", .microseconds },                 .{ "usec", .microseconds },
+        .{ "usecs", .microseconds },              .{ "millisecond", .milliseconds },
+        .{ "milliseconds", .milliseconds },       .{ "ms", .milliseconds },
+        .{ "msec", .milliseconds },               .{ "msecs", .milliseconds },
+        .{ "s", .second },                        .{ "sec", .second },
+        .{ "secs", .second },                     .{ "second", .second },
+        .{ "seconds", .second },                  .{ "m", .minute },
+        .{ "min", .minute },                      .{ "mins", .minute },
+        .{ "minute", .minute },                   .{ "minutes", .minute },
+        .{ "h", .hour },                          .{ "hr", .hour },
+        .{ "hrs", .hour },                        .{ "hour", .hour },
+        .{ "hours", .hour },                      .{ "d", .day },
+        .{ "day", .day },                         .{ "days", .day },
+        .{ "w", .week },                          .{ "week", .week },
+        .{ "weeks", .week },                      .{ "mon", .month },
+        .{ "mons", .month },                      .{ "month", .month },
+        .{ "months", .month },                    .{ "qtr", .quarter },
+        .{ "quarter", .quarter },                 .{ "y", .year },
+        .{ "yr", .year },                         .{ "yrs", .year },
+        .{ "year", .year },                       .{ "years", .year },
+        .{ "decade", .decade },                   .{ "decades", .decade },
+        .{ "century", .century },                 .{ "centuries", .century },
+        .{ "millennium", .millennium },           .{ "millennia", .millennium },
+        .{ "dow", .dow },                         .{ "isodow", .isodow },
+        .{ "doy", .doy },                         .{ "isoyear", .isoyear },
+        .{ "julian", .julian },                   .{ "epoch", .epoch },
+        .{ "timezone", .timezone },               .{ "timezone_hour", .timezone_hour },
+        .{ "timezone_minute", .timezone_minute },
     });
 
     fn of(value: Value) Error!Field {
@@ -156,6 +161,10 @@ fn extract(values: []const Value) Error!Value {
 
 fn partOf(value: Value, field: Field) Error!Numeric {
     return switch (value) {
+        .timestamptz => |micros| switch (field) {
+            .timezone, .timezone_hour, .timezone_minute => whole(0), // All sessions are in UTC.
+            else => partOfTimestamp(micros, field),
+        },
         .date, .timestamp => partOfTimestamp(try timestampOf(value), field),
         .time => |micros| switch (field) {
             .microseconds, .milliseconds, .second, .minute, .hour, .epoch => partOfInterval(
@@ -200,6 +209,7 @@ fn partOfTimestamp(timestamp: i64, field: Field) Error!Numeric {
         .julian => cast.numericOfReal(@as(f64, @floatFromInt(calendar.julianDay(days))) +
             @as(f64, @floatFromInt(parts.time())) / micros_per_day),
         .epoch => .{ .value = timestamp, .scale = 6 },
+        .timezone, .timezone_hour, .timezone_minute => error.InvalidArgument,
     };
 }
 
@@ -224,6 +234,7 @@ fn partOfInterval(interval: Value.Interval, field: Field) Error!Numeric {
             return .{ .value = micros, .scale = 6 };
         },
         .week, .dow, .isodow, .doy, .isoyear, .julian => error.InvalidArgument,
+        .timezone, .timezone_hour, .timezone_minute => error.InvalidArgument,
     };
 }
 
@@ -259,11 +270,17 @@ fn dateTrunc(values: []const Value) Error!Value {
         try cutOff(&parts, field, 0);
         return .{ .interval = parts.toInterval() };
     }
-    const timestamp = try timestampOf(values[1]);
+    const start = try startOf(field, try timestampOf(values[1]));
+    // A DATE becomes a TIMESTAMPTZ here, as in PostgreSQL.
+    return if (values[1] == .timestamp) .{ .timestamp = start } else .{ .timestamptz = start };
+}
+
+/// The first moment of the hour, the week, or another period that has the timestamp.
+fn startOf(field: Field, timestamp: i64) Error!i64 {
     if (field == .week) {
         const days = cast.daysOf(timestamp);
         const monday = days - calendar.isoWeekday(days) + 1;
-        return .{ .timestamp = monday * micros_per_day };
+        return monday * micros_per_day;
     }
     var parts: Parts = .ofTimestamp(timestamp);
     switch (field) {
@@ -274,7 +291,7 @@ fn dateTrunc(values: []const Value) Error!Value {
         else => {},
     }
     try cutOff(&parts, field, 1);
-    return .{ .timestamp = try parts.toTimestamp() };
+    return parts.toTimestamp();
 }
 
 /// Set all parts that are smaller than the field to the first one that there is.
@@ -289,6 +306,7 @@ fn cutOff(parts: *Parts, field: Field, first: i64) Error!void {
         .year, .decade, .century, .millennium => parts.month = first,
         .week => unreachable,
         .dow, .isodow, .doy, .isoyear, .julian, .epoch => return error.InvalidArgument,
+        .timezone, .timezone_hour, .timezone_minute => return error.InvalidArgument,
     }
     parts.micro = 0;
     const order = @backingInt(field);
@@ -364,7 +382,7 @@ fn toNumber(values: []const Value) Error!Value {
 fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
     if (values.len == 2) {
         if (values[0] != .text) return error.TypeError;
-        return .{ .timestamp = try time_scan.timestampOf(values[0].text, values[1].text) };
+        return .{ .timestamptz = try time_scan.timestampOf(values[0].text, values[1].text) };
     }
     const seconds = switch (values[0]) {
         .integer, .numeric, .real => try cast.toReal(values[0]),
@@ -372,7 +390,7 @@ fn toTimestamp(_: Allocator, values: []const Value) Error!Value {
     };
     // From the year 1 to the year 200000.
     if (!(seconds >= -62_135_596_800 and seconds < 6_249_223_225_600)) return error.ValueOutOfRange;
-    return .{ .timestamp = @intFromFloat(halfToEven(seconds * calendar.micros_per_second)) };
+    return .{ .timestamptz = @intFromFloat(halfToEven(seconds * calendar.micros_per_second)) };
 }
 
 // ── The time between two times ──────────────────

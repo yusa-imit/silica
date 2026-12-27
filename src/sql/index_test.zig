@@ -325,3 +325,19 @@ test "UPDATE of a view whose column has the name of another column" {
     defer session.deinit();
     try session.expect("SELECT id, a FROM t ORDER BY id", "1|2;20|1");
 }
+
+test "a GIN index has elements of all types" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE j (id INTEGER, a JSONB[])",
+        "CREATE INDEX j_a ON j USING GIN (a)",
+        "INSERT INTO j VALUES (1, '{1,\"{\\\"b\\\": 2}\"}'), (2, '{\"{\\\"b\\\":2}\"}'), (3, '{}')",
+        "CREATE TABLE z (id INTEGER, a TIMESTAMPTZ[])",
+        "CREATE INDEX z_a ON z USING GIN (a)",
+        "INSERT INTO z VALUES (1, '{2024-01-01 09:00+09,2024-01-02}'), (2, '{2024-01-02}')",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM j WHERE a @> '{\"{\\\"b\\\": 2}\"}' ORDER BY id", "1;2");
+    try session.expect("SELECT id FROM j WHERE a @> '{1}'", "1");
+    try session.expect("SELECT id FROM z WHERE a @> '{2024-01-01 00:00}'", "1");
+    try session.expect("SELECT id FROM z WHERE a @> '{2024-01-02 01:00+01}' ORDER BY id", "1;2");
+}

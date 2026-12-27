@@ -277,9 +277,10 @@ too.
 | BLOB | bytea | | JSON, JSONB | json, jsonb |
 | BOOLEAN | boolean | | arrays | arrays of these types |
 | DATE, TIME, TIMESTAMP | date, time, timestamp | | TSVECTOR, TSQUERY | tsvector, tsquery |
+| TIMESTAMPTZ | timestamptz | | | |
 
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
-always text. A parameter of the type `timestamptz` is taken in UTC.
+always text. The time zone of a session is always UTC.
 
 **Errors** have the SQLSTATE of PostgreSQL and name what is wrong. psql shows the place in the statement:
 
