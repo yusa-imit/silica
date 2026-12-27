@@ -9,7 +9,9 @@ const assert = std.debug.assert;
 const base64 = std.base64.standard;
 
 const cast = @import("cast.zig");
+const characters_mod = @import("characters.zig");
 const function_mod = @import("function.zig");
+const regexp_function = @import("regexp_function.zig");
 const tokenizer = @import("tokenizer.zig");
 const Argument = function_mod.Argument;
 const Entry = function_mod.Entry;
@@ -47,11 +49,13 @@ pub const functions = [_]Entry{
     .{ "left", fixed(&.{ .text, .integer }, left) },
     .{ "length", fixed(&.{.text_or_bytes}, length) },
     .{ "lower", fixed(&.{.text}, lower) },
+    .{ "like_escape", fixed(&.{ .text, .text }, likeEscape) },
     .{ "lpad", optional(&.{ .text, .integer, .text }, 2, padLeft) },
     .{ "ltrim", optional(&.{ .text, .text }, 1, trimStart) },
     .{ "md5", fixed(&.{.text_or_bytes}, md5) },
     .{ "octet_length", fixed(&.{.text_or_bytes}, octetLength) },
     .{ "overlay", optional(&.{ .text, .text, .integer, .integer }, 3, overlay) },
+    .{ "position", fixed(&.{ .text, .text }, strpos) },
     .{ "quote_ident", fixed(&.{.text}, quoteIdentifier) },
     .{ "quote_literal", fixed(&.{.any}, quoteLiteral) },
     .{ "quote_nullable", Function{
@@ -76,7 +80,7 @@ pub const functions = [_]Entry{
     } },
     .{ "strpos", fixed(&.{ .text, .text }, strpos) },
     .{ "substr", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
-    .{ "substring", optional(&.{ .text_or_bytes, .integer, .integer }, 2, substring) },
+    .{ "substring", optional(&.{ .text_or_bytes, .place_or_pattern, .integer }, 2, substring) },
     .{ "to_hex", fixed(&.{.integer}, toHex) },
     .{ "translate", fixed(&.{ .text, .text, .text }, translate) },
     .{ "trim", optional(&.{ .text, .text }, 1, trimBoth) },
@@ -198,6 +202,10 @@ fn right(gpa: Allocator, arguments: []const Value) Error!Value {
 /// `substring(text, start, count)`. The first character is 1. A start before it counts too:
 /// `substring('abc', 0, 2)` is `a`.
 fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
+    if (arguments[1] == .text) {
+        if (arguments[0] != .text or arguments.len > 2) return error.InvalidArgument;
+        return regexp_function.firstGroup(gpa, arguments[0].text, arguments[1].text);
+    }
     const start: i128 = arguments[1].integer;
     const count: i128 = if (arguments.len == 3) arguments[2].integer else std.math.maxInt(i64);
     if (count < 0) return error.InvalidArgument;
@@ -206,6 +214,33 @@ fn substring(gpa: Allocator, arguments: []const Value) Error!Value {
     const to = @max(from, clamped(start - 1 + count, whole.len));
     if (arguments[0] == .blob) return .{ .blob = try gpa.dupe(u8, whole[from..to]) };
     return copyOf(gpa, whole[offsetOf(whole, from)..offsetOf(whole, to)]);
+}
+
+/// The pattern of LIKE with a backslash in the place of another escape character. An empty one
+/// leaves no way to take the meaning of `%` away.
+fn likeEscape(gpa: Allocator, arguments: []const Value) Error!Value {
+    const pattern = arguments[0].text;
+    const character = arguments[1].text;
+    const is_one = character.len > 0 and characters_mod.lengthAt(character, 0) == character.len;
+    if (character.len > 0 and !is_one) return error.InvalidArgument;
+
+    var result: std.ArrayList(u8) = .empty;
+    errdefer result.deinit(gpa);
+    var at: usize = 0;
+    var is_escaped = false;
+    while (at < pattern.len) {
+        const next = pattern[at..][0..characters_mod.lengthAt(pattern, at)];
+        at += next.len;
+        if (is_one and !is_escaped and std.mem.eql(u8, next, character)) {
+            try result.append(gpa, '\\');
+            is_escaped = true;
+            continue;
+        }
+        if (next[0] == '\\' and !is_escaped) try result.append(gpa, '\\');
+        try result.appendSlice(gpa, next);
+        is_escaped = false;
+    }
+    return .{ .text = try result.toOwnedSlice(gpa) };
 }
 
 /// `overlay(text, new, start, count)`: `new` in place of so many characters. Without a count, of as

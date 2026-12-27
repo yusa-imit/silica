@@ -167,6 +167,8 @@ pub const TokenType = enum {
     json_delete_path, // #-
     ts_match, // @@
     type_cast, // ::
+    power, // ^
+    overlaps, // &&
 
     // Punctuation
     left_paren,
@@ -571,7 +573,14 @@ pub const Tokenizer = struct {
                 }
                 return self.singleChar(.bitwise_not);
             },
-            '&' => return self.singleChar(.bitwise_and),
+            '&' => {
+                if (!std.mem.startsWith(u8, self.source[start..], "&&")) {
+                    return self.singleChar(.bitwise_and);
+                }
+                self.pos += 2;
+                return .{ .type = .overlaps, .start = start, .len = 2 };
+            },
+            '^' => return self.singleChar(.power),
             '=' => {
                 self.pos += 1;
                 if (self.pos < self.source.len and self.source[self.pos] == '=') {

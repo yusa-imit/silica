@@ -83,7 +83,7 @@ test "a table that reads the row before it stays on the right of it" {
     var session = try Session.init(&tables);
     defer session.deinit();
     try session.expect(
-        "SELECT d.x, u.unnest, c.x FROM d, LATERAL unnest(d.list) AS u JOIN c ON true " ++
+        "SELECT d.x, u.u, c.x FROM d, LATERAL unnest(d.list) AS u JOIN c ON true " ++
             "ORDER BY 1, 2, 3",
         "1|1|1;1|1|9;1|2|1;1|2|9;9|9|1;9|9|9",
     );

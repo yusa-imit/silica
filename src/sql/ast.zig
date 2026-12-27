@@ -188,12 +188,12 @@ pub const TableRef = union(enum) {
         alias: []const u8,
         is_lateral: bool = false,
     },
-    /// Table function call: func(args...) with optional alias
+    /// Table function call: func(args...) with optional alias. As in PostgreSQL, the arguments can
+    /// read the tables before it, with and without the word LATERAL.
     table_function: struct {
         name: []const u8,
         args: []const *const Expr,
         alias: ?[]const u8 = null,
-        is_lateral: bool = false,
         /// WITH ORDINALITY appends a 1-based integer column named "ordinality".
         with_ordinality: bool = false,
         /// Column name aliases from AS t(col1, col2) syntax. When non-empty, overrides default
@@ -266,7 +266,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
         .array_subscript => |subscript| ownName(subscript.array),
         .paren => |inner| ownName(inner),
         .case_expr => |case| if (case.else_expr) |value| ownName(value) else null,
-        .array_constructor => "array",
+        .array_constructor, .array_subquery => "array",
         .row_constructor => "row",
         .exists => |exists| if (exists.negated) null else "exists",
         .subquery => |query| switch (query.columns[0]) {
@@ -411,6 +411,8 @@ pub const Expr = union(enum) {
     paren: *const Expr,
     /// Subquery expression (scalar subquery)
     subquery: *const SelectStmt,
+    /// ARRAY(subquery) — the values of its only column
+    array_subquery: *const SelectStmt,
     /// EXISTS (subquery) — returns true if subquery has any rows
     exists: struct {
         subquery: *const SelectStmt,
@@ -423,6 +425,7 @@ pub const Expr = union(enum) {
         name: []const u8,
         args: []const *const Expr,
         order_by: []const OrderByItem,
+        filter_clause: ?*const Expr = null,
     },
     /// ARRAY[expr, expr, ...] constructor
     array_constructor: []const *const Expr,

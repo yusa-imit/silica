@@ -515,7 +515,11 @@ pub const Parser = struct {
     fn parseSelectLimit(self: *Parser, stmt: *ast.SelectStmt) Error!void {
         while (true) {
             if (stmt.limit == null and self.match(.kw_limit)) {
-                stmt.limit = try self.parseExpr(0);
+                // ALL is no limit, like NULL.
+                stmt.limit = if (self.match(.kw_all))
+                    try self.arena.create(ast.Expr, .null_literal)
+                else
+                    try self.parseExpr(0);
             } else if (stmt.offset == null and self.match(.kw_offset)) {
                 stmt.offset = try self.parseExpr(0);
                 if (!self.match(.kw_row)) _ = self.match(.kw_rows);
@@ -847,6 +851,27 @@ pub const Parser = struct {
         return .{ .first = first, .joins = joins.items };
     }
 
+    const TableAlias = struct {
+        name: ?[]const u8 = null,
+        column_names: []const []const u8 = &.{},
+    };
+
+    /// `[AS] name [(column, ...)]`, or nothing.
+    fn parseTableAlias(self: *Parser) Error!TableAlias {
+        const next = self.peek().type;
+        const is_name = next == .identifier or next == .quoted_identifier;
+        if (!self.match(.kw_as) and !is_name) return .{};
+        const name = try self.expectIdentifier();
+        if (!self.match(.left_paren)) return .{ .name = name };
+        var column_names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try column_names.append(self.alloc(), try self.expectIdentifier());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        return .{ .name = name, .column_names = column_names.items };
+    }
+
     fn parseTableRef(self: *Parser) Error!*const ast.TableRef {
         // Check for LATERAL keyword
         const is_lateral = self.match(.kw_lateral);
@@ -880,26 +905,14 @@ pub const Parser = struct {
                 // Closing ) for the subquery wrapper
                 _ = try self.expect(.right_paren);
 
-                // Parse AS alias(col1, col2, ...)
-                _ = self.match(.kw_as);
-                const alias = try self.expectIdentifier();
-                var column_names: []const []const u8 = &.{};
-                if (self.match(.left_paren)) {
-                    var cols = std.ArrayListUnmanaged([]const u8).empty;
-                    while (true) {
-                        const col = try self.expectIdentifier();
-                        cols.append(a, col) catch return error.OutOfMemory;
-                        if (!self.match(.comma)) break;
-                    }
-                    _ = try self.expect(.right_paren);
-                    column_names = cols.toOwnedSlice(a) catch return error.OutOfMemory;
-                }
+                const alias = try self.parseTableAlias();
+                const alias_name = alias.name orelse try self.expectIdentifier(); // Fails.
 
                 const values_ref = self.arena.create(ast.TableRef, .{
                     .values_table = .{
                         .rows = rows.toOwnedSlice(a) catch return error.OutOfMemory,
-                        .alias = alias,
-                        .column_names = column_names,
+                        .alias = alias_name,
+                        .column_names = alias.column_names,
                     },
                 }) catch return error.OutOfMemory;
 
@@ -976,33 +989,14 @@ pub const Parser = struct {
                 }
             }
 
-            var alias: ?[]const u8 = null;
-            var column_names: []const []const u8 = &.{};
-            if (self.match(.kw_as)) {
-                alias = try self.expectIdentifier();
-                // Parse optional column name list: (col1, col2, ...)
-                if (self.match(.left_paren)) {
-                    var cols = std.ArrayListUnmanaged([]const u8).empty;
-                    while (true) {
-                        const col_name = try self.expectIdentifier();
-                        cols.append(a, col_name) catch return error.OutOfMemory;
-                        if (!self.match(.comma)) break;
-                    }
-                    _ = try self.expect(.right_paren);
-                    column_names = cols.toOwnedSlice(a) catch return error.OutOfMemory;
-                }
-            } else if (self.peek().type == .identifier and !self.peekIsClauseKeyword()) {
-                alias = self.lexeme(self.advance());
-            }
-
+            const alias = try self.parseTableAlias();
             const func_ref = self.arena.create(ast.TableRef, .{
                 .table_function = .{
                     .name = name,
                     .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
-                    .alias = alias,
-                    .is_lateral = is_lateral,
+                    .alias = alias.name,
                     .with_ordinality = with_ordinality,
-                    .column_names = column_names,
+                    .column_names = alias.column_names,
                 },
             }) catch return error.OutOfMemory;
 
@@ -4024,8 +4018,21 @@ pub const Parser = struct {
                 const target = try self.parseTypeName() orelse
                     return self.noType("expected a type after ::");
                 value = try self.castTo(value, target);
+            } else if (self.matchWord("collate")) {
+                try self.parseCollation();
             } else return value;
         }
+    }
+
+    /// The name after COLLATE. All texts have the order of their bytes, and no other.
+    fn parseCollation(self: *Parser) Error!void {
+        const token = self.peek();
+        const name = try self.expectIdentifier();
+        for ([_][]const u8{ "C", "POSIX", "ucs_basic", "default" }) |known| {
+            if (std.mem.eql(u8, name, known)) return;
+        }
+        const text = "collation \"{s}\" is not supported, texts have the order of \"C\"";
+        return self.refuse(token, not_supported, text, .{name});
     }
 
     pub fn parseExpr(self: *Parser, min_prec: u8) Error!*const ast.Expr {
@@ -4051,16 +4058,8 @@ pub const Parser = struct {
                 left = try self.parseInExpr(left, false);
                 continue;
             }
-            if (self.check(.kw_like)) {
+            if (self.check(.kw_like) or self.check(.kw_ilike) or self.check(.kw_similar)) {
                 left = try self.parseLikeExpr(left, false);
-                continue;
-            }
-            if (self.check(.kw_ilike)) {
-                left = try self.parseIlikeExpr(left, false);
-                continue;
-            }
-            if (self.check(.kw_similar)) {
-                left = try self.parseSimilarToExpr(left, false);
                 continue;
             }
             if (isRegexOperator(self.peek().type)) {
@@ -4068,32 +4067,27 @@ pub const Parser = struct {
                 continue;
             }
 
+            const function: ?[]const u8 = switch (self.peek().type) {
+                .power => "power",
+                .overlaps => "arrayoverlap",
+                else => null,
+            };
+            if (function) |name| {
+                _ = self.advance();
+                const args = [_]*const ast.Expr{ left, try self.parseExpr(prec + 1) };
+                left = try self.arena.create(ast.Expr, .{ .function_call = .{
+                    .name = name,
+                    .args = try self.arena.dupeSlice(*const ast.Expr, &args),
+                    .is_operator = true,
+                } });
+                continue;
+            }
+
             const op = self.currentBinaryOp() orelse break;
             _ = self.advance();
 
-            // Check for ANY/ALL after comparison operator
-            if (self.check(.kw_any)) {
-                _ = self.advance(); // consume ANY
-                _ = try self.expect(.left_paren);
-                const array = try self.parseExpr(0);
-                _ = try self.expect(.right_paren);
-                left = self.arena.create(ast.Expr, .{ .any = .{
-                    .expr = left,
-                    .op = op,
-                    .array = array,
-                } }) catch return error.OutOfMemory;
-                continue;
-            }
-            if (self.check(.kw_all)) {
-                _ = self.advance(); // consume ALL
-                _ = try self.expect(.left_paren);
-                const array = try self.parseExpr(0);
-                _ = try self.expect(.right_paren);
-                left = self.arena.create(ast.Expr, .{ .all = .{
-                    .expr = left,
-                    .op = op,
-                    .array = array,
-                } }) catch return error.OutOfMemory;
+            if (self.check(.kw_any) or self.check(.kw_all)) {
+                left = try self.parseQuantified(left, op);
                 continue;
             }
 
@@ -4106,6 +4100,46 @@ pub const Parser = struct {
         }
 
         return left;
+    }
+
+    /// The rest of `value op ANY (array or query)` and `value op ALL (array or query)`.
+    fn parseQuantified(
+        self: *Parser,
+        value: *const ast.Expr,
+        op: ast.BinaryOp,
+    ) Error!*const ast.Expr {
+        const is_any = self.advance().type == .kw_any;
+        if (!self.check(.left_paren)) _ = try self.expect(.left_paren);
+        var operand = try self.parsePrimary();
+        while (operand.* == .paren) operand = operand.paren;
+        if (operand.* != .subquery) return self.quantified(is_any, value, op, operand);
+        // `= ANY` is IN, and `<> ALL` is NOT IN.
+        if (op == @as(ast.BinaryOp, if (is_any) .equal else .not_equal)) {
+            return self.arena.create(ast.Expr, .{ .in_list = .{
+                .expr = value,
+                .list = try self.arena.dupeSlice(*const ast.Expr, &.{operand}),
+                .negated = !is_any,
+            } });
+        }
+        const array = try self.arena.create(ast.Expr, .{ .array_subquery = operand.subquery });
+        return self.quantified(is_any, value, op, array);
+    }
+
+    fn quantified(
+        self: *Parser,
+        is_any: bool,
+        value: *const ast.Expr,
+        op: ast.BinaryOp,
+        array: *const ast.Expr,
+    ) Error!*const ast.Expr {
+        if (is_any) {
+            return self.arena.create(ast.Expr, .{
+                .any = .{ .expr = value, .op = op, .array = array },
+            });
+        }
+        return self.arena.create(ast.Expr, .{
+            .all = .{ .expr = value, .op = op, .array = array },
+        });
     }
 
     /// The digits of a number without the `_` that can stand between them.
@@ -4455,6 +4489,8 @@ pub const Parser = struct {
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
         };
+        if (std.ascii.eqlIgnoreCase(name, "position")) return self.parsePosition(name);
+        if (std.ascii.eqlIgnoreCase(name, "trim")) return self.parseTrim();
 
         var distinct = false;
         var args = std.ArrayListUnmanaged(*const ast.Expr).empty;
@@ -4478,6 +4514,7 @@ pub const Parser = struct {
             }
             while (true) {
                 args.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
+                if (try self.matchArgumentWord(name, &args)) continue;
                 // After each arg: check for inline aggregate ORDER BY
                 // e.g. string_agg(col, ',' ORDER BY col) or array_agg(col ORDER BY col)
                 if (self.check(.kw_order) and self.checkAhead(.kw_by, 1)) {
@@ -4504,17 +4541,11 @@ pub const Parser = struct {
                 .name = name,
                 .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
                 .order_by = order_by,
+                .filter_clause = try self.parseFilter(),
             } }) catch return error.OutOfMemory;
         }
 
-        // Check for FILTER clause
-        var filter_clause: ?*const ast.Expr = null;
-        if (self.match(.kw_filter)) {
-            _ = try self.expect(.left_paren);
-            _ = try self.expect(.kw_where);
-            filter_clause = try self.parseExpr(0);
-            _ = try self.expect(.right_paren);
-        }
+        const filter_clause = try self.parseFilter();
 
         const call_args = args.toOwnedSlice(a) catch return error.OutOfMemory;
         // Check for OVER clause — converts to window function
@@ -4548,6 +4579,91 @@ pub const Parser = struct {
             .filter_clause = filter_clause,
             .order_by = agg_order_by,
         } }) catch return error.OutOfMemory;
+    }
+
+    /// `FILTER (WHERE condition)` after a call of an aggregate, if it is there.
+    fn parseFilter(self: *Parser) Error!?*const ast.Expr {
+        if (!self.match(.kw_filter)) return null;
+        _ = try self.expect(.left_paren);
+        _ = try self.expect(.kw_where);
+        const condition = try self.parseExpr(0);
+        _ = try self.expect(.right_paren);
+        return condition;
+    }
+
+    /// Takes a word that the SQL standard has in the place of a comma: `substring(x FROM 2 FOR 3)`
+    /// is `substring(x, 2, 3)`, and `overlay(x PLACING y FROM 2 FOR 3)` is `overlay(x, y, 2, 3)`.
+    fn matchArgumentWord(
+        self: *Parser,
+        function: []const u8,
+        args: *std.ArrayListUnmanaged(*const ast.Expr),
+    ) Error!bool {
+        if (std.ascii.eqlIgnoreCase(function, "substring")) switch (args.items.len) {
+            1 => {
+                if (self.match(.kw_from)) return true;
+                if (!self.match(.kw_for)) return false;
+                const one = try self.arena.create(ast.Expr, .{ .integer_literal = 1 });
+                try args.append(self.alloc(), one);
+                return true;
+            },
+            2 => return self.match(.kw_for),
+            else => return false,
+        };
+        if (std.ascii.eqlIgnoreCase(function, "overlay")) return switch (args.items.len) {
+            1 => self.matchWord("placing"),
+            2 => self.match(.kw_from),
+            3 => self.match(.kw_for),
+            else => false,
+        };
+        return false;
+    }
+
+    /// The rest of `position(part IN text)`.
+    fn parsePosition(self: *Parser, name: []const u8) Error!*const ast.Expr {
+        const part = try self.parseExpr(precedence.membership + 1);
+        _ = try self.expect(.kw_in);
+        const text = try self.parseExpr(0);
+        _ = try self.expect(.right_paren);
+        return self.callOf(name, &.{ text, part });
+    }
+
+    /// The rest of `trim(BOTH characters FROM text)`, where all but the text can be missing, or of
+    /// `trim(text, characters)`.
+    fn parseTrim(self: *Parser) Error!*const ast.Expr {
+        const name = if (self.matchWord("leading"))
+            "ltrim"
+        else if (self.matchWord("trailing"))
+            "rtrim"
+        else name: {
+            _ = self.matchWord("both");
+            break :name "btrim";
+        };
+        const first = if (self.check(.kw_from)) null else try self.parseExpr(0);
+        if (self.match(.kw_from)) {
+            const text = try self.parseExpr(0);
+            _ = try self.expect(.right_paren);
+            return if (first) |characters|
+                self.callOf(name, &.{ text, characters })
+            else
+                self.callOf(name, &.{text});
+        }
+        const characters = if (self.match(.comma)) try self.parseExpr(0) else null;
+        _ = try self.expect(.right_paren);
+        return if (characters) |second|
+            self.callOf(name, &.{ first.?, second })
+        else
+            self.callOf(name, &.{first.?});
+    }
+
+    fn callOf(
+        self: *Parser,
+        name: []const u8,
+        args: []const *const ast.Expr,
+    ) Error!*const ast.Expr {
+        return self.arena.create(ast.Expr, .{ .function_call = .{
+            .name = name,
+            .args = try self.arena.dupeSlice(*const ast.Expr, args),
+        } });
     }
 
     /// Parse OVER (...) or OVER window_name after a function call.
@@ -4703,25 +4819,20 @@ pub const Parser = struct {
 
     fn parseArrayConstructor(self: *Parser) Error!*const ast.Expr {
         _ = try self.expect(.kw_array);
+        if (self.check(.left_paren) and self.checkAhead(.kw_select, 1)) {
+            _ = self.advance();
+            const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+            _ = try self.expect(.right_paren);
+            return self.arena.create(ast.Expr, .{ .array_subquery = query });
+        }
         _ = try self.expect(.left_bracket);
-
-        const a = self.alloc();
-        var elements = std.ArrayListUnmanaged(*const ast.Expr).empty;
-        defer elements.deinit(a);
-
-        if (!self.check(.right_bracket)) {
-            elements.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-            while (self.match(.comma)) {
-                elements.append(a, try self.parseExpr(0)) catch return error.OutOfMemory;
-            }
+        var elements: std.ArrayList(*const ast.Expr) = .empty;
+        while (!self.check(.right_bracket)) {
+            try elements.append(self.alloc(), try self.parseExpr(0));
+            if (!self.match(.comma)) break;
         }
         _ = try self.expect(.right_bracket);
-
-        const elems = elements.toOwnedSlice(a) catch return error.OutOfMemory;
-        return self.arena.create(
-            ast.Expr,
-            .{ .array_constructor = elems },
-        ) catch return error.OutOfMemory;
+        return self.arena.create(ast.Expr, .{ .array_constructor = elements.items });
     }
 
     fn parseCastExpr(self: *Parser) Error!*const ast.Expr {
@@ -4833,9 +4944,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_not);
         if (self.check(.kw_between)) return self.parseBetweenExpr(left, true);
         if (self.check(.kw_in)) return self.parseInExpr(left, true);
-        if (self.check(.kw_like)) return self.parseLikeExpr(left, true);
-        if (self.check(.kw_ilike)) return self.parseIlikeExpr(left, true);
-        if (self.check(.kw_similar)) return self.parseSimilarToExpr(left, true);
+        const is_like = self.check(.kw_like) or self.check(.kw_ilike) or self.check(.kw_similar);
+        if (is_like) return self.parseLikeExpr(left, true);
         try self.addError(
             self.peek(),
             "expected BETWEEN, IN, LIKE, ILIKE, or SIMILAR TO after NOT",
@@ -4845,15 +4955,28 @@ pub const Parser = struct {
 
     fn parseBetweenExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
         _ = try self.expect(.kw_between);
+        const is_symmetric = self.matchWord("symmetric");
         const low = try self.parseExpr(precedence.membership + 1);
         _ = try self.expect(.kw_and);
         const high = try self.parseExpr(precedence.membership + 1);
-        return self.arena.create(ast.Expr, .{ .between = .{
+        const between = try self.arena.create(ast.Expr, .{ .between = .{
             .expr = expr,
             .low = low,
             .high = high,
             .negated = negated,
-        } }) catch return error.OutOfMemory;
+        } });
+        if (!is_symmetric) return between;
+        const turned = try self.arena.create(ast.Expr, .{ .between = .{
+            .expr = expr,
+            .low = high,
+            .high = low,
+            .negated = negated,
+        } });
+        return self.arena.create(ast.Expr, .{ .binary_op = .{
+            .op = if (negated) .@"and" else .@"or",
+            .left = between,
+            .right = turned,
+        } });
     }
 
     fn parseInExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
@@ -4894,41 +5017,29 @@ pub const Parser = struct {
         } }) catch return error.OutOfMemory;
     }
 
+    /// The rest of `value LIKE pattern ESCAPE '!'`, or of one with ILIKE or SIMILAR TO.
     fn parseLikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
-        _ = try self.expect(.kw_like);
-        const pattern = try self.parseExpr(precedence.membership + 1);
+        const kind = self.advance().type;
+        if (kind == .kw_similar) _ = try self.expect(.kw_to);
+        var pattern = try self.parseExpr(precedence.membership + 1);
+        if (self.matchWord("escape")) {
+            const args = [_]*const ast.Expr{
+                pattern,
+                try self.parseExpr(precedence.membership + 1),
+            };
+            pattern = try self.arena.create(ast.Expr, .{ .function_call = .{
+                .name = "like_escape",
+                .args = try self.arena.dupeSlice(*const ast.Expr, &args),
+                .is_operator = true,
+            } });
+        }
         return self.arena.create(ast.Expr, .{ .like = .{
             .expr = expr,
             .pattern = pattern,
             .negated = negated,
-        } }) catch return error.OutOfMemory;
-    }
-
-    fn parseIlikeExpr(self: *Parser, expr: *const ast.Expr, negated: bool) Error!*const ast.Expr {
-        _ = try self.expect(.kw_ilike);
-        const pattern = try self.parseExpr(precedence.membership + 1);
-        return self.arena.create(ast.Expr, .{ .like = .{
-            .expr = expr,
-            .pattern = pattern,
-            .negated = negated,
-            .ilike = true,
-        } }) catch return error.OutOfMemory;
-    }
-
-    fn parseSimilarToExpr(
-        self: *Parser,
-        expr: *const ast.Expr,
-        negated: bool,
-    ) Error!*const ast.Expr {
-        _ = try self.expect(.kw_similar);
-        _ = try self.expect(.kw_to);
-        const pattern = try self.parseExpr(precedence.membership + 1);
-        return self.arena.create(ast.Expr, .{ .like = .{
-            .expr = expr,
-            .pattern = pattern,
-            .negated = negated,
-            .similar = true,
-        } }) catch return error.OutOfMemory;
+            .ilike = kind == .kw_ilike,
+            .similar = kind == .kw_similar,
+        } });
     }
 
     fn isRegexOperator(token: TokenType) bool {
@@ -4973,8 +5084,9 @@ pub const Parser = struct {
         const other = 7;
         const sum = 8;
         const product = 9;
+        const power = 10;
         /// `-` in front of its operand.
-        const sign = 10;
+        const sign = 11;
     };
 
     fn currentPrecedence(self: *const Parser) u8 {
@@ -5012,6 +5124,8 @@ pub const Parser = struct {
             .ts_match => precedence.other,
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
+            .overlaps => precedence.other,
+            .power => precedence.power,
             else => 0,
         };
     }

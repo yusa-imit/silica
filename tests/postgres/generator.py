@@ -166,6 +166,7 @@ RULES = {
         ("octet_length({0})", ["text"]),
         ("ascii({0})", ["text"]),
         ("strpos({0}, {1})", ["text", "text"]),
+        ("position({0} IN {1})", ["text", "text"]),
         ("cardinality({0})", ["integer[]"]),
         ("cardinality({0})", ["text[]"]),
         ("array_length({0}, 1)", ["text[]"]),
@@ -241,6 +242,11 @@ RULES = {
         ("repeat({0}, {1})", ["short", "count"]),
         ("replace({0}, {1}, {2})", ["text", "text", "short"]),
         ("trim({0})", ["text"]),
+        ("trim(BOTH {1} FROM {0})", ["text", "text"]),
+        ("trim(LEADING FROM {0})", ["text"]),
+        ("substring({0} FROM {1} FOR {2})", ["text", "int4", "count"]),
+        ("substring({0} FROM {1})", ["text", "pattern"]),
+        ("overlay({0} PLACING {1} FROM {2} FOR {3})", ["text", "text", "position", "count"]),
         ("ltrim({0}, {1})", ["text", "text"]),
         ("rtrim({0}, {1})", ["text", "text"]),
         ("lpad({0}, {1}, {2})", ["text", "count", "text"]),
@@ -281,6 +287,15 @@ RULES = {
         ("CAST({0} AS VARCHAR(3))", ["text"]),
     ],
     "boolean": [
+        ("({0} BETWEEN SYMMETRIC {1} AND {2})", ["integer", "integer", "integer"]),
+        ("({0} NOT BETWEEN SYMMETRIC {1} AND {2})", ["date", "date", "date"]),
+        ("({0} LIKE {1} ESCAPE 'a')", ["text", "like"]),
+        (
+            "({0} && {1})",
+            ["integer[]", "integer[]"],
+            "(CAST({0} AS BIGINT[]) && CAST({1} AS BIGINT[]))",
+        ),
+        ("({0} && {1})", ["text[]", "text[]"]),
         ("({0} AND {1})", ["boolean", "boolean"]),
         ("({0} OR {1})", ["boolean", "boolean"]),
         ("(NOT {0})", ["boolean"]),
@@ -427,8 +442,8 @@ AGGREGATES = {
         ("min({0})", ["real"]),
         ("percentile_cont(0.5) WITHIN GROUP (ORDER BY {0})", ["real"]),
         ("percentile_disc(0.3) WITHIN GROUP (ORDER BY {0})", ["real"]),
-        ("sum({0})", ["small_real"]),
-        ("avg({0})", ["small_real"]),
+        ("sum({0})", ["exact_real"]),
+        ("avg({0})", ["exact_real"]),
         ("covar_pop({0}, {1})", ["small_real", "small_real"]),
     ],
     "text": [
@@ -496,6 +511,10 @@ class Generator:
         if kind == "small_real":
             inner = self.expression("real", depth - 1, scope)
             return Node("fixed", "(CASE WHEN abs({0}) < 1e9 THEN {0} END)", [inner])
+        if kind == "exact_real":
+            # The sum of others depends on the order of the rows, and UNION tells two apart.
+            inner = self.expression("real", depth - 1, scope)
+            return Node("fixed", "(CASE WHEN abs({0}) < 1e9 THEN trunc({0}) / 8 END)", [inner])
         if kind == "int4":
             return number(["0", "1", "2", "3", "(-1)", "(-2)", "5"])
         if kind == "count":
@@ -555,6 +574,11 @@ class Generator:
         if kind == "boolean" and chance < 0.75:
             return self.condition(depth, scope)
         return self.rule(self.random.choice(RULES[kind]), kind, depth, scope)
+
+    def typed_expression(self, kind, depth, scope):
+        """An expression whose type is `kind` where nothing around it says so."""
+        text, pg = typed(kind, "CAST({0} AS TYPE)")
+        return Node(kind, text, [self.expression(kind, depth, scope)], pg)
 
     def null(self, kind):
         text, pg = typed(kind, "CAST(NULL AS TYPE)")
@@ -653,7 +677,7 @@ class Generator:
             return self.simple_condition(scope)
         kind = self.random.choice(COLUMN_TYPES)
         value = lambda: self.expression(kind, depth - 1, scope)
-        choice = self.random.randrange(9)
+        choice = self.random.randrange(11)
         if choice < 3:
             return Node(
                 "boolean", "({0} " + self.random.choice(COMPARISONS) + " {1})", [value(), value()]
@@ -696,6 +720,23 @@ class Generator:
                 [condition],
             )
         found = self.expression(kind, 0, inner)
+        if choice == 9:
+            operator = self.random.choice(COMPARISONS) + self.random.choice([" ANY ", " ALL "])
+            return Node(
+                "boolean",
+                "({0} " + operator + f"(SELECT {{1}} FROM {table.name} {alias} WHERE {{2}}))",
+                [value(), found, condition],
+            )
+        if choice == 10:
+            other = self.random.choice(COLUMN_TYPES)
+            values = [value(), self.expression(other, depth - 1, scope)]
+            return Node(
+                "boolean",
+                "(({0}, {1}) "
+                + self.random.choice(["", "NOT "])
+                + f"IN (SELECT {{2}}, {{3}} FROM {table.name} {alias} WHERE {{4}}))",
+                values + [found, self.expression(other, 0, inner), condition],
+            )
         return Node(
             "boolean",
             "({0} "
@@ -717,6 +758,10 @@ class Generator:
     def scalar_subquery(self, kind, depth, scope):
         table, alias, inner = self.source()
         condition = self.expression("boolean", depth - 1, inner + scope)
+        if kind in ("integer[]", "text[]") and self.random.random() < 0.5:
+            element = self.typed_expression(kind[:-2], 0, inner + scope)
+            query = f"ARRAY(SELECT {{0}} FROM {table.name} {alias} WHERE {{1}} ORDER BY 1)"
+            return Node(kind, query, [element, condition])
         rule = self.random.choice(AGGREGATES[kind])
         children = [self.argument(place, 0, inner) for place in rule[1]]
         fmt = rule[0]
@@ -811,6 +856,16 @@ class Generator:
         node, scope = self.table()
         for _ in range(joins):
             if self.random.random() < 0.1:
+                right, columns = self.lateral(depth, scope)
+                join = self.random.choice([" CROSS JOIN ", " JOIN ", " LEFT JOIN "])
+                children = [node, right]
+                if join != " CROSS JOIN ":
+                    children.append(self.expression("boolean", depth, scope + columns))
+                on = " ON {2}" if len(children) == 3 else ""
+                node = Node("from", "{0}" + join + "{1}" + on, children)
+                scope = scope + columns
+                continue
+            if self.random.random() < 0.1:
                 right, columns = self.joined_tables(depth, 1)
                 right = Node("from", "({0})", [right])
             else:
@@ -825,6 +880,32 @@ class Generator:
                 node = Node("from", "{0} " + join + " {1} ON {2}", [node, right, on])
             scope = scope + columns
         return node, scope
+
+    def lateral(self, depth, scope):
+        """A query or a function that reads the tables in `scope`, and its columns."""
+        table, inner_alias, inner = self.source()
+        self.names += 1
+        alias = f"s{self.names}"
+        number = Node("integer", f"{alias}.id")  # Window functions and LIMIT order by it.
+        choice = self.random.randrange(3)
+        if choice < 2:
+            kind = "integer" if choice == 0 else self.random.choice(["integer", "text"])
+            if choice == 0:
+                argument, call = self.expression("integer", depth - 1, scope), "{0} % 5"
+                call = f"generate_series(CAST(1 AS TYPE), {call})"
+            else:
+                argument, call = self.expression(kind + "[]", depth, scope), "{0}"
+                call = f"unnest(CAST({call} AS TYPE[]))"
+            text, pg = typed(kind, call + f" WITH ORDINALITY AS {alias} (x, id)")
+            return Node("from", text, [argument], pg), [number, Node(kind, f"{alias}.x")]
+        kinds = [self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 2))]
+        children = [self.typed_expression(kind, depth - 1, inner + scope) for kind in kinds]
+        children.append(self.expression("boolean", depth - 1, inner + scope))
+        names = "".join(f", {{{i}}} AS x{i}" for i in range(len(kinds)))
+        query = f"SELECT {inner_alias}.id{names} FROM {table.name} {inner_alias}"
+        query += f" WHERE {{{len(kinds)}}}"
+        columns = [Node(kind, f"{alias}.x{i}") for i, kind in enumerate(kinds)]
+        return Node("from", f"LATERAL ({query}) {alias}", children), [number] + columns
 
     def table(self):
         table, alias, columns = self.source()

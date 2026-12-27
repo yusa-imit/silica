@@ -17,15 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `E'one\ntwo'` and `$$it's$$`, the other two ways of PostgreSQL to write a text. psycopg2 writes the first one
   for each text with a backslash.
 - `1_000_000`, and names with letters that are not ASCII without quotes.
+- **`LATERAL (SELECT ...)`**, a query in FROM that reads the tables before it. A function in FROM reads them
+  without that word, as in `FROM articles, unnest(tags) AS tag`.
+- `ARRAY(SELECT ...)`, `= ANY (SELECT ...)` and ALL with all comparisons, and `(a, b) IN (SELECT a, b ...)`.
+- `unnest` with several arrays, a column for each: `INSERT INTO t SELECT * FROM unnest($1::INTEGER[], $2::TEXT[])`.
+- `substring(str FROM 2 FOR 3)`, `substring(str FROM pattern)`, `trim(BOTH 'x' FROM str)`, `position('b' IN str)`
+  and `overlay(str PLACING 'x' FROM 2)`, the way the SQL standard writes these functions.
+- `LIKE ... ESCAPE '!'`, also for ILIKE and SIMILAR TO, `BETWEEN SYMMETRIC`, `LIMIT ALL` and `COLLATE "C"`.
+- `2 ^ 3`, and `&&` for arrays with an element in common.
+- FILTER behind WITHIN GROUP: `mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE b)`.
 
 ### Fixed
 - `SELECT 1_000` was 1, with the name `_000`, and `SELECT 12abc` was 12. A name right after a number is an error now.
 - The server told a client that `$1` in `at + $1` is a text. It is an INTERVAL beside `+` and `-` of an INTERVAL,
   and has the type of the other side for `at - $1`, as in PostgreSQL.
+- **A function behind LATERAL gave names from memory that was free already.** The columns had garbage for a name, or
+  the shell or the server ended. ORDER BY of such a column could fail in the same way.
+- A function in the FROM of a subquery can read the tables around it: `(SELECT count(*) FROM unnest(t.tags))` was
+  an error.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 
 ### Changed
+- **The column of a function in FROM has the name of its alias**, as in PostgreSQL. It was `unnest` and
+  `generate_series`, whatever the alias. `FROM unnest(a) AS x` has a column `x` now.
+- `unnest` gives the elements of the arrays in an array, and no rows for NULL, which was an error.
 - **A result column without an alias has the name that PostgreSQL gives it.** `CAST(count(*) AS INTEGER)` was
   `?column?` and is `count`. A cast of a value without a name has the one of the type, and `case`, `array`,
   `row`, `exists` and ordered-set aggregates have theirs. ORDER BY looks at these names first, also as in

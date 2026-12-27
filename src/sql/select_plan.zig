@@ -250,13 +250,34 @@ fn planJoin(
         for (inner.joins) |next| node = try planJoin(planner, node, next);
         return node;
     }
-    return planner.createNode(.{ .join = .{
-        .left = left,
-        .right = try planner.planTableRef(join.table),
-        .join_type = join.join_type,
-        .on_condition = join.on_condition,
-    } });
+    return planner.createNode(.{
+        .join = .{
+            .left = left,
+            .right = try planner.planTableRef(join.table),
+            .join_type = join.join_type,
+            .on_condition = join.on_condition,
+            // A row of the right side without a partner has no row to read.
+            .is_lateral = isLateral(join.table) and !keepsRight(&.{join}),
+        },
+    });
 }
+
+/// Whether a table can read the tables before it. A function does that without the word LATERAL.
+fn isLateral(table: *const ast.TableRef) bool {
+    return switch (table.*) {
+        .subquery => |query| query.is_lateral,
+        .table_function => |call| rewrite.any(HasColumn{}, []const *const ast.Expr, call.args),
+        else => false,
+    };
+}
+
+const HasColumn = struct {
+    pub const enters_queries = true;
+
+    pub fn holds(_: HasColumn, expr: *const ast.Expr) ?bool {
+        return if (expr.* == .column_ref) true else null;
+    }
+};
 
 /// Whether a join gives rows of its right side that have no partner on the left.
 fn keepsRight(joins: []const ast.JoinClause) bool {
@@ -658,7 +679,13 @@ const SelectPlan = struct {
             const text = "WITHIN GROUP takes 1 expression, not {d}";
             return self.planner.refuse("42883", call.name, text, .{call.order_by.len});
         }
-        return .{ .func = func.?, .args = call.args, .order_by = call.order_by, .alias = name };
+        return .{
+            .func = func.?,
+            .args = call.args,
+            .order_by = call.order_by,
+            .alias = name,
+            .filter = call.filter_clause,
+        };
     }
 
     /// False if all columns in the call belong to a query around this one. Then the aggregate

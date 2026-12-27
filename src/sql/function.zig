@@ -29,6 +29,8 @@ pub const Argument = enum {
     bytes,
     text_or_bytes,
     integer,
+    /// What `substring` looks for: the place where it begins, or a regular expression.
+    place_or_pattern,
     /// INTEGER, NUMERIC or REAL.
     number,
     /// The same, but a text of the statement is a NUMERIC and not a REAL.
@@ -56,7 +58,7 @@ pub const Argument = enum {
     /// The arrays of the call have elements of the type `element`.
     pub fn typeOfText(self: Argument, element: ColumnType) ?cast.Target {
         const column_type: ColumnType = switch (self) {
-            .any, .text, .text_or_bytes => return null,
+            .any, .text, .text_or_bytes, .place_or_pattern => return null,
             .element => if (element == .untyped) return null else element,
             .bytes => .blob,
             .integer => .integer,
@@ -97,6 +99,7 @@ pub const Argument = enum {
             .bytes => value == .blob,
             .text_or_bytes => value == .text or value == .blob,
             .integer => value == .integer,
+            .place_or_pattern => value == .integer or value == .text,
             .number, .decimal => value == .integer or value == .numeric or value == .real,
             .array, .texts => value == .array,
             .boolean => value == .boolean,

@@ -302,94 +302,33 @@ pub const Analyzer = struct {
     }
 
     /// Register a table function's output columns in scope.
-    /// Currently supports unnest(), generate_series(), json_each(), json_array_elements().
     fn addTableFunctionToScope(self: *Analyzer, ref: *const ast.TableRef) void {
-        const tf = ref.table_function;
-
-        // Determine the visible name for the table function
-        const func_alias = tf.alias orelse tf.name;
-
-        // Determine default column names based on function type, then apply overrides
-        const is_json_each = std.mem.eql(u8, tf.name, "json_each") or
-            std.mem.eql(u8, tf.name, "jsonb_each") or
-            std.mem.eql(u8, tf.name, "json_each_text") or
-            std.mem.eql(u8, tf.name, "jsonb_each_text");
-        const is_json_array_elements = std.mem.eql(u8, tf.name, "json_array_elements") or
-            std.mem.eql(u8, tf.name, "jsonb_array_elements") or
-            std.mem.eql(u8, tf.name, "json_array_elements_text") or
-            std.mem.eql(u8, tf.name, "jsonb_array_elements_text");
-
-        if (std.mem.eql(u8, tf.name, "unnest") or
-            std.mem.eql(u8, tf.name, "generate_series") or
-            is_json_each or is_json_array_elements)
-        {
-            // Determine base column count (before ordinality)
-            const base_count: usize = if (is_json_each) 2 else 1;
-            const total_count = base_count + @as(usize, if (tf.with_ordinality) 1 else 0);
-
-            const arena = self.arena.allocator();
-            const cols = arena.alloc(ColumnInfo, total_count) catch {
-                self.noteOutOfMemory();
-                return;
-            };
-
-            // Helper: pick column name from explicit list or fall back to default
-            const col_name_at = struct {
-                fn pick(cn: []const []const u8, idx: usize, default: []const u8) []const u8 {
-                    return if (idx < cn.len) cn[idx] else default;
-                }
-            }.pick;
-
-            if (is_json_each) {
-                cols[0] = .{
-                    .name = col_name_at(tf.column_names, 0, "key"),
-                    .column_type = .untyped,
-                    .flags = .{},
-                };
-                cols[1] = .{
-                    .name = col_name_at(tf.column_names, 1, "value"),
-                    .column_type = .untyped,
-                    .flags = .{},
-                };
-            } else if (is_json_array_elements) {
-                cols[0] = .{
-                    .name = col_name_at(tf.column_names, 0, "value"),
-                    .column_type = .untyped,
-                    .flags = .{},
-                };
-            } else if (std.mem.eql(u8, tf.name, "unnest")) {
-                cols[0] = .{
-                    .name = col_name_at(tf.column_names, 0, "unnest"),
-                    .column_type = .untyped,
-                    .flags = .{},
-                };
-            } else {
-                // generate_series
-                cols[0] = .{
-                    .name = col_name_at(tf.column_names, 0, "generate_series"),
-                    .column_type = .untyped,
-                    .flags = .{},
-                };
-            }
-
-            if (tf.with_ordinality) {
-                cols[base_count] = .{
-                    .name = col_name_at(tf.column_names, base_count, "ordinality"),
-                    .column_type = .integer,
-                    .flags = .{},
-                };
-            }
-
-            _ = self.addToScope(func_alias, tf.name, cols);
-        } else {
-            // Unknown table function
-            self.addErrorAt(
-                tf.name,
-                .function_not_found,
-                "table function \"{s}\" does not exist",
-                .{tf.name},
-            );
+        const call = ref.table_function;
+        if (!planner.isTableFunction(call.name)) {
+            const text = "table function \"{s}\" does not exist";
+            return self.addErrorAt(call.name, .function_not_found, text, .{call.name});
         }
+        self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
+    }
+
+    fn addTableFunctionColumns(
+        self: *Analyzer,
+        call: *const @FieldType(ast.TableRef, "table_function"),
+    ) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        const names = try planner.tableFunctionColumns(arena, .{
+            .function_name = call.name,
+            .args = call.args,
+            .alias = call.alias,
+            .with_ordinality = call.with_ordinality,
+            .column_names = call.column_names,
+        });
+        const columns = try arena.alloc(ColumnInfo, names.len);
+        for (columns, names) |*column, name| {
+            column.* = .{ .name = name, .column_type = .untyped, .flags = .{} };
+        }
+        if (call.with_ordinality) columns[columns.len - 1].column_type = .integer;
+        _ = self.addToScope(call.alias orelse call.name, call.name, columns);
     }
 
     fn addValuesTableToScope(self: *Analyzer, ref: *const ast.TableRef) void {
@@ -1907,11 +1846,19 @@ pub const Analyzer = struct {
                     self.addError(.column_count_mismatch, text, .{columns.len});
                 }
             },
+            .array_subquery => |query| {
+                const columns = self.analyzeSubquery(query);
+                if (columns.len > 1) {
+                    const text = "a subquery that gives an array needs 1 column, not {d}";
+                    self.addError(.column_count_mismatch, text, .{columns.len});
+                }
+            },
             .exists => |exists| _ = self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
                 // Analyze arguments and ORDER BY expressions
                 for (osa.args) |arg| self.analyzeExpr(arg);
                 for (osa.order_by) |ob| self.analyzeExpr(ob.expr);
+                if (osa.filter_clause) |condition| self.analyzeExpr(condition);
             },
             .row_constructor => |elements| {
                 for (elements) |elem| self.analyzeExpr(elem);
