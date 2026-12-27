@@ -10,8 +10,8 @@ A relational database in one file, written in Zig. A program can use it as a lib
 > **Silica is experimental.** Do not keep data in it that you have nowhere else, and expect the file
 > format to change again.
 >
-> **Versions 1.0.0 and 1.0.1 lose data**, even without a crash. That is fixed on `main`, which is not
-> released yet. See [Known Issues](docs/KNOWN_ISSUES.md).
+> **Versions 1.0.0 and 1.0.1 lose data**, even without a crash. If you have one of them, see
+> [Files of Older Versions](#files-of-older-versions) and [Known Issues](docs/KNOWN_ISSUES.md).
 
 Its SQL follows PostgreSQL. What Silica cannot do is meant to be an error and not a wrong answer: CI
 runs random statements in Silica and in PostgreSQL 16, and one different answer makes it fail.
@@ -58,7 +58,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 ## A Database in Your Program
 
 ```
-zig fetch --save git+https://github.com/yusa-imit/silica
+zig fetch --save https://github.com/yusa-imit/silica/archive/refs/tags/v2.0.0.tar.gz
 ```
 
 In `build.zig`:
@@ -119,10 +119,11 @@ one waits until the first has ended its transaction.
 
 ## The Program
 
-It needs Zig 0.17.1 or a later 0.17.x. There are no packages for `apt` or `brew`.
+The [releases](https://github.com/yusa-imit/silica/releases) have it for Linux, macOS and Windows. There are
+no packages for `apt` or `brew`. To build it, you need Zig 0.17.1 or a later 0.17.x:
 
 ```bash
-git clone https://github.com/yusa-imit/silica.git
+git clone --branch v2.0.0 https://github.com/yusa-imit/silica.git
 cd silica
 zig build -Doptimize=safe
 sudo cp zig-out/bin/silica /usr/local/bin/
@@ -194,6 +195,10 @@ leave a damaged file.
 The first `open` of a file of v1.0.x writes everything in it to a new file and gives that the old name.
 The old file stays as `mydb.db-v1`, and there has to be room on the disk for both. Delete it when you do
 not want to go back.
+
+That `open` prints a warning for each table with values or rows that v1.0.x should have refused. What it
+cannot see are rows that v1.0.x has changed or deleted by mistake. The [changelog](CHANGELOG.md) says what
+to look at, under 2.0.0.
 
 ## Tests
 
