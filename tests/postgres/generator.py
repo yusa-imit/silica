@@ -253,6 +253,7 @@ RULES = {
         ("initcap(regexp_replace({0}, '[^ -~]', '', 'g'))", ["text"]),
         ("translate({0}, {1}, {2})", ["text", "text", "text"]),
         ("CAST({0} AS TEXT)", ["integer"]),
+        ("{0}::TEXT", ["integer"]),
         ("CAST({0} AS TEXT)", ["numeric"]),
         ("CAST({0} AS TEXT)", ["boolean"]),
         ("CAST({0} AS TEXT)", ["timestamp"]),
@@ -313,6 +314,7 @@ RULES = {
         ("({0} + {1})", ["date", "int4"]),
         ("({0} - {1})", ["date", "int4"]),
         ("CAST({0} AS DATE)", ["timestamp"]),
+        ("date({0})", ["timestamp"]),
         ("CAST({0} AS DATE)", ["timestamptz"]),
         ("make_date({0}, {1}, {2})", ["position", "position", "position"]),
         ("make_date({0}, {1}, {2})", ["int4", "position", "position"]),
@@ -320,7 +322,7 @@ RULES = {
     "timestamp": [
         ("({0} + {1})", ["timestamp", "interval"]),
         ("({0} - {1})", ["timestamp", "interval"]),
-        ("CAST({0} AS TIMESTAMP)", ["date"]),
+        ("{0}::TIMESTAMP", ["date"]),
         ("({0} + {1})", ["date", "interval"]),
         ("({0} + {1})", ["date", "time"]),
         ("date_trunc('month', {0})", ["timestamp"]),
@@ -475,7 +477,12 @@ class Generator:
         return self.cast_literal(kind, value)
 
     def cast_literal(self, kind, value):
-        text, pg = typed(kind, f"CAST('{quoted(value)}' AS TYPE)")
+        forms = [f"CAST('{quoted(value)}' AS TYPE)"]
+        forms.append(f"('{quoted(value)}'::TYPE)")
+        if not kind.endswith("[]"):
+            forms.append(f"TYPE '{quoted(value)}'")
+            forms.append(f"$${value}$$::TYPE")
+        text, pg = typed(kind, self.random.choice(forms))
         return Node(kind, text, (), pg)
 
     def special(self, kind, depth, scope):

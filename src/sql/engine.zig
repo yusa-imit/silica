@@ -6442,6 +6442,7 @@ pub const Database = struct {
     /// The names in the text of an expression that stand for a column.
     const ColumnNames = struct {
         tokenizer: tokenizer_mod.Tokenizer,
+        previous: tokenizer_mod.TokenType = .eof,
         following: tokenizer_mod.Token,
 
         fn init(sql: []const u8) ColumnNames {
@@ -6453,17 +6454,22 @@ pub const Database = struct {
         /// The next place where `column` is named.
         fn next(self: *ColumnNames, column: []const u8) ?tokenizer_mod.Token {
             while (self.following.type != .eof) {
+                const before = self.previous;
                 const token = self.following;
+                self.previous = token.type;
                 self.following = self.tokenizer.next();
+                if (before == .type_cast or before == .kw_as) continue; // The name of a type.
                 const text = self.tokenizer.source[token.start..][0..token.len];
                 const name = switch (token.type) {
                     .string_literal, .blob_literal => continue,
                     .quoted_identifier => text[1 .. text.len - 1],
                     else => text,
                 };
-                // A function, or the name of the table before the one of the column.
-                const type_after = self.following.type;
-                if (type_after == .left_paren or type_after == .dot) continue;
+                switch (self.following.type) {
+                    // A function, the table of the column, or a type as in `DATE '2024-01-01'`.
+                    .left_paren, .dot, .string_literal => continue,
+                    else => {},
+                }
                 if (std.ascii.eqlIgnoreCase(name, column)) return token;
             }
             return null;
@@ -7100,17 +7106,13 @@ pub const Database = struct {
                 return .{ .message = "DROP DOMAIN" };
             },
             .create_function => |cf| {
-                // The parser keeps the quotes of the body, and the executor needs its SQL.
-                var mutable_cf = cf;
-                mutable_cf.body =
-                    try tokenizer_mod.unquoteString(infra_alloc.allocator(), cf.body);
-                sql_function.check(self.allocator, &mutable_cf) catch |err| return switch (err) {
+                sql_function.check(self.allocator, &cf) catch |err| return switch (err) {
                     error.OutOfMemory => EngineError.OutOfMemory,
                     error.ParseFailed => EngineError.ParseError,
                     error.UnknownParameter => EngineError.UnboundParameter,
                     error.NotOneColumn => EngineError.AnalysisError,
                 };
-                self.catalog.createFunction(mutable_cf) catch |err| {
+                self.catalog.createFunction(cf) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => self.objectExists("42723", "function", cf.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
@@ -7132,12 +7134,8 @@ pub const Database = struct {
                 return .{ .message = "DROP FUNCTION" };
             },
             .create_trigger => |ct| {
-                // The parser keeps the quotes of the body, and exec() needs its SQL.
-                var mutable_ct = ct;
-                mutable_ct.body =
-                    try tokenizer_mod.unquoteString(infra_alloc.allocator(), ct.body);
-                try trigger_mod.check(self, arena.?, &mutable_ct);
-                self.catalog.createTrigger(mutable_ct) catch |err| {
+                try trigger_mod.check(self, arena.?, &ct);
+                self.catalog.createTrigger(ct) catch |err| {
                     return switch (err) {
                         error.TableAlreadyExists => self.objectExists("42710", "trigger", ct.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
@@ -20424,8 +20422,8 @@ test "NUMERIC type: CREATE TABLE, INSERT, SELECT with CAST" {
     _ = try db.exec("INSERT INTO products VALUES ('Gadget', CAST('49.50' AS NUMERIC))");
     _ = try db.exec("INSERT INTO products VALUES ('Budget', CAST('5.00' AS NUMERIC))");
 
-    // Select with ORDER BY on numeric column
-    var r = try db.exec("SELECT name, CAST(price AS TEXT) FROM products ORDER BY price");
+    // Without the table, `price` would be the result column, which is a text.
+    var r = try db.exec("SELECT name, CAST(price AS TEXT) FROM products p ORDER BY p.price");
     defer r.close(testing.allocator);
 
     var row1 = (try r.rows.?.next()).?;

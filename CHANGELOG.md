@@ -13,12 +13,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.
 - `extract(timezone FROM t)` for a TIMESTAMPTZ, with `timezone_hour` and `timezone_minute`.
+- **`value::type`**, `DATE '2024-03-25'`, `INTERVAL '1 day'`, `INTERVAL '3' DAY` and `date(at)`, which are casts.
+- `E'one\ntwo'` and `$$it's$$`, the other two ways of PostgreSQL to write a text. psycopg2 writes the first one
+  for each text with a backslash.
+- `1_000_000`, and names with letters that are not ASCII without quotes.
 
 ### Fixed
+- `SELECT 1_000` was 1, with the name `_000`, and `SELECT 12abc` was 12. A name right after a number is an error now.
+- The server told a client that `$1` in `at + $1` is a text. It is an INTERVAL beside `+` and `-` of an INTERVAL,
+  and has the type of the other side for `at - $1`, as in PostgreSQL.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 
 ### Changed
+- **A result column without an alias has the name that PostgreSQL gives it.** `CAST(count(*) AS INTEGER)` was
+  `?column?` and is `count`. A cast of a value without a name has the one of the type, and `case`, `array`,
+  `row`, `exists` and ordered-set aggregates have theirs. ORDER BY looks at these names first, also as in
+  PostgreSQL: `SELECT CAST(price AS TEXT) FROM t ORDER BY price` has the order of the texts, and
+  `ORDER BY t.price` the one of the numbers.
 - **`now()`, `CURRENT_TIMESTAMP`, `clock_timestamp()` and `to_timestamp()` give a TIMESTAMPTZ**, as in PostgreSQL.
   They gave a TIMESTAMP in UTC. The time is the same, but its text has `+00` at the end, and a driver makes a
   time with a zone of it. `date_trunc` and `generate_series` do the same for a DATE. `LOCALTIMESTAMP` gives

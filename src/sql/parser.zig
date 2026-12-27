@@ -127,7 +127,13 @@ pub const Parser = struct {
     /// arena of the AST.
     fn stringText(self: *Parser, t: Token) Error![]const u8 {
         std.debug.assert(t.type == .string_literal);
-        return tokenizer.unquoteString(self.alloc(), self.lexeme(t));
+        return tokenizer.unquoteString(self.alloc(), self.lexeme(t)) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidEscape => self.refuse(t, "22025", "invalid Unicode escape", .{}),
+            error.InvalidText => {
+                return self.refuse(t, "22021", "invalid byte sequence for encoding \"UTF8\"", .{});
+            },
+        };
     }
 
     fn addError(self: *Parser, t: Token, msg: []const u8) Error!void {
@@ -185,7 +191,9 @@ pub const Parser = struct {
         const mistake: []const u8 = if (last.token.type != .invalid)
             "syntax error"
         else switch (near[0]) {
-            '\'' => "quoted string without an end",
+            '\'', 'e', 'E' => "quoted string without an end",
+            '$' => if (last.token.len > 1) "quoted string without an end" else "syntax error",
+            '0'...'9', '.' => "trailing junk after numeric literal",
             '"' => "quoted name without an end",
             '/' => "comment without an end",
             else => "syntax error",
@@ -1985,6 +1993,28 @@ pub const Parser = struct {
         .{ "timestamptz", .type_timestamptz },
     });
 
+    /// The types that can also be written as a function, such as `date(at)`.
+    const cast_functions = std.StaticStringMapWithEql(
+        ast.DataType,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(.{
+        .{ "date", .type_date },
+        .{ "timestamptz", .type_timestamptz },
+        .{ "text", .type_text },
+        .{ "int2", .type_integer },
+        .{ "int4", .type_integer },
+        .{ "int8", .type_integer },
+        .{ "float4", .type_real },
+        .{ "float8", .type_real },
+        .{ "bool", .type_boolean },
+        .{ "bytea", .type_blob },
+        .{ "uuid", .type_uuid },
+        .{ "json", .type_json },
+        .{ "jsonb", .type_jsonb },
+        .{ "tsvector", .type_tsvector },
+        .{ "tsquery", .type_tsquery },
+    });
+
     /// Types of PostgreSQL that are not there.
     const missing_types = std.StaticStringMapWithEql(
         void,
@@ -2028,12 +2058,79 @@ pub const Parser = struct {
 
     /// Takes words that are no keywords, if all of them come.
     fn matchWords(self: *Parser, words: []const []const u8) bool {
-        if (self.tokens.len - self.pos < words.len) return false;
-        for (words, self.tokens[self.pos..][0..words.len]) |word, token| {
-            if (!std.ascii.eqlIgnoreCase(self.lexeme(token), word)) return false;
-        }
+        if (!self.wordsAhead(words, 0)) return false;
         self.pos += @intCast(words.len);
         return true;
+    }
+
+    fn wordsAhead(self: *const Parser, words: []const []const u8, offset: u32) bool {
+        const rest = self.tokens[@min(self.pos + offset, self.tokens.len)..];
+        if (rest.len < words.len) return false;
+        for (words, rest[0..words.len]) |word, token| {
+            if (!std.ascii.eqlIgnoreCase(self.lexeme(token), word)) return false;
+        }
+        return true;
+    }
+
+    /// Whether a type and a text come, such as `DATE '2024-01-01'`.
+    fn typedTextAhead(self: *const Parser) bool {
+        const first = self.peek();
+        const is_double = self.wordsAhead(&.{ "double", "precision" }, 0);
+        const has_other_name = first.type == .identifier and
+            other_type_names.has(self.lexeme(first));
+        const data_type = dataTypeOf(first.type);
+        if (data_type == null and !is_double and !has_other_name) return false;
+        if (data_type == .type_array) return false;
+
+        var at: u32 = if (is_double) 2 else 1;
+        if (self.checkAhead(.left_paren, at)) {
+            at += 1;
+            while (self.checkAhead(.integer_literal, at) or self.checkAhead(.comma, at)) at += 1;
+            if (!self.checkAhead(.right_paren, at)) return false;
+            at += 1;
+        }
+        const has_zone = self.wordsAhead(&.{ "with", "time", "zone" }, at) or
+            self.wordsAhead(&.{ "without", "time", "zone" }, at);
+        if (has_zone) at += 3;
+        return self.checkAhead(.string_literal, at);
+    }
+
+    /// `DATE '2024-01-01'` is `CAST('2024-01-01' AS DATE)`.
+    fn parseTypedText(self: *Parser) Error!*const ast.Expr {
+        const target = (try self.parseTypeName()).?;
+        const token = try self.expect(.string_literal);
+        var text = try self.stringText(token);
+        if (target.data_type == .type_interval) text = try self.parseIntervalUnit(token, text);
+        const literal = try self.arena.create(ast.Expr, .{ .string_literal = text });
+        return self.castTo(literal, target);
+    }
+
+    /// The text of an INTERVAL with the unit that can stand after it, as in `INTERVAL '1' DAY`.
+    fn parseIntervalUnit(self: *Parser, token: Token, text: []const u8) Error![]const u8 {
+        const units = [_][]const u8{ "year", "month", "day", "hour", "minute", "second" };
+        const unit = for (units) |unit| {
+            if (self.matchWords(&.{unit})) break unit;
+        } else return text;
+
+        const number = std.mem.trim(u8, text, " ");
+        const digits = std.mem.trimStart(u8, number, "+-");
+        const is_second = std.mem.eql(u8, unit, "second");
+        const allowed = if (is_second) "0123456789." else "0123456789";
+        const is_number = digits.len > 0 and std.mem.findNone(u8, digits, allowed) == null;
+        const has_more = self.check(.left_paren) or self.check(.kw_to);
+        if (!is_number or has_more) {
+            const reason = "INTERVAL with a unit after the text needs a whole number and one unit";
+            return self.refuse(token, not_supported, reason, .{});
+        }
+        return std.fmt.allocPrint(self.alloc(), "{s} {s}", .{ number, unit });
+    }
+
+    fn castTo(self: *Parser, expr: *const ast.Expr, target: ast.TypeName) Error!*const ast.Expr {
+        return self.arena.create(ast.Expr, .{ .cast = .{
+            .expr = expr,
+            .target_type = target.data_type,
+            .modifier = target.modifier,
+        } });
     }
 
     fn dataTypeOf(token_type: TokenType) ?ast.DataType {
@@ -3326,7 +3423,7 @@ pub const Parser = struct {
 
         // Parse AS 'body' or AS $$ body $$
         _ = try self.expect(.kw_as);
-        const body = try self.parseStringLiteral();
+        const body = try self.stringText(try self.expect(.string_literal));
 
         return .{
             .name = name,
@@ -3501,7 +3598,7 @@ pub const Parser = struct {
         // Parse trigger body: AS 'body' or just 'body' as string
         // For simplicity, we expect AS 'body' similar to functions
         _ = try self.expect(.kw_as);
-        const body = try self.parseStringLiteral();
+        const body = try self.stringText(try self.expect(.string_literal));
 
         return .{
             .name = name,
@@ -3909,19 +4006,30 @@ pub const Parser = struct {
 
     // ── Expression parser (Pratt / precedence climbing) ──────────
 
-    pub fn parseExpr(self: *Parser, min_prec: u8) Error!*const ast.Expr {
-        var left = try self.parsePrimary();
-
-        // Postfix subscript: expr[index]
-        while (self.check(.left_bracket)) {
-            _ = self.advance(); // consume [
-            const index = try self.parseExpr(0);
-            _ = try self.expect(.right_bracket);
-            left = self.arena.create(ast.Expr, .{ .array_subscript = .{
-                .array = left,
-                .index = index,
-            } }) catch return error.OutOfMemory;
+    /// A value with what binds closer than any operator: `value[index]` and `value::type`.
+    fn parsePostfix(self: *Parser) Error!*const ast.Expr {
+        var value = if (self.typedTextAhead())
+            try self.parseTypedText()
+        else
+            try self.parsePrimary();
+        while (true) {
+            if (self.match(.left_bracket)) {
+                const index = try self.parseExpr(0);
+                _ = try self.expect(.right_bracket);
+                value = try self.arena.create(ast.Expr, .{ .array_subscript = .{
+                    .array = value,
+                    .index = index,
+                } });
+            } else if (self.match(.type_cast)) {
+                const target = try self.parseTypeName() orelse
+                    return self.noType("expected a type after ::");
+                value = try self.castTo(value, target);
+            } else return value;
         }
+    }
+
+    pub fn parseExpr(self: *Parser, min_prec: u8) Error!*const ast.Expr {
+        var left = try self.parsePostfix();
 
         while (true) {
             const prec = self.currentPrecedence();
@@ -4000,6 +4108,12 @@ pub const Parser = struct {
         return left;
     }
 
+    /// The digits of a number without the `_` that can stand between them.
+    fn withoutGaps(self: *Parser, number: []const u8) Error![]const u8 {
+        if (std.mem.findScalar(u8, number, '_') == null) return number;
+        return std.mem.replaceOwned(u8, self.alloc(), number, "_", "");
+    }
+
     /// A number is an INTEGER or a NUMERIC. One that is too large or too small for these, such as
     /// `1e300`, is a REAL if that keeps all of its digits.
     fn numberLiteral(text: []const u8) ast.Expr {
@@ -4024,7 +4138,7 @@ pub const Parser = struct {
         switch (t.type) {
             .integer_literal, .float_literal => {
                 _ = self.advance();
-                const literal = numberLiteral(self.lexeme(t));
+                const literal = numberLiteral(try self.withoutGaps(self.lexeme(t)));
                 return self.arena.create(ast.Expr, literal) catch return error.OutOfMemory;
             },
             .string_literal => {
@@ -4419,6 +4533,14 @@ pub const Parser = struct {
             }) catch return error.OutOfMemory;
         }
 
+        const is_plain = !distinct and filter_clause == null and agg_order_by.len == 0;
+        if (call_args.len == 1 and is_plain) if (cast_functions.get(name)) |data_type| {
+            return self.arena.create(ast.Expr, .{ .cast = .{
+                .expr = call_args[0],
+                .target_type = data_type,
+                .function = name,
+            } });
+        };
         return self.arena.create(ast.Expr, .{ .function_call = .{
             .name = name,
             .args = call_args,
@@ -4610,12 +4732,7 @@ pub const Parser = struct {
         const target = try self.parseTypeName() orelse
             return self.noType("expected type name in CAST");
         _ = try self.expect(.right_paren);
-
-        return self.arena.create(ast.Expr, .{ .cast = .{
-            .expr = expr,
-            .target_type = target.data_type,
-            .modifier = target.modifier,
-        } }) catch return error.OutOfMemory;
+        return self.castTo(expr, target);
     }
 
     fn parseIsExpr(self: *Parser, left: *const ast.Expr) Error!*const ast.Expr {
@@ -6577,7 +6694,7 @@ test "parse CREATE FUNCTION with scalar return" {
     try std.testing.expect(func.return_type == .scalar);
     try std.testing.expectEqual(ast.DataType.type_integer, func.return_type.scalar);
     try std.testing.expectEqualStrings("sfl", func.language);
-    try std.testing.expectEqualStrings("'a + b'", func.body);
+    try std.testing.expectEqualStrings("a + b", func.body);
     try std.testing.expectEqual(ast.FunctionVolatility.vol, func.volatility);
     try std.testing.expectEqual(false, func.or_replace);
 }

@@ -40,6 +40,10 @@ DATABASES = ["t1", "t2", "t3", "t4"]
 KINDS = ["wrong", "ended", "refused", "taken"]
 MARK = "@@@"
 ERROR = re.compile(r"ERROR:  (?:([0-9A-Z]{5}): )?(.*)")
+INTERVAL = re.compile(
+    r"(?:(-?\d+) years? ?)?(?:(-?\d+) mons? ?)?(?:(-?\d+) days? ?)?"
+    r"(?:([-+])?(\d+):(\d\d):(\d\d(?:\.\d+)?))?"
+)
 NUMBER = re.compile(r"-?\d+(\.\d+)?(e[+-]\d+)?")
 
 
@@ -157,14 +161,30 @@ def is_close(a, b):
     return True
 
 
+def seconds(text):
+    """The length of an INTERVAL. '1 mon' and '30 days' are equal, so ORDER BY can give any first."""
+    match = INTERVAL.fullmatch(text)
+    if not match or not text:
+        return text
+    years, months, days, sign, hours, minutes, rest = match.groups(default="0")
+    whole_days = (int(years) * 12 + int(months)) * 30 + int(days)
+    time = int(hours) * 3600 + int(minutes) * 60 + float(rest)
+    return str(whole_days * 86400 + (-time if sign == "-" else time))
+
+
 def is_same(a, b, is_ordered):
     rows_a, rows_b = a.split(";"), b.split(";")
     if len(rows_a) != len(rows_b):
         return False
-    if not is_ordered:
-        key = lambda row: "|".join(map(field, row.split("|")))
-        rows_a.sort(key=key)
-        rows_b.sort(key=key)
+    if all(map(is_close, rows_a, rows_b)):
+        return True
+    if is_ordered:
+        lengths = lambda row: "|".join(map(seconds, row.split("|")))
+        if not all(map(is_close, map(lengths, rows_a), map(lengths, rows_b))):
+            return False
+    key = lambda row: "|".join(map(field, row.split("|")))
+    rows_a.sort(key=key)
+    rows_b.sort(key=key)
     return all(map(is_close, rows_a, rows_b))
 
 

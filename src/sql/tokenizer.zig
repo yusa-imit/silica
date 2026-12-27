@@ -4,16 +4,107 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-/// The text that a string literal stands for: `'it''s'` is `it's`.
-/// `literal` is the lexeme of a `string_literal` token. The result borrows from it if no quote
-/// is doubled in it, and is allocated from `arena` otherwise.
-pub fn unquoteString(arena: Allocator, literal: []const u8) Allocator.Error![]const u8 {
+pub const UnquoteError = error{
+    OutOfMemory,
+    /// A `\u` or `\U` of an `E'...'` without the digits of a character after it.
+    InvalidEscape,
+    /// The bytes that the escapes stand for are no UTF-8.
+    InvalidText,
+};
+
+/// The text that a string literal stands for: `'it''s'`, `E'it\'s'` and `$$it's$$` are `it's`.
+/// `literal` is the lexeme of a `string_literal` token. The result borrows from it if it can, and
+/// is allocated from `arena` otherwise.
+pub fn unquoteString(arena: Allocator, literal: []const u8) UnquoteError![]const u8 {
     assert(literal.len >= 2);
-    assert(literal[0] == '\'');
+    if (literal[0] == '$') {
+        const tag_len = std.mem.findScalarPos(u8, literal, 1, '$').? + 1;
+        assert(std.mem.endsWith(u8, literal, literal[0..tag_len]));
+        return literal[tag_len .. literal.len - tag_len];
+    }
     assert(literal[literal.len - 1] == '\'');
+    if (literal[0] != '\'') return unescape(arena, literal[2 .. literal.len - 1]);
     const inner = literal[1 .. literal.len - 1];
     if (std.mem.findScalar(u8, inner, '\'') == null) return inner;
     return std.mem.replaceOwned(u8, arena, inner, "''", "'");
+}
+
+/// The text between the quotes of an `E'...'`.
+fn unescape(arena: Allocator, inner: []const u8) UnquoteError![]const u8 {
+    var text: std.ArrayList(u8) = try .initCapacity(arena, inner.len);
+    var at: usize = 0;
+    while (at < inner.len) {
+        if (inner[at] == '\'') { // The first one of two.
+            text.appendAssumeCapacity('\'');
+            at += 2;
+        } else if (inner[at] == '\\') {
+            at += 1 + try unescapeOne(inner[at + 1 ..], &text);
+        } else {
+            text.appendAssumeCapacity(inner[at]);
+            at += 1;
+        }
+    }
+    const has_zero = std.mem.findScalar(u8, text.items, 0) != null;
+    if (has_zero or !std.unicode.utf8ValidateSlice(text.items)) return error.InvalidText;
+    return text.items;
+}
+
+/// Adds the character of an escape, and returns how much of `rest` it has after the backslash. The
+/// character is never longer than its escape.
+fn unescapeOne(rest: []const u8, text: *std.ArrayList(u8)) UnquoteError!usize {
+    switch (rest[0]) {
+        'b' => text.appendAssumeCapacity(0x08),
+        'f' => text.appendAssumeCapacity(0x0c),
+        'n' => text.appendAssumeCapacity('\n'),
+        'r' => text.appendAssumeCapacity('\r'),
+        't' => text.appendAssumeCapacity('\t'),
+        '0'...'7' => {
+            const digits = countDigits(rest[0..@min(3, rest.len)], 8);
+            var byte: u16 = 0;
+            for (rest[0..digits]) |digit| byte = byte * 8 + digit - '0';
+            text.appendAssumeCapacity(@truncate(byte)); // PostgreSQL drops the ninth bit too.
+            return digits;
+        },
+        'x' => {
+            const digits = countDigits(rest[1..@min(3, rest.len)], 16);
+            const byte = std.fmt.parseInt(u8, rest[1..][0..digits], 16) catch 'x';
+            text.appendAssumeCapacity(byte);
+            return 1 + digits;
+        },
+        'u', 'U' => |kind| return unescapeCodepoint(rest, if (kind == 'u') 4 else 8, text),
+        else => |same| text.appendAssumeCapacity(same),
+    }
+    return 1;
+}
+
+fn unescapeCodepoint(rest: []const u8, digits: usize, text: *std.ArrayList(u8)) UnquoteError!usize {
+    const first = try hexCodepoint(rest[1..], digits);
+    var codepoint = first;
+    var len = 1 + digits;
+    if (std.unicode.utf16IsHighSurrogate(@truncate(first)) and first <= 0xffff) {
+        const has_second = rest.len > len + 1 and rest[len] == '\\' and rest[len + 1] == rest[0];
+        if (!has_second) return error.InvalidEscape;
+        const second = try hexCodepoint(rest[len + 2 ..], digits);
+        if (second > 0xffff) return error.InvalidEscape;
+        const pair: [2]u16 = .{ @intCast(first), @intCast(second) };
+        codepoint = std.unicode.utf16DecodeSurrogatePair(&pair) catch return error.InvalidEscape;
+        len += 2 + digits;
+    }
+    var bytes: [4]u8 = undefined;
+    const size = std.unicode.utf8Encode(codepoint, &bytes) catch return error.InvalidEscape;
+    text.appendSliceAssumeCapacity(bytes[0..size]);
+    return len;
+}
+
+fn hexCodepoint(text: []const u8, digits: usize) error{InvalidEscape}!u21 {
+    if (text.len < digits or countDigits(text[0..digits], 16) < digits) return error.InvalidEscape;
+    return std.fmt.parseInt(u21, text[0..digits], 16) catch error.InvalidEscape;
+}
+
+/// How many digits `text` begins with.
+fn countDigits(text: []const u8, base: u8) usize {
+    for (text, 0..) |byte, i| _ = std.fmt.charToDigit(byte, base) catch return i;
+    return text.len;
 }
 
 /// The string literal that stands for `text`, the reverse of `unquoteString`.
@@ -75,6 +166,7 @@ pub const TokenType = enum {
     json_path_extract_text, // #>>
     json_delete_path, // #-
     ts_match, // @@
+    type_cast, // ::
 
     // Punctuation
     left_paren,
@@ -589,7 +681,15 @@ pub const Tokenizer = struct {
                 // Standalone ? is a bind parameter placeholder for prepared statements
                 return .{ .type = .placeholder, .start = start, .len = 1 };
             },
+            ':' => {
+                if (!std.mem.startsWith(u8, self.source[start..], "::")) {
+                    return self.singleChar(.invalid);
+                }
+                self.pos += 2;
+                return .{ .type = .type_cast, .start = start, .len = 2 };
+            },
             '$' => {
+                if (self.dollarTag()) |tag| return self.scanDollarString(tag);
                 self.pos += 1;
                 const digit_start = self.pos;
                 while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
@@ -632,6 +732,9 @@ pub const Tokenizer = struct {
                 return .{ .type = .invalid, .start = start, .len = 1 };
             },
             '\'' => return self.scanString(),
+            'e', 'E' => if (std.mem.startsWith(u8, self.source[start + 1 ..], "'")) {
+                return self.scanEscapeString();
+            },
             '"' => return self.scanQuotedIdentifier(),
             else => {},
         }
@@ -750,6 +853,46 @@ pub const Tokenizer = struct {
         return .{ .type = .invalid, .start = start, .len = self.pos - start };
     }
 
+    /// `E'...'`, where a backslash takes away the meaning of the quote after it.
+    fn scanEscapeString(self: *Tokenizer) Token {
+        const start = self.pos;
+        self.pos += 2; // Skip E'
+        while (self.pos < self.source.len) {
+            const rest = self.source[self.pos..];
+            if (rest[0] == '\\' or std.mem.startsWith(u8, rest, "''")) {
+                self.pos += @intCast(@min(2, rest.len));
+                continue;
+            }
+            self.pos += 1;
+            if (rest[0] == '\'') {
+                return .{ .type = .string_literal, .start = start, .len = self.pos - start };
+            }
+        }
+        return .{ .type = .invalid, .start = start, .len = self.pos - start };
+    }
+
+    /// The `$tag$` or `$$` that stands here, if one does.
+    fn dollarTag(self: *const Tokenizer) ?[]const u8 {
+        const rest = self.source[self.pos..];
+        assert(rest[0] == '$');
+        for (rest[1..], 1..) |byte, i| {
+            if (byte == '$') return rest[0 .. i + 1];
+            const is_name = if (i == 1) isIdentStart(byte) else isIdentStart(byte) or isDigit(byte);
+            if (!is_name) return null;
+        }
+        return null;
+    }
+
+    /// `$$...$$`, where each character stands for itself.
+    fn scanDollarString(self: *Tokenizer, tag: []const u8) Token {
+        const start = self.pos;
+        const inner: u32 = @intCast(start + tag.len);
+        const end = std.mem.findPos(u8, self.source, inner, tag);
+        self.pos = @intCast(if (end) |at| at + tag.len else self.source.len);
+        const token_type: TokenType = if (end == null) .invalid else .string_literal;
+        return .{ .type = token_type, .start = start, .len = self.pos - start };
+    }
+
     fn scanQuotedIdentifier(self: *Tokenizer) Token {
         const start = self.pos;
         self.pos += 1; // skip opening "
@@ -773,66 +916,54 @@ pub const Tokenizer = struct {
 
     fn scanNumber(self: *Tokenizer) Token {
         const start = self.pos;
+        self.skipDigits(10);
         var is_float = false;
-
-        // Leading dot (.123)
-        if (self.source[self.pos] == '.') {
+        if (self.pos < self.source.len and self.source[self.pos] == '.') {
             is_float = true;
             self.pos += 1;
-            while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                self.pos += 1;
-            }
-        } else {
-            // Integer part
-            while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                self.pos += 1;
-            }
-            // Fractional part
-            if (self.pos < self.source.len and self.source[self.pos] == '.') {
-                is_float = true;
-                self.pos += 1;
-                while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                    self.pos += 1;
-                }
-            }
+            self.skipDigits(10);
         }
-
-        // Exponent part (e/E)
-        if (self.pos < self.source.len and
-            (self.source[self.pos] == 'e' or self.source[self.pos] == 'E'))
-        {
+        if (self.pos < self.source.len and std.ascii.toLower(self.source[self.pos]) == 'e') {
             is_float = true;
             self.pos += 1;
-            if (self.pos < self.source.len and
-                (self.source[self.pos] == '+' or self.source[self.pos] == '-'))
-            {
-                self.pos += 1;
-            }
+            const has_sign = self.pos < self.source.len and
+                (self.source[self.pos] == '+' or self.source[self.pos] == '-');
+            if (has_sign) self.pos += 1;
             if (self.pos >= self.source.len or !isDigit(self.source[self.pos])) {
                 return .{ .type = .invalid, .start = start, .len = self.pos - start };
             }
-            while (self.pos < self.source.len and isDigit(self.source[self.pos])) {
-                self.pos += 1;
-            }
+            self.skipDigits(10);
         }
+        return self.endNumber(start, if (is_float) .float_literal else .integer_literal);
+    }
 
-        const token_type: TokenType = if (is_float) .float_literal else .integer_literal;
-        return .{ .type = token_type, .start = start, .len = self.pos - start };
+    /// Skips digits, and a `_` between two of them.
+    fn skipDigits(self: *Tokenizer, base: u8) void {
+        while (self.pos < self.source.len) : (self.pos += 1) {
+            const rest = self.source[self.pos..];
+            const is_gap = rest.len > 1 and rest[0] == '_' and self.source[self.pos - 1] != '.';
+            const digit = if (is_gap) rest[1] else rest[0];
+            _ = std.fmt.charToDigit(digit, base) catch return;
+        }
+    }
+
+    /// A name right after a number is a mistake, and no alias for the number.
+    fn endNumber(self: *Tokenizer, start: u32, token_type: TokenType) Token {
+        const is_whole = self.pos >= self.source.len or !isIdentStart(self.source[self.pos]);
+        if (!is_whole) _ = self.scanIdentifierOrKeyword();
+        const found: TokenType = if (is_whole) token_type else .invalid;
+        return .{ .type = found, .start = start, .len = self.pos - start };
     }
 
     fn scanHexNumber(self: *Tokenizer) Token {
         const start = self.pos;
         self.pos += 2; // skip 0x
-
-        if (self.pos >= self.source.len or !isHexDigit(self.source[self.pos])) {
+        const digits_start = self.pos;
+        self.skipDigits(16);
+        if (self.pos == digits_start) {
             return .{ .type = .invalid, .start = start, .len = self.pos - start };
         }
-
-        while (self.pos < self.source.len and isHexDigit(self.source[self.pos])) {
-            self.pos += 1;
-        }
-
-        return .{ .type = .integer_literal, .start = start, .len = self.pos - start };
+        return self.endNumber(start, .integer_literal);
     }
 
     fn scanBlobLiteral(self: *Tokenizer) Token {
@@ -884,14 +1015,13 @@ pub const Tokenizer = struct {
             (ch >= 'A' and ch <= 'F');
     }
 
+    /// The bytes of a character that is not ASCII are part of a name, as in PostgreSQL.
     fn isIdentStart(ch: u8) bool {
-        return (ch >= 'a' and ch <= 'z') or
-            (ch >= 'A' and ch <= 'Z') or
-            ch == '_';
+        return std.ascii.isAlphabetic(ch) or ch == '_' or ch >= 0x80;
     }
 
     fn isIdentCont(ch: u8) bool {
-        return isIdentStart(ch) or isDigit(ch);
+        return isIdentStart(ch) or isDigit(ch) or ch == '$';
     }
 };
 
@@ -1282,6 +1412,39 @@ test "a string literal and its text" {
     }
 }
 
+test "the escapes of a string literal" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { []const u8, UnquoteError![]const u8 }{
+        .{ "E''", "" },
+        .{ "e'it\\'s it''s'", "it's it's" },
+        .{ "E'\\b\\f\\n\\r\\t\\\\\\q'", "\x08\x0c\n\r\t\\q" },
+        .{ "E'\\101\\1018\\7'", "AA8\x07" },
+        .{ "E'\\x41\\x4\\xz\\x'", "A\x04xzx" },
+        .{ "E'\\u0041\\uAC00\\U0001F600\\uD83D\\uDE00'", "A가😀😀" },
+        .{ "E'\\xEA\\xB0\\x80'", "가" },
+        .{ "E'\\u004'", error.InvalidEscape },
+        .{ "E'\\uD83D'", error.InvalidEscape },
+        .{ "E'\\uD83Dabcdef'", error.InvalidEscape },
+        .{ "E'\\uDE00'", error.InvalidEscape },
+        .{ "E'\\U00110000'", error.InvalidEscape },
+        .{ "E'\\xEA'", error.InvalidText },
+        .{ "E'\\0'", error.InvalidText },
+        .{ "$$$$", "" },
+        .{ "$$it's \\n$$", "it's \\n" },
+        .{ "$a$ $$ $a$", " $$ " },
+    };
+    for (cases) |case| {
+        const literal, const expected = case;
+        errdefer std.log.err("{s}", .{literal});
+        try expectSingleToken(literal, .string_literal, literal);
+        const text = unquoteString(arena.allocator(), literal);
+        if (expected) |wanted| {
+            try std.testing.expectEqualStrings(wanted, try text);
+        } else |err| try std.testing.expectError(err, text);
+    }
+}
+
 fn expectStatements(text: []const u8, expected: []const []const u8, rest: []const u8) !void {
     var statements = StatementIterator.init(text);
     for (expected) |statement| {
@@ -1304,6 +1467,32 @@ test "StatementIterator" {
     // What has no end yet: a reader waits for more text.
     try expectStatements("a; b ';\n", &.{"a;"}, "b ';\n");
     try expectStatements("a; /* b; ", &.{"a;"}, "/* b; ");
+}
+
+test "the semicolons in a text belong to it" {
+    try expectStatements(
+        "SELECT E'a\\';b';SELECT $$a;b$$; SELECT $x$;$$;$x$;SELECT $x$a;$y$;",
+        &.{ "SELECT E'a\\';b';", "SELECT $$a;b$$;", "SELECT $x$;$$;$x$;" },
+        "SELECT $x$a;$y$;",
+    );
+}
+
+test "names and numbers that end where the next one begins" {
+    try expectTokens("a::int[1]", &.{
+        .identifier,      .type_cast,     .kw_int, .left_bracket,
+        .integer_literal, .right_bracket,
+    });
+    try expectTokens("a:b", &.{ .identifier, .invalid, .identifier });
+    try expectTokens("이름 a$1 $1 $b", &.{
+        .identifier, .identifier, .numbered_placeholder, .invalid, .identifier,
+    });
+    try expectTokens("1_000 1_0.2_5e1_0 0xF_F", &.{
+        .integer_literal, .float_literal, .integer_literal,
+    });
+    for ([_][]const u8{ "1a", "1_", "1__0", "1_000abc", "1.5x", "1._5", "1e5f" }) |text| {
+        try expectSingleToken(text, .invalid, text);
+    }
+    try expectTokens("0xg", &.{ .invalid, .identifier });
 }
 
 test "a comment without an end is not left out" {
