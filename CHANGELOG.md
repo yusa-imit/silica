@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The shell writes only answers if nobody types.** With statements from a file or another program, the
+  banner, the prompts and the times stood between them, also in `--csv` and `--json`. The exit code
+  is 1 if a statement has failed: it was always 0. Errors are red only in a terminal, and `.bail on` works
+  for such statements too.
 - **SET is a part of its transaction**, and ROLLBACK takes it back. SHOW gives one column with the name of the
   setting, as in PostgreSQL, and prints a value in its biggest unit: `4MB` and not `4194304`. SHOW ALL has the
   columns `name`, `setting` and `description`. A number for `work_mem` is in kilobytes and not in bytes.
