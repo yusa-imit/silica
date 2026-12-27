@@ -13,6 +13,9 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
+const executor = @import("executor.zig");
+const function_mod = @import("function.zig");
+const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const with_query = @import("with_query.zig");
 
@@ -25,20 +28,46 @@ const TableInfo = catalog_mod.TableInfo;
 pub const AnalysisError = struct {
     message: []const u8,
     kind: ErrorKind,
+    /// The part of the statement that is wrong. Empty if it is not one part.
+    part: []const u8 = "",
 };
 
 pub const ErrorKind = enum {
     table_not_found,
+    table_exists,
     column_not_found,
     ambiguous_column,
     duplicate_alias,
     duplicate_column,
+    window_not_found,
+    duplicate_window,
+    /// No operator for the types of its sides.
+    operator_not_found,
+    function_not_found,
+    window_function_alone,
     type_mismatch,
-    too_many_values,
-    too_few_values,
     column_count_mismatch,
     invalid_expression,
     star_not_allowed,
+    not_supported,
+
+    pub fn sqlstate(self: ErrorKind) *const [5:0]u8 {
+        return switch (self) {
+            .table_not_found => "42P01",
+            .table_exists => "42P07",
+            .column_not_found => "42703",
+            .ambiguous_column => "42702",
+            .duplicate_alias => "42712",
+            .duplicate_column => "42701",
+            .window_not_found => "42704",
+            .duplicate_window => "42P20",
+            .operator_not_found, .function_not_found => "42883",
+            .window_function_alone => "42P20",
+            .type_mismatch => "42804",
+            .column_count_mismatch, .invalid_expression, .star_not_allowed => "42601",
+            .not_supported => "0A000",
+        };
+    }
 };
 
 // ── Resolved Column Info ───────────────────────
@@ -62,6 +91,8 @@ pub const SchemaProvider = struct {
     const VTable = struct {
         getTable: *const fn (ptr: *anyopaque, allocator: Allocator, name: []const u8) ?TableInfo,
         tableExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
+        /// Whether CREATE FUNCTION has made a function with this name.
+        functionExists: *const fn (ptr: *anyopaque, name: []const u8) bool,
     };
 
     pub fn getTable(self: SchemaProvider, allocator: Allocator, name: []const u8) ?TableInfo {
@@ -70,6 +101,10 @@ pub const SchemaProvider = struct {
 
     pub fn tableExists(self: SchemaProvider, name: []const u8) bool {
         return self.vtable.tableExists(self.ptr, name);
+    }
+
+    pub fn functionExists(self: SchemaProvider, name: []const u8) bool {
+        return self.vtable.functionExists(self.ptr, name);
     }
 };
 
@@ -115,6 +150,8 @@ pub const Analyzer = struct {
     allocator: Allocator,
     schema: SchemaProvider,
     errors: std.ArrayListUnmanaged(AnalysisError),
+    /// Something was not looked at, so the statement must not run.
+    is_out_of_memory: bool = false,
     /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
     /// The open scopes, the innermost last. There is always one.
@@ -154,8 +191,25 @@ pub const Analyzer = struct {
     }
 
     fn addError(self: *Analyzer, kind: ErrorKind, comptime fmt: []const u8, args: anytype) void {
-        const msg = std.fmt.allocPrint(self.arena.allocator(), fmt, args) catch return;
-        self.errors.append(self.allocator, .{ .message = msg, .kind = kind }) catch {};
+        self.addErrorAt("", kind, fmt, args);
+    }
+
+    /// An error that one part of the statement has, such as a name.
+    fn addErrorAt(
+        self: *Analyzer,
+        part: []const u8,
+        kind: ErrorKind,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) void {
+        const message = std.fmt.allocPrint(self.arena.allocator(), fmt, args) catch
+            return self.noteOutOfMemory();
+        const err: AnalysisError = .{ .message = message, .kind = kind, .part = part };
+        self.errors.append(self.allocator, err) catch self.noteOutOfMemory();
+    }
+
+    fn noteOutOfMemory(self: *Analyzer) void {
+        self.is_out_of_memory = true;
     }
 
     fn clearScope(self: *Analyzer) void {
@@ -197,7 +251,8 @@ pub const Analyzer = struct {
     ) bool {
         for (self.currentTables()) |table| {
             if (!std.ascii.eqlIgnoreCase(table.alias, alias)) continue;
-            self.addError(.duplicate_alias, "duplicate table alias: '{s}'", .{alias});
+            const text = "table name \"{s}\" specified more than once";
+            self.addErrorAt(alias, .duplicate_alias, text, .{alias});
             return false;
         }
         self.scope_tables.append(self.allocator, .{
@@ -205,7 +260,7 @@ pub const Analyzer = struct {
             .table_name = table_name,
             .columns = columns,
         }) catch {
-            self.addError(.invalid_expression, "out of memory", .{});
+            self.noteOutOfMemory();
             return false;
         };
         return true;
@@ -221,15 +276,29 @@ pub const Analyzer = struct {
             const cte = self.ctes.items[i];
             if (!std.mem.eql(u8, cte.name, table_name)) continue;
             if (i >= self.ctes_start) return self.addToScope(visible_name, cte.name, cte.columns);
-            const text = "WITH query '{s}' cannot be read inside a subquery yet";
-            self.addError(.table_not_found, text, .{table_name});
+            const text = "WITH query \"{s}\" cannot be read inside a subquery yet";
+            self.addErrorAt(table_name, .not_supported, text, .{table_name});
             return false;
         }
         const table_info = self.schema.getTable(self.allocator, table_name) orelse {
-            self.addError(.table_not_found, "table not found: '{s}'", .{table_name});
+            self.noteMissingTable(table_name);
             return false;
         };
         return self.addToScope(visible_name, table_name, table_info.columns);
+    }
+
+    fn noteMissingTable(self: *Analyzer, name: []const u8) void {
+        self.addErrorAt(name, .table_not_found, "relation \"{s}\" does not exist", .{name});
+    }
+
+    fn noteSecondColumn(self: *Analyzer, name: []const u8) void {
+        const text = "column \"{s}\" specified more than once";
+        self.addErrorAt(name, .duplicate_column, text, .{name});
+    }
+
+    fn noteMissingColumn(self: *Analyzer, table: []const u8, column: []const u8) void {
+        const text = "column \"{s}\" of relation \"{s}\" does not exist";
+        self.addErrorAt(column, .column_not_found, text, .{ column, table });
     }
 
     /// Register a table function's output columns in scope.
@@ -260,7 +329,7 @@ pub const Analyzer = struct {
 
             const arena = self.arena.allocator();
             const cols = arena.alloc(ColumnInfo, total_count) catch {
-                self.addError(.invalid_expression, "out of memory", .{});
+                self.noteOutOfMemory();
                 return;
             };
 
@@ -314,7 +383,12 @@ pub const Analyzer = struct {
             _ = self.addToScope(func_alias, tf.name, cols);
         } else {
             // Unknown table function
-            self.addError(.table_not_found, "unknown table function: '{s}'", .{tf.name});
+            self.addErrorAt(
+                tf.name,
+                .function_not_found,
+                "table function \"{s}\" does not exist",
+                .{tf.name},
+            );
         }
     }
 
@@ -326,7 +400,7 @@ pub const Analyzer = struct {
 
         const arena = self.arena.allocator();
         const cols = arena.alloc(ColumnInfo, n_cols) catch {
-            self.addError(.invalid_expression, "out of memory", .{});
+            self.noteOutOfMemory();
             return;
         };
 
@@ -336,7 +410,7 @@ pub const Analyzer = struct {
                 vt.column_names[i]
             else
                 std.fmt.allocPrint(arena, "column{d}", .{i + 1}) catch {
-                    self.addError(.invalid_expression, "out of memory", .{});
+                    self.noteOutOfMemory();
                     return;
                 };
 
@@ -355,17 +429,20 @@ pub const Analyzer = struct {
         switch (self.findColumn(name)) {
             .column => |column| return column,
             .ambiguous => {
-                const text = "ambiguous column reference: '{s}'";
-                self.addError(.ambiguous_column, text, .{name.name});
+                const text = "column reference \"{s}\" is ambiguous";
+                self.addErrorAt(name.name, .ambiguous_column, text, .{name.name});
             },
             .no_table => {
-                self.addError(.table_not_found, "table or alias '{s}' not found", .{name.prefix.?});
+                const table = name.prefix.?;
+                const text = "missing FROM-clause entry for table \"{s}\"";
+                self.addErrorAt(table, .table_not_found, text, .{table});
             },
             .no_column => if (name.prefix) |table| {
-                const text = "column '{s}' not found in table '{s}'";
-                self.addError(.column_not_found, text, .{ name.name, table });
+                const text = "column {s}.{s} does not exist";
+                self.addErrorAt(table, .column_not_found, text, .{ table, name.name });
             } else {
-                self.addError(.column_not_found, "column '{s}' not found", .{name.name});
+                const text = "column \"{s}\" does not exist";
+                self.addErrorAt(name.name, .column_not_found, text, .{name.name});
             },
         }
         return null;
@@ -477,8 +554,8 @@ pub const Analyzer = struct {
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
         for (stmt.ctes, 0..) |*cte, i| {
             for (stmt.ctes[0..i]) |other| if (std.mem.eql(u8, cte.name, other.name)) {
-                const text = "WITH has two queries with the name '{s}'";
-                self.addError(.invalid_expression, text, .{cte.name});
+                const text = "WITH query name \"{s}\" specified more than once";
+                self.addErrorAt(cte.name, .duplicate_alias, text, .{cte.name});
             };
             self.analyzeCte(cte, stmt.recursive);
         }
@@ -501,18 +578,16 @@ pub const Analyzer = struct {
         while (next) |set_operation| : (next = set_operation.right.set_operation) {
             const right = self.analyzeSetOperationSide(set_operation.right);
             if (columns.len == right.len or columns.len == 0 or right.len == 0) continue;
-            self.addError(
-                .column_count_mismatch,
-                "set operation requires equal column counts: left has {d}, right has {d}",
-                .{ columns.len, right.len },
-            );
+            const text = "each query of a set operation must have the same number of columns, " ++
+                "not {d} and {d}";
+            self.addError(.column_count_mismatch, text, .{ columns.len, right.len });
         }
 
         for (stmt.order_by) |item| {
             if (isOutputName(columns, item.expr)) continue;
             if (stmt.set_operation != null and item.expr.* != .integer_literal) {
                 self.addError(
-                    .invalid_expression,
+                    .not_supported,
                     "ORDER BY of a set operation needs a column of the result",
                     .{},
                 );
@@ -570,7 +645,7 @@ pub const Analyzer = struct {
         is_lateral: bool,
     ) []const ColumnInfo {
         if (stmt.ctes.len > 0) {
-            self.addError(.invalid_expression, "WITH cannot be used inside FROM yet", .{});
+            self.addError(.not_supported, "WITH cannot be used inside FROM yet", .{});
         }
         const outer = &self.scopes[self.scopes_len - 1];
         assert(!outer.is_hidden);
@@ -591,11 +666,12 @@ pub const Analyzer = struct {
         const columns = self.analyzeSubquery(stmt);
         const width: usize = if (value.* == .row_constructor) value.row_constructor.len else 1;
         if (columns.len > 0 and columns.len != width) {
-            const text = "IN needs a subquery with {d} column(s), not {d}";
-            return self.addError(.column_count_mismatch, text, .{ width, columns.len });
+            const text = "the subquery of IN gives {d} columns, not {d}";
+            return self.addError(.column_count_mismatch, text, .{ columns.len, width });
         }
         if (columns.len == 1) {
-            self.checkComparableTypes(self.typeOf(value), columns[0].column_type);
+            const part = rewrite.nameIn(value) orelse "";
+            self.checkComparableTypes(part, self.typeOf(value), columns[0].column_type);
         }
     }
 
@@ -619,7 +695,8 @@ pub const Analyzer = struct {
                 .all_columns => {
                     // * requires at least one table in scope
                     if (self.currentTables().len == 0) {
-                        self.addError(.star_not_allowed, "SELECT * requires a FROM clause", .{});
+                        const text = "SELECT * with no tables specified is not valid";
+                        self.addError(.star_not_allowed, text, .{});
                     }
                 },
                 .table_all_columns => |tbl| {
@@ -632,11 +709,8 @@ pub const Analyzer = struct {
                         }
                     }
                     if (!found) {
-                        self.addError(
-                            .table_not_found,
-                            "table or alias '{s}' not found for '{s}.*'",
-                            .{ tbl, tbl },
-                        );
+                        const text = "missing FROM-clause entry for table \"{s}\"";
+                        self.addErrorAt(tbl, .table_not_found, text, .{tbl});
                     }
                 },
                 .expr => |e| {
@@ -666,7 +740,8 @@ pub const Analyzer = struct {
             // Check for duplicate window names
             for (stmt.window_defs[0..i]) |prev| {
                 if (std.ascii.eqlIgnoreCase(def.name, prev.name)) {
-                    self.addError(.duplicate_alias, "duplicate window name '{s}'", .{def.name});
+                    const text = "window \"{s}\" is already defined";
+                    self.addErrorAt(def.name, .duplicate_window, text, .{def.name});
                     break;
                 }
             }
@@ -691,11 +766,8 @@ pub const Analyzer = struct {
                                     }
                                 }
                                 if (!found) {
-                                    self.addError(
-                                        .column_not_found,
-                                        "window '{s}' not defined",
-                                        .{win_name},
-                                    );
+                                    const text = "window \"{s}\" does not exist";
+                                    self.addErrorAt(win_name, .window_not_found, text, .{win_name});
                                 }
                             }
                         }
@@ -788,12 +860,19 @@ pub const Analyzer = struct {
 
     /// A comparison of two types that have no order between them is an error, as in PostgreSQL.
     fn checkComparable(self: *Analyzer, left: *const ast.Expr, right: *const ast.Expr) void {
-        self.checkComparableTypes(self.typeOf(left), self.typeOf(right));
+        const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
+        self.checkComparableTypes(part, self.typeOf(left), self.typeOf(right));
     }
 
-    fn checkComparableTypes(self: *Analyzer, left: ColumnType, right: ColumnType) void {
+    fn checkComparableTypes(
+        self: *Analyzer,
+        part: []const u8,
+        left: ColumnType,
+        right: ColumnType,
+    ) void {
         if (left.isComparableWith(right)) return;
-        self.addError(.type_mismatch, "cannot compare {t} with {t}", .{ left, right });
+        const text = "cannot compare {t} with {t}";
+        self.addErrorAt(part, .operator_not_found, text, .{ left, right });
     }
 
     /// An expression that selects rows, such as the one behind WHERE.
@@ -806,13 +885,14 @@ pub const Analyzer = struct {
     fn checkCondition(self: *Analyzer, condition: *const ast.Expr) void {
         const column_type = self.typeOf(condition);
         if (column_type == .boolean or column_type == .untyped) return;
-        self.addError(.type_mismatch, "a condition is a boolean, not {t}", .{column_type});
+        const text = "a condition must be type boolean, not type {t}";
+        self.addErrorAt(rewrite.nameIn(condition) orelse "", .type_mismatch, text, .{column_type});
     }
 
     fn analyzeInsert(self: *Analyzer, stmt: *const ast.InsertStmt) void {
         // Check table exists
         if (!self.schema.tableExists(stmt.table)) {
-            self.addError(.table_not_found, "table not found: '{s}'", .{stmt.table});
+            self.noteMissingTable(stmt.table);
             return;
         }
 
@@ -842,7 +922,7 @@ pub const Analyzer = struct {
             for (cols, 0..) |col_name, i| {
                 for (cols[0..i]) |name_before| {
                     if (!std.ascii.eqlIgnoreCase(name_before, col_name)) continue;
-                    self.addError(.duplicate_column, "column '{s}' named twice", .{col_name});
+                    self.noteSecondColumn(col_name);
                 }
                 var found = false;
                 for (table.columns) |tc| {
@@ -851,13 +931,7 @@ pub const Analyzer = struct {
                         break;
                     }
                 }
-                if (!found) {
-                    self.addError(
-                        .column_not_found,
-                        "column '{s}' not found in table '{s}'",
-                        .{ col_name, table_name },
-                    );
-                }
+                if (!found) self.noteMissingColumn(table_name, col_name);
             }
         }
 
@@ -885,7 +959,7 @@ pub const Analyzer = struct {
             }
             if (count == own_count) return;
         }
-        const text = "expected {d} values, got {d}";
+        const text = "a new row needs {d} values, not {d}";
         self.addError(.column_count_mismatch, text, .{ wanted, count });
     }
 
@@ -896,7 +970,10 @@ pub const Analyzer = struct {
             .table_all_columns => |name| {
                 for (self.currentTables()) |table| {
                     if (std.ascii.eqlIgnoreCase(table.alias, name)) break;
-                } else self.addError(.table_not_found, "table not found: '{s}'", .{name});
+                } else {
+                    const text = "missing FROM-clause entry for table \"{s}\"";
+                    self.addErrorAt(name, .table_not_found, text, .{name});
+                }
             },
             .expr => |e| self.analyzeExpr(e.value),
         };
@@ -904,7 +981,7 @@ pub const Analyzer = struct {
 
     fn analyzeUpdate(self: *Analyzer, stmt: *const ast.UpdateStmt) void {
         if (!self.schema.tableExists(stmt.table)) {
-            self.addError(.table_not_found, "table not found: '{s}'", .{stmt.table});
+            self.noteMissingTable(stmt.table);
             return;
         }
 
@@ -927,11 +1004,9 @@ pub const Analyzer = struct {
         for (assignments, 0..) |assignment, i| {
             for (assignments[0..i]) |before| {
                 if (!std.ascii.eqlIgnoreCase(before.column, assignment.column)) continue;
-                self.addError(
-                    .duplicate_column,
-                    "column '{s}' assigned twice",
-                    .{assignment.column},
-                );
+                const text = "multiple assignments to same column \"{s}\"";
+                const column = assignment.column;
+                self.addErrorAt(column, .invalid_expression, text, .{column});
             }
             var found = false;
             for (table.columns) |col| {
@@ -940,20 +1015,14 @@ pub const Analyzer = struct {
                     break;
                 }
             }
-            if (!found) {
-                self.addError(
-                    .column_not_found,
-                    "column '{s}' not found in table '{s}'",
-                    .{ assignment.column, table_name },
-                );
-            }
+            if (!found) self.noteMissingColumn(table_name, assignment.column);
             self.analyzeExpr(assignment.value);
         }
     }
 
     fn analyzeDelete(self: *Analyzer, stmt: *const ast.DeleteStmt) void {
         if (!self.schema.tableExists(stmt.table)) {
-            self.addError(.table_not_found, "table not found: '{s}'", .{stmt.table});
+            self.noteMissingTable(stmt.table);
             return;
         }
 
@@ -965,7 +1034,7 @@ pub const Analyzer = struct {
 
     fn analyzeMerge(self: *Analyzer, stmt: *const ast.MergeStmt) void {
         if (!self.schema.tableExists(stmt.target)) {
-            self.addError(.table_not_found, "table not found: '{s}'", .{stmt.target});
+            self.noteMissingTable(stmt.target);
             return;
         }
         const target = self.schema.getTable(self.allocator, stmt.target) orelse return;
@@ -1004,7 +1073,7 @@ pub const Analyzer = struct {
         for (stmt.columns, 0..) |col, i| {
             for (stmt.columns[i + 1 ..]) |other| {
                 if (std.ascii.eqlIgnoreCase(col.name, other.name)) {
-                    self.addError(.duplicate_alias, "duplicate column name: '{s}'", .{col.name});
+                    self.noteSecondColumn(other.name);
                     break;
                 }
             }
@@ -1016,22 +1085,16 @@ pub const Analyzer = struct {
                 .primary_key => |pk| {
                     for (pk.columns) |pk_col| {
                         if (!columnExistsInDef(stmt.columns, pk_col)) {
-                            self.addError(
-                                .column_not_found,
-                                "column '{s}' in PRIMARY KEY not found in table definition",
-                                .{pk_col},
-                            );
+                            const text = "column \"{s}\" named in key does not exist";
+                            self.addErrorAt(pk_col, .column_not_found, text, .{pk_col});
                         }
                     }
                 },
                 .unique => |uq| {
                     for (uq.columns) |uq_col| {
                         if (!columnExistsInDef(stmt.columns, uq_col)) {
-                            self.addError(
-                                .column_not_found,
-                                "column '{s}' in UNIQUE constraint not found in table definition",
-                                .{uq_col},
-                            );
+                            const text = "column \"{s}\" named in key does not exist";
+                            self.addErrorAt(uq_col, .column_not_found, text, .{uq_col});
                         }
                     }
                 },
@@ -1042,19 +1105,20 @@ pub const Analyzer = struct {
 
         // Check that table doesn't already exist (unless IF NOT EXISTS)
         if (!stmt.if_not_exists and self.schema.tableExists(stmt.name)) {
-            self.addError(.duplicate_alias, "table '{s}' already exists", .{stmt.name});
+            const text = "relation \"{s}\" already exists";
+            self.addErrorAt(stmt.name, .table_exists, text, .{stmt.name});
         }
     }
 
     fn analyzeDropTable(self: *Analyzer, stmt: *const ast.DropTableStmt) void {
         if (!stmt.if_exists and !self.schema.tableExists(stmt.name)) {
-            self.addError(.table_not_found, "table '{s}' not found", .{stmt.name});
+            self.noteMissingTable(stmt.name);
         }
     }
 
     fn analyzeCreateIndex(self: *Analyzer, stmt: *const ast.CreateIndexStmt) void {
         if (!self.schema.tableExists(stmt.table)) {
-            self.addError(.table_not_found, "table '{s}' not found", .{stmt.table});
+            self.noteMissingTable(stmt.table);
             return;
         }
 
@@ -1408,13 +1472,14 @@ pub const Analyzer = struct {
             defer self.closeScope();
             const reads_itself = is_recursive and with_query.readsItself(cte);
             if (reads_itself) if (with_query.mistake(cte)) |text| {
-                self.addError(.invalid_expression, "WITH query '{s}': {s}", .{ cte.name, text });
+                const format = "WITH query \"{s}\": {s}";
+                self.addErrorAt(cte.name, .invalid_expression, format, .{ cte.name, text });
             };
             if (cte.cycle != null and !reads_itself) {
                 self.addError(.invalid_expression, "CYCLE needs a query that reads itself", .{});
             }
             if (cte.select.ctes.len > 0) {
-                self.addError(.invalid_expression, "WITH cannot be used inside WITH yet", .{});
+                self.addError(.not_supported, "WITH cannot be used inside WITH yet", .{});
             }
             break :columns self.analyzeQuery(cte.select, if (reads_itself) cte else null);
         };
@@ -1429,9 +1494,9 @@ pub const Analyzer = struct {
     ) void {
         const arena = self.arena.allocator();
         if (cte.column_names.len > columns.len and columns.len > 0) {
-            const text = "WITH query '{s}' has {d} columns, not {d}";
+            const text = "WITH query \"{s}\" has {d} columns, not {d}";
             const args = .{ cte.name, columns.len, cte.column_names.len };
-            self.addError(.column_count_mismatch, text, args);
+            self.addErrorAt(cte.name, .column_count_mismatch, text, args);
         }
         const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
         const result = arena.alloc(ColumnInfo, columns.len + cycle_count) catch return;
@@ -1452,7 +1517,7 @@ pub const Analyzer = struct {
             }
         }
         self.ctes.append(self.allocator, .{ .name = cte.name, .columns = result }) catch
-            self.addError(.invalid_expression, "out of memory", .{});
+            self.noteOutOfMemory();
     }
 
     fn checkCycle(
@@ -1463,14 +1528,14 @@ pub const Analyzer = struct {
     ) void {
         for (cycle.columns) |name| {
             if (hasColumn(columns, name)) continue;
-            const text = "WITH query '{s}' has no column '{s}' for CYCLE";
-            self.addError(.column_not_found, text, .{ cte.name, name });
+            const text = "WITH query \"{s}\" has no column \"{s}\" for CYCLE";
+            self.addErrorAt(name, .column_not_found, text, .{ cte.name, name });
         }
         for ([_]?[]const u8{ cycle.cycle_column, cycle.path_column }) |new| {
             const name = new orelse continue;
             if (!hasColumn(columns, name)) continue;
-            const text = "WITH query '{s}' has a column '{s}' already";
-            self.addError(.ambiguous_column, text, .{ cte.name, name });
+            const text = "WITH query \"{s}\" has a column \"{s}\" already";
+            self.addErrorAt(name, .duplicate_column, text, .{ cte.name, name });
         }
     }
 
@@ -1535,9 +1600,10 @@ pub const Analyzer = struct {
 
                 for (mr.spec.define) |def| {
                     if (!containsIgnoreCase(pattern_vars.items, def.variable)) {
-                        self.addError(
+                        self.addErrorAt(
+                            def.variable,
                             .invalid_expression,
-                            "DEFINE variable '{s}' does not appear in PATTERN",
+                            "DEFINE variable \"{s}\" does not appear in PATTERN",
                             .{def.variable},
                         );
                     }
@@ -1573,7 +1639,7 @@ pub const Analyzer = struct {
                         ColumnInfo,
                         existing.len + mr.spec.measures.len,
                     ) catch {
-                        self.addError(.invalid_expression, "out of memory", .{});
+                        self.noteOutOfMemory();
                         return;
                     };
                     @memcpy(combined[0..existing.len], existing);
@@ -1654,11 +1720,9 @@ pub const Analyzer = struct {
         for (cols) |col| {
             if (std.ascii.eqlIgnoreCase(col.name, name.name)) return;
         }
-        self.addError(
-            .column_not_found,
-            "column '{s}' not found in table referenced by pattern variable '{s}'",
-            .{ name.name, name.prefix.? },
-        );
+        const variable = name.prefix.?;
+        const text = "column {s}.{s} does not exist";
+        self.addErrorAt(variable, .column_not_found, text, .{ variable, name.name });
     }
 
     // ── Expression Analysis ──────────────────────
@@ -1705,12 +1769,20 @@ pub const Analyzer = struct {
                         self.checkCondition(b.left);
                         self.checkCondition(b.right);
                     },
+                    .add => self.checkArithmetic("+", b.left, b.right),
+                    .subtract => self.checkArithmetic("-", b.left, b.right),
+                    .multiply => self.checkArithmetic("*", b.left, b.right),
+                    .divide => self.checkArithmetic("/", b.left, b.right),
+                    .modulo => self.checkArithmetic("%", b.left, b.right),
                     else => {},
                 }
             },
             .function_call => |f| {
-                if (isMatchRecognizeNavFunction(f.name) and self.mr_pattern_vars == null) {
-                    self.addError(
+                if (!isMatchRecognizeNavFunction(f.name)) {
+                    self.checkFunction(f.name, f.args.len);
+                } else if (self.mr_pattern_vars == null) {
+                    self.addErrorAt(
+                        f.name,
                         .invalid_expression,
                         "{s}() can only be used inside a MATCH_RECOGNIZE clause",
                         .{f.name},
@@ -1840,6 +1912,48 @@ pub const Analyzer = struct {
         }
     }
 
+    /// Refuse a function that does not exist, also if there is no row that would call it.
+    fn checkFunction(self: *Analyzer, name: []const u8, count: usize) void {
+        if (planner.aggFuncFromName(name) != null) return; // Its plan checks more of it.
+        if (function_mod.find(name)) |function| {
+            const is_enough = count >= function.required;
+            if (is_enough and (count == 0 or function.argument(count - 1) != null)) return;
+            if (count == 1 and std.ascii.eqlIgnoreCase(name, "age")) return; // Until today.
+            const text = "function {s} does not take {d} arguments";
+            return self.addErrorAt(name, .function_not_found, text, .{ name, count });
+        }
+        if (executor.isBuiltin(name) or self.schema.functionExists(name)) return;
+        if (planner.WindowFunc.fromName(name) != null) {
+            const text = "window function {s} needs an OVER clause";
+            return self.addErrorAt(name, .window_function_alone, text, .{name});
+        }
+        self.addErrorAt(name, .function_not_found, "function {s} does not exist", .{name});
+    }
+
+    fn checkArithmetic(
+        self: *Analyzer,
+        comptime operator: []const u8,
+        left: *const ast.Expr,
+        right: *const ast.Expr,
+    ) void {
+        const a = self.typeOf(left);
+        const b = self.typeOf(right);
+        // `document - 'key'` leaves out a part.
+        if (a == .json or a == .jsonb or a == .array) return;
+        if (!isNeverComputed(a) and !isNeverComputed(b)) return;
+        const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
+        const text = "cannot compute {t} " ++ operator ++ " {t}";
+        self.addErrorAt(part, .operator_not_found, text, .{ a, b });
+    }
+
+    /// Whether + - * / and % have no result for the type, whatever is on the other side.
+    fn isNeverComputed(column_type: ColumnType) bool {
+        return switch (column_type) {
+            .text, .boolean, .blob, .uuid => true,
+            else => false,
+        };
+    }
+
     fn analyzeFrame(self: *Analyzer, frame: ?*const ast.WindowFrameSpec) void {
         const spec = frame orelse return;
         for ([_]ast.WindowFrameBound{ spec.start, spec.end }) |bound| switch (bound) {
@@ -1858,7 +1972,7 @@ pub const Analyzer = struct {
     }
 
     pub fn hasErrors(self: *const Analyzer) bool {
-        return self.errors.items.len > 0;
+        return self.errors.items.len > 0 or self.is_out_of_memory;
     }
 };
 
@@ -1893,6 +2007,7 @@ pub const MemorySchema = struct {
             .vtable = &.{
                 .getTable = memoryGetTable,
                 .tableExists = memoryTableExists,
+                .functionExists = memoryFunctionExists,
             },
         };
     }
@@ -1900,6 +2015,10 @@ pub const MemorySchema = struct {
     fn memoryGetTable(ptr: *anyopaque, _: Allocator, name: []const u8) ?TableInfo {
         const self: *MemorySchema = @ptrCast(@alignCast(ptr));
         return self.tables.get(name);
+    }
+
+    fn memoryFunctionExists(_: *anyopaque, _: []const u8) bool {
+        return false;
     }
 
     fn memoryTableExists(ptr: *anyopaque, name: []const u8) bool {
@@ -2228,7 +2347,7 @@ test "CREATE TABLE duplicate columns" {
     defer analyzer.deinit();
 
     try std.testing.expect(analyzer.hasErrors());
-    try std.testing.expectEqual(ErrorKind.duplicate_alias, analyzer.errors.items[0].kind);
+    try std.testing.expectEqual(ErrorKind.duplicate_column, analyzer.errors.items[0].kind);
 }
 
 test "CREATE TABLE already exists" {

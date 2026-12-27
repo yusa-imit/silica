@@ -15,8 +15,8 @@ test "a length counts characters, and only of a text or bytes" {
         .{ "length(5)", error.TypeError },
         .{ "length(CAST('2024-02-29' AS DATE))", error.TypeError },
         .{ "upper(5)", error.TypeError },
-        .{ "length('a', 'b')", error.TypeError },
-        .{ "length()", error.TypeError },
+        .{ "length('a', 'b')", error.AnalysisError },
+        .{ "length()", error.AnalysisError },
         .{ "length(NULL)", "NULL" },
     });
 }
@@ -148,7 +148,7 @@ test "values of all types are shown in a text" {
     try expectCases(&.{
         .{ "concat('a', NULL, 1, true)", "a1t" },
         .{ "concat(NULL)", "" },
-        .{ "concat()", error.TypeError },
+        .{ "concat()", error.AnalysisError },
         .{ "concat_ws(',', 'a', NULL, 2)", "a,2" },
         .{ "concat_ws(NULL, 'a')", "NULL" },
         .{ "concat_ws(1, 'a', 'b')", error.TypeError },

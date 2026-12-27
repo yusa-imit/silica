@@ -148,7 +148,21 @@ fn transfer(db: *silica.Database, from: i64, to: i64, amount: i64) !void {
 
 `errdefer` brings the first update back when the second one fails, for example with
 `error.CheckConstraintViolation`. The errors are in `EngineError` of
-[`src/sql/engine.zig`](../src/sql/engine.zig).
+[`src/sql/engine.zig`](../src/sql/engine.zig). `db.failure(err)` says more about the last one: a message with
+the name that is wrong or the rule that is broken, the SQLSTATE of PostgreSQL, and the byte of the statement
+where the mistake is. Ask before the next statement, ROLLBACK included.
+
+```zig
+/// Runs a statement and prints why it has failed.
+fn tryStatement(db: *silica.Database, sql: []const u8) !void {
+    var result = db.exec(sql) catch |err| {
+        const why = db.failure(err);
+        std.debug.print("{s}: {s}\n", .{ why.sqlstate, why.message });
+        return err;
+    };
+    result.close(db.allocator);
+}
+```
 
 Rows are read from the file one after the other. `acquire` keeps other threads out until all are read:
 
@@ -264,6 +278,15 @@ too.
 
 Values go in both directions as text or in the binary format, except TSVECTOR and TSQUERY, which are
 always text. A parameter of the type `timestamptz` is taken in UTC.
+
+**Errors** have the SQLSTATE of PostgreSQL and name what is wrong. psql shows the place in the statement:
+
+```
+=> SELECT nme FROM accounts;
+ERROR:  column "nme" does not exist
+LINE 1: SELECT nme FROM accounts;
+               ^
+```
 
 **Transactions.** Each connection is a session with transactions and settings of its own. It reads what
 is committed and never waits for that. Only one transaction at a time can change something: while it is

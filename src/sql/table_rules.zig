@@ -40,13 +40,17 @@ pub fn checkTable(
         .check => |check| try checkCondition(db, arena, &table, check.sql),
         .foreign_key => {}, // See `foreign_key.zig`.
     };
-    if (primary_key_count > 1) return EngineError.AnalysisError;
+    if (primary_key_count > 1) {
+        const text = "\"{s}\" has more than one PRIMARY KEY";
+        return db.refuse("42P16", stmt.name, text, .{stmt.name});
+    }
 }
 
 fn checkKey(db: *Database, names: []const []const u8) EngineError!void {
     try db.checkIndexWidth(names.len);
     for (names, 0..) |name, i| for (names[0..i]) |other| {
-        if (std.ascii.eqlIgnoreCase(name, other)) return EngineError.AnalysisError;
+        if (!std.ascii.eqlIgnoreCase(name, other)) continue;
+        return db.refuse("42701", name, "column \"{s}\" appears twice in a key", .{name});
     };
 }
 
@@ -65,7 +69,9 @@ pub fn checkColumn(
         const expr = try rowExpr(db, arena, table, sql);
         // It is not computed yet, or no longer right, when this one is.
         const others: GeneratedColumns = .{ .table = table };
-        if (rewrite.any(others, *const Expr, expr)) return EngineError.AnalysisError;
+        if (!rewrite.any(others, *const Expr, expr)) return;
+        const text = "column \"{s}\" reads a generated column, and is one itself";
+        return db.refuse("42P17", definition.name, text, .{definition.name});
     }
 }
 
@@ -78,9 +84,11 @@ fn checkCondition(
     const expr = try rowExpr(db, arena, table, sql);
     const schema = db.schemaProvider();
     const column_type = typing.typeIn(arena, &db.catalog, schema, expr, table) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else EngineError.AnalysisError;
+        return db.typingError(err);
     // Only its value tells the type of `NULL`, and of some functions.
-    if (column_type != .boolean and column_type != .untyped) return EngineError.TypeMismatch;
+    if (column_type == .boolean or column_type == .untyped) return;
+    const text = "a CHECK must be type boolean, not type {t}";
+    return db.fail(EngineError.TypeMismatch, "", text, .{column_type});
 }
 
 /// An expression that needs nothing but one row of the table.
@@ -91,11 +99,15 @@ fn rowExpr(
     sql: []const u8,
 ) EngineError!*const Expr {
     const expr = try db.storedExpr(arena, table, &.{}, sql);
-    if (rewrite.any(OtherRows{}, *const Expr, expr)) return EngineError.AnalysisError;
+    if (rewrite.any(OtherRows{}, *const Expr, expr)) {
+        const text = "a CHECK or a generated column reads one row, so it has no subquery and no " ++
+            "aggregate function";
+        return db.refuse("0A000", "", text, .{});
+    }
     var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());
     defer analyzer.deinit();
     analyzer.analyzeRowExpr(table, expr);
-    if (analyzer.hasErrors()) return EngineError.AnalysisError;
+    try db.checkAnalysis(&analyzer);
     return expr;
 }
 

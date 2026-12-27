@@ -138,8 +138,10 @@ fn resultLetter(session: *Session, sql: []const u8) !u8 {
 }
 
 fn missingOperator(err: anyerror) !u8 {
-    const is_type_error = err == error.TypeError or err == error.TypeMismatch;
-    return if (is_type_error) '-' else err;
+    return switch (err) {
+        error.TypeError, error.TypeMismatch, error.AnalysisError => '-',
+        else => err,
+    };
 }
 
 // ── Values ──
@@ -232,8 +234,8 @@ test "a text of the statement takes the type that its operator needs" {
         .{ "CAST('2024-02-29 10:00' AS TIMESTAMP) - '2024-02-29'", "10:00:00" },
         .{ "CAST('2024-02-29' AS TIMESTAMP) + '1 day'", "2024-03-01 00:00:00" },
         .{ "CAST('10:00' AS TIME) + '30 minutes'", "10:30:00" },
-        .{ "CAST('5' AS TEXT) + 1", error.TypeError },
-        .{ "true + 1", error.TypeError },
+        .{ "CAST('5' AS TEXT) + 1", error.AnalysisError },
+        .{ "true + 1", error.AnalysisError },
     });
 }
 

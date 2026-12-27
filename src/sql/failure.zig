@@ -3,12 +3,174 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Writer = std.Io.Writer;
 
 pub const Failure = struct {
     /// The code that drivers and applications look at, as in PostgreSQL.
     sqlstate: *const [5:0]u8,
     message: []const u8,
+    /// The byte of the statement where the mistake is, if one place has it.
+    position: ?usize = null,
 };
+
+/// What is known of the last statement that failed, such as the name that does not exist and where
+/// the statement has it. The error alone says only that there is one.
+pub const Detail = struct {
+    /// Another error than this one came from somewhere else.
+    err: ?anyerror = null,
+    sqlstate: *const [5:0]u8 = "XX000",
+    position: ?usize = null,
+    text: [512]u8 = undefined,
+    text_len: usize = 0,
+
+    /// A message that is longer than the room for it ends early.
+    pub fn set(
+        self: *Detail,
+        err: anyerror,
+        sqlstate: *const [5:0]u8,
+        position: ?usize,
+        comptime format: []const u8,
+        args: anytype,
+    ) void {
+        var writer: Writer = .fixed(&self.text);
+        const is_whole = if (writer.print(format, args)) |_| true else |_| false;
+        const text = writer.buffered();
+        self.text_len = if (is_whole) text.len else wholeCharacters(text);
+        assert(self.text_len > 0);
+        self.err = err;
+        self.sqlstate = sqlstate;
+        self.position = position;
+    }
+
+    /// What to tell the user about `err`, which a statement has just returned.
+    pub fn failure(self: *const Detail, err: anyerror) Failure {
+        if (self.err == null or self.err.? != err) return describe(err);
+        return .{
+            .sqlstate = self.sqlstate,
+            .message = self.text[0..self.text_len],
+            .position = self.position,
+        };
+    }
+};
+
+/// The length of `text` without the last character, of which a part can be missing.
+fn wholeCharacters(text: []const u8) usize {
+    var len = text.len;
+    while (len > 0) {
+        len -= 1;
+        if (!isContinuation(text[len])) break;
+    }
+    return len;
+}
+
+/// The start of a text of the user, which can be as long as it wants, for a message of one line.
+pub fn shortened(text: []const u8) []const u8 {
+    const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    return line[0..after(line, 0, 40)];
+}
+
+/// The byte of `statement` where `name` begins, or null if it is no part of it. The names of a
+/// parsed statement are parts of its text.
+pub fn positionOf(statement: []const u8, name: []const u8) ?usize {
+    if (name.len == 0) return null;
+    const start = @intFromPtr(statement.ptr);
+    const address = @intFromPtr(name.ptr);
+    if (address < start or address + name.len > start + statement.len) return null;
+    return address - start;
+}
+
+/// Writes the line of `statement` that has a mistake at the byte `position`, and under it a mark
+/// below the place, as psql does.
+pub fn writePlace(writer: *Writer, statement: []const u8, position: usize) Writer.Error!void {
+    assert(position <= statement.len);
+    const line_number = 1 + std.mem.countScalar(u8, statement[0..position], '\n');
+    const line_start = if (std.mem.findScalarLast(u8, statement[0..position], '\n')) |newline|
+        newline + 1
+    else
+        0;
+    const line_end = std.mem.findScalarPos(u8, statement, position, '\n') orelse statement.len;
+
+    // Of a long line, only the text around the place.
+    const start = @max(line_start, before(statement, position, 50));
+    const end = @min(line_end, after(statement, position, 30));
+    const dots = "...";
+    var buffer: [32]u8 = undefined;
+    // SAFETY: the number has 20 digits at most.
+    const label = std.fmt.bufPrint(&buffer, "LINE {d}: ", .{line_number}) catch unreachable;
+    try writer.writeAll(label);
+    if (start > line_start) try writer.writeAll(dots);
+    try writeInOneLine(writer, statement[start..end]);
+    if (end < line_end) try writer.writeAll(dots);
+    try writer.writeByte('\n');
+    const indent = label.len + @as(usize, if (start > line_start) dots.len else 0);
+    try writer.splatByteAll(' ', indent + columnsOf(statement[start..position]));
+    try writer.writeAll("^\n");
+}
+
+/// Where the last `count` characters before `position` begin.
+fn before(text: []const u8, position: usize, count: usize) usize {
+    var start = position;
+    for (0..count) |_| {
+        if (start == 0) break;
+        start -= 1;
+        while (start > 0 and isContinuation(text[start])) start -= 1;
+    }
+    return start;
+}
+
+/// Where the first `count` characters from `position` on end.
+fn after(text: []const u8, position: usize, count: usize) usize {
+    var end = position;
+    for (0..count) |_| {
+        if (end == text.len) break;
+        end += 1;
+        while (end < text.len and isContinuation(text[end])) end += 1;
+    }
+    return end;
+}
+
+/// Tabs and other control characters would move the mark to another place.
+fn writeInOneLine(writer: *Writer, text: []const u8) Writer.Error!void {
+    for (text) |byte| try writer.writeByte(if (std.ascii.isControl(byte)) ' ' else byte);
+}
+
+/// How many columns of a terminal a text takes. The characters of Korean, Chinese and Japanese
+/// take two.
+fn columnsOf(text: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(text.len, i + len);
+        const character = std.unicode.utf8Decode(text[i..end]) catch 0;
+        count += if (isWide(character)) 2 else 1;
+        i = end;
+    }
+    return count;
+}
+
+fn isWide(character: u21) bool {
+    return switch (character) {
+        0x1100...0x115F, // Hangul Jamo
+        0x2E80...0x303E, // Radicals, punctuation
+        0x3041...0xA4CF, // Kana, Han
+        0xAC00...0xD7A3, // Hangul
+        0xF900...0xFAFF, // Han
+        0xFE30...0xFE6F,
+        0xFF00...0xFF60, // Wide forms of Latin letters
+        0xFFE0...0xFFE6,
+        0x1F300...0x1F64F, // Pictures
+        0x1F900...0x1F9FF,
+        0x20000...0x3FFFD, // Han
+        => true,
+        else => false,
+    };
+}
+
+/// Whether a byte belongs to the character before it, in UTF-8.
+fn isContinuation(byte: u8) bool {
+    return byte & 0xC0 == 0x80;
+}
 
 pub fn describe(err: anyerror) Failure {
     const failure = describeStatement(err) orelse describeTransaction(err) orelse

@@ -2344,6 +2344,27 @@ fn setConfig(
     return .{ .text = try allocator.dupe(u8, new) };
 }
 
+/// The functions that `evalBuiltin` calls itself, beside those of `function.zig`.
+const special_functions = names: {
+    const names = [_][]const u8{
+        "coalesce",          "nullif",                 "greatest",         "least",
+        "typeof",            "current_date",           "current_time",     "now",
+        "current_timestamp", "num_nulls",              "num_nonnulls",     "setseed",
+        "pg_table_size",     "pg_total_relation_size", "pg_database_size", "to_tsvector",
+        "gen_random_uuid",   "to_tsquery",             "ts_rank",          "ts_rank_cd",
+        "ts_headline",       "row_to_json",            "row_to_jsonb",     "random",
+    };
+    var pairs: [names.len]struct { []const u8 } = undefined;
+    for (&pairs, names) |*pair, name| pair.* = .{name};
+    break :names std.StaticStringMapWithEql(void, std.ascii.eqlIgnoreCase).initComptime(pairs);
+};
+
+/// Whether the name is one of a function for the values of one row that every database has.
+pub fn isBuiltin(name: []const u8) bool {
+    return function_mod.find(name) != null or system_functions.has(name) or
+        special_functions.has(name);
+}
+
 fn evalBuiltin(
     io: Io,
     allocator: Allocator,
@@ -2358,6 +2379,11 @@ fn evalBuiltin(
         }
         return evalNamed(io, allocator, function, fc.args, row, catalog);
     }
+    if (system_functions.get(fc.name)) |function| {
+        return systemFunction(io, allocator, function, fc.args, row, catalog);
+    }
+    // One that is missing there would be refused before it gets here.
+    if (!special_functions.has(fc.name)) return error.UnknownFunction;
     if (std.ascii.eqlIgnoreCase(fc.name, "coalesce")) {
         for (fc.args) |arg| {
             const val = try evalExpr(io, allocator, arg, row, catalog);
@@ -2477,10 +2503,6 @@ fn evalBuiltin(
         std.ascii.eqlIgnoreCase(fc.name, "now"))
     {
         return .{ .timestamp = transactionTime(io, catalog) };
-    }
-
-    if (system_functions.get(fc.name)) |function| {
-        return systemFunction(io, allocator, function, fc.args, row, catalog);
     }
 
     if (std.ascii.eqlIgnoreCase(fc.name, "num_nulls")) {
@@ -2740,9 +2762,6 @@ fn evalBuiltin(
         return evalRowToJson(io, allocator, fc, row, catalog);
     }
 
-    // ── Date functions ───────────────────────
-
-    // random() — random float in [0, 1)
     if (std.ascii.eqlIgnoreCase(fc.name, "random")) {
         if (fc.args.len != 0) return EvalError.TypeError;
         return .{ .real = (std.Random.IoSource{ .io = io }).interface().float(f64) };

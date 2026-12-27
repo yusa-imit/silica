@@ -42,7 +42,10 @@ pub fn execute(
     const write: policy.Write = .{ .kind = .update, .reads_rows = false };
     const target = try db.writeTarget(arena, stmt.target, write);
     defer target.table.deinit(db.allocator);
-    if (target.view != null) return EngineError.ViewNotUpdatable;
+    if (target.view != null) {
+        const text = "MERGE cannot change the view \"{s}\"";
+        return db.failAs("0A000", EngineError.ViewNotUpdatable, stmt.target, text, .{stmt.target});
+    }
 
     const table_name = target.table.name;
     const readable = try policy.condition(db, arena, table_name, .select, .existing);
@@ -134,7 +137,7 @@ const Merge = struct {
                 .delete => .delete,
                 .update => |update| try self.readUpdate(gpa, update.assignments),
                 .insert => |insert| .{ .insert = .{
-                    .columns = try Database.insertTargets(
+                    .columns = try self.db.insertTargets(
                         gpa,
                         self.target,
                         insert.columns,
@@ -159,7 +162,7 @@ const Merge = struct {
             value.* = .{ .expr = assignment.value, .alias = assignment.column };
         }
         return .{ .update = .{
-            .columns = try Database.assignedColumns(gpa, self.target, names),
+            .columns = try self.db.assignedColumns(gpa, self.target, names),
             .assignments = values,
         } };
     }
@@ -239,7 +242,13 @@ const Merge = struct {
             const action = try self.actionFor(scratch, .matched, &self.pair);
             if (action == .nothing) continue;
             // The result would depend on the order of the rows in the source.
-            if (is_changed) return EngineError.CardinalityViolation;
+            if (is_changed) {
+                const text = "MERGE would change a row of \"{s}\" twice, because more than one " ++
+                    "row of the source matches it";
+                return self.db.fail(EngineError.CardinalityViolation, "", text, .{
+                    self.target.named,
+                });
+            }
             is_changed = true;
             try self.change(scratch, stored, action, &self.pair);
         }

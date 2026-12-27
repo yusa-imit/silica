@@ -184,6 +184,8 @@ pub const Connection = struct {
     is_aborted: bool = false,
     /// Whether an error has put all messages up to the next Sync out of effect.
     awaits_sync: bool = false,
+    /// Where the statement that is running begins in the message of a simple query.
+    statement_start: usize = 0,
     statements: std.StringHashMapUnmanaged(Statement) = .empty,
     portals: std.StringHashMapUnmanaged(Portal) = .empty,
     session: SessionState,
@@ -285,17 +287,24 @@ pub const Connection = struct {
     /// The unnamed statement of the extended protocol is gone after it.
     pub fn handleSimpleQuery(self: *Connection, message: wire.Query, writer: *Writer) !void {
         self.close(&self.statements, "");
-        self.endImplicit() catch |err| try writeError(writer, err);
+        self.endImplicit() catch |err| try self.writeError(writer, err);
         const is_block = self.db.current_txn == null and isTransactionBlock(message.query);
+        self.statement_start = 0;
         self.runSimpleQuery(message.query, is_block, writer) catch |err| {
+            const why = self.takeDetail(); // The next statement forgets it.
             if (is_block) self.rollBackOpenTransaction() else self.abortTransaction();
-            try writeError(writer, err);
+            try writeFailure(writer, why.failure(err), message.query, self.statement_start);
         };
         try self.writeReady(writer);
     }
 
     pub fn handleParse(self: *Connection, message: wire.Parse, writer: *Writer) !void {
-        self.parse(&message) catch |err| return self.fail(writer, err);
+        self.parse(&message) catch |err| {
+            const why = self.takeDetail();
+            self.abortTransaction();
+            self.awaits_sync = true;
+            return writeFailure(writer, why.failure(err), message.query, 0);
+        };
         try writeEmpty(writer, .parse_complete);
     }
 
@@ -340,7 +349,7 @@ pub const Connection = struct {
     /// Ends the transaction of the statements since the last Sync, unless the client has begun it.
     pub fn handleSync(self: *Connection, writer: *Writer) !void {
         self.awaits_sync = false;
-        self.endImplicit() catch |err| try writeError(writer, err);
+        self.endImplicit() catch |err| try self.writeError(writer, err);
         try self.writeReady(writer);
     }
 
@@ -354,9 +363,22 @@ pub const Connection = struct {
 
     /// Tells the client about an error in the extended protocol.
     fn fail(self: *Connection, writer: *Writer, err: anyerror) !void {
+        const why = self.takeDetail();
         self.abortTransaction();
         self.awaits_sync = true;
-        try writeError(writer, err);
+        try writeFailure(writer, why.failure(err), "", 0);
+    }
+
+    fn writeError(self: *Connection, writer: *Writer, err: anyerror) !void {
+        const why = self.takeDetail();
+        try writeFailure(writer, why.failure(err), "", 0);
+    }
+
+    /// What the database knows of its last error. An error that does not come from it finds
+    /// nothing there afterwards.
+    fn takeDetail(self: *Connection) silica.failure.Detail {
+        defer self.db.detail = .{};
+        return self.db.detail;
     }
 
     // ── Transactions ──
@@ -454,6 +476,7 @@ pub const Connection = struct {
         var statements: StatementIterator = .init(query);
         var count: usize = 0;
         while (statements.next() orelse statements.last()) |sql| : (count += 1) {
+            self.statement_start = silica.failure.positionOf(query, sql).?;
             try self.runSimpleStatement(sql, writer);
         }
         if (is_block) try self.runWithoutAnswer("COMMIT");
@@ -807,10 +830,7 @@ pub const Connection = struct {
     ) !QueryResult {
         if (portal.parameters.len == 0) return self.db.execSQL(portal.query);
         const query = portal.query;
-        prepared.* = self.db.prepare(self.allocator, query) catch |err| return switch (err) {
-            error.InvalidSql => error.AnalysisError,
-            else => err,
-        };
+        prepared.* = try self.db.prepare(self.allocator, query);
         const statement = &prepared.*.?;
         for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
         return statement.execute();
@@ -940,14 +960,31 @@ fn writeNotice(writer: *Writer, sqlstate: []const u8, message: []const u8) !void
     } }).write(writer);
 }
 
-fn writeError(writer: *Writer, err: anyerror) !void {
-    const failure = silica.failure.describe(err);
-    try (wire.ErrorResponse{ .fields = &.{
+/// `query` is the text of the client, whose byte `start` is the first one of the statement that has
+/// failed. Empty if the place in it is of no use to the client.
+fn writeFailure(
+    writer: *Writer,
+    failure: silica.failure.Failure,
+    query: []const u8,
+    start: usize,
+) !void {
+    var fields = [_]wire.ErrorResponse.Field{
         .{ .code = 'S', .value = "ERROR" },
         .{ .code = 'V', .value = "ERROR" },
         .{ .code = 'C', .value = failure.sqlstate },
         .{ .code = 'M', .value = failure.message },
-    } }).write(writer);
+        .{ .code = 'P', .value = "" },
+    };
+    var buffer: [20]u8 = undefined;
+    const has_place = failure.position != null and query.len > 0;
+    if (has_place) {
+        // The protocol counts characters, and the first one is 1.
+        const before = query[0..@min(query.len, start + failure.position.?)];
+        const count = std.unicode.utf8CountCodepoints(before) catch before.len;
+        fields[4].value = try std.fmt.bufPrint(&buffer, "{d}", .{count + 1});
+    }
+    const used = if (has_place) fields[0..] else fields[0..4];
+    try (wire.ErrorResponse{ .fields = used }).write(writer);
 }
 
 /// Writes a message that has nothing but its type.

@@ -8,6 +8,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const engine_mod = @import("engine.zig");
+const Failure = @import("failure.zig").Failure;
 const executor_mod = @import("executor.zig");
 const typing = @import("typing.zig");
 const Database = engine_mod.Database;
@@ -142,6 +143,18 @@ pub const Session = struct {
             "SELECT id FROM {s} WHERE NOT ({s}) ORDER BY id",
             .{ table, condition },
         ), ids_false.written());
+    }
+
+    /// What the user is told about a statement that fails.
+    pub fn failureOf(self: *Session, sql: []const u8) !Failure {
+        var result = self.db.exec(sql) catch |err| return self.db.failure(err);
+        defer result.close(allocator);
+        const rows = result.rows orelse return error.UnexpectedSuccess;
+        while (rows.next() catch |err| return self.db.failure(err)) |next_row| {
+            var row = next_row;
+            row.deinit();
+        }
+        return error.UnexpectedSuccess;
     }
 
     pub fn expectError(self: *Session, err: anyerror, sql: []const u8) !void {
@@ -2237,7 +2250,7 @@ test "a prepared statement does what its text says" {
     try session.expect("SELECT * FROM v", "2");
     try session.expect("SELECT * FROM t", "1|7");
     try std.testing.expectError(
-        error.InvalidSql,
+        error.UnboundParameter,
         session.db.prepare(allocator, "CREATE VIEW w AS SELECT id FROM t WHERE id = $1"),
     );
 }

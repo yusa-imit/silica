@@ -102,7 +102,7 @@ const Cascade = struct {
         triggers: *const Triggers,
         changes: []const ChangedRow,
     ) EngineError!void {
-        const table = try self.openTable(name) orelse return EngineError.TableNotFound;
+        const table = try self.openTable(name) orelse return self.db.noTable(name);
         try self.wait(table, triggers, changes);
         for (trigger.events_after) |event| {
             table.has_begun.set(event, triggers.hasBefore(event));
@@ -291,7 +291,7 @@ const Cascade = struct {
         // Another row can have got the key in the same statement.
         if (when == .if_gone and try reference.hasParent(self.db, key)) return;
         const rows = try self.rowsWith(reference, key, old, 1);
-        if (rows.len > 0) return EngineError.ForeignKeyViolation;
+        if (rows.len > 0) return reference.isNamed(self.db, self.scratch.allocator(), old);
     }
 
     /// The rows of the child that name the row with `key`, but not more than `count_max`. `old` is
@@ -470,6 +470,6 @@ const Cascade = struct {
         defer scan.deinit();
         const row = try scan.find(change.key) orelse return;
         const key_now = try reference.keyOfChild(self.db, scratch, row.values) orelse return;
-        if (std.mem.eql(u8, key, key_now)) return EngineError.ForeignKeyViolation;
+        if (std.mem.eql(u8, key, key_now)) return reference.noParent(self.db, scratch, new);
     }
 };

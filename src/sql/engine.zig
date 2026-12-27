@@ -49,6 +49,7 @@ const catalog_mod = @import("catalog.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const executor_mod = @import("executor.zig");
+const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
@@ -454,6 +455,45 @@ pub const EngineError = error{
     TriggeredDataChange,
     /// A WITH query that reads itself has more rows than there is room for.
     RecursionTooLong,
+};
+
+/// The values of a key for a message, as in `(id, name)=(1, Ann)`.
+pub const KeyText = struct {
+    names: []const []const u8,
+    texts: []const []const u8,
+
+    pub fn init(
+        arena: Allocator,
+        names: []const []const u8,
+        values: []const Value,
+    ) Allocator.Error!KeyText {
+        assert(names.len == values.len);
+        const texts = try arena.alloc([]const u8, values.len);
+        for (texts, values) |*text, value| text.* = try textOf(arena, value);
+        return .{ .names = names, .texts = texts };
+    }
+
+    fn textOf(arena: Allocator, value: Value) Allocator.Error![]const u8 {
+        if (value == .blob) {
+            const start = value.blob[0..@min(value.blob.len, 16)];
+            return std.fmt.allocPrint(arena, "X'{x}'", .{start});
+        }
+        const converted = cast.cast(arena, value, .{ .column_type = .text }, .explicit);
+        return if (converted) |own|
+            failure_mod.shortened(own.text)
+        else |err| if (err == error.OutOfMemory) error.OutOfMemory else "?";
+    }
+
+    pub fn format(self: KeyText, writer: *Io.Writer) Io.Writer.Error!void {
+        for ([_][]const []const u8{ self.names, self.texts }, 0..) |list, side| {
+            try writer.writeAll(if (side == 0) "(" else "=(");
+            for (list, 0..) |text, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writer.writeAll(text);
+            }
+            try writer.writeByte(')');
+        }
+    }
 };
 
 /// The error of a statement for an error in one of its expressions.
@@ -1144,6 +1184,10 @@ pub const Database = struct {
     /// Reading rows touches them too, after execSQL has returned: see `acquire`.
     /// Taken uncancelably: a waiting caller runs its statement as soon as the lock is free.
     exec_mutex: Io.Mutex = .init,
+    /// The text that is running, null between two of them. Empty for a plan without its text.
+    statement: ?[]const u8 = null,
+    /// See `failure`.
+    detail: failure_mod.Detail = .{},
 
     /// Open or create a database file. One of an older version is brought to the current format:
     /// see `upgrade.zig`.
@@ -1386,81 +1430,33 @@ pub const Database = struct {
     }
 
     /// Unlocked implementation of prepare, for callers that hold exec_mutex.
-    fn prepareUnlocked(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
-        var scope = self.enter();
+    fn prepareUnlocked(
+        self: *Database,
+        allocator: Allocator,
+        sql: []const u8,
+    ) EngineError!PreparedStatement {
+        var scope = self.enter(sql);
         defer self.leave(&scope);
         try self.startStatement(&scope, .read);
-        // Create arena for AST (will be owned by PreparedStatement)
+        // The statement owns it.
         const arena = try allocator.create(AstArena);
-        arena.* = AstArena.init(allocator);
+        errdefer allocator.destroy(arena);
+        arena.* = .init(allocator);
+        errdefer arena.deinit();
 
-        // 1. Parse → AST (tokenization happens inside Parser.init)
-        var parser = Parser.init(allocator, sql, arena) catch |err| {
-            arena.deinit();
-            allocator.destroy(arena);
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
-        };
+        var parser = Parser.init(allocator, sql, arena) catch return EngineError.OutOfMemory;
         defer parser.deinit();
-
-        const maybe_stmt = parser.parseOnlyStatement() catch |err| {
-            arena.deinit();
-            allocator.destroy(arena);
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
-        };
-        const stmt = maybe_stmt orelse {
-            arena.deinit();
-            allocator.destroy(arena);
-            return error.InvalidSql;
-        };
-
-        // Count parameters (? placeholders) in the AST
+        const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
+        const plan = try self.planOf(arena, stmt);
 
-        // 3. Semantic analysis (uses temporary schema arena)
-        _ = &self.schema_arena;
-        const schema_provider = self.schemaProvider();
-        var analyzer = Analyzer.init(allocator, schema_provider);
-        defer analyzer.deinit();
-        analyzer.analyze(stmt);
-        if (analyzer.hasErrors()) {
-            arena.deinit();
-            allocator.destroy(arena);
-            return error.InvalidSql;
-        }
-
-        // 4. Plan → Logical plan
-        var planner = Planner.init(arena, schema_provider);
-        const typed = self.withSharedTypes(arena, stmt) catch |err| {
-            arena.deinit();
-            allocator.destroy(arena);
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
-        };
-        const logical_plan = planner.plan(typed) catch |err| {
-            arena.deinit();
-            allocator.destroy(arena);
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
-        };
-
-        // 5. Optimize
-        var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
-        const optimized_plan = optimizer.optimize(logical_plan) catch |err| {
-            arena.deinit();
-            allocator.destroy(arena);
-            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSql;
-        };
-
-        const text: ?[]const u8 = switch (optimized_plan.plan_type) {
+        const text: ?[]const u8 = switch (plan.plan_type) {
             .select_query, .insert, .update, .delete, .merge => null,
-            else => arena.allocator().dupe(u8, sql) catch |err| {
-                arena.deinit();
-                allocator.destroy(arena);
-                return err;
-            },
+            else => try arena.allocator().dupe(u8, sql),
         };
         if (text != null and param_count > 0) {
-            arena.deinit();
-            allocator.destroy(arena);
-            return error.InvalidSql;
+            const message = "a statement of this kind takes no parameters";
+            return self.fail(EngineError.UnboundParameter, "", message, .{});
         }
 
         // Allocate parameter storage
@@ -1477,7 +1473,7 @@ pub const Database = struct {
             .db = self,
             .allocator = allocator,
             .template_arena = arena,
-            .plan = optimized_plan,
+            .plan = plan,
             .param_count = param_count,
             .text = text,
             .bound_params = bound_params,
@@ -1505,13 +1501,12 @@ pub const Database = struct {
         sql: []const u8,
         given: []const cast.Target,
     ) EngineError!typing.Description {
-        var scope = self.enter();
+        var scope = self.enter(sql);
         defer self.leave(&scope);
         try self.startStatement(&scope, .read);
         const gpa = arena.allocator();
-        var parser = Parser.init(gpa, sql, arena) catch return EngineError.ParseError;
-        const stmt = (parser.parseOnlyStatement() catch return EngineError.ParseError) orelse
-            return EngineError.ParseError;
+        var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
+        const stmt = try self.parseText(&parser);
         switch (stmt) {
             .select, .insert, .update, .delete, .merge, .explain => try self.checkStatement(stmt),
             else => {},
@@ -1531,7 +1526,7 @@ pub const Database = struct {
         @memcpy(parameters[0..given.len], given);
         const schema = self.schemaProvider();
         return typing.describe(arena, &self.catalog, schema, stmt, parameters) catch |err|
-            return typingError(err);
+            return self.typingError(err);
     }
 
     /// Count parameter placeholders (?, $N) in an AST using max index approach.
@@ -1582,7 +1577,7 @@ pub const Database = struct {
             else
                 EngineError.ExecutionError;
         };
-        var scope = self.enter();
+        var scope = self.enter("");
         defer self.leave(&scope);
         self.startStatement(&scope, access) catch |err| {
             execution_arena.deinit();
@@ -2050,6 +2045,8 @@ pub const Database = struct {
     /// The pages that a statement reads and changes, from `enter` to `leave`. A statement that runs
     /// inside another one has a scope of its own.
     const Scope = struct {
+        /// The text of the statement around this one, if there is one.
+        outer_statement: ?[]const u8,
         /// What the statement around this one reads.
         outer_source: Pages.Source,
         failure_count: u64,
@@ -2064,14 +2061,21 @@ pub const Database = struct {
         skips_all: bool = false,
     };
 
-    fn enter(self: *Database) Scope {
-        return .{
+    fn enter(self: *Database, statement: []const u8) Scope {
+        const scope: Scope = .{
+            .outer_statement = self.statement,
             .outer_source = self.pages.source,
             .failure_count = self.pages.failure_count,
         };
+        if (self.statement == null) self.detail = .{};
+        self.statement = statement;
+        return scope;
     }
 
     fn leave(self: *Database, scope: *Scope) void {
+        self.statement = scope.outer_statement;
+        // The user has not written this text, so a place in it says nothing to them.
+        if (scope.outer_statement != null) self.detail.position = null;
         self.pages.source = scope.outer_source;
         if (scope.lease) |lease| self.pages.releaseLease(lease);
         scope.lease = null;
@@ -2253,7 +2257,7 @@ pub const Database = struct {
         stmt: *const ast_mod.CreateTableStmt,
     ) EngineError!void {
         if (self.catalog.tableExists(stmt.name) catch |err| return catalogError(err)) {
-            return if (!stmt.if_not_exists) EngineError.TableAlreadyExists;
+            return if (!stmt.if_not_exists) self.tableExists(stmt.name);
         }
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
@@ -2271,13 +2275,16 @@ pub const Database = struct {
         // A damaged table can go too, although nobody knows what it names.
         if (self.catalog.getTable(stmt.name)) |table| {
             defer table.deinit(self.allocator);
-            try foreign_key.checkDrop(self, &table);
+            try foreign_key.checkDrop(self, stmt.name, &table);
             try foreign_key.forget(self, gpa, &table, &.{});
         } else |err| switch (err) {
             error.TableNotFound, error.InvalidSchemaData => {},
             else => return catalogError(err),
         }
-        self.catalog.dropTable(stmt.name, stmt.if_exists) catch |err| return catalogError(err);
+        self.catalog.dropTable(stmt.name, stmt.if_exists) catch |err| return switch (err) {
+            error.TableNotFound => self.noTable(stmt.name),
+            else => catalogError(err),
+        };
     }
 
     fn createTableAs(
@@ -2287,7 +2294,10 @@ pub const Database = struct {
     ) EngineError!QueryResult {
         const message = "CREATE TABLE";
         if (self.catalog.tableExists(create.name) catch return EngineError.StorageError) {
-            return if (create.if_not_exists) .{ .message = message } else error.TableAlreadyExists;
+            return if (create.if_not_exists)
+                .{ .message = message }
+            else
+                self.tableExists(create.name);
         }
         const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
         try self.checkStatement(query);
@@ -2308,7 +2318,9 @@ pub const Database = struct {
         const columns = try arena.allocator().alloc(ColumnInfo, own.len);
         for (columns, own, 0..) |*column, from, i| {
             for (own[0..i]) |other| {
-                if (std.ascii.eqlIgnoreCase(other.name, from.name)) return error.AnalysisError;
+                if (!std.ascii.eqlIgnoreCase(other.name, from.name)) continue;
+                const text = "column \"{s}\" specified more than once";
+                return self.refuse("42701", from.name, text, .{from.name});
             }
             const is_typed = from.type.column_type != .untyped;
             column.* = .{
@@ -2339,8 +2351,7 @@ pub const Database = struct {
         for (rows, found.rows) |*row, from| {
             const values = try gpa.alloc(Value, columns.len);
             for (values, from, columns) |*value, own, *column| {
-                value.* = cast.cast(gpa, own, .ofColumn(column), .assignment) catch |err|
-                    return evalError(err);
+                value.* = try self.valueFor(gpa, column, own);
             }
             row.* = .{ .old = null, .new = values };
         }
@@ -2456,7 +2467,8 @@ pub const Database = struct {
         query: *const ast_mod.SelectStmt,
     ) EngineError!QueryRows {
         var planner = Planner.init(arena, self.schemaProvider());
-        const plan = planner.plan(.{ .select = query.* }) catch return EngineError.PlanError;
+        const plan = planner.plan(.{ .select = query.* }) catch |err|
+            return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
         return self.readQuery(arena, optimized);
@@ -2890,7 +2902,7 @@ pub const Database = struct {
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
         const typed = try self.withSharedTypes(&view_arena, .{ .select = view_select });
-        const view_plan = plnr.plan(typed) catch return EngineError.PlanError;
+        const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
 
@@ -3739,7 +3751,10 @@ pub const Database = struct {
         const count = cast.cast(self.allocator, value, integer, .assignment) catch |err|
             return evalError(err);
         if (count == .null_value) return null;
-        return std.math.cast(u64, count.integer) orelse EngineError.ValueOutOfRange;
+        return std.math.cast(u64, count.integer) orelse {
+            const text = "LIMIT and OFFSET cannot be negative, as {d} is";
+            return self.failAs("2201W", EngineError.ValueOutOfRange, "", text, .{count.integer});
+        };
     }
 
     fn buildSort(
@@ -3928,7 +3943,7 @@ pub const Database = struct {
         /// What each column gets if the statement gives it nothing. Null stands for NULL.
         defaults: []const ?*const ast_mod.Expr,
         /// Every CHECK of the table and its columns, and what the generated columns compute.
-        checks: []const *const ast_mod.Expr,
+        checks: []const Check,
         generated: []const GeneratedColumn,
         /// What the policies of the table ask of a new row.
         row_policies: []const *const ast_mod.Expr,
@@ -3938,6 +3953,9 @@ pub const Database = struct {
             return if (self.view == null) condition else null;
         }
     };
+
+    /// The condition of a CHECK, and the text that the table has of it.
+    pub const Check = struct { expr: *const ast_mod.Expr, sql: []const u8 };
 
     pub const GeneratedColumn = struct { index: u16, expr: *const ast_mod.Expr };
 
@@ -3961,17 +3979,17 @@ pub const Database = struct {
             null
         else
             self.resolveUpdatableView(arena, &arena.arena, name) orelse
-                return EngineError.TableNotFound;
+                return self.noTable(name);
 
         const table = self.catalog.getTable(if (view) |info| info.base_table else name) catch
-            return EngineError.TableNotFound;
+            return self.noTable(name);
         errdefer table.deinit(self.allocator);
         const names = try arena.allocator().alloc([]const u8, table.columns.len);
         for (names, table.columns) |*column_name, column| column_name.* = column.name;
 
         const defaults = try arena.allocator().alloc(?*const ast_mod.Expr, table.columns.len);
         @memset(defaults, null);
-        var checks: std.ArrayList(*const ast_mod.Expr) = .empty;
+        var checks: std.ArrayList(Check) = .empty;
         var generated: std.ArrayList(GeneratedColumn) = .empty;
         if (command.kind != .delete) for (table.columns, 0..) |column, i| {
             if (column.default_expr.len > 0) {
@@ -3979,7 +3997,7 @@ pub const Database = struct {
             }
             if (column.flags.has_check and column.check_expr.len > 0) {
                 const expr = try self.storedExpr(arena, &table, &.{}, column.check_expr);
-                try checks.append(arena.allocator(), expr);
+                try checks.append(arena.allocator(), .{ .expr = expr, .sql = column.check_expr });
             }
             if (column.flags.is_generated and column.generated_expr.len > 0) {
                 const expr = try self.storedExpr(arena, &table, &.{}, column.generated_expr);
@@ -3990,7 +4008,7 @@ pub const Database = struct {
         if (command.kind != .delete) for (table.table_constraints) |constraint| {
             if (constraint != .check) continue;
             const expr = try self.storedExpr(arena, &table, &.{}, constraint.check);
-            try checks.append(arena.allocator(), expr);
+            try checks.append(arena.allocator(), .{ .expr = expr, .sql = constraint.check });
         };
 
         const policies = try policy_mod.forWrite(self, arena, table.name, command);
@@ -4059,6 +4077,7 @@ pub const Database = struct {
 
     /// The places in the table of columns that a statement gives values to.
     pub fn assignedColumns(
+        self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         names: []const []const u8,
@@ -4067,13 +4086,15 @@ pub const Database = struct {
         for (names, indexes, 0..) |name, *index, i| {
             const column = for (target.columns) |column| {
                 if (std.ascii.eqlIgnoreCase(column.name, name)) break column;
-            } else return EngineError.ColumnNotFound;
-            index.* = column.index orelse return EngineError.ViewNotUpdatable;
+            } else return self.noColumn(target.named, name);
+            index.* = column.index orelse return self.computedColumn(name);
             if (std.mem.findScalar(u16, indexes[0..i], index.*) != null) {
-                return EngineError.AnalysisError;
+                const text = "column \"{s}\" specified more than once";
+                return self.refuse("42701", name, text, .{name});
             }
             if (target.table.columns[index.*].flags.is_generated) {
-                return EngineError.GeneratedColumnViolation;
+                const text = "column \"{s}\" is a generated column, which takes no value";
+                return self.fail(EngineError.GeneratedColumnViolation, name, text, .{name});
             }
         }
         return indexes;
@@ -4081,18 +4102,20 @@ pub const Database = struct {
 
     /// The columns of the table that the values of each row are for, in the order of the values.
     pub fn insertTargets(
+        self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         columns: ?[]const []const u8,
         values_count: usize,
     ) EngineError![]const u16 {
-        if (columns) |names| return assignedColumns(arena, target, names);
-        return insertTargetsByPosition(arena, &target.table, target.columns, values_count);
+        if (columns) |names| return self.assignedColumns(arena, target, names);
+        return self.insertTargetsByPosition(arena, &target.table, target.columns, values_count);
     }
 
     /// Without a column list, the values are for the columns in their order. Rows can leave out
     /// the columns that fill themselves.
     fn insertTargetsByPosition(
+        self: *Database,
         arena: Allocator,
         table: *const catalog_mod.TableInfo,
         columns: []const TargetColumn,
@@ -4101,14 +4124,28 @@ pub const Database = struct {
         const has_serial_values = values_count >= columns.len;
         var targets: std.ArrayList(u16) = .empty;
         for (columns) |column| {
-            const index = column.index orelse return EngineError.ViewNotUpdatable;
+            const index = column.index orelse return self.computedColumn(column.name);
             const flags = table.columns[index].flags;
             if (flags.is_generated) continue;
             if (flags.autoincrement and !has_serial_values) continue;
             try targets.append(arena, index);
         }
-        if (values_count > targets.items.len) return EngineError.GeneratedColumnViolation;
+        if (values_count > targets.items.len) {
+            const text = "a generated column of \"{s}\" takes no value, name the other columns";
+            return self.fail(EngineError.GeneratedColumnViolation, "", text, .{table.name});
+        }
         return targets.items;
+    }
+
+    fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {
+        const text = "a new row needs {d} values, not {d}";
+        return self.refuse("42601", "", text, .{ column_count, value_count });
+    }
+
+    /// A column of a view that no column of its table has the value of.
+    fn computedColumn(self: *Database, name: []const u8) EngineError {
+        const text = "column \"{s}\" of the view computes its value, so it cannot be changed";
+        return self.fail(EngineError.ViewNotUpdatable, name, text, .{name});
     }
 
     // ── The rows that a statement writes ─────────────────
@@ -4138,8 +4175,40 @@ pub const Database = struct {
         expr: *const ast_mod.Expr,
         row: *const Row,
     ) EngineError!Value {
-        const value = try self.valueOf(gpa, expr, row);
-        return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |err| evalError(err);
+        return self.valueFor(gpa, column, try self.valueOf(gpa, expr, row));
+    }
+
+    /// A value as the column has it that it goes into.
+    fn valueFor(
+        self: *Database,
+        gpa: Allocator,
+        column: *const catalog_mod.ColumnInfo,
+        value: Value,
+    ) EngineError!Value {
+        return cast.cast(gpa, value, .ofColumn(column), .assignment) catch |cast_error| {
+            const err = evalError(cast_error);
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            const own_type = cast.Target.ofValue(value).column_type;
+            const name = column.name;
+            switch (err) {
+                error.InvalidValue => {
+                    const text = "\"{s}\" is no {t}, which column \"{s}\" needs";
+                    const shown = try KeyText.textOf(arena.allocator(), value);
+                    return self.fail(err, "", text, .{ shown, column.column_type, name });
+                },
+                error.ValueOutOfRange => {
+                    const text = "\"{s}\" is too big or too long for column \"{s}\"";
+                    const shown = try KeyText.textOf(arena.allocator(), value);
+                    return self.fail(err, "", text, .{ shown, name });
+                },
+                error.TypeMismatch => {
+                    const text = "column \"{s}\" is {t}, and the value is {t}";
+                    return self.fail(err, "", text, .{ name, column.column_type, own_type });
+                },
+                else => return err,
+            }
+        };
     }
 
     pub fn isTrue(
@@ -4220,7 +4289,7 @@ pub const Database = struct {
         /// What the expressions can read.
         row: *const Row,
     ) EngineError![]Value {
-        if (exprs.len != targets.len) return EngineError.AnalysisError;
+        if (exprs.len != targets.len) return self.wrongWidth(exprs.len, targets.len);
         const given = try arena.alloc(?Value, target.table.columns.len);
         @memset(given, null);
         for (exprs, targets) |expr, index| {
@@ -4243,8 +4312,7 @@ pub const Database = struct {
                 try self.valueOf(arena, expr, &no_columns)
             else
                 .null_value;
-            value.* = cast.cast(arena, source, .ofColumn(column), .assignment) catch |err|
-                return evalError(err);
+            value.* = try self.valueFor(arena, column, source);
             if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
         }
         try self.generateColumns(arena, target, values);
@@ -4268,13 +4336,13 @@ pub const Database = struct {
         if (rows.len == 0) return rows;
 
         const width = if (found.rows.len > 0) found.rows[0].len else insert.rows[0].len;
-        const targets = try insertTargets(gpa, target, insert.columns, width);
+        const targets = try self.insertTargets(gpa, target, insert.columns, width);
         for (rows[0..insert.rows.len], insert.rows) |*row, exprs| {
             const values = try self.evalInsertRow(gpa, target, targets, exprs, &no_columns);
             row.* = .{ .old = null, .new = values };
         }
         for (rows[insert.rows.len..], found.rows) |*row, own| {
-            if (own.len != targets.len) return EngineError.AnalysisError;
+            if (own.len != targets.len) return self.wrongWidth(own.len, targets.len);
             const given = try gpa.alloc(?Value, target.table.columns.len);
             @memset(given, null);
             for (own, targets) |value, index| given[index] = value;
@@ -4338,19 +4406,33 @@ pub const Database = struct {
         const row = borrowedRow(gpa, target.names, values);
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
-                return EngineError.ConstraintViolation;
+                return self.isNull(table.name, column.name);
             }
         }
-        for (target.checks) |condition| {
+        for (target.checks) |check| {
             // Unknown is no violation, as in the SQL standard.
-            if (try self.truthOf(gpa, condition, &row) == false) {
-                return EngineError.CheckConstraintViolation;
+            if (try self.truthOf(gpa, check.expr, &row) == false) {
+                return self.breaksCheck(table.name, check.sql);
             }
         }
         if (target.view) |view| if (view.check_option != 0) if (view.where_clause) |where| {
-            if (!try self.isTrue(gpa, where, &row)) return EngineError.CheckOptionViolation;
+            if (!try self.isTrue(gpa, where, &row)) {
+                const text = "a new row violates the CHECK OPTION of the view \"{s}\"";
+                return self.fail(EngineError.CheckOptionViolation, "", text, .{target.named});
+            }
         };
         try self.checkPolicies(gpa, target, target.row_policies, values);
+    }
+
+    fn isNull(self: *Database, table: []const u8, column: []const u8) EngineError {
+        const text = "NULL in column \"{s}\" of \"{s}\", which is NOT NULL";
+        return self.fail(EngineError.ConstraintViolation, "", text, .{ column, table });
+    }
+
+    fn breaksCheck(self: *Database, table: []const u8, check: []const u8) EngineError {
+        const text = "a row of \"{s}\" violates CHECK ({s})";
+        const args = .{ table, failure_mod.shortened(check) };
+        return self.fail(EngineError.CheckConstraintViolation, "", text, args);
     }
 
     pub fn checkPolicies(
@@ -4362,7 +4444,10 @@ pub const Database = struct {
     ) EngineError!void {
         const row = borrowedRow(gpa, target.names, values);
         for (policies) |condition| {
-            if (!try self.isTrue(gpa, condition, &row)) return EngineError.RlsPolicyViolation;
+            if (!try self.isTrue(gpa, condition, &row)) {
+                const text = "a new row violates a row security policy of \"{s}\"";
+                return self.fail(EngineError.RlsPolicyViolation, "", text, .{target.table.name});
+            }
         }
     }
 
@@ -4401,7 +4486,7 @@ pub const Database = struct {
         }
         const schema = self.schemaProvider();
         return typing.shareTypesIn(arena, &self.catalog, schema, expr, columns.items) catch |err|
-            return typingError(err);
+            return self.typingError(err);
     }
 
     /// The start of the bytes of a row that this statement writes.
@@ -4570,12 +4655,14 @@ pub const Database = struct {
         });
         defer target.table.deinit(self.allocator);
         const table = &target.table;
-        if (insert.on_conflict) |clause| try checkConflictTarget(table, clause.conflict_target);
+        if (insert.on_conflict) |clause| {
+            try self.checkConflictTarget(table, clause.conflict_target);
+        }
         // Register SSI write for SERIALIZABLE transactions
 
         const triggers: Triggers = try .load(self, arena, &target, .{
             .insert = true,
-            .update = try updatedOnConflict(arena.allocator(), &target, insert.on_conflict),
+            .update = try self.updatedOnConflict(arena.allocator(), &target, insert.on_conflict),
         });
         try triggers.beforeStatement();
 
@@ -4602,6 +4689,7 @@ pub const Database = struct {
 
     /// The columns of the table that ON CONFLICT DO UPDATE sets, or null if it updates nothing.
     fn updatedOnConflict(
+        self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
         on_conflict: ?*const ast_mod.OnConflictClause,
@@ -4610,7 +4698,7 @@ pub const Database = struct {
         if (clause.action == .nothing) return null;
         const names = try arena.alloc([]const u8, clause.assignments.len);
         for (names, clause.assignments) |*name, assignment| name.* = assignment.column;
-        const columns = try assignedColumns(arena, target, names);
+        const columns = try self.assignedColumns(arena, target, names);
         for (names, columns) |*name, index| name.* = target.names[index];
         return names;
     }
@@ -4699,7 +4787,9 @@ pub const Database = struct {
         header: RowHeader,
     ) !void {
         for (table_info.indexes) |idx| {
-            if (try self.hasValue(table_info, idx, vals)) return error.UniqueConstraintViolation;
+            if (try self.hasValue(table_info, idx, vals)) {
+                return self.duplicateKey(table_info, &idx, vals);
+            }
             try self.insertIndexEntry(table_info, idx, vals, row_key, header);
         }
     }
@@ -4792,6 +4882,7 @@ pub const Database = struct {
     /// The columns after ON CONFLICT have to be those of a unique index. Otherwise the clause would
     /// say nothing about the rows that are there.
     fn checkConflictTarget(
+        self: *Database,
         table_info: *const catalog_mod.TableInfo,
         conflict_target: ?[]const []const u8,
     ) EngineError!void {
@@ -4799,7 +4890,9 @@ pub const Database = struct {
         for (table_info.indexes) |idx| {
             if (isUniqueIndex(table_info, idx) and isIndexOf(table_info, idx, names)) return;
         }
-        return EngineError.AnalysisError;
+        const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
+        const part = if (names.len > 0) names[0] else "";
+        return self.refuse("42P10", part, text, .{table_info.name});
     }
 
     /// Whether an index has these columns and no others.
@@ -4989,7 +5082,7 @@ pub const Database = struct {
         }
         try foreign_key.checkTruncate(self, names);
         for (names) |name| self.truncateTable(name) catch |err| return switch (err) {
-            error.TableNotFound => EngineError.TableNotFound,
+            error.TableNotFound => self.noTable(name),
             else => rowWriteError(err),
         };
         for (triggers) |*of_table| try of_table.after(&.{});
@@ -5038,7 +5131,7 @@ pub const Database = struct {
         for (table_info.indexes) |idx| {
             if (try self.indexEntryStays(idx, update)) continue;
             if (try self.hasValue(table_info, idx, update.new_values)) {
-                return error.UniqueConstraintViolation;
+                return self.duplicateKey(table_info, &idx, update.new_values);
             }
             try self.insertIndexEntry(
                 table_info,
@@ -5136,7 +5229,7 @@ pub const Database = struct {
     ) EngineError![]Value {
         const names = try arena.alloc([]const u8, assignments.len);
         for (names, assignments) |*name, assignment| name.* = assignment.column;
-        const columns = try assignedColumns(arena, target, names);
+        const columns = try self.assignedColumns(arena, target, names);
 
         const old_row = try self.namedRow(arena, target, existing);
         const new_row = try self.namedRow(arena, target, excluded);
@@ -5194,7 +5287,7 @@ pub const Database = struct {
         for (names, assignments) |*name, assignment| {
             name.* = assignment.alias orelse return EngineError.ExecutionError;
         }
-        const columns = try assignedColumns(arena.allocator(), &target, names);
+        const columns = try self.assignedColumns(arena.allocator(), &target, names);
         for (names, columns) |*name, index| name.* = target.names[index];
 
         // Register SSI read+write for SERIALIZABLE transactions (UPDATE reads then writes)
@@ -5621,14 +5714,17 @@ pub const Database = struct {
 
     /// The columns of a table that COPY reads and writes. Generated columns have no value to read.
     fn copiedColumns(self: *Database, arena: Allocator, name: []const u8) EngineError![][]const u8 {
-        const table = self.catalog.getTable(name) catch |err| return catalogError(err);
+        const table = try self.openTable(name);
         defer table.deinit(self.allocator);
         var names: std.ArrayList([]const u8) = .empty;
         for (table.columns) |column| {
             if (column.flags.is_generated) continue;
             try names.append(arena, try arena.dupe(u8, column.name));
         }
-        if (names.items.len == 0) return EngineError.AnalysisError;
+        if (names.items.len == 0) {
+            const text = "COPY has nothing to do for \"{s}\", which has only generated columns";
+            return self.refuse("0A000", name, text, .{name});
+        }
         return names.items;
     }
 
@@ -5746,7 +5842,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: *const ast_mod.AlterTableStmt,
     ) EngineError!void {
-        const table = self.catalog.getTable(stmt.table_name) catch |err| return catalogError(err);
+        const table = try self.openTable(stmt.table_name);
         defer table.deinit(self.allocator);
 
         // The rows that the statement before this one wrote are there too.
@@ -5775,6 +5871,14 @@ pub const Database = struct {
         };
     }
 
+    /// The table with this name. The caller calls `deinit`.
+    pub fn openTable(self: *Database, name: []const u8) EngineError!TableInfo {
+        return self.catalog.getTable(name) catch |err| return switch (err) {
+            error.TableNotFound => self.noTable(name),
+            else => catalogError(err),
+        };
+    }
+
     pub fn catalogError(err: anyerror) EngineError {
         return switch (err) {
             error.TableNotFound => EngineError.TableNotFound,
@@ -5790,7 +5894,7 @@ pub const Database = struct {
         index: u16,
         default: ?*const ast_mod.Expr,
         generated: ?*const ast_mod.Expr,
-        checks: []const *const ast_mod.Expr,
+        checks: []const Check,
         foreign_keys: foreign_key.Added,
     };
 
@@ -5802,12 +5906,15 @@ pub const Database = struct {
         if_not_exists: bool,
     ) EngineError!void {
         if (table.columnIndex(definition.name) != null) {
-            return if (!if_not_exists) EngineError.AnalysisError;
+            return if (!if_not_exists) self.columnExists(table.name, definition.name);
         }
         const gpa = arena.allocator();
         const column: catalog_mod.ColumnInfo = .fromAst(definition);
         const flags = column.flags;
-        if (flags.primary_key) return EngineError.AnalysisError; // Not supported.
+        if (flags.primary_key) {
+            const text = "adding a PRIMARY KEY to a table is not supported";
+            return self.refuse("0A000", definition.name, text, .{});
+        }
         const index: u16 = @intCast(table.columns.len);
         var altered = table.*;
         altered.columns = try std.mem.concat(
@@ -5887,12 +5994,13 @@ pub const Database = struct {
         arena: *AstArena,
         table: *const catalog_mod.TableInfo,
         definition: *const ast_mod.ColumnDef,
-    ) EngineError![]const *const ast_mod.Expr {
-        var checks: std.ArrayList(*const ast_mod.Expr) = .empty;
+    ) EngineError![]const Check {
+        var checks: std.ArrayList(Check) = .empty;
         for (definition.constraints) |constraint| {
             if (constraint != .check) continue;
-            const expr = try self.storedExpr(arena, table, &.{}, constraint.check.sql);
-            try checks.append(arena.allocator(), expr);
+            const sql = constraint.check.sql;
+            const expr = try self.storedExpr(arena, table, &.{}, sql);
+            try checks.append(arena.allocator(), .{ .expr = expr, .sql = sql });
         }
         return checks.items;
     }
@@ -5919,10 +6027,14 @@ pub const Database = struct {
         column: *const catalog_mod.ColumnInfo,
         expr: *const ast_mod.Expr,
     ) EngineError!void {
-        if (column.flags.is_generated) return EngineError.AnalysisError;
+        if (column.flags.is_generated) {
+            const text = "column \"{s}\" is a generated column, which takes no DEFAULT";
+            return self.refuse("42601", column.name, text, .{column.name});
+        }
         const value = self.columnValueOf(gpa, column, expr, &no_columns) catch |err| {
-            // A name in it, or a function that needs rows.
-            return if (err == error.ExecutionError) EngineError.AnalysisError else err;
+            if (err != error.ExecutionError) return err;
+            const text = "the DEFAULT of column \"{s}\" reads a column or rows";
+            return self.refuse("0A000", column.name, text, .{column.name});
         };
         value.free(gpa);
     }
@@ -5937,7 +6049,8 @@ pub const Database = struct {
     ) EngineError!void {
         const gpa = arena.allocator();
         if (try trigger_mod.namesColumn(self, arena, table_name, column)) {
-            return EngineError.AnalysisError;
+            const text = "a trigger of \"{s}\" needs column \"{s}\", drop it first";
+            return self.refuse("2BP01", column, text, .{ table_name, column });
         }
         const policies = self.catalog.listPoliciesForTable(gpa, table_name) catch |err|
             return catalogError(err);
@@ -5946,7 +6059,9 @@ pub const Database = struct {
                 return catalogError(err);
             defer policy.deinit();
             for ([_]?[]const u8{ policy.using_expr, policy.with_check_expr }) |sql| {
-                if (namesColumn(sql orelse continue, column)) return EngineError.AnalysisError;
+                if (!namesColumn(sql orelse continue, column)) continue;
+                const text = "the policy \"{s}\" needs column \"{s}\", drop it first";
+                return self.refuse("2BP01", column, text, .{ name, column });
             }
         }
     }
@@ -5959,8 +6074,11 @@ pub const Database = struct {
         if_exists: bool,
     ) EngineError!void {
         const dropped = table.columnIndex(name) orelse
-            return if (!if_exists) EngineError.ColumnNotFound;
-        if (table.columns.len == 1) return EngineError.AnalysisError;
+            return if (!if_exists) self.noColumn(table.name, name);
+        if (table.columns.len == 1) {
+            const text = "a table needs a column, and \"{s}\" is the only one of \"{s}\"";
+            return self.refuse("0A000", name, text, .{ name, table.name });
+        }
         try foreign_key.checkDropColumn(self, table, name);
         try self.checkRulesWithout(arena, table.name, name);
 
@@ -5971,7 +6089,9 @@ pub const Database = struct {
             if (i == dropped) continue;
             // They would fail for every new row.
             for ([_][]const u8{ column.generated_expr, column.check_expr }) |sql| {
-                if (namesColumn(sql, name)) return EngineError.AnalysisError;
+                if (!namesColumn(sql, name)) continue;
+                const text = "the expression of column \"{s}\" needs column \"{s}\"";
+                return self.refuse("2BP01", name, text, .{ column.name, name });
             }
             try columns.append(gpa, column);
             try sources.append(gpa, @intCast(i));
@@ -6123,14 +6243,14 @@ pub const Database = struct {
             values: []const Value,
         ) EngineError!void {
             const added = self.added orelse return;
-            const is_null = values[added.index] == .null_value;
-            if (is_null and self.new.columns[added.index].flags.not_null) {
-                return EngineError.ConstraintViolation;
+            const column = &self.new.columns[added.index];
+            if (column.flags.not_null and values[added.index] == .null_value) {
+                return self.db.isNull(self.new.name, column.name);
             }
             const row = borrowedRow(gpa, self.names, values);
             for (added.checks) |check| {
-                if (try self.db.truthOf(gpa, check, &row) == false) {
-                    return EngineError.CheckConstraintViolation;
+                if (try self.db.truthOf(gpa, check.expr, &row) == false) {
+                    return self.db.breaksCheck(self.new.name, check.sql);
                 }
             }
             try added.foreign_keys.check(self.db, gpa, values);
@@ -6145,7 +6265,7 @@ pub const Database = struct {
         action: ast_mod.AlterColumnAction,
     ) EngineError!void {
         const gpa = arena.allocator();
-        const index = table.columnIndex(name) orelse return EngineError.ColumnNotFound;
+        const index = table.columnIndex(name) orelse return self.noColumn(table.name, name);
         const columns = try gpa.dupe(catalog_mod.ColumnInfo, table.columns);
         const column = &columns[index];
         switch (action) {
@@ -6159,11 +6279,17 @@ pub const Database = struct {
                 column.flags.not_null = true;
             },
             .drop_not_null => {
-                if (column.flags.primary_key) return EngineError.AnalysisError;
+                if (column.flags.primary_key) {
+                    const text = "column \"{s}\" is the PRIMARY KEY, which has no NULL";
+                    return self.refuse("42P16", name, text, .{name});
+                }
                 column.flags.not_null = false;
             },
             .restart => |next| {
-                if (!column.flags.autoincrement) return EngineError.AnalysisError;
+                if (!column.flags.autoincrement) {
+                    const text = "column \"{s}\" does not number its rows";
+                    return self.refuse("55000", name, text, .{name});
+                }
                 return self.catalog.setSequence(table.name, column.name, next -| 1) catch |err|
                     return catalogError(err);
             },
@@ -6195,7 +6321,9 @@ pub const Database = struct {
         try scan.init(self, table);
         defer scan.deinit();
         while (try scan.next()) |stored| {
-            if (stored.values[column] == .null_value) return EngineError.ConstraintViolation;
+            if (stored.values[column] == .null_value) {
+                return self.isNull(table.name, table.columns[column].name);
+            }
         }
     }
 
@@ -6222,9 +6350,10 @@ pub const Database = struct {
         old_name: []const u8,
         new_name: []const u8,
     ) EngineError!void {
-        const renamed = table.columnIndex(old_name) orelse return EngineError.ColumnNotFound;
+        const renamed = table.columnIndex(old_name) orelse
+            return self.noColumn(table.name, old_name);
         if (table.columnIndex(new_name)) |other| {
-            if (other != renamed) return EngineError.AnalysisError;
+            if (other != renamed) return self.columnExists(table.name, new_name);
         }
         try self.checkRulesWithout(arena, table.name, old_name);
 
@@ -6293,11 +6422,14 @@ pub const Database = struct {
     ) EngineError!void {
         const is_taken = self.catalog.tableExists(new_name) catch |err| return catalogError(err);
         const is_view = self.catalog.viewExists(new_name) catch |err| return catalogError(err);
-        if (is_taken or is_view) return EngineError.TableAlreadyExists;
+        if (is_taken or is_view) return self.tableExists(new_name);
         // Triggers and policies name their table. Without them, the table would lose its rules.
         const has_rules = self.catalog.hasRules(gpa, table.name) catch |err|
             return catalogError(err);
-        if (has_rules) return EngineError.AnalysisError;
+        if (has_rules) {
+            const text = "\"{s}\" has a trigger or a policy, drop them first";
+            return self.refuse("2BP01", "", text, .{table.name});
+        }
 
         self.catalog.renameTable(table.name, new_name) catch |err| return catalogError(err);
         try foreign_key.renameTable(self, gpa, table, new_name);
@@ -6538,9 +6670,21 @@ pub const Database = struct {
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
     fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
-        var scope = self.enter();
+        var scope = self.enter(sql);
         defer self.leave(&scope);
         return self.finishStatement(&scope, self.runSQL(sql, &scope));
+    }
+
+    /// The one statement of a text.
+    fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
+        const stmt = parser.parseOnlyStatement() catch |err| {
+            if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+            const why = try parser.failure(parser.arena.allocator());
+            const code = EngineError.ParseError;
+            self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
+            return code;
+        };
+        return stmt orelse self.fail(EngineError.ParseError, "", "there is no statement", .{});
     }
 
     /// Refuse a statement that names something which is not there.
@@ -6548,7 +6692,140 @@ pub const Database = struct {
         var analyzer = Analyzer.init(self.allocator, self.schemaProvider());
         defer analyzer.deinit();
         analyzer.analyze(stmt);
-        if (analyzer.hasErrors()) return EngineError.AnalysisError;
+        return self.checkAnalysis(&analyzer);
+    }
+
+    /// Fails with the first mistake that the analyzer has found.
+    pub fn checkAnalysis(self: *Database, analyzer: *const Analyzer) EngineError!void {
+        if (analyzer.is_out_of_memory) return EngineError.OutOfMemory;
+        if (analyzer.errors.items.len == 0) return;
+        const first = &analyzer.errors.items[0];
+        return self.refuse(first.kind.sqlstate(), first.part, "{s}", .{first.message});
+    }
+
+    fn planError(self: *Database, planner: *const Planner, err: planner_mod.PlanError) EngineError {
+        if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+        const code = EngineError.PlanError;
+        const why = planner.mistake orelse return code;
+        return self.failAs(why.sqlstate, code, why.part, "{s}", .{why.message});
+    }
+
+    // ── Failures ──────────────────────
+
+    /// What to tell the user about `err`, which the last statement has returned: the name that does
+    /// not exist, where the statement has it, the column that is NULL. The message is valid until
+    /// the next statement. Threads that share the database ask before `Exclusive.release`.
+    pub fn failure(self: *const Database, err: anyerror) failure_mod.Failure {
+        return self.detail.failure(err);
+    }
+
+    /// Fail with `err` and say what the error does not. `part` is the part of the statement that
+    /// is wrong, such as a name, or empty.
+    pub fn fail(
+        self: *Database,
+        err: EngineError,
+        part: []const u8,
+        comptime format: []const u8,
+        args: anytype,
+    ) EngineError {
+        return self.failAs(failure_mod.describe(err).sqlstate, err, part, format, args);
+    }
+
+    /// As `fail`, for one of the many reasons that a statement makes no sense.
+    pub fn refuse(
+        self: *Database,
+        sqlstate: *const [5:0]u8,
+        part: []const u8,
+        comptime format: []const u8,
+        args: anytype,
+    ) EngineError {
+        return self.failAs(sqlstate, EngineError.AnalysisError, part, format, args);
+    }
+
+    /// As `fail`, for an error that can have more than one code.
+    pub fn failAs(
+        self: *Database,
+        sqlstate: *const [5:0]u8,
+        err: EngineError,
+        part: []const u8,
+        comptime format: []const u8,
+        args: anytype,
+    ) EngineError {
+        const position = failure_mod.positionOf(self.statement orelse "", part);
+        self.detail.set(err, sqlstate, position, format, args);
+        return err;
+    }
+
+    /// For an object that is not a table: its kind, such as `type`, is in the message.
+    fn noObject(
+        self: *Database,
+        sqlstate: *const [5:0]u8,
+        comptime kind: []const u8,
+        name: []const u8,
+    ) EngineError {
+        const text = kind ++ " \"{s}\" does not exist";
+        return self.failAs(sqlstate, EngineError.TableNotFound, name, text, .{name});
+    }
+
+    fn objectExists(
+        self: *Database,
+        sqlstate: *const [5:0]u8,
+        comptime kind: []const u8,
+        name: []const u8,
+    ) EngineError {
+        const text = kind ++ " \"{s}\" already exists";
+        return self.failAs(sqlstate, EngineError.TableAlreadyExists, name, text, .{name});
+    }
+
+    pub fn noTable(self: *Database, name: []const u8) EngineError {
+        const text = "relation \"{s}\" does not exist";
+        return self.fail(EngineError.TableNotFound, name, text, .{name});
+    }
+
+    fn tableExists(self: *Database, name: []const u8) EngineError {
+        const err = EngineError.TableAlreadyExists;
+        return self.fail(err, name, "relation \"{s}\" already exists", .{name});
+    }
+
+    pub fn noColumn(self: *Database, table: []const u8, name: []const u8) EngineError {
+        const text = "column \"{s}\" of relation \"{s}\" does not exist";
+        return self.fail(EngineError.ColumnNotFound, name, text, .{ name, table });
+    }
+
+    fn duplicateKey(
+        self: *Database,
+        table: *const TableInfo,
+        index: *const catalog_mod.IndexInfo,
+        row: []const Value,
+    ) EngineError {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const count = index.columnCount();
+        const names = try arena.allocator().alloc([]const u8, count);
+        const values = try arena.allocator().alloc(Value, count);
+        for (names, values, 0..) |*name, *value, i| {
+            name.* = table.columns[index.columnAt(i)].name;
+            value.* = row[index.columnAt(i)];
+        }
+        const err = EngineError.UniqueConstraintViolation;
+        const key: KeyText = try .init(arena.allocator(), names, values);
+        if (index.index_name.len == 0) {
+            const text = "duplicate key: \"{s}\" has a row with {f} already";
+            return self.fail(err, "", text, .{ table.name, key });
+        }
+        const text = "duplicate key: \"{s}\" has a row with {f} already, and the index \"{s}\" " ++
+            "allows only one";
+        return self.fail(err, "", text, .{ table.name, key, index.index_name });
+    }
+
+    fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
+        const text = "column \"{s}\" of relation \"{s}\" already exists";
+        return self.refuse("42701", name, text, .{ name, table });
+    }
+
+    fn noIndex(self: *Database, name: []const u8) EngineError {
+        const text = "index \"{s}\" does not exist";
+        return self.fail(EngineError.IndexNotFound, name, text, .{name});
     }
 
     fn runSQL(self: *Database, sql: []const u8, scope: *Scope) EngineError!QueryResult {
@@ -6566,15 +6843,11 @@ pub const Database = struct {
         var infra_alloc = std.heap.ArenaAllocator.init(self.allocator);
         defer infra_alloc.deinit();
 
-        var p = Parser.init(
-            infra_alloc.allocator(),
-            sql,
-            arena.?,
-        ) catch return EngineError.ParseError;
+        var p = Parser.init(infra_alloc.allocator(), sql, arena.?) catch
+            return EngineError.OutOfMemory;
         defer p.deinit();
 
-        const maybe_stmt = p.parseOnlyStatement() catch return EngineError.ParseError;
-        const stmt = maybe_stmt orelse return EngineError.ParseError;
+        const stmt = try self.parseText(&p);
         if (self.isTransactionFailed() and stmt != .transaction) {
             return EngineError.TransactionError;
         }
@@ -6734,7 +7007,9 @@ pub const Database = struct {
                     check_opt,
                 ) catch |err| {
                     return switch (err) {
-                        error.ViewAlreadyExists => EngineError.TableAlreadyExists,
+                        error.ViewAlreadyExists, error.TableAlreadyExists => {
+                            return self.tableExists(cv.name);
+                        },
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6744,7 +7019,7 @@ pub const Database = struct {
             .drop_view => |dv| {
                 self.catalog.dropView(dv.name, dv.if_exists) catch |err| {
                     return switch (err) {
-                        error.ViewNotFound => EngineError.TableNotFound,
+                        error.ViewNotFound => self.noObject("42P01", "view", dv.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6754,8 +7029,9 @@ pub const Database = struct {
             .create_type => |ct| {
                 self.catalog.createEnumType(ct.name, ct.values) catch |err| {
                     return switch (err) {
-                        error.TypeAlreadyExists => EngineError.TableAlreadyExists,
-                        error.TableAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TypeAlreadyExists, error.TableAlreadyExists => {
+                            return self.objectExists("42710", "type", ct.name);
+                        },
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6765,7 +7041,7 @@ pub const Database = struct {
             .drop_type => |dt| {
                 self.catalog.dropEnumType(dt.name, dt.if_exists) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "type", dt.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6778,8 +7054,9 @@ pub const Database = struct {
                 _ = cd.constraint; // Constraint exists in AST but not yet serialized
                 self.catalog.createDomain(cd.name, cd.base_type, null) catch |err| {
                     return switch (err) {
-                        error.TypeAlreadyExists => EngineError.TableAlreadyExists,
-                        error.TableAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TypeAlreadyExists, error.TableAlreadyExists => {
+                            return self.objectExists("42710", "domain", cd.name);
+                        },
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6789,7 +7066,7 @@ pub const Database = struct {
             .drop_domain => |dd| {
                 self.catalog.dropDomain(dd.name, dd.if_exists) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "domain", dd.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6809,7 +7086,7 @@ pub const Database = struct {
                 };
                 self.catalog.createFunction(mutable_cf) catch |err| {
                     return switch (err) {
-                        error.TableAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TableAlreadyExists => self.objectExists("42723", "function", cf.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6821,7 +7098,7 @@ pub const Database = struct {
                 _ = df.param_types;
                 self.catalog.dropFunction(df.name, df.if_exists) catch |err| {
                     return switch (err) {
-                        error.FunctionNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42883", "function", df.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6836,7 +7113,7 @@ pub const Database = struct {
                 try trigger_mod.check(self, arena.?, &mutable_ct);
                 self.catalog.createTrigger(mutable_ct) catch |err| {
                     return switch (err) {
-                        error.TableAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TableAlreadyExists => self.objectExists("42710", "trigger", ct.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6846,7 +7123,7 @@ pub const Database = struct {
             .drop_trigger => |dt| {
                 self.catalog.dropTrigger(dt.name, dt.if_exists) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "trigger", dt.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6856,7 +7133,7 @@ pub const Database = struct {
             .alter_trigger => |at| {
                 self.catalog.alterTrigger(at.name, at.enable) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "trigger", at.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6866,7 +7143,7 @@ pub const Database = struct {
             .create_role => |cr| {
                 self.catalog.createRole(cr) catch |err| {
                     return switch (err) {
-                        error.TypeAlreadyExists => EngineError.TableAlreadyExists,
+                        error.TableAlreadyExists => self.objectExists("42710", "role", cr.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6876,7 +7153,7 @@ pub const Database = struct {
             .drop_role => |dr| {
                 self.catalog.dropRole(dr.name, dr.if_exists) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "role", dr.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6886,7 +7163,7 @@ pub const Database = struct {
             .alter_role => |ar| {
                 self.catalog.alterRole(ar.name, ar.options) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "role", ar.name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6939,7 +7216,7 @@ pub const Database = struct {
                     return switch (err) {
                         error.TypeAlreadyExists,
                         error.TableAlreadyExists,
-                        => EngineError.TableAlreadyExists,
+                        => self.objectExists("42710", "policy", cp.policy_name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -6949,7 +7226,7 @@ pub const Database = struct {
             .drop_policy => |dp| {
                 self.catalog.dropPolicy(dp.table_name, dp.policy_name, dp.if_exists) catch |err| {
                     return switch (err) {
-                        error.TypeNotFound => EngineError.TableNotFound,
+                        error.TypeNotFound => self.noObject("42704", "policy", dp.policy_name),
                         error.OutOfMemory => EngineError.OutOfMemory,
                         else => EngineError.StorageError,
                     };
@@ -7025,15 +7302,11 @@ pub const Database = struct {
             .explain => |ex| {
                 // EXPLAIN: analyze → plan → (optionally optimize) → format
                 const provider = self.schemaProvider();
-
-                var an = Analyzer.init(self.allocator, provider);
-                defer an.deinit();
-                an.analyze(ex.stmt.*);
-                if (an.hasErrors()) return EngineError.AnalysisError;
+                try self.checkStatement(ex.stmt.*);
 
                 var plnr = Planner.init(arena.?, provider);
                 const typed = try self.withSharedTypes(arena.?, ex.stmt.*);
-                const plan = plnr.plan(typed) catch return EngineError.PlanError;
+                const plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
 
                 var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
                 const optimized = opt.optimize(plan) catch return EngineError.PlanError;
@@ -7142,7 +7415,7 @@ pub const Database = struct {
         try self.checkStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
         const typed = try self.withSharedTypes(arena, stmt);
-        const plan = planner.plan(typed) catch return EngineError.PlanError;
+        const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         return optimizer.optimize(plan) catch EngineError.PlanError;
     }
@@ -7154,7 +7427,7 @@ pub const Database = struct {
     ) EngineError!ast_mod.Stmt {
         const schema = self.schemaProvider();
         return typing.shareTypes(arena, &self.catalog, schema, stmt, &.{}) catch |err|
-            return typingError(err);
+            return self.typingError(err);
     }
 
     /// As `withSharedTypes`, for the body of a function, which reads its parameters from a row.
@@ -7179,15 +7452,19 @@ pub const Database = struct {
         const schema = self.schemaProvider();
         const stmt: ast_mod.Stmt = .{ .select = body.* };
         const typed = typing.shareTypes(arena, &self.catalog, schema, stmt, columns) catch |err|
-            return typingError(err);
+            return self.typingError(err);
         return typed.select;
     }
 
-    fn typingError(err: typing.Error) EngineError {
+    pub fn typingError(self: *Database, err: typing.Error) EngineError {
         return switch (err) {
             error.OutOfMemory => EngineError.OutOfMemory,
-            error.StatementTooComplex => EngineError.AnalysisError,
-            error.TypesDiffer => EngineError.TypeMismatch,
+            error.StatementTooComplex => self.refuse("54001", "", "the statement is too long", .{}),
+            error.TypesDiffer => {
+                const text = "values that need one type have different ones, as in CASE, " ++
+                    "COALESCE, VALUES or UNION";
+                return self.fail(EngineError.TypeMismatch, "", text, .{});
+            },
             error.UnknownParameter => EngineError.UnknownParameter,
         };
     }
@@ -7229,7 +7506,7 @@ pub const Database = struct {
         if (self.current_txn != null) return EngineError.TransactionError;
         if (table_name) |name| {
             const is_there = self.catalog.tableExists(name) catch |err| return storageError(err);
-            if (!is_there) return EngineError.TableNotFound;
+            if (!is_there) return self.noTable(name);
         }
         return .{ .message = "VACUUM" };
     }
@@ -7263,7 +7540,7 @@ pub const Database = struct {
 
     /// Collect and store statistics for a single table.
     fn analyzeTable(self: *Database, table_name: []const u8) EngineError!void {
-        const table_info = self.catalog.getTable(table_name) catch return EngineError.TableNotFound;
+        const table_info = self.catalog.getTable(table_name) catch return self.noTable(table_name);
         defer table_info.deinit(self.allocator);
 
         // Scan the table to collect statistics
@@ -7389,7 +7666,7 @@ pub const Database = struct {
             if (stmt.concurrently) "CREATE INDEX CONCURRENTLY" else "CREATE INDEX";
 
         const table_info = self.catalog.getTable(stmt.table) catch |err| return switch (err) {
-            error.TableNotFound => EngineError.TableNotFound,
+            error.TableNotFound => self.noTable(stmt.table),
             error.OutOfMemory => EngineError.OutOfMemory,
             else => EngineError.StorageError,
         };
@@ -7398,17 +7675,20 @@ pub const Database = struct {
         if (try self.findNamedIndex(stmt.name)) |found| {
             found.table.deinit(self.allocator);
             if (stmt.if_not_exists) return .{ .message = message };
-            return EngineError.TableAlreadyExists;
+            return self.tableExists(stmt.name);
         }
         const index_type = if (stmt.index_type) |name|
-            indexTypeFromName(name) orelse return EngineError.AnalysisError
+            indexTypeFromName(name) orelse {
+                const text = "access method \"{s}\" does not exist";
+                return self.refuse("42704", name, text, .{name});
+            }
         else
             .btree;
-        const places = try indexedColumns(self.allocator, &table_info, stmt.columns);
+        const places = try self.indexedColumns(&table_info, stmt.columns);
         defer self.allocator.free(places);
         try self.checkIndexWidth(places.len);
         for (stmt.included_columns) |name| {
-            if (table_info.columnIndex(name) == null) return EngineError.ColumnNotFound;
+            if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
         }
         const first = &table_info.columns[places[0]];
         const gin_opclass: catalog_mod.GinOpClass = if (index_type == .gin)
@@ -7441,21 +7721,25 @@ pub const Database = struct {
 
     /// The places of the columns that CREATE INDEX names.
     fn indexedColumns(
-        gpa: Allocator,
+        self: *Database,
         table: *const catalog_mod.TableInfo,
         items: []const ast_mod.OrderByItem,
     ) EngineError![]const u16 {
         if (items.len == 0) return EngineError.ExecutionError;
-        const places = try gpa.alloc(u16, items.len);
-        errdefer gpa.free(places);
+        const places = try self.allocator.alloc(u16, items.len);
+        errdefer self.allocator.free(places);
         for (places, items, 0..) |*place, item, i| {
             const name = switch (item.expr.*) {
                 .column_ref => |ref| ref.name,
-                else => return EngineError.AnalysisError,
+                else => {
+                    const text = "an index of an expression is not supported";
+                    return self.refuse("0A000", "", text, .{});
+                },
             };
-            place.* = table.columnIndex(name) orelse return EngineError.ColumnNotFound;
+            place.* = table.columnIndex(name) orelse return self.noColumn(table.name, name);
             if (std.mem.findScalar(u16, places[0..i], place.*) != null) {
-                return EngineError.AnalysisError;
+                const text = "column \"{s}\" specified more than once";
+                return self.refuse("42701", name, text, .{name});
             }
         }
         return places;
@@ -7463,7 +7747,10 @@ pub const Database = struct {
 
     /// Whether an entry has room for so many columns.
     pub fn checkIndexWidth(self: *Database, column_count: usize) EngineError!void {
-        if (column_count > table_index.columnCountMax(self.pages)) return EngineError.AnalysisError;
+        const max = table_index.columnCountMax(self.pages);
+        if (column_count <= max) return;
+        const text = "an index has room for {d} columns, not {d}";
+        return self.refuse("54011", "", text, .{ max, column_count });
     }
 
     fn indexTypeFromName(name: []const u8) ?catalog_mod.IndexType {
@@ -7498,7 +7785,7 @@ pub const Database = struct {
 
     fn dropIndex(self: *Database, stmt: *const ast_mod.DropIndexStmt) EngineError!void {
         const found = try self.findNamedIndex(stmt.name) orelse
-            return if (!stmt.if_exists) EngineError.IndexNotFound;
+            return if (!stmt.if_exists) self.noIndex(stmt.name);
         defer found.table.deinit(self.allocator);
         const indexes = found.table.indexes;
         const rest = try std.mem.concat(
@@ -7511,7 +7798,7 @@ pub const Database = struct {
         altered.indexes = rest;
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        try foreign_key.checkDropIndex(self, arena.allocator(), &altered);
+        try foreign_key.checkDropIndex(self, arena.allocator(), &altered, stmt.name);
         self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
     }
 
@@ -7537,9 +7824,8 @@ pub const Database = struct {
         switch (stmt) {
             .index => |index_name| try self.reindexIndex(index_name),
             .table => |table_name| {
-                var table_info = self.catalog.getTable(
-                    table_name,
-                ) catch return EngineError.TableNotFound;
+                var table_info = self.catalog.getTable(table_name) catch
+                    return self.noTable(table_name);
                 defer table_info.deinit(self.allocator);
 
                 try self.reindexTable(&table_info);
@@ -7571,7 +7857,7 @@ pub const Database = struct {
                 }
             }
         }
-        return EngineError.IndexNotFound;
+        return self.noIndex(index_name);
     }
 
     /// Rebuild every index of a table. An index that cannot be rebuilt does not keep the
@@ -7694,7 +7980,7 @@ pub const Database = struct {
             const has_value = self.hasValue(table_info, index, row.values) catch |err|
                 return rowWriteError(err);
             if (has_value) switch (duplicates) {
-                .refuse_duplicates => return EngineError.UniqueConstraintViolation,
+                .refuse_duplicates => return self.duplicateKey(table_info, &index, row.values),
                 .keep_duplicates => duplicate_count += 1,
             };
             self.insertIndexEntry(
@@ -8070,8 +8356,14 @@ pub const Database = struct {
             .vtable = &.{
                 .getTable = @ptrCast(&catalogGetTable),
                 .tableExists = @ptrCast(&catalogTableExists),
+                .functionExists = @ptrCast(&catalogFunctionExists),
             },
         };
+    }
+
+    /// An error of the disk is not one of the name. It comes back when the function is called.
+    fn catalogFunctionExists(self: *Database, name: []const u8) bool {
+        return self.catalog.functionExists(name) catch true;
     }
 
     fn catalogGetTable(self: *Database, _: Allocator, name: []const u8) ?TableInfo {
@@ -8343,7 +8635,7 @@ test "a text with two statements is refused, not cut" {
 
     const two = "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)";
     try std.testing.expectError(error.ParseError, db.exec(two));
-    try std.testing.expectError(error.InvalidSql, db.prepare(allocator, two));
+    try std.testing.expectError(error.ParseError, db.prepare(allocator, two));
     var count = try db.exec("SELECT count(*) FROM t");
     defer count.close(allocator);
     var row = (try count.rows.?.next()).?;
@@ -22933,7 +23225,7 @@ test "CREATE POLICY and DROP POLICY basic" {
 
     // CREATE POLICY for SELECT
     var r1 = try db.execSQL(
-        "CREATE POLICY view_policy ON users FOR SELECT USING (id = current_user_id());",
+        "CREATE POLICY view_policy ON users FOR SELECT USING (id = length(current_user()));",
     );
     defer r1.close(allocator);
     try std.testing.expectEqualStrings("CREATE POLICY", r1.message);
@@ -22948,7 +23240,7 @@ test "CREATE POLICY and DROP POLICY basic" {
     // CREATE POLICY INSERT with WITH CHECK
     var r3 = try db.execSQL(
         "CREATE POLICY insert_check ON posts FOR INSERT WITH CHECK (author_id = " ++
-            "current_user_id());",
+            "length(current_user()));",
     );
     defer r3.close(allocator);
     try std.testing.expectEqualStrings("CREATE POLICY", r3.message);
@@ -26908,7 +27200,7 @@ test "prepared stmt: error on invalid SQL" {
 
     // Attempt to prepare invalid SQL (table does not exist)
     const result = db.prepare(testing.allocator, "SELECT * FROM nonexistent_table WHERE id = ?");
-    try testing.expectError(error.InvalidSql, result);
+    try testing.expectError(error.AnalysisError, result);
 }
 
 test "prepared stmt: error on wrong parameter count" {
@@ -27688,7 +27980,7 @@ test "numbered param: $1-style rejects $0" {
     const result = db.prepare(testing.allocator, "SELECT * FROM t WHERE id = $0");
 
     // Should fail with error (InvalidSql or similar)
-    try testing.expect(result == error.InvalidSql or result == error.SyntaxError);
+    try testing.expect(result == error.ParseError);
 }
 
 test "numbered param: mixed ? and $1 rejected" {
@@ -27714,7 +28006,7 @@ test "numbered param: mixed ? and $1 rejected" {
     const result = db.prepare(testing.allocator, "SELECT * FROM t WHERE id = ? AND name = $1");
 
     // Should fail with error (mixing styles not allowed)
-    try testing.expect(result == error.InvalidSql or result == error.SyntaxError);
+    try testing.expect(result == error.ParseError);
 }
 
 test "percentile_cont(0.5) WITHIN GROUP (ORDER BY value) - median with even set" {

@@ -317,16 +317,20 @@ pub fn check(
     stmt: *const ast.CreateTriggerStmt,
 ) EngineError!void {
     // A view has no rows of its own that change. INSTEAD OF is not there yet.
-    if (stmt.timing == .instead_of) return EngineError.AnalysisError;
-    const table = db.catalog.getTable(stmt.table_name) catch |err|
-        return if (err == error.OutOfMemory) error.OutOfMemory else error.AnalysisError;
+    if (stmt.timing == .instead_of) {
+        return db.refuse("0A000", stmt.name, "INSTEAD OF triggers are not supported", .{});
+    }
+    const table = try db.openTable(stmt.table_name);
     defer table.deinit(db.allocator);
     const names = try arena.allocator().alloc([]const u8, table.columns.len);
     for (names, table.columns) |*name, column| name.* = column.name;
     for (stmt.update_columns) |name| {
-        if (indexOf(names, name) == null) return EngineError.AnalysisError;
+        if (indexOf(names, name) == null) return db.noColumn(stmt.table_name, name);
     }
-    if (stmt.event == .truncate and stmt.level == .row) return EngineError.AnalysisError;
+    if (stmt.event == .truncate and stmt.level == .row) {
+        const text = "a trigger for TRUNCATE has to be FOR EACH STATEMENT";
+        return db.refuse("0A000", stmt.name, text, .{});
+    }
 
     const references: WrongReference = .{
         .names = names,
@@ -334,20 +338,38 @@ pub fn check(
         .level = stmt.level,
     };
     if (stmt.when_condition) |condition| {
-        if (rewrite.any(references, *const Expr, condition)) return EngineError.AnalysisError;
-        if (rewrite.any(OtherColumn{}, *const Expr, condition)) return EngineError.AnalysisError;
+        if (rewrite.any(references, *const Expr, condition)) return wrongReference(db, stmt);
+        if (rewrite.any(OtherColumn{}, *const Expr, condition)) {
+            const text = "WHEN of a trigger reads only NEW and OLD, as in NEW.id";
+            return db.refuse("42P17", stmt.name, text, .{});
+        }
     }
-    const body = try parseBody(arena, stmt.body);
-    if (body.len == 0) return EngineError.ParseError;
+    const body = parseBody(arena, stmt.body) catch |err| {
+        if (err != error.ParseError) return err;
+        const text = "the body of the trigger \"{s}\" has a syntax error";
+        return db.fail(err, stmt.name, text, .{stmt.name});
+    };
+    if (body.len == 0) {
+        const text = "the body of the trigger \"{s}\" is empty";
+        return db.fail(EngineError.ParseError, stmt.name, text, .{stmt.name});
+    }
     for (body) |statement| {
         switch (statement) {
             .select, .insert, .update, .delete, .merge => {},
             // Such a statement ends the transaction, or changes the tables under the one that
             // is running.
-            else => return EngineError.AnalysisError,
+            else => {
+                const text = "a trigger can only have SELECT, INSERT, UPDATE, DELETE and MERGE";
+                return db.refuse("0A000", stmt.name, text, .{});
+            },
         }
-        if (rewrite.any(references, ast.Stmt, statement)) return EngineError.AnalysisError;
+        if (rewrite.any(references, ast.Stmt, statement)) return wrongReference(db, stmt);
     }
+}
+
+fn wrongReference(db: *Database, stmt: *const ast.CreateTriggerStmt) EngineError {
+    const text = "the trigger \"{s}\" has a parameter, or a NEW or OLD that is not there for it";
+    return db.refuse("42P17", stmt.name, text, .{stmt.name});
 }
 
 /// Finds a value that the trigger does not have: a parameter, or NEW or OLD where there is none.

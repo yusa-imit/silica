@@ -390,12 +390,11 @@ pub const Expr = union(enum) {
 };
 ```
 
-**Error recovery:**
+**Errors:**
 
-On syntax error, parser attempts to recover by:
-1. Skipping tokens until synchronization point (`;`, keywords)
-2. Reporting error with line/column position
-3. Continuing parse to find additional errors
+The parser stops at the first mistake. It names the token there and what it expected instead, and the
+shell and the clients of the server show the place. The names in the AST are parts of the text of the
+statement, so the later steps can tell the place of a name too (`src/sql/failure.zig`).
 
 **Example parse:**
 
