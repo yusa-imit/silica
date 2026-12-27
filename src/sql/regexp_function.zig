@@ -162,6 +162,14 @@ fn countMatches(gpa: Allocator, arguments: []const Value) Error!Value {
     return .{ .integer = count };
 }
 
+/// The text of the first group in the first match, or of the match itself if there are no groups.
+/// `substring(text, pattern)` gives it.
+pub fn firstGroup(gpa: Allocator, text: []const u8, pattern: []const u8) Error!Value {
+    const found = try firstMatch(gpa, &.{ .{ .text = text }, .{ .text = pattern } });
+    defer found.free(gpa);
+    return if (found == .array) found.array[0].dupe(gpa) else .null_value;
+}
+
 /// The texts of the groups in the first match, or the match itself if there are no groups.
 fn firstMatch(gpa: Allocator, arguments: []const Value) Error!Value {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

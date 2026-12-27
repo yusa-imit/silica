@@ -117,7 +117,7 @@ const OtherRows = struct {
 
     pub fn holds(_: OtherRows, expr: *const Expr) ?bool {
         return switch (expr.*) {
-            .subquery, .exists, .window_function, .ordered_set_agg => true,
+            .subquery, .array_subquery, .exists, .window_function, .ordered_set_agg => true,
             .function_call => |call| if (planner.aggFuncFromName(call.name) != null) true else null,
             else => null,
         };

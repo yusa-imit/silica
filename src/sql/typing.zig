@@ -896,6 +896,10 @@ const Typing = struct {
                 const columns = try self.query(subquery, scope);
                 return if (columns.len > 0) columns[0].type else untyped;
             },
+            .array_subquery => |subquery| {
+                const columns = try self.query(subquery, scope);
+                return arrayOf(if (columns.len > 0) columns[0].type else untyped);
+            },
             .function_call => |call| {
                 if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
@@ -908,6 +912,7 @@ const Typing = struct {
                 return self.functionType(call.name, call.args, scope);
             },
             .ordered_set_agg => |call| {
+                if (call.filter_clause) |filter| try self.want(filter, scope, .boolean);
                 _ = try self.typesOf(call.args, scope);
                 const key = if (call.order_by.len > 0)
                     try self.typeOf(call.order_by[0].expr, scope)
@@ -940,6 +945,16 @@ const Typing = struct {
                 _ = try self.oneType(&.{ between.expr, between.low, between.high }, scope);
             },
             .in_list => |in| {
+                const wanted = rewrite.bare(in.expr);
+                if (wanted.* == .row_constructor and in.list[0].* == .subquery) {
+                    const fields = wanted.row_constructor;
+                    _ = try self.typesOf(fields, scope);
+                    const columns = try self.query(in.list[0].subquery, scope);
+                    for (columns[0..@min(columns.len, fields.len)], 0..) |column, i| {
+                        self.give(fields[i], column.type);
+                    }
+                    return;
+                }
                 const values = try self.arena.allocator().alloc(*const Expr, in.list.len + 1);
                 values[0] = in.expr;
                 @memcpy(values[1..], in.list);
@@ -1272,8 +1287,11 @@ fn seriesType(arguments: []const Target) Target {
 
 fn rowFunctionType(name: []const u8, column: usize, arguments: []const Target) Target {
     const is = std.ascii.eqlIgnoreCase;
-    const first = if (arguments.len > 0) arguments[0] else untyped;
-    if (is(name, "unnest")) return elementOf(first);
+    if (is(name, "unnest") and column < arguments.len) {
+        const element = elementOf(arguments[column]);
+        // An array of arrays does not say what they have.
+        return if (element.column_type == .array) untyped else element;
+    }
     if (is(name, "generate_series")) return seriesType(arguments);
     const function = TableFunction.find(name) orelse return untyped;
     return plain(function.columnType(column));
@@ -1425,6 +1443,8 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "starts_with", gives(.boolean) },
     .{ "string_to_array", .text_array },
     .{ "strpos", gives(.integer) },
+    .{ "position", gives(.integer) },
+    .{ "like_escape", gives(.text) },
     .{ "substr", .text_or_bytes },
     .{ "substring", .text_or_bytes },
     .{ "to_char", gives(.text) },
@@ -1450,6 +1470,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "to_timestamp", gives(.timestamptz) },
     // Arrays
     .{ "array_append", .first },
+    .{ "arrayoverlap", gives(.boolean) },
     .{ "array_cat", .first },
     .{ "array_dims", gives(.text) },
     .{ "array_fill", .array_of_first },

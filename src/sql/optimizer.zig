@@ -225,7 +225,12 @@ pub const Optimizer = struct {
                 try self.collectColumnRefsFromNode(s.left, allocator, scan_names, result);
                 try self.collectColumnRefsFromNode(s.right, allocator, scan_names, result);
             },
-            .scan, .table_function_scan, .values_table_scan, .values, .empty => {},
+            .table_function_scan => |function| {
+                for (function.args) |arg| {
+                    try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
+                }
+            },
+            .scan, .values_table_scan, .values, .empty => {},
         }
     }
 
@@ -263,7 +268,7 @@ pub const Optimizer = struct {
                     return true;
                 },
                 // A query can read columns of the tables around it.
-                .subquery, .exists => self.needAll(),
+                .subquery, .array_subquery, .exists => self.needAll(),
                 else => {},
             }
             return null;
@@ -469,6 +474,13 @@ pub const Optimizer = struct {
     fn optimizeJoin(self: *Optimizer, join: PlanNode.Join) !*const PlanNode {
         const opt_left = try self.optimizeNode(join.left);
         const opt_right = try self.optimizeNode(join.right);
+
+        if (join.is_lateral) {
+            var lateral = join;
+            lateral.left = opt_left;
+            lateral.right = opt_right;
+            return self.createNode(.{ .join = lateral });
+        }
 
         // Enable DP-based join reordering for INNER joins
         // Now properly tracks join conditions during extraction and reassignment

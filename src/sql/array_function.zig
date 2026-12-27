@@ -29,6 +29,7 @@ pub const functions = [_]Entry{
     .{ "array_remove", withNull(&.{ .array, .element }, 2, remove) },
     .{ "array_replace", withNull(&.{ .array, .element, .element }, 3, replace) },
     .{ "array_upper", strict(&.{ .array, .integer }, 2, length) },
+    .{ "arrayoverlap", strict(&.{ .array, .array }, 2, overlaps) },
     .{ "cardinality", strict(&.{.array}, 1, cardinality) },
 };
 
@@ -169,6 +170,19 @@ fn checkElement(array: []const Value, element: Value) Error!void {
     if (element == .array or (array.len > 0 and array[0] == .array)) return error.TypeError;
     const found = try joining.commonType(null, .{ .array = array });
     _ = try joining.commonType(found, element);
+}
+
+/// Whether two arrays have an element that is the same, for `&&`. NULL is none.
+fn overlaps(_: Allocator, values: []const Value) Error!Value {
+    const left = values[0].array;
+    const right = values[1].array;
+    const element = try joining.commonType(null, values[0]);
+    _ = try joining.commonType(element, values[1]); // Refuse arrays of different types.
+    for (left) |one| {
+        if (one == .null_value) continue;
+        for (right) |other| if (one.eql(other)) return .{ .boolean = true };
+    }
+    return .{ .boolean = false };
 }
 
 fn position(_: Allocator, values: []const Value) Error!Value {

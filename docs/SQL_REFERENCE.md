@@ -391,6 +391,41 @@ LEFT JOIN (posts p INNER JOIN comments c ON p.id = c.post_id) ON u.id = p.user_i
 A comma is a `CROSS JOIN` that comes after all others: `FROM a, b RIGHT JOIN c ON ...` joins `b` and
 `c`, and then `a`. The condition of that JOIN cannot read `a`.
 
+A query behind `LATERAL` reads the tables before it, and runs once for each of their rows. A function
+in FROM does so without that word:
+
+```sql
+-- The last two posts of each user
+SELECT u.username, last.title
+FROM users u
+CROSS JOIN LATERAL (
+    SELECT title FROM posts WHERE user_id = u.id ORDER BY created_at DESC LIMIT 2
+) AS last;
+
+-- One row for each tag, and the articles without one
+SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
+```
+
+**Functions in FROM:**
+
+| Function | Rows |
+|----------|------|
+| `generate_series(first, last [, step])` | Numbers or times. For two times, the step is an INTERVAL |
+| `unnest(array [, array ...])` | The elements, with a column for each array |
+| `json_array_elements(json)`, `json_array_elements_text(json)` | The elements, as a column `value` |
+| `json_each(json)`, `json_each_text(json)` | The fields, as `key` and `value` |
+
+The last two are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
+of its column, and `AS t (n)` names both. `WITH ORDINALITY` adds the number of the row:
+
+```sql
+SELECT day FROM generate_series(DATE '2024-03-01', DATE '2024-03-31', INTERVAL '1 week') AS day;
+SELECT name, nr FROM unnest(ARRAY['zig', 'c']) WITH ORDINALITY AS t (name, nr);
+
+-- Many rows with two parameters
+INSERT INTO tags SELECT * FROM unnest(ARRAY[1, 2], ARRAY['zig', 'c']);
+```
+
 ### GROUP BY and Aggregates
 
 ```text
@@ -455,6 +490,18 @@ SELECT * FROM users u WHERE NOT EXISTS (SELECT 1 FROM posts WHERE user_id = u.id
 -- Correlated subquery
 SELECT username, (SELECT COUNT(*) FROM posts WHERE user_id = users.id) AS post_count
 FROM users;
+```
+
+```sql
+-- ANY: for at least one of the rows. ALL: for each of them, also if there is none
+SELECT * FROM products WHERE price >= ALL (SELECT price FROM products);
+SELECT * FROM users WHERE id = ANY (SELECT user_id FROM posts);  -- IN
+
+-- Several columns
+SELECT * FROM stock WHERE (shop, item) IN (SELECT shop, item FROM orders);
+
+-- The rows as an array
+SELECT username, ARRAY(SELECT title FROM posts WHERE user_id = users.id ORDER BY id) FROM users;
 ```
 
 A subquery that stands for a value has one column and at most one row. More rows are an error
@@ -924,7 +971,9 @@ of one line go from left to right.
 
 | Operators |
 |-----------|
+| `COLLATE` |
 | `-` and `+` in front of a value |
+| `^` |
 | `*` `/` `%` |
 | `+` `-` |
 | all others, such as `\|\|` `&` `<<` `->` and `~` |
@@ -946,6 +995,7 @@ of one line go from left to right.
 | `>` | Greater than |
 | `>=` | Greater than or equal |
 | `BETWEEN a AND b` | Range (inclusive) |
+| `BETWEEN SYMMETRIC a AND b` | The same if `b` is the smaller one |
 | `IN (values)` | Value in list |
 | `NOT IN (values)` | Value not in list |
 | `IS NULL` | Is NULL |
@@ -959,8 +1009,9 @@ of one line go from left to right.
 | `~ pattern`, `~* pattern` | A part of the text matches a regular expression, with any case for `~*` |
 | `NOT LIKE`, `NOT SIMILAR TO`, `!~`, `!~*` | The opposite |
 
-A backslash takes the meaning from the character behind it: `LIKE '10\%'` finds `10%` only. Patterns
-are for texts. `id LIKE '1%'` with an INTEGER is an error; use `CAST(id AS TEXT)`.
+A backslash takes the meaning from the character behind it: `LIKE '10\%'` finds `10%` only. `ESCAPE`
+names another character for that: `LIKE '10!%' ESCAPE '!'`. Patterns are for texts. `id LIKE '1%'` with
+an INTEGER is an error; use `CAST(id AS TEXT)`.
 
 ### Logical Operators
 
@@ -983,6 +1034,7 @@ not settle it, so `x <> 0 AND 10 / x > 2` is safe.
 | `*` | Multiplication |
 | `/` | Division |
 | `%` | Remainder, with the sign of the left side |
+| `^` | Power, as a REAL: `2 ^ 3 ^ 2` is 64 |
 
 They take the types that they take in PostgreSQL. Two types without an operator, a result that its
 type cannot hold and a division by zero are errors.
@@ -1018,6 +1070,9 @@ SELECT 'Hello' || ' ' || 'World';  -- 'Hello World'
 SELECT 'day ' || 5;                -- 'day 5'
 ```
 
+Texts have the order of their bytes, which is the one of `COLLATE "C"`. This is the only collation, so
+`name COLLATE "C"` is the same as `name`.
+
 ### JSON Operators
 
 | Operator | Description |
@@ -1052,6 +1107,7 @@ SELECT CAST('{"a": 1, "b": 2}' AS JSONB) - 'a';            -- {"b": 2}
 | `||` | Concatenation of two arrays, or of an array and an element |
 | `@>` | Contains all elements of the other array |
 | `<@` | The other way around |
+| `&&` | Has an element of the other array |
 | `=`, `<>`, `<`, `>`, `<=`, `>=` | Element by element. A NULL inside is equal to another NULL |
 
 ---
@@ -1069,16 +1125,17 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `octet_length(str)` | Number of bytes | `octet_length('가나다')` → 9 |
 | `lower(str)`, `upper(str)` | Change the case of ASCII letters | `upper('hello')` → 'HELLO' |
 | `initcap(str)` | Capitalize each word | `initcap('hello world')` → 'Hello World' |
-| `trim(str, chars)` | Remove characters (spaces) on both sides | `trim('xaxx', 'x')` → 'a' |
+| `trim(str, chars)` | Remove characters (spaces) on both sides, also as `trim(BOTH chars FROM str)` with BOTH, LEADING or TRAILING | `trim('xaxx', 'x')` → 'a' |
 | `ltrim(str, chars)` | Remove characters on the left | `ltrim('  hello')` → 'hello' |
 | `rtrim(str, chars)` | Remove characters on the right | `rtrim('hello  ')` → 'hello' |
 | `lpad(str, n, fill)` | Make n characters long on the left | `lpad('7', 3, '0')` → '007' |
 | `rpad(str, n, fill)` | Make n characters long on the right | `rpad('a', 3, '.')` → 'a..' |
 | `left(str, n)` | First n characters, or all but the last -n | `left('hello', -1)` → 'hell' |
 | `right(str, n)` | Last n characters, or all but the first -n | `right('hello', 2)` → 'lo' |
-| `substring(str, start, len)` | A part, also as `substr` | `substring('hello', 2, 3)` → 'ell' |
-| `overlay(str, new, start, len)` | Replace a part | `overlay('hello', 'ipp', 3, 2)` → 'heippo' |
-| `strpos(str, part)` | Position of a part, or 0 | `strpos('hello', 'll')` → 3 |
+| `substring(str, start, len)` | A part, also as `substr` and as `substring(str FROM start FOR len)` | `substring('hello', 2, 3)` → 'ell' |
+| `substring(str FROM pattern)` | The part that a regular expression matches, or the first `(...)` of it | `substring('id=42' FROM '\d+')` → '42' |
+| `overlay(str, new, start, len)` | Replace a part, also as `overlay(str PLACING new FROM start FOR len)` | `overlay('hello', 'ipp', 3, 2)` → 'heippo' |
+| `strpos(str, part)` | Position of a part, or 0, also as `position(part IN str)` | `strpos('hello', 'll')` → 3 |
 | `starts_with(str, prefix)` | Check prefix | `starts_with('hello', 'he')` → true |
 | `replace(str, from, to)` | Replace all of a part | `replace('hello', 'l', 'r')` → 'herro' |
 | `translate(str, from, to)` | Replace characters | `translate('hello', 'el', 'ip')` → 'hippo' |

@@ -1284,6 +1284,12 @@ pub const SubqueryEvaluator = struct {
         row: *const Row,
         needle: Operand,
     ) EvalError!Truth,
+    eval_array_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        stmt: *const ast.SelectStmt,
+        row: *const Row,
+    ) EvalError!Value,
     /// For current_setting()
     setting_fn: *const fn (ptr: *const anyopaque, name: []const u8) ?[]const u8,
     /// For set_config()
@@ -1335,6 +1341,16 @@ pub const SubqueryEvaluator = struct {
         needle: Operand,
     ) EvalError!Truth {
         return self.eval_contains_fn(self.ptr, allocator, stmt, row, needle);
+    }
+
+    /// The values of the only column of a query, for ARRAY(query).
+    pub fn evalArray(
+        self: *const SubqueryEvaluator,
+        allocator: Allocator,
+        stmt: *const ast.SelectStmt,
+        row: *const Row,
+    ) EvalError!Value {
+        return self.eval_array_fn(self.ptr, allocator, stmt, row);
     }
 };
 
@@ -1815,18 +1831,8 @@ pub fn evalExpr(
         // in the row under the window function's alias/name.
         .window_function => return EvalError.UnsupportedExpression,
 
-        .array_constructor => |elements| {
-            const elems = allocator.alloc(Value, elements.len) catch return EvalError.OutOfMemory;
-            var inited: usize = 0;
-            errdefer {
-                for (elems[0..inited]) |e| e.free(allocator);
-                allocator.free(elems);
-            }
-            for (elements, 0..) |elem_expr, i| {
-                elems[i] = try evalExpr(io, allocator, elem_expr, row, catalog);
-                inited += 1;
-            }
-            return .{ .array = elems };
+        .array_constructor, .row_constructor => |elements| {
+            return evalElements(io, allocator, elements, row, catalog);
         },
 
         .array_subscript => |subscript| {
@@ -1850,31 +1856,41 @@ pub fn evalExpr(
             return evaluator.evalScalar(allocator, query, row, .at_most_one);
         },
 
+        .array_subquery => |query| {
+            const evaluator: *const SubqueryEvaluator = try .of(catalog);
+            return evaluator.evalArray(allocator, query, row);
+        },
+
         .exists => |ex| {
             const evaluator: *const SubqueryEvaluator = try .of(catalog);
             const found = try evaluator.evalExists(allocator, ex.subquery, row);
             return .{ .boolean = if (ex.negated) !found else found };
         },
 
-        .row_constructor => |elements| {
-            // Evaluate each field; produce a Value.array usable in row comparisons
-            const elems = allocator.alloc(Value, elements.len) catch return EvalError.OutOfMemory;
-            var inited: usize = 0;
-            errdefer {
-                for (elems[0..inited]) |e| e.free(allocator);
-                allocator.free(elems);
-            }
-            for (elements, 0..) |elem_expr, i| {
-                elems[i] = try evalExpr(io, allocator, elem_expr, row, catalog);
-                inited += 1;
-            }
-            return .{ .array = elems };
-        },
-
         // The values of parameters are put in their places before a statement runs. Aggregates are
         // in the plan.
         .bind_parameter, .ordered_set_agg => return EvalError.UnsupportedExpression,
     }
+}
+
+fn evalElements(
+    io: Io,
+    gpa: Allocator,
+    exprs: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const elements = try gpa.alloc(Value, exprs.len);
+    var evaluated_count: usize = 0;
+    errdefer {
+        for (elements[0..evaluated_count]) |element| element.free(gpa);
+        gpa.free(elements);
+    }
+    for (elements, exprs) |*element, expr| {
+        element.* = try evalExpr(io, gpa, expr, row, catalog);
+        evaluated_count += 1;
+    }
+    return .{ .array = elements };
 }
 
 /// `left AND right` or `left OR right`. The left side can settle it, as in `x <> 0 AND 1 / x > 2`.

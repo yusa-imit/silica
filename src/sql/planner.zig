@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
+const json_function = @import("json_function.zig");
 const select_plan = @import("select_plan.zig");
 const with_query = @import("with_query.zig");
 
@@ -269,7 +270,6 @@ pub const PlanNode = union(enum) {
         function_name: []const u8,
         args: []const *const ast.Expr,
         alias: ?[]const u8 = null,
-        is_lateral: bool = false,
         with_ordinality: bool = false,
         column_names: []const []const u8 = &.{},
     };
@@ -317,6 +317,8 @@ pub const PlanNode = union(enum) {
         right: *const PlanNode,
         join_type: ast.JoinType = .inner,
         on_condition: ?*const ast.Expr = null,
+        /// Whether the right side reads the row of the left side, so that it runs for each of them.
+        is_lateral: bool = false,
         /// Join algorithm chosen by optimizer (default: nested_loop)
         algorithm: JoinAlgorithm = .nested_loop,
     };
@@ -1136,14 +1138,10 @@ pub const Planner = struct {
                 });
             },
             .table_function => |tf| {
-                // Table function call — create a special scan node for table-valued functions
-                // For now, we'll use a scan node with table name as the function name
-                // and store the args for executor to process
                 return self.createNode(.{ .table_function_scan = .{
                     .function_name = tf.name,
                     .args = tf.args,
                     .alias = tf.alias,
-                    .is_lateral = tf.is_lateral,
                     .with_ordinality = tf.with_ordinality,
                     .column_names = tf.column_names,
                 } });
@@ -1418,18 +1416,34 @@ fn withTable(
     return result;
 }
 
+pub fn isTableFunction(name: []const u8) bool {
+    const others = [_][]const u8{ "unnest", "generate_series" };
+    for (others) |other| if (std.mem.eql(u8, name, other)) return true;
+    return json_function.TableFunction.find(name) != null;
+}
+
 /// The names of the columns of a table function. Caller owns the slice, but not the names.
 pub fn tableFunctionColumns(
     gpa: Allocator,
     function: PlanNode.TableFunctionScan,
 ) Allocator.Error![][]const u8 {
+    if (function.args.len > 1 and std.mem.eql(u8, function.function_name, "unnest")) {
+        // One column for each array.
+        const count = function.args.len + @intFromBool(function.with_ordinality);
+        const names = try gpa.alloc([]const u8, count);
+        @memset(names[0..function.args.len], "unnest");
+        if (function.with_ordinality) names[count - 1] = "ordinality";
+        const given = @min(count, function.column_names.len);
+        @memcpy(names[0..given], function.column_names[0..given]);
+        return names;
+    }
     const defaults: []const []const u8 =
         if (std.mem.find(u8, function.function_name, "_each") != null)
             &.{ "key", "value" }
         else if (std.mem.find(u8, function.function_name, "array_elements") != null)
             &.{"value"}
-        else
-            &.{function.function_name};
+        else // `FROM generate_series(1, 3) AS n` has a column `n`.
+            &.{function.alias orelse function.function_name};
     const names = try gpa.alloc([]const u8, defaults.len + @intFromBool(function.with_ordinality));
     for (names, 0..) |*name, i| {
         name.* = if (i < function.column_names.len)
