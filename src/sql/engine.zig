@@ -6683,12 +6683,24 @@ pub const Database = struct {
     fn parseText(self: *Database, parser: *Parser) EngineError!ast_mod.Stmt {
         const stmt = parser.parseOnlyStatement() catch |err| {
             if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+            if (parser.unknownType()) |name| if (self.isOwnType(name)) {
+                const text = "type \"{s}\" is there, but no column or value can have it yet";
+                return self.refuse("0A000", name, text, .{name});
+            };
             const why = try parser.failure(parser.arena.allocator());
             const code = EngineError.ParseError;
             self.detail.set(code, why.sqlstate, why.position, "{s}", .{why.message});
             return code;
         };
         return stmt orelse self.fail(EngineError.ParseError, "", "there is no statement", .{});
+    }
+
+    /// Whether somebody has made a type with this name.
+    fn isOwnType(self: *Database, name: []const u8) bool {
+        if (self.catalog.domainExists(name) catch false) return true;
+        const found = self.catalog.getEnumType(name) catch return false;
+        found.deinit();
+        return true;
     }
 
     /// Refuse a statement that names something which is not there.

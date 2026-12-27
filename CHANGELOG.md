@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statement runs. If no row was there to compute, they were passed over.
 - INSERT without a list of columns can leave out the last ones, as in PostgreSQL: they get their defaults. It
   was an error. A table with a SERIAL or a generated column needs a value for each other column, as before.
+- A type that does not exist is told as such, with SQLSTATE 42704, and so is one of PostgreSQL that Silica does
+  not have, with 0A000. `CREATE TABLE t (id INTERGER)` was a syntax error that expected a `)`. The names
+  `FLOAT4`, `DEC`, `SMALLSERIAL`, `SERIAL2`, `SERIAL4` and `SERIAL8` are taken.
+- A comma after the last column of CREATE TABLE is a syntax error, as in PostgreSQL. It was passed over.
 - A view where a table is needed, and a view whose rows cannot be changed, are told as such. They were
   `TableNotFound`, and are `AnalysisError` in Zig.
 
