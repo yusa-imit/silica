@@ -293,7 +293,22 @@ const Indexed = struct {
             return result;
         };
         for (condition.parts) |part| try self.addLimits(condition, part, &result);
+        for (condition.listed) |*listed| if (listed.place == self.place) {
+            if (try self.valuesOf(arena, listed.values)) |values| result.keepValues(values);
+        };
         return result;
+    }
+
+    /// The values without the NULLs, which are equal to nothing. Null if the index cannot tell.
+    fn valuesOf(self: *const Indexed, arena: Allocator, listed: []const Value) !?[]const Value {
+        const values = try arena.alloc(Value, listed.len);
+        var count: usize = 0;
+        for (listed) |value| {
+            if (value == .null_value) continue;
+            values[count] = valueToFind(self.type, value) orelse return null;
+            count += 1;
+        }
+        return values[0..count];
     }
 
     fn addLimits(

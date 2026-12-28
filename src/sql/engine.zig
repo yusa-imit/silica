@@ -71,6 +71,8 @@ const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
+const index_join = @import("index_join.zig");
+const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
 const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
@@ -726,6 +728,9 @@ pub const OperatorChain = struct {
     /// How many rows of the next operator are wanted at most, if it is a sort.
     row_goal: ?u64 = null,
     first_rows: ?*FirstRowsOp = null,
+    /// What the rows of the next operator have to have, if it can tell which rows have it.
+    hint: ?*index_join.Hint = null,
+    join_side: ?*index_join.JoinSide = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     target_scan: ?*TargetScanOp = null,
@@ -844,6 +849,7 @@ pub const OperatorChain = struct {
         if (self.first_rows) |op| op.destroy();
         if (self.aggregate) |a| allocator.destroy(a);
         if (self.join) |j| allocator.destroy(j);
+        if (self.join_side) |side| side.destroy();
         if (self.merge_join) |mj| allocator.destroy(mj);
         if (self.values) |v| allocator.destroy(v);
         if (self.empty) |e| allocator.destroy(e);
@@ -2735,7 +2741,7 @@ pub const Database = struct {
     }
 
     /// Recursively translate a PlanNode tree into an executor RowIterator chain.
-    fn buildIterator(
+    pub fn buildIterator(
         self: *Database,
         node: *const PlanNode,
         ops: *OperatorChain,
@@ -2765,11 +2771,20 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!RowIterator {
         switch (node.*) {
-            .project, .arrange, .shared_columns, .sort => {},
+            .project, .arrange, .shared_columns, .sort, .join => {},
             else => ops.row_goal = null, // It can need more rows than it gives.
         }
+        switch (node.*) {
+            .scan, .filter, .arrange, .shared_columns, .join => {},
+            else => ops.hint = null, // It has other columns, or needs all rows.
+        }
         return switch (node.*) {
-            .scan => |s| self.buildReadableScan(s, ops),
+            .scan => |s| {
+                if (ops.hint != null) if (indexableScan(node)) |scan| {
+                    if (try self.buildIndexedRows(scan, null, ops)) |rows| return rows;
+                };
+                return self.buildReadableScan(s, ops);
+            },
             .table_function_scan => |tfs| self.buildTableFunctionScan(tfs, ops),
             .values_table_scan => |vts| self.buildValuesTableScan(vts, ops),
             .filter => |f| self.buildFilter(f, ops),
@@ -2781,10 +2796,10 @@ pub const Database = struct {
             .join => |j| self.buildJoin(j, ops),
             .arrange => |a| self.buildArrange(a, ops),
             .shared_columns => |shared| {
-                const input = try self.buildIterator(shared.input, try self.childChain(ops));
-                const op = try using_mod.SharedColumnsOp.create(self, shared, input);
-                ops.shared_columns = op;
-                return op.iterator();
+                const below = try self.childChain(ops);
+                below.hint = ops.hint;
+                const input = try self.buildIterator(shared.input, below);
+                return self.shareColumns(shared, input, ops);
             },
             .unfold => |unfold| {
                 const input = try self.buildIterator(unfold.input, ops);
@@ -3543,6 +3558,7 @@ pub const Database = struct {
     ) EngineError!RowIterator {
         if (indexableScan(filter.input)) |scan| {
             if (try self.buildIndexedRows(scan, filter.predicate, ops)) |rows| return rows;
+            ops.hint = null;
         }
 
         const is_target = filter.input.* == .scan and filter.input.scan.command != null;
@@ -3554,7 +3570,46 @@ pub const Database = struct {
     }
 
     /// The scan of a table whose indexes can find its rows, or null.
-    fn indexableScan(node: *const PlanNode) ?PlanNode.Scan {
+    /// The rows of a join have the order of its left side.
+    fn buildOrderedJoin(
+        self: *Database,
+        source: *const PlanNode,
+        predicate: ?*const ast_mod.Expr,
+        items: []const ast_mod.OrderByItem,
+        row_goal: u64,
+        wanted: index_search.Wanted,
+        ops: *OperatorChain,
+    ) EngineError!?OrderedRows {
+        const input: *const PlanNode, const share: u64 = switch (source.*) {
+            // Nobody knows how many rows have no match.
+            .join => |join| switch (join.join_type) {
+                .inner => .{ join.left, 2 },
+                .left => .{ join.left, 1 },
+                else => return null,
+            },
+            .arrange => |arrange| .{ arrange.input, 1 },
+            .shared_columns => |shared| .{ shared.input, 1 },
+            else => return null,
+        };
+        // Nor how many the condition leaves out.
+        const goal = if (predicate != null) row_goal *| 10 else row_goal;
+        const below = try self.childChain(ops);
+        var result = try self.buildOrderedRows(input, items, goal *| share, wanted, below) orelse
+            return null;
+        result.rows = try self.insideOuterRow(switch (source.*) {
+            .join => |join| try self.joinRows(join, result.rows, true, goal, ops),
+            .arrange => |arrange| try self.arrangeRows(arrange, result.rows, ops),
+            .shared_columns => |shared| try self.shareColumns(shared, result.rows, ops),
+            else => unreachable, // SAFETY: it returned above.
+        }, ops);
+        if (predicate) |condition| {
+            const rows = try self.filterRows(result.rows, condition, ops);
+            result.rows = try self.insideOuterRow(rows, ops);
+        }
+        return result;
+    }
+
+    pub fn indexableScan(node: *const PlanNode) ?PlanNode.Scan {
         if (node.* != .scan) return null;
         // A WITH query can have the name of a table, but it has none of its indexes.
         if (node.scan.is_cte or node.scan.command != null) return null;
@@ -3579,7 +3634,7 @@ pub const Database = struct {
     fn buildIndexedRows(
         self: *Database,
         scan: PlanNode.Scan,
-        predicate: *const ast_mod.Expr,
+        predicate: ?*const ast_mod.Expr,
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
         const table = self.catalog.getTable(scan.table) catch return null;
@@ -3587,7 +3642,7 @@ pub const Database = struct {
         if (table.indexes.len == 0) return null;
         var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const condition: index_lookup.Condition = try .read(
+        var condition: index_lookup.Condition = try .read(
             self,
             &arena,
             &table,
@@ -3595,27 +3650,31 @@ pub const Database = struct {
             predicate,
             ops.outer_row,
         );
+        const name = scan.name();
+        condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
         const search = try index_search.find(&condition);
         const has_policies = try self.hasPolicies(scan);
         const rows = rows: {
+            const expr = predicate orelse break :rows null;
             if (has_policies or (search != null and self.isBest(&search.?))) break :rows null;
             // What an index of lists has, or a bitmap of several indexes, can be more than the
             // condition wants.
             if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| break :rows rows;
-            break :rows self.tryBuildBitmapScan(scan, predicate, ops);
+            break :rows self.tryBuildBitmapScan(scan, expr, ops);
         };
         if (rows) |found| {
-            return try self.filterRows(try self.insideOuterRow(found, ops), predicate, ops);
+            return try self.filterRows(try self.insideOuterRow(found, ops), predicate.?, ops);
         }
 
         const found = search orelse return null;
         if (!try self.isWorthIt(&table, &found)) return null;
+        Hint.noteSearch(ops.hint, &table, name, found.index, found.listed_count, found.row_count);
         const own = try self.buildIndexScan(scan, &table, &found, ops);
         // The condition must not read rows that the policies hide, because its errors tell what is
         // in them.
         const readable = if (has_policies) try self.readableRows(scan, own, ops) else own;
         if (found.is_exact) return readable;
-        return try self.filterRows(try self.insideOuterRow(readable, ops), predicate, ops);
+        return try self.filterRows(try self.insideOuterRow(readable, ops), predicate.?, ops);
     }
 
     const OrderedRows = struct { rows: RowIterator, sorted_by: SortOp.SortedBy };
@@ -3632,7 +3691,8 @@ pub const Database = struct {
     ) EngineError!?OrderedRows {
         const predicate = if (input.* == .filter) input.filter.predicate else null;
         const source = if (input.* == .filter) input.filter.input else input;
-        const scan = indexableScan(source) orelse return null;
+        const scan = indexableScan(source) orelse
+            return self.buildOrderedJoin(source, predicate, items, row_goal, wanted, ops);
         const table = self.catalog.getTable(scan.table) catch return null;
         defer table.deinit(self.allocator);
         if (table.indexes.len == 0) return null;
@@ -3687,6 +3747,34 @@ pub const Database = struct {
     ) EngineError!bool {
         if (search.finds_one or search.row_count < 20) return true;
         return search.row_count * index_cost < try self.guessRowCount(table);
+    }
+
+    /// About how many rows have to be read for a condition. A row through an index counts as
+    /// `index_cost` of them.
+    pub fn guessScannedCount(
+        self: *Database,
+        scan: PlanNode.Scan,
+        predicate: ?*const ast_mod.Expr,
+        ops: *const OperatorChain,
+    ) EngineError!f64 {
+        const table = self.catalog.getTable(scan.table) catch return std.math.inf(f64);
+        defer table.deinit(self.allocator);
+        const count = try self.guessRowCount(&table);
+        if (table.indexes.len == 0 or (predicate == null and ops.hint == null)) return count;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const name = scan.name();
+        var condition: index_lookup.Condition = try .read(
+            self,
+            &arena,
+            &table,
+            name,
+            predicate,
+            ops.outer_row,
+        );
+        condition.listed = try Hint.columnsOf(ops.hint, arena.allocator(), &table, name);
+        const search = try index_search.find(&condition) orelse return count;
+        return @min(count, search.row_count * index_cost);
     }
 
     fn guessRowCount(self: *Database, table: *const TableInfo) EngineError!f64 {
@@ -4198,7 +4286,23 @@ pub const Database = struct {
         join: PlanNode.Join,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const left = try self.buildIterator(join.left, try self.childChain(ops));
+        const row_goal = ops.row_goal;
+        ops.row_goal = null;
+        const below = try self.childChain(ops);
+        if (index_join.keepsHint(&join, .left)) below.hint = ops.hint;
+        const left = try self.buildIterator(join.left, below);
+        return self.joinRows(join, left, false, row_goal, ops);
+    }
+
+    /// The join of rows of its left side, which are in an order that it has to keep or not.
+    fn joinRows(
+        self: *Database,
+        join: PlanNode.Join,
+        left: RowIterator,
+        has_order: bool,
+        row_goal: ?u64,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         if (join.is_lateral) {
             const op = self.allocator.create(LateralJoinOp) catch return EngineError.OutOfMemory;
             op.* = .{ .db = self, .join = join, .left = left, .ops = ops };
@@ -4206,7 +4310,9 @@ pub const Database = struct {
             return op.iterator();
         }
 
-        const right = try self.buildIterator(join.right, try self.childChain(ops));
+        const below = try self.childChain(ops);
+        if (index_join.keepsHint(&join, .right)) below.hint = ops.hint;
+        const right = try self.buildIterator(join.right, below);
 
         const condition = join.on_condition;
         if (join.algorithm == .merge) {
@@ -4218,10 +4324,25 @@ pub const Database = struct {
         }
         const op = self.allocator.create(JoinOp) catch return EngineError.OutOfMemory;
         op.* = JoinOp.init(self.io, self.allocator, left, right, join.join_type, condition);
-        op.is_hashed = join.algorithm == .hash;
+        op.is_hashed = true;
         op.catalog = &self.catalog;
         op.outer_row = ops.outer_row;
         ops.join = op;
+        const side = try index_join.sideToFind(self, &join, has_order, row_goal, ops) orelse
+            return op.iterator();
+        const found = try self.allocator.create(index_join.JoinSide);
+        found.* = .{
+            .db = self,
+            .node = if (side == .left) join.left else join.right,
+            .ops = ops,
+            .outer_hint = if (index_join.keepsHint(&join, side)) ops.hint else null,
+            .row_count_max = if (side == .left)
+                std.math.inf(f64)
+            else
+                try index_join.guessRowCount(self, join.right, ops) / index_cost,
+        };
+        ops.join_side = found;
+        op.finder = .{ .context = found, .side = side, .find = index_join.JoinSide.find };
         return op.iterator();
     }
 
@@ -4230,8 +4351,29 @@ pub const Database = struct {
         arrange: PlanNode.Arrange,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
+        const below = try self.childChain(ops);
+        below.hint = ops.hint;
+        return self.arrangeRows(arrange, try self.buildIterator(arrange.input, below), ops);
+    }
+
+    fn shareColumns(
+        self: *Database,
+        shared: PlanNode.SharedColumns,
+        input: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const op = try using_mod.SharedColumnsOp.create(self, shared, input);
+        ops.shared_columns = op;
+        return op.iterator();
+    }
+
+    fn arrangeRows(
+        self: *Database,
+        arrange: PlanNode.Arrange,
+        input: RowIterator,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
         const gpa = self.allocator;
-        const input = try self.buildIterator(arrange.input, try self.childChain(ops));
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const places = try arrange_mod.placesOf(gpa, arena.allocator(), arrange);

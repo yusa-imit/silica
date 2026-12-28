@@ -4404,12 +4404,40 @@ fn toLowerMatch(name: []const u8, buf: []u8) []const u8 {
 
 // ── Join Operators ────────────────────────
 
+/// A column that has to have one of these values, for a row to have a match on the other side of a
+/// join. Its name has the table: `table.column`.
+pub const ListedColumn = struct { name: []const u8, values: []const Value };
+
+/// Opens one side of a join with fewer rows than it has: only those that can have a match in some
+/// rows of the other side.
+pub const SideFinder = struct {
+    context: *anyopaque,
+    side: JoinOp.Side,
+    /// Null if it is better to read the whole side. The names and values have to stay where they
+    /// are until the rows are closed. They are to be closed before the next call.
+    find: *const fn (context: *anyopaque, listed: []const ListedColumn) ExecError!?RowIterator,
+};
+
 /// Compares the rows of two sides.
 ///
 /// The rows of the right side are kept in memory, the rows of the left side are read one by one.
+/// With a `finder` for the right side, some rows of the left side are read, then those of the
+/// right side that they can match, and so on.
 pub const JoinOp = struct {
+    pub const Side = enum { left, right };
+
     /// Two columns that the ON condition compares, by their places in the rows.
-    const Key = struct { left: usize, right: usize };
+    const Key = struct {
+        left: usize,
+        right: usize,
+
+        fn at(self: Key, side: Side) usize {
+            return if (side == .left) self.left else self.right;
+        }
+    };
+
+    /// How many rows of one side to look for on the other at once.
+    const batch_max = 1024;
 
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -4426,6 +4454,9 @@ pub const JoinOp = struct {
     /// The key is each `left column = right column` that has to be true in the ON condition.
     /// Without one, every pair is compared, as if this were false.
     is_hashed: bool = false,
+    finder: ?SideFinder = null,
+    /// Has what the finder looks for.
+    arena: std.heap.ArenaAllocator,
 
     is_started: bool = false,
     /// The names of the left side and of the right side.
@@ -4441,6 +4472,12 @@ pub const JoinOp = struct {
     keys: std.ArrayListUnmanaged(Key) = .empty,
     /// The places in `right_rows` by the hash of the key.
     buckets: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged(usize)) = .empty,
+
+    /// The rows of the left side that `right_rows` were found for. Those before `next_in_batch`
+    /// are gone.
+    batch: std.ArrayListUnmanaged(Row) = .empty,
+    next_in_batch: usize = 0,
+    batch_size: usize = 32,
 
     left_row: ?Row = null,
     is_left_matched: bool = false,
@@ -4465,6 +4502,7 @@ pub const JoinOp = struct {
             .right = right,
             .join_type = join_type,
             .on_condition = on_condition,
+            .arena = .init(allocator),
         };
     }
 
@@ -4527,23 +4565,92 @@ pub const JoinOp = struct {
         self.left_width = left.len;
         self.right_width = right.len;
         self.pair = try gpa.alloc(Value, self.names.len);
+        if (self.is_hashed) if (self.on_condition) |condition| try self.findKeys(condition);
+        if (self.keys.items.len == 0) self.finder = null;
 
-        while (try self.right.next()) |right_row| {
+        if (self.finder == null or self.finder.?.side == .left) {
+            try self.readRight(self.right);
+            if (self.keepsRight()) {
+                const count = self.right_rows.items.len;
+                self.right_matched = try std.DynamicBitSetUnmanaged.initEmpty(gpa, count);
+            }
+            const is_short = self.right_rows.items.len <= batch_max;
+            if (self.finder != null and is_short) if (try self.find(self.right_rows.items)) |rows| {
+                self.left.close();
+                self.left = rows;
+            };
+            self.finder = null;
+        }
+        self.is_started = true;
+    }
+
+    /// The rows of the other side that can have a match in these, or null if the whole side has to
+    /// be read.
+    fn find(self: *JoinOp, rows: []const Row) ExecError!?RowIterator {
+        const finder = self.finder.?;
+        _ = self.arena.reset(.retain_capacity);
+        const arena = self.arena.allocator();
+        const listed = try arena.alloc(ListedColumn, self.keys.items.len);
+        for (listed, self.keys.items) |*column, key| {
+            const values = try arena.alloc(Value, rows.len);
+            const other: Side = if (finder.side == .left) .right else .left;
+            for (values, rows) |*value, *row| value.* = row.values[key.at(other)];
+            const start_of_side = if (finder.side == .left) 0 else self.left_width;
+            column.* = .{
+                .name = self.names[start_of_side + key.at(finder.side)],
+                .values = values,
+            };
+        }
+        return finder.find(finder.context, listed);
+    }
+
+    /// Replaces `right_rows`.
+    fn readRight(self: *JoinOp, rows: RowIterator) ExecError!void {
+        const gpa = self.allocator;
+        for (self.right_rows.items) |*row| row.deinit();
+        self.right_rows.clearRetainingCapacity();
+        while (try rows.next()) |right_row| {
             var row = right_row;
             errdefer row.deinit();
             try self.right_rows.append(gpa, row);
         }
-        const count = self.right_rows.items.len;
-        if (self.keepsRight()) {
-            self.right_matched = try std.DynamicBitSetUnmanaged.initEmpty(gpa, count);
+        try self.hashRight();
+    }
+
+    /// Reads the next rows of the left side, and those of the right side that they can match.
+    /// False if there are no more.
+    fn readBatch(self: *JoinOp) ExecError!bool {
+        std.debug.assert(self.next_in_batch == self.batch.items.len);
+        self.batch.clearRetainingCapacity();
+        self.next_in_batch = 0;
+        try self.batch.ensureTotalCapacity(self.allocator, self.batch_size);
+        while (self.batch.items.len < self.batch_size) {
+            self.batch.appendAssumeCapacity(try self.left.next() orelse break);
         }
-        if (self.is_hashed) try self.hashRight();
-        self.is_started = true;
+        if (self.batch.items.len == 0) return false;
+        self.batch_size = @min(2 * self.batch_size, batch_max);
+        if (try self.find(self.batch.items)) |rows| {
+            defer rows.close();
+            try self.readRight(rows);
+        } else {
+            try self.readRight(self.right);
+            self.finder = null;
+        }
+        return true;
+    }
+
+    fn nextLeft(self: *JoinOp) ExecError!?Row {
+        if (self.next_in_batch == self.batch.items.len) {
+            if (self.finder == null) return self.left.next();
+            if (!try self.readBatch()) return null;
+        }
+        defer self.next_in_batch += 1;
+        return self.batch.items[self.next_in_batch];
     }
 
     fn readLeft(self: *JoinOp) ExecError!bool {
         std.debug.assert(self.left_row == null);
-        self.left_row = try self.left.next() orelse return false;
+        self.left_row = try self.nextLeft() orelse return false;
         self.is_left_matched = false;
         self.next_candidate = 0;
         const values = self.left_row.?.values;
@@ -4602,7 +4709,9 @@ pub const JoinOp = struct {
     // ── Hashing ─────────────────────────
 
     fn hashRight(self: *JoinOp) ExecError!void {
-        if (self.on_condition) |condition| try self.findKeys(condition);
+        var others = self.buckets.valueIterator();
+        while (others.next()) |bucket| bucket.deinit(self.allocator);
+        self.buckets.clearRetainingCapacity();
         if (self.keys.items.len == 0) return;
         for (self.right_rows.items, 0..) |*row, index| {
             const hash = self.keyHash(row.values, .right) orelse continue;
@@ -4641,11 +4750,11 @@ pub const JoinOp = struct {
     }
 
     /// Null if a value of the key is NULL: it is equal to nothing.
-    fn keyHash(self: *const JoinOp, values: []const Value, side: enum { left, right }) ?u64 {
+    fn keyHash(self: *const JoinOp, values: []const Value, side: Side) ?u64 {
         std.debug.assert(self.keys.items.len > 0);
         var hasher = std.hash.Wyhash.init(0);
         for (self.keys.items) |key| {
-            const value = values[if (side == .left) key.left else key.right];
+            const value = values[key.at(side)];
             if (value == .null_value) return null;
             hashValue(&hasher, value);
         }
@@ -4655,6 +4764,8 @@ pub const JoinOp = struct {
     pub fn close(self: *JoinOp) void {
         const gpa = self.allocator;
         if (self.left_row) |*row| row.deinit();
+        for (self.batch.items[self.next_in_batch..]) |*row| row.deinit();
+        self.batch.deinit(gpa);
         for (self.right_rows.items) |*row| row.deinit();
         self.right_rows.deinit(gpa);
         self.right_matched.deinit(gpa);
@@ -4666,6 +4777,7 @@ pub const JoinOp = struct {
         gpa.free(self.pair);
         self.left.close();
         self.right.close();
+        self.arena.deinit();
     }
 
     pub fn columns(self: *JoinOp, gpa: Allocator) Allocator.Error![]const []const u8 {

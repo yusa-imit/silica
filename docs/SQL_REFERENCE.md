@@ -1946,6 +1946,11 @@ ANALYZE is not needed for this.
 DESC LIMIT 20`. ORDER BY can have more columns behind those of the index. It has to ask for NULLs where they are
 without NULLS FIRST or LAST, unless the column has none.
 
+A join looks for the rows of one table in an index on the column that the ON condition compares, if the other
+table has few rows that fit: `users u JOIN posts p ON p.user_id = u.id WHERE u.id = 5` reads the posts of one user
+through an index on `user_id`. Each table of a LEFT JOIN can be that one, but the first. ORDER BY with a LIMIT
+reads the first table of a join in the order of its index.
+
 A query that needs only the indexed columns and the included ones reads the index and not the table. The name of
 an index belongs to the whole database. Without one, the index gets the name that PostgreSQL would give it, such
 as `users_email_idx`.
@@ -2277,8 +2282,9 @@ other in a circle after CREATE OR REPLACE VIEW.
 
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and
    foreign keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>` and `@@`.
-   ORDER BY with a LIMIT, `min` and `max` read the first rows of an index. Joins read the whole table.
-2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. It
+   ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
+2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
+   side has few rows, an index on the column of the other one finds their matches. It
    compares every pair of rows if the condition has no `column = column` for the two tables.
 3. A prepared statement is parsed and planned once.
 4. Each commit waits for the disk, so put many INSERTs into one transaction.
