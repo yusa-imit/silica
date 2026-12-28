@@ -45,6 +45,7 @@ const numeric_math = @import("numeric.zig");
 const search_function = @import("search_function.zig");
 const select_plan = @import("select_plan.zig");
 const sequence_mod = @import("sequence.zig");
+const extension = @import("extension.zig");
 const system_function = @import("system_function.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
@@ -1056,6 +1057,8 @@ pub const SubqueryEvaluator = struct {
         function: *const StoredFunction,
         arguments: []const Value,
     ) EvalError!Value,
+    /// For a name that no function has, as in the body of one that was made earlier.
+    unknown_function_fn: *const fn (ptr: *anyopaque, name: []const u8) EvalError,
     /// The DEFAULT of a parameter as a value of its type.
     parameter_default_fn: *const fn (
         ptr: *anyopaque,
@@ -2061,10 +2064,13 @@ fn evalFunctionCall(
     // A function that calls itself takes stack for each call. `evalBuiltin` needs a lot of it, so
     // it has to be over by now.
     const db_catalog = catalog orelse return error.UnsupportedExpression;
-    const function = db_catalog.getFunction(fc.name) catch |err| return switch (err) {
-        error.TypeNotFound => error.UnsupportedExpression, // The database has no such function.
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.StorageError,
+    const function = db_catalog.getFunction(fc.name) catch |err| switch (err) {
+        error.TypeNotFound => {
+            const evaluator: *const SubqueryEvaluator = try .of(catalog);
+            return evaluator.unknown_function_fn(evaluator.ptr, fc.name);
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StorageError,
     };
     return sql_function.call(io, allocator, db_catalog, function, fc.args, row);
 }
@@ -2382,8 +2388,14 @@ fn evalBuiltin(
     if (sequence_functions.get(fc.name)) |function| {
         return sequenceFunction(io, allocator, function, fc.args, row, catalog);
     }
-    // One that is missing there would be refused before it gets here.
-    if (!special_functions.has(fc.name)) return error.UnknownFunction;
+    if (!special_functions.has(fc.name)) {
+        // One that is missing there would be refused before it gets here.
+        const own = catalog orelse return error.UnknownFunction;
+        const found = extension.findFunction(own, fc.name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        const function = found orelse return error.UnknownFunction;
+        return catalogFunction(io, allocator, function, fc.args, row, catalog);
+    }
     if (std.ascii.eqlIgnoreCase(fc.name, "coalesce")) {
         for (fc.args) |arg| {
             const val = try evalExpr(io, allocator, arg, row, catalog);

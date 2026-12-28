@@ -18,6 +18,7 @@ follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what 
 - [Views](#views)
 - [Triggers](#triggers)
 - [Functions](#functions)
+- [Extensions](#extensions)
 - [Row Level Security](#row-level-security)
 - [System Catalog](#system-catalog)
 - [Limits](#limits)
@@ -1713,6 +1714,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `quote_literal(value)` | A literal with quotes | `quote_literal(5)` → '5' with the quotes |
 | `ascii(str)`, `chr(n)` | Code of a character and back | `chr(44032)` → '가' |
 | `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
+| `convert_to(str, encoding)`, `convert_from(blob, encoding)`, `convert(blob, from, to)` | A text as the bytes of an encoding, `UTF8` or `LATIN1`, and back | `convert_to('é', 'LATIN1')` → x'e9' |
 | `hashtext(str)`, `hashtextextended(str, seed)` | A number for a text, an INTEGER or a BIGINT, as in PostgreSQL | `hashtext('abc')` → -785388649 |
 | `sha224(blob)`, `sha256(blob)`, `sha384(blob)`, `sha512(blob)` | Checksum of bytes, a BLOB | `encode(sha256('abc'), 'hex')` |
 | `bit_length(value)`, `bit_count(blob)` | Number of bits, and of those that are 1 | `bit_count(x'0f')` → 4 |
@@ -2401,6 +2403,63 @@ CALL delete_old_events(30);
   nobody reads: `CALL p(1, NULL)`. In PL/pgSQL that is the variable which gets the value.
 - A function and a procedure cannot have the same name.
 
+## Extensions
+
+Some functions that PostgreSQL has in extensions are in the program too. They can be used after a CREATE
+EXTENSION, so the first lines of many migrations work as they are.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE accounts (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    email TEXT UNIQUE,
+    password TEXT NOT NULL
+);
+INSERT INTO accounts (email, password)
+VALUES ('kim@example.com', crypt('secret', gen_salt('bf', 8)));
+SELECT id FROM accounts
+WHERE email = 'kim@example.com' AND password = crypt('secret', password);
+```
+
+```text
+CREATE EXTENSION [IF NOT EXISTS] name [WITH] [SCHEMA public] [VERSION version] [CASCADE];
+ALTER EXTENSION name {UPDATE [TO version] | SET SCHEMA public};
+DROP EXTENSION [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
+```
+
+`pg_available_extensions` lists them: `uuid-ossp`, `pgcrypto`, and `plpgsql`, which is always there. Any other
+one is an error (`0A000`). `gen_random_uuid()` needs no extension. DROP EXTENSION refuses while a default, an
+index, a view or a constraint calls one of its functions, and with CASCADE it drops those too.
+
+### uuid-ossp
+
+| Function | Description |
+|----------|-------------|
+| `uuid_generate_v4()` | Random, as `gen_random_uuid()` |
+| `uuid_generate_v1()`, `uuid_generate_v1mc()` | From the time and a number of the session. That number is random: no UUID shows the address of the network card |
+| `uuid_generate_v3(namespace, name)`, `uuid_generate_v5(namespace, name)` | From the MD5 or SHA-1 of a name, so always the same |
+| `uuid_nil()`, `uuid_ns_dns()`, `uuid_ns_url()`, `uuid_ns_oid()`, `uuid_ns_x500()` | Fixed ones, the last four as namespaces |
+
+### pgcrypto
+
+| Function | Description |
+|----------|-------------|
+| `digest(data, algorithm)` | A checksum as BYTEA: `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512` and `sha3-224` to `sha3-512` |
+| `hmac(data, key, algorithm)` | The same with a key |
+| `gen_salt(kind [, rounds])` | A salt for a new password: `bf`, which is bcrypt, with 4 to 31 rounds, or `md5` |
+| `crypt(password, salt)` | The password as a hash. With that hash as the salt it checks a password |
+| `encrypt(data, key, kind)`, `decrypt(data, key, kind)` | AES: `aes`, `aes-cbc`, `aes-ecb`, with `/pad:none` for data that fills its blocks |
+| `encrypt_iv(data, key, iv, kind)`, `decrypt_iv(data, key, iv, kind)` | The same with a first vector. Without one it is 0 |
+| `gen_random_bytes(count)` | Up to 1024 random bytes |
+
+Each round more takes `crypt` twice as long, which is what protects a password: 6 is the default as in
+PostgreSQL, and 10 to 12 is what most programs use today. Passwords with DES (`gen_salt('des')`) and the PGP
+functions such as `pgp_sym_encrypt` are missing.
+
+---
+
 ## Row Level Security
 
 ```text
@@ -2471,11 +2530,12 @@ sees its own changes there.
 | `pg_sequence`, `pg_sequences` | Sequences |
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
+| `pg_extension`, `pg_available_extensions` | [Extensions](#extensions) |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
-Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. The hidden columns `tableoid`,
+Others, such as `pg_inherits` and `pg_rewrite`, are there and have no rows. The hidden columns `tableoid`,
 `ctid` and `xmin` are not there. The number of a table comes from its name, so it is another one after a
 RENAME.
 

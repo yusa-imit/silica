@@ -12,6 +12,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enum_type = @import("enum_type.zig");
+const extension = @import("extension.zig");
 const relation = @import("relation.zig");
 const routine = @import("routine.zig");
 
@@ -31,6 +32,10 @@ pub fn execute(
         .type, .domain => described: {
             try enum_type.checkThere(db, name, if (stmt.kind == .domain) .domain else .type);
             break :described .{ .kind = .type, .name = name };
+        },
+        .extension => described: {
+            _ = try extension.named(db, name);
+            break :described .{ .kind = .extension, .name = name };
         },
         .constraint => described: {
             const table = try db.openTable(owner);

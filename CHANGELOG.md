@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `idle_in_transaction_session_timeout` ends a connection that leaves its transaction open. `pg_sleep`.
 - **`pg_stat_activity`** has the sessions: who is connected, which query runs since when, and what it waits for.
   It was always empty.
+- **`CREATE EXTENSION "uuid-ossp"` and `pgcrypto`**, with `uuid_generate_v4()`, `crypt`, `gen_salt`, `digest`, `hmac`,
+  `encrypt` and the others. Passwords with DES and the PGP functions are missing. `pg_available_extensions`.
+- `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.
 - `TIMESTAMP(3)`, `TIMESTAMPTZ(0)`, `TIME(3)` and `INTERVAL(3)` keep so many digits of the seconds, and
   `CURRENT_TIMESTAMP(3)` and `LOCALTIMESTAMP(3)` give them.
 - `extract(timezone FROM t)` for a TIMESTAMPTZ, with `timezone_hour` and `timezone_minute`.
@@ -206,6 +209,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `array_to_json(array)`.
 
 ### Fixed
+- **DROP FUNCTION looked only at triggers.** What a DEFAULT, a CHECK, an index, a policy, a domain
+  or a view called was gone, and each INSERT or SELECT failed from then on. Now it is refused, and CASCADE drops
+  those too.
+- A function in the body of another one that is not there any more is named, instead of "the expression is not
+  supported here".
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
   that names a later one of the file in a foreign key, and took no file of more than 100 MB, nor did `.read`. Now it
   is one statement, and much faster.

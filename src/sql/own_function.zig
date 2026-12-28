@@ -63,7 +63,7 @@ pub fn parseCall(parser: *Parser) Parser.Error!ast.CallStmt {
     return .{ .name = name, .args = args.items };
 }
 
-fn isBuiltin(name: []const u8) bool {
+pub fn isBuiltin(name: []const u8) bool {
     return executor.isBuiltin(name) or set_function.find(name) != null or
         planner.aggFuncFromName(name) != null;
 }

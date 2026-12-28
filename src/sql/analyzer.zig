@@ -600,7 +600,7 @@ pub const Analyzer = struct {
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view => {},
-            .create_schema, .create_type, .alter_type => {},
+            .create_schema, .extension, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},
             .alter_domain, .drop_domain, .do_block => {},

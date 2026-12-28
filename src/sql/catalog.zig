@@ -1050,6 +1050,7 @@ pub const Catalog = struct {
             domain_check = 'k',
             trigger = 'r',
             policy = 'p',
+            extension = 'e',
         };
 
         /// Where the text stands among the comments. No name has a zero byte.
@@ -1264,6 +1265,7 @@ pub const Catalog = struct {
 
     /// What the catalog has entries for, in the order in which a dump has to write them.
     pub const EntryKind = enum {
+        extension,
         type,
         domain,
         role,
@@ -1288,6 +1290,7 @@ pub const Catalog = struct {
         /// What the key has before the name. The names of tables stand alone.
         fn prefix(kind: EntryKind) []const u8 {
             return switch (kind) {
+                .extension => "extension:",
                 .type => "type:",
                 .domain => "domain:",
                 .role => "role:",

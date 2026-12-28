@@ -246,7 +246,7 @@ const Going = struct {
         }
         for (self.functions.items) |name| {
             const drop_function: ast.DropFunctionStmt = .{ .name = name, .is_cascade = true };
-            try routine.dropFunction(db, gpa, &drop_function);
+            try routine.dropFunction(db, self.arena, &drop_function);
         }
         for (self.tables.items) |name| {
             db.catalog.dropTable(name, false) catch |err| return Database.catalogError(err);

@@ -8,6 +8,7 @@ const Expr = ast.Expr;
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const executor = @import("executor.zig");
+const extension = @import("extension.zig");
 const rewrite = @import("rewrite.zig");
 const system_function = @import("system_function.zig");
 
@@ -40,6 +41,11 @@ pub fn changing(db: *Database, expr: *const Expr, span: Span) EngineError!?[]con
 
 const Found = struct { name: ?[]const u8 = null, failure: ?EngineError = null };
 
+/// Whether a function that is not in `function.zig` depends on its arguments alone.
+fn isFixed(function: *const system_function.Function) bool {
+    return function.kind == .plain and function.kind.plain.is_fixed;
+}
+
 const Search = struct {
     db: *Database,
     span: Span,
@@ -65,8 +71,12 @@ const Search = struct {
         if (std.ascii.eqlIgnoreCase(name, "age")) {
             return argument_count == 1 and self.span == .always;
         }
-        if (executor.isAboutSystem(name) or system_function.find(name) != null) return true;
+        if (executor.isAboutSystem(name)) return true;
+        if (system_function.find(name)) |function| return !isFixed(function);
         if (executor.isBuiltin(name)) return false;
+        const of_extension = extension.findFunction(&self.db.catalog, name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        if (of_extension) |function| return !isFixed(function);
         const function = self.db.catalog.getFunction(name) catch |err| return switch (err) {
             // An operator, or a form of SQL that is called like a function.
             error.TypeNotFound => false,

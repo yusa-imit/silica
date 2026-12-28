@@ -63,6 +63,11 @@ pub const Dump = struct {
         if (tables.len == 0) try self.out.writeAll("-- No tables found.\n");
         try self.out.writeAll("BEGIN TRANSACTION;\n");
         for (std.enums.values(Catalog.EntryKind)) |kind| switch (kind) {
+            .extension => for (try self.entries(kind)) |entry| {
+                try self.out.writeAll("CREATE EXTENSION IF NOT EXISTS ");
+                try self.writeName(entry.name);
+                try self.out.writeAll(";\n");
+            },
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
             .domain => for (try self.domains()) |domain| try self.writeDomain(domain),
             .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
@@ -420,6 +425,7 @@ pub const Dump = struct {
             .constraint, .domain_check => "CONSTRAINT",
             .trigger => "TRIGGER",
             .policy => "POLICY",
+            .extension => "EXTENSION",
         }});
         try self.writeName(name);
         if (described.owner.len > 0) {
@@ -1405,6 +1411,18 @@ fn expectRoundTrip(statements: []const u8) !void {
     const text_of_copy = try dumpText(&copy);
     defer testing.allocator.free(text_of_copy);
     try testing.expectEqualStrings(text, text_of_copy);
+}
+
+test "a dump makes the extensions before what needs them" {
+    try expectRoundTrip(
+        \\CREATE EXTENSION pgcrypto;
+        \\CREATE EXTENSION "uuid-ossp";
+        \\COMMENT ON EXTENSION "uuid-ossp" IS 'for old keys';
+        \\CREATE DOMAIN sum AS BYTEA CHECK (value <> digest('', 'md5'));
+        \\CREATE TABLE a (id UUID DEFAULT (uuid_generate_v4()), of_text sum, word TEXT);
+        \\CREATE INDEX by_digest ON a (digest(word, 'sha256'));
+        \\CREATE VIEW v AS SELECT encode(hmac(word, 'key', 'sha1'), 'hex') AS code FROM a;
+    );
 }
 
 test "a dump makes constraints and indexes of several columns again" {
