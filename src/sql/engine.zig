@@ -131,6 +131,8 @@ const table_record = @import("table_record.zig");
 const alter_table = @import("alter_table.zig");
 const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
+const relation = @import("relation.zig");
+const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
 const using_mod = @import("using.zig");
 const upgrade = @import("upgrade.zig");
@@ -2406,6 +2408,11 @@ pub const Database = struct {
         if (try constraint_mod.isRelation(self, stmt.name)) {
             return if (!stmt.if_not_exists) self.tableExists(stmt.name);
         }
+        if (stmt.likes.len > 0) {
+            const whole = try table_like.expanded(self, arena, stmt);
+            try self.createTable(arena, &whole);
+            return table_like.finish(self, arena, stmt);
+        }
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
         for (stmt.columns) |*column| {
@@ -2421,27 +2428,6 @@ pub const Database = struct {
             try foreign_key.giveNames(self, arena.allocator(), &table, foreign_keys);
         }
         try foreign_key.add(self, arena.allocator(), stmt.name, foreign_keys);
-    }
-
-    fn dropTable(
-        self: *Database,
-        gpa: Allocator,
-        stmt: *const ast_mod.DropTableStmt,
-    ) EngineError!void {
-        // A damaged table can go too, although nobody knows what it names.
-        if (self.catalog.getTable(stmt.name)) |table| {
-            defer table.deinit(self.allocator);
-            try foreign_key.checkDrop(self, stmt.name, &table);
-            try foreign_key.forget(self, gpa, &table, &.{});
-            try sequence.dropOf(self, gpa, stmt.name, null, false);
-        } else |err| switch (err) {
-            error.TableNotFound, error.InvalidSchemaData => {},
-            else => return catalogError(err),
-        }
-        self.catalog.dropTable(stmt.name, stmt.if_exists) catch |err| return switch (err) {
-            error.TableNotFound => self.noTable(stmt.name),
-            else => catalogError(err),
-        };
     }
 
     fn createTableAs(
@@ -2465,7 +2451,7 @@ pub const Database = struct {
     }
 
     /// The columns of a table that has the rows of `query`.
-    fn columnsOfQuery(
+    pub fn columnsOfQuery(
         self: *Database,
         arena: *AstArena,
         query: ast_mod.Stmt,
@@ -4284,8 +4270,8 @@ pub const Database = struct {
     }
 
     /// Without a column list, the values are for the columns in their order. Rows can leave out
-    /// the columns that fill themselves. If there are none, they can leave out the last ones, as in
-    /// PostgreSQL.
+    /// the columns that fill themselves. If none of these comes before the last value, they can
+    /// leave out all behind it, as in PostgreSQL.
     fn insertTargetsByPosition(
         self: *Database,
         arena: Allocator,
@@ -4294,12 +4280,15 @@ pub const Database = struct {
         values_count: usize,
     ) EngineError![]const u16 {
         const has_serial_values = values_count >= columns.len;
-        var has_own_values = false;
+        // How many columns come before the first that fills itself.
+        var plain_count: usize = columns.len;
         var targets: std.ArrayList(u16) = .empty;
-        for (columns) |wanted| {
+        for (columns, 0..) |wanted, place| {
             const index = wanted.index orelse return self.computedColumn(wanted.name);
             const column = &table.columns[index];
-            if (column.flags.is_generated or column.isSerial()) has_own_values = true;
+            if (column.flags.is_generated or column.isSerial()) {
+                plain_count = @min(plain_count, place);
+            }
             if (column.flags.is_generated) continue;
             if (column.isSerial() and !has_serial_values) continue;
             try targets.append(arena, index);
@@ -4309,7 +4298,7 @@ pub const Database = struct {
             const text = "a generated column of \"{s}\" takes no value, name the other columns";
             return self.fail(EngineError.GeneratedColumnViolation, "", text, .{table.name});
         }
-        return if (has_own_values) targets.items else targets.items[0..@min(values_count, count)];
+        return if (values_count > plain_count) targets.items else targets.items[0..values_count];
     }
 
     pub fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {
@@ -5078,7 +5067,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: *const ast_mod.TruncateStmt,
     ) EngineError!void {
-        const names = stmt.names;
+        const names = try relation.truncated(self, arena.allocator(), stmt);
         const triggers = try arena.allocator().alloc(Triggers, names.len);
         for (triggers, names) |*of_table, name| {
             of_table.* = try .loadFor(self, arena, name, &.{}, .{ .truncate = true });
@@ -6244,7 +6233,7 @@ pub const Database = struct {
                     };
                 };
 
-                try self.dropTable(arena.?.allocator(), &dt);
+                try relation.drop(self, arena.?, .table, &dt);
                 return .{ .message = "DROP TABLE" };
             },
             .truncate => |tr| {
@@ -6391,13 +6380,7 @@ pub const Database = struct {
                 return .{ .message = "CREATE VIEW" };
             },
             .drop_view => |dv| {
-                self.catalog.dropView(dv.name, dv.if_exists) catch |err| {
-                    return switch (err) {
-                        error.ViewNotFound => self.noObject("42P01", "view", dv.name),
-                        error.OutOfMemory => EngineError.OutOfMemory,
-                        else => EngineError.StorageError,
-                    };
-                };
+                try relation.drop(self, arena.?, .view, &dv);
                 return .{ .message = "DROP VIEW" };
             },
             .create_schema => return .{ .message = "CREATE SCHEMA" },
@@ -6625,8 +6608,31 @@ pub const Database = struct {
                     };
                 };
 
-                try self.dropIndex(&di);
+                try relation.dropIndexes(self, arena.?.allocator(), &di);
                 return .{ .message = "DROP INDEX" };
+            },
+            .alter_index => |ai| {
+                try self.checkWriteAllowed();
+                try relation.renameIndex(self, arena.?.allocator(), &ai);
+                return .{ .message = "ALTER INDEX" };
+            },
+            .alter_owner => |ao| {
+                try relation.checkOwned(self, &ao);
+                return .{ .message = switch (ao.kind) {
+                    .table => "ALTER TABLE",
+                    .view => "ALTER VIEW",
+                    .sequence => "ALTER SEQUENCE",
+                    .index => "ALTER INDEX",
+                    .function => "ALTER FUNCTION",
+                    .type => "ALTER TYPE",
+                    .domain => "ALTER DOMAIN",
+                    .schema => "ALTER SCHEMA",
+                } };
+            },
+            .comment => |co| {
+                try self.checkWriteAllowed();
+                try relation.comment(self, &co);
+                return .{ .message = "COMMENT" };
             },
             .reindex => |r| {
                 // Check if write operations are allowed (standby mode check)
@@ -7047,7 +7053,7 @@ pub const Database = struct {
 
     // ── REINDEX ──────────────────────────
 
-    fn executeCreateIndex(
+    pub fn executeCreateIndex(
         self: *Database,
         stmt: *const ast_mod.CreateIndexStmt,
     ) EngineError!QueryResult {
@@ -7065,6 +7071,13 @@ pub const Database = struct {
         };
         defer table_info.deinit(self.allocator);
 
+        if (stmt.name.len == 0) {
+            var arena: std.heap.ArenaAllocator = .init(self.allocator);
+            defer arena.deinit();
+            var named = stmt.*;
+            named.name = try relation.nameForIndex(self, arena.allocator(), stmt);
+            return self.executeCreateIndex(&named);
+        }
         if (try constraint_mod.isRelation(self, stmt.name)) {
             if (stmt.if_not_exists) return .{ .message = message };
             return self.tableExists(stmt.name);
@@ -7171,34 +7184,6 @@ pub const Database = struct {
             table.deinit(self.allocator);
         }
         return null;
-    }
-
-    fn dropIndex(self: *Database, stmt: *const ast_mod.DropIndexStmt) EngineError!void {
-        const found = try self.findNamedIndex(stmt.name) orelse
-            return if (!stmt.if_exists) self.noIndex(stmt.name);
-        defer found.table.deinit(self.allocator);
-        const indexes = found.table.indexes;
-        const name = indexes[found.place].index_name;
-        if (found.table.isOfConstraint(&indexes[found.place])) {
-            const text = "cannot drop index \"{s}\" because constraint \"{s}\" on table \"{s}\" " ++
-                "requires it";
-            return self.refuse("2BP01", stmt.name, text, .{ name, name, found.table.name });
-        }
-        const rest = try std.mem.concat(
-            self.allocator,
-            catalog_mod.IndexInfo,
-            &.{ indexes[0..found.place], indexes[found.place + 1 ..] },
-        );
-        defer self.allocator.free(rest);
-        var altered = found.table;
-        altered.indexes = rest;
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const needing = try foreign_key.needing(self, arena.allocator(), &altered);
-        if (needing.len > 0) {
-            return foreign_key.isNeeded(self, "index", stmt.name, altered.name, needing[0]);
-        }
-        self.catalog.replaceTable(&altered) catch |err| return catalogError(err);
     }
 
     /// Store a table with one more index in the catalog.

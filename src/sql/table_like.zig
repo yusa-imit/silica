@@ -1,0 +1,235 @@
+//! CREATE TABLE with `LIKE table` among its columns: it gets the columns of another table, and with
+//! INCLUDING what else that one has. The two have nothing to do with each other after that.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const catalog = @import("catalog.zig");
+const ColumnInfo = catalog.ColumnInfo;
+const Database = @import("engine.zig").Database;
+const Dump = @import("dump.zig").Dump;
+const EngineError = @import("engine.zig").EngineError;
+const IndexInfo = catalog.IndexInfo;
+const Parser = @import("parser.zig").Parser;
+const relation = @import("relation.zig");
+const sequence = @import("sequence.zig");
+const sequence_text = @import("sequence_text.zig");
+const TableInfo = catalog.TableInfo;
+
+/// The same table with its own definitions only.
+pub fn expanded(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.CreateTableStmt,
+) EngineError!ast.CreateTableStmt {
+    const gpa = arena.allocator();
+    var columns: std.ArrayList(ast.ColumnDef) = .empty;
+    var constraints: std.ArrayList(ast.TableConstraint) = .empty;
+    var next: usize = 0;
+    for (stmt.likes) |*like| {
+        try columns.appendSlice(gpa, stmt.columns[next..like.place]);
+        next = like.place;
+        const source: Source = try .open(db, arena, like.table);
+        defer source.close(db);
+        const table = &source.table;
+        const definition = try definitionOf(db, arena, table, like.including);
+        try columns.appendSlice(gpa, definition.columns);
+        try constraints.appendSlice(gpa, definition.table_constraints);
+        if (!like.including.indexes) continue;
+        for (table.constraints) |*constraint| {
+            const names = constraint.keyColumns() orelse continue;
+            const own = try gpa.alloc([]const u8, names.len);
+            for (own, names) |*to, name| to.* = try gpa.dupe(u8, name);
+            try constraints.append(gpa, .{
+                .rule = if (constraint.rule == .primary_key)
+                    .{ .primary_key = .{ .columns = own } }
+                else
+                    .{ .unique = .{ .columns = own } },
+                .flags = constraint.flags,
+            });
+        }
+    }
+    try columns.appendSlice(gpa, stmt.columns[next..]);
+    try constraints.appendSlice(gpa, stmt.table_constraints);
+    var whole = stmt.*;
+    whole.likes = &.{};
+    whole.columns = columns.items;
+    whole.table_constraints = constraints.items;
+    return whole;
+}
+
+/// A table, or a view with the columns of its query.
+const Source = struct {
+    table: TableInfo,
+    is_view: bool,
+
+    fn open(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!Source {
+        const kind = try relation.kindOf(db, name) orelse .table;
+        if (kind == .table) return .{ .table = try db.openTable(name), .is_view = false };
+        if (kind != .view) {
+            const text = "relation \"{s}\" is invalid in LIKE clause";
+            const err = db.refuse("42809", name, text, .{name});
+            const kinds = if (kind == .index) "indexes" else "sequences";
+            db.detail.explain("This operation is not supported for {s}.", .{kinds});
+            return err;
+        }
+        const view = try arena.create(ast.TableRef, .{ .table_name = .{ .name = name } });
+        const star = try arena.allocator().dupe(ast.ResultColumn, &.{.all_columns});
+        const query: ast.Stmt = .{ .select = .{ .columns = star, .from = view } };
+        const columns = try db.columnsOfQuery(arena, query);
+        const table: TableInfo = .{ .name = name, .columns = columns, .constraints = &.{} };
+        return .{ .table = table, .is_view = true };
+    }
+
+    fn close(self: *const Source, db: *Database) void {
+        if (!self.is_view) self.table.deinit(db.allocator);
+    }
+};
+
+/// The columns, and the conditions with the names that they have.
+fn definitionOf(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    including: ast.LikeClause.Including,
+) EngineError!ast.CreateTableStmt {
+    const gpa = arena.allocator();
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    var dump: Dump = .init(db, &text.writer);
+    defer dump.deinit();
+    writeDefinition(db, gpa, &dump, table, including) catch |err| return switch (err) {
+        error.WriteFailed, error.OutOfMemory => error.OutOfMemory,
+        else => |other| Database.catalogError(other),
+    };
+    var parser = Parser.init(gpa, text.written(), arena) catch return error.OutOfMemory;
+    const stmt = parser.parseStatement() catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ParseFailed => Database.catalogError(error.InvalidSchemaData),
+    };
+    const definition = stmt.?.create_table;
+    // A sequence of its own has a name of its own.
+    const columns = try gpa.dupe(ast.ColumnDef, definition.columns);
+    for (columns) |*column| if (column.identity) |*identity| {
+        identity.options.name = null;
+    };
+    return .{
+        .name = "",
+        .columns = columns,
+        .table_constraints = definition.table_constraints,
+    };
+}
+
+fn writeDefinition(
+    db: *Database,
+    gpa: Allocator,
+    dump: *Dump,
+    table: *const TableInfo,
+    including: ast.LikeClause.Including,
+) anyerror!void {
+    try dump.out.writeAll("CREATE TABLE a (");
+    for (table.columns, 0..) |*column, i| {
+        if (i > 0) try dump.out.writeAll(",");
+        const own = try columnLike(db, gpa, table, column, including);
+        const rest = try dump.writeColumn(table, &own, &.{});
+        std.debug.assert(rest.len == 0);
+    }
+    if (including.constraints) for (table.constraints) |*constraint| {
+        if (constraint.rule != .check) continue;
+        try dump.out.writeAll(", CONSTRAINT ");
+        try dump.writeName(constraint.name);
+        try dump.writeExpression(" CHECK (", constraint.rule.check, ")");
+    };
+    try dump.out.writeAll(")");
+}
+
+fn columnLike(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    column: *const ColumnInfo,
+    including: ast.LikeClause.Including,
+) !ColumnInfo {
+    var own = column.*;
+    if (!including.defaults) own.default_expr = "";
+    if (!including.generated) own.generated_expr = "";
+    const is_identity = own.numbering.identity != null;
+    if (own.flags.autoincrement and !(is_identity and including.identity)) {
+        if (!is_identity and including.defaults) {
+            // Both columns take numbers from the same sequence.
+            const name = try sequence.nameOf(db, gpa, table, column);
+            const quoted = try sequence_text.quoted(gpa, name);
+            const literal = try std.mem.replaceOwned(u8, gpa, quoted, "'", "''");
+            own.default_expr = try std.fmt.allocPrint(gpa, "nextval('{s}')", .{literal});
+        }
+        own.flags.autoincrement = false;
+        own.numbering = .{};
+    }
+    own.flags.has_default = own.default_expr.len > 0;
+    own.flags.is_generated = own.generated_expr.len > 0;
+    own.flags.old_check = false;
+    return own;
+}
+
+/// Once the table is there, it gets the indexes and the comments.
+pub fn finish(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.CreateTableStmt,
+) EngineError!void {
+    for (stmt.likes) |*like| {
+        if (!like.including.indexes and !like.including.comments) continue;
+        const source: Source = try .open(db, arena, like.table);
+        defer source.close(db);
+        const table = &source.table;
+        if (like.including.comments) for (table.columns) |*column| {
+            const from: Commented = .{ .name = table.name, .column = column.name };
+            try copyComment(db, from, .{ .name = stmt.name, .column = column.name });
+        };
+        if (!like.including.indexes) continue;
+        for (table.indexes) |*index| {
+            const name = try copyIndex(db, arena, table, index, stmt.name) orelse continue;
+            if (!like.including.comments) continue;
+            try copyComment(db, .{ .name = index.index_name }, .{ .name = name });
+        }
+    }
+}
+
+const Commented = struct { name: []const u8, column: []const u8 = "" };
+
+fn copyComment(db: *Database, from: Commented, to: Commented) EngineError!void {
+    const text = (db.catalog.getComment(db.allocator, from.name, from.column) catch |err|
+        return Database.catalogError(err)) orelse return;
+    defer db.allocator.free(text);
+    db.catalog.setComment(to.name, to.column, text) catch |err| return Database.catalogError(err);
+}
+
+/// Returns the name of the new index, or null for one that a constraint has made already.
+fn copyIndex(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    index: *const IndexInfo,
+    new_table: []const u8,
+) EngineError!?[]const u8 {
+    if (table.isOfConstraint(index)) return null;
+    const gpa = arena.allocator();
+    const items = try gpa.alloc(ast.OrderByItem, index.columnCount());
+    const names = try gpa.alloc([]const u8, items.len);
+    for (items, names, 0..) |*item, *name, i| {
+        name.* = table.columns[index.columnAt(i)].name;
+        item.* = .{ .expr = try arena.create(ast.Expr, .{ .column_ref = .{ .name = name.* } }) };
+    }
+    const all = try std.mem.concat(gpa, []const u8, &.{ names, index.included_columns });
+    const name = try relation.madeIndexName(db, gpa, new_table, all);
+    const result = try db.executeCreateIndex(&.{
+        .name = name,
+        .table = new_table,
+        .unique = index.is_unique,
+        .columns = items,
+        .included_columns = index.included_columns,
+        .index_type = @tagName(index.index_type),
+    });
+    std.debug.assert(result.rows == null);
+    return name;
+}

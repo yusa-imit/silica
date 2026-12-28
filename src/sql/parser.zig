@@ -490,6 +490,7 @@ pub const Parser = struct {
             _ = try self.expect(.kw_all);
             return .{ .reset = .{ .parameter = null, .is_discard = true } };
         }
+        if (self.matchWord("COMMENT")) return self.parseComment();
         try self.addError(t, "expected statement");
         return error.ParseFailed;
     }
@@ -1238,8 +1239,10 @@ pub const Parser = struct {
         }
 
         const is_in_schema = self.checkAhead(.dot, 1);
-        const is_function = self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
-        const name = if (is_function) try self.expectName() else try self.expectRelation();
+        const is_only = self.checkWord("only") and !is_in_schema;
+        const is_function = !is_only and
+            self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
+        const name = if (is_function) try self.expectName() else try self.expectOnly();
 
         // Check for function call: name(...)
         if (self.match(.left_paren)) {
@@ -1884,7 +1887,7 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
-        const table = try self.expectRelation();
+        const table = try self.expectOnly();
         const alias = try self.parseTargetAlias();
         _ = try self.expect(.kw_set);
 
@@ -2000,7 +2003,7 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
-        const table = try self.expectRelation();
+        const table = try self.expectOnly();
         const alias = try self.parseTargetAlias();
         const using = if (self.match(.kw_using)) try self.parseTables() else null;
 
@@ -2244,12 +2247,15 @@ pub const Parser = struct {
 
         var columns = std.ArrayListUnmanaged(ast.ColumnDef).empty;
         var table_constraints = std.ArrayListUnmanaged(ast.TableConstraint).empty;
+        var likes: std.ArrayList(ast.LikeClause) = .empty;
 
         while (!self.check(.right_paren) and !self.check(.eof)) {
             if (self.peekIsTableConstraint()) {
                 var constraint = try self.parseTableConstraint();
                 constraint.flags.is_not_valid = false; // No row is older.
                 try table_constraints.append(a, constraint);
+            } else if (self.match(.kw_like)) {
+                try likes.append(a, try self.parseLike(columns.items.len));
             } else {
                 columns.append(a, try self.parseColumnDef()) catch return error.OutOfMemory;
             }
@@ -2277,8 +2283,43 @@ pub const Parser = struct {
             .table_constraints = table_constraints.toOwnedSlice(a) catch return error.OutOfMemory,
             .without_rowid = without_rowid,
             .strict = strict,
+            .likes = likes.items,
             .as_select = null,
         };
+    }
+
+    fn parseLike(self: *Parser, place: usize) Error!ast.LikeClause {
+        var like: ast.LikeClause = .{ .table = try self.expectRelation(), .place = place };
+        while (true) {
+            const is_included = self.matchWord("including");
+            if (!is_included and !self.matchWord("excluding")) return like;
+            if (self.match(.kw_all)) {
+                like.including = if (is_included) .{
+                    .comments = true,
+                    .constraints = true,
+                    .defaults = true,
+                    .generated = true,
+                    .identity = true,
+                    .indexes = true,
+                } else .{};
+                continue;
+            }
+            const token = self.peek();
+            // These say how PostgreSQL stores the rows and looks for them.
+            const has_no_meaning = self.matchWord("compression") or
+                self.matchWord("statistics") or self.matchWord("storage");
+            if (has_no_meaning) continue;
+            inline for (@typeInfo(ast.LikeClause.Including).@"struct".field_names) |name| {
+                if (self.matchWord(name)) {
+                    @field(like.including, name) = is_included;
+                    break;
+                }
+            } else {
+                try self.addError(token, "expected ALL, COMMENTS, CONSTRAINTS, DEFAULTS, " ++
+                    "GENERATED, IDENTITY or INDEXES");
+                return error.ParseFailed;
+            }
+        }
     }
 
     fn parseColumnDef(self: *Parser) Error!ast.ColumnDef {
@@ -2866,9 +2907,10 @@ pub const Parser = struct {
             if_not_exists = true;
         }
 
-        const name = try self.expectIdentifier();
+        const has_name = if_not_exists or !self.check(.kw_on);
+        const name = if (has_name) try self.expectIdentifier() else "";
         _ = try self.expect(.kw_on);
-        const table = try self.expectRelation();
+        const table = try self.expectOnly();
         // PostgreSQL has it here. Behind the columns, it is Silica's own.
         const index_type = try self.parseIndexMethod();
         _ = try self.expect(.left_paren);
@@ -2972,9 +3014,12 @@ pub const Parser = struct {
 
     fn parseDrop(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_drop);
-        if (self.check(.kw_table)) return .{ .drop_table = try self.parseDropTable() };
-        if (self.check(.kw_view)) return .{ .drop_view = try self.parseDropView() };
-        if (self.check(.kw_index)) return .{ .drop_index = try self.parseDropIndex() };
+        if (self.match(.kw_table)) return .{ .drop_table = try self.parseDropped() };
+        if (self.match(.kw_view)) return .{ .drop_view = try self.parseDropped() };
+        if (self.match(.kw_index)) {
+            _ = self.matchWord("concurrently"); // Nobody else changes anything at the same time.
+            return .{ .drop_index = try self.parseDropped() };
+        }
         if (self.check(.kw_type)) return .{ .drop_type = try self.parseDropType() };
         if (self.check(.kw_domain)) return .{ .drop_domain = try self.parseDropDomain() };
         if (self.check(.kw_function)) return .{ .drop_function = try self.parseDropFunction() };
@@ -2993,35 +3038,50 @@ pub const Parser = struct {
     fn parseTruncate(self: *Parser) Error!ast.TruncateStmt {
         _ = try self.expect(.kw_truncate);
         _ = self.match(.kw_table); // optional TABLE keyword
-        const a = self.arena.allocator();
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        try names.append(a, try self.expectRelation());
-        while (self.match(.comma)) {
-            try names.append(a, try self.expectRelation());
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(self.alloc(), try self.expectOnly());
+            if (!self.match(.comma)) break;
         }
         const restarts = self.matchWords(&.{ "restart", "identity" });
         if (!restarts) _ = self.matchWords(&.{ "continue", "identity" });
-        return .{ .names = names.items, .restarts_identity = restarts };
+        return .{
+            .names = names.items,
+            .restarts_identity = restarts,
+            .cascade = self.matchCascade(),
+        };
     }
 
-    fn parseDropTable(self: *Parser) Error!ast.DropTableStmt {
-        _ = try self.expect(.kw_table);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
-        }
-        return .{ .if_exists = if_exists, .name = try self.expectName() };
+    /// The name of a table, maybe behind `ONLY`. That leaves out the tables that inherit from it,
+    /// and none does here.
+    fn expectOnly(self: *Parser) Error![]const u8 {
+        if (!self.checkWord("only") or self.checkAhead(.dot, 1)) return self.expectRelation();
+        _ = self.advance();
+        const has_parentheses = self.match(.left_paren);
+        const name = try self.expectRelation();
+        if (has_parentheses) _ = try self.expect(.right_paren);
+        return name;
     }
 
-    fn parseDropIndex(self: *Parser) Error!ast.DropIndexStmt {
-        _ = try self.expect(.kw_index);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
+    /// `CASCADE` or `RESTRICT`, which is the same as nothing.
+    fn matchCascade(self: *Parser) bool {
+        if (self.match(.kw_cascade)) return true;
+        _ = self.match(.kw_restrict);
+        return false;
+    }
+
+    fn parseDropped(self: *Parser) Error!ast.DropStmt {
+        const if_exists = try self.matchIfExists();
+        var names: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try names.append(self.alloc(), try self.expectName());
+            if (!self.match(.comma)) break;
         }
-        return .{ .if_exists = if_exists, .name = try self.expectName() };
+        return .{
+            .names = names.items,
+            .if_exists = if_exists,
+            .cascade = self.matchCascade(),
+        };
     }
 
     // ── ALTER ──────────────────────────
@@ -3032,9 +3092,106 @@ pub const Parser = struct {
         if (self.check(.kw_role)) return .{ .alter_role = try self.parseAlterRole() };
         if (self.check(.kw_table)) return try self.parseAlterTable();
         if (self.matchWord("sequence")) return self.parseAlterSequence();
-        const text = "expected TABLE, SEQUENCE, TRIGGER, or ROLE after ALTER";
+        if (self.match(.kw_index)) return self.parseAlterIndex();
+        if (self.match(.kw_view)) return self.parseNewOwner(.view);
+        if (self.match(.kw_function)) return self.parseNewOwner(.function);
+        if (self.match(.kw_type)) return self.parseNewOwner(.type);
+        if (self.match(.kw_domain)) return self.parseNewOwner(.domain);
+        if (self.matchWord("schema")) return self.parseNewOwner(.schema);
+        const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
+            "SCHEMA or ROLE after ALTER";
         try self.addError(self.peek(), text);
         return error.ParseFailed;
+    }
+
+    fn parseAlterIndex(self: *Parser) Error!ast.Stmt {
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectRelation();
+        if (self.matchOwner()) {
+            try self.expectOwner();
+            const kind: ast.AlterOwnerStmt.Kind = .index;
+            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+        }
+        _ = try self.expect(.kw_rename);
+        _ = try self.expect(.kw_to);
+        const new_name = try self.expectIdentifier();
+        return .{ .alter_index = .{ .name = name, .if_exists = if_exists, .new_name = new_name } };
+    }
+
+    /// The only thing that can change about most objects is their owner.
+    fn parseNewOwner(self: *Parser, kind: ast.AlterOwnerStmt.Kind) Error!ast.Stmt {
+        const if_exists = try self.matchIfExists();
+        const name = try self.expectName();
+        if (kind == .function and self.check(.left_paren)) try self.skipParentheses();
+        if (!self.matchOwner()) {
+            try self.addError(self.peek(), "expected OWNER TO");
+            return error.ParseFailed;
+        }
+        try self.expectOwner();
+        return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+    }
+
+    fn matchOwner(self: *Parser) bool {
+        return self.matchWords(&.{ "owner", "to" });
+    }
+
+    /// The name of a role, or CURRENT_USER and its like. It does not have to be there, because
+    /// nothing is done with it.
+    fn expectOwner(self: *Parser) Error!void {
+        for ([_][]const u8{ "current_user", "current_role", "session_user" }) |word| {
+            if (self.matchWord(word)) return;
+        }
+        _ = try self.expectIdentifier();
+    }
+
+    /// From one parenthesis to the one that closes it.
+    fn skipParentheses(self: *Parser) Error!void {
+        _ = try self.expect(.left_paren);
+        var depth: usize = 1;
+        while (depth > 0) switch (self.advance().type) {
+            .left_paren => depth += 1,
+            .right_paren => depth -= 1,
+            .eof => {
+                try self.addError(self.peek(), "a parenthesis is not closed");
+                return error.ParseFailed;
+            },
+            else => {},
+        };
+    }
+
+    fn parseComment(self: *Parser) Error!ast.Stmt {
+        _ = try self.expect(.kw_on);
+        const token = self.peek();
+        const kind: ast.CommentStmt.Kind = if (self.match(.kw_table))
+            .table
+        else if (self.match(.kw_column))
+            .column
+        else if (self.match(.kw_view))
+            .view
+        else if (self.match(.kw_index))
+            .index
+        else if (self.matchWord("sequence"))
+            .sequence
+        else if (self.matchWord("schema"))
+            .schema
+        else {
+            const text = "only a table, column, view, index or sequence can have a comment";
+            return self.refuse(token, not_supported, text, .{});
+        };
+        var comment: ast.CommentStmt = .{ .kind = kind, .name = "", .text = null };
+        if (kind == .column) {
+            const owner = try self.parseColumnPlace();
+            comment.name = owner.table;
+            comment.column = owner.column;
+        } else {
+            comment.name = try self.expectRelation();
+        }
+        _ = try self.expect(.kw_is);
+        if (!self.match(.kw_null)) {
+            const literal = try self.expect(.string_literal);
+            comment.text = try self.stringText(literal);
+        }
+        return .{ .comment = comment };
     }
 
     // ── SEQUENCE ─────────────────────────
@@ -3065,6 +3222,11 @@ pub const Parser = struct {
                 .change = .{ .rename_to = try self.expectIdentifier() },
             } };
         }
+        if (self.matchOwner()) {
+            try self.expectOwner();
+            const kind: ast.AlterOwnerStmt.Kind = .sequence;
+            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
+        }
         const token = self.peek();
         const options = try self.parseSequenceOptions(.alter);
         if (std.meta.eql(options, .{})) {
@@ -3085,12 +3247,10 @@ pub const Parser = struct {
             try names.append(self.alloc(), try self.expectRelation());
             if (!self.match(.comma)) break;
         }
-        const cascade = self.match(.kw_cascade);
-        if (!cascade) _ = self.match(.kw_restrict);
         return .{ .drop_sequence = .{
             .names = names.items,
             .if_exists = if_exists,
-            .cascade = cascade,
+            .cascade = self.matchCascade(),
         } };
     }
 
@@ -3199,19 +3359,26 @@ pub const Parser = struct {
     /// `table.column`, or NONE.
     fn parseSequenceOwner(self: *Parser) Error!ast.SequenceOptions.Owner {
         const token = self.peek();
-        const first = try self.expectIdentifier();
-        if (!self.match(.dot)) {
-            if (token.type != .quoted_identifier and std.mem.eql(u8, first, "none")) return .none;
+        if (!self.checkAhead(.dot, 1)) {
+            if (self.matchWord("none")) return .none;
             const text = "invalid OWNED BY option, it takes table.column or NONE";
             return self.refuse(token, "42601", text, .{});
         }
+        return .{ .column = try self.parseColumnPlace() };
+    }
+
+    /// `table.column` or `public.table.column`.
+    fn parseColumnPlace(self: *Parser) Error!ast.SequenceOwner {
+        const token = self.peek();
+        const first = try self.expectIdentifier();
+        _ = try self.expect(.dot);
         const second = try self.expectIdentifier();
-        if (!self.match(.dot)) return .{ .column = .{ .table = first, .column = second } };
+        if (!self.match(.dot)) return .{ .table = first, .column = second };
         if (!std.mem.eql(u8, first, public_schema)) {
             const text = "relation \"{s}.{s}\" does not exist";
             return self.refuse(token, "42P01", text, .{ first, second });
         }
-        return .{ .column = .{ .table = second, .column = try self.expectIdentifier() } };
+        return .{ .table = second, .column = try self.expectIdentifier() };
     }
 
     fn parseAlterTrigger(self: *Parser) Error!ast.AlterTriggerStmt {
@@ -3684,14 +3851,19 @@ pub const Parser = struct {
     fn parseAlterTable(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_table);
         const if_exists = try self.matchIfExists();
-        _ = self.matchWord("only"); // No table inherits from another one.
-        const table_name = try self.expectRelation();
+        const table_name = try self.expectOnly();
         var actions: std.ArrayList(ast.AlterTableAction) = .empty;
         if (self.match(.kw_rename)) {
             try actions.append(self.alloc(), try self.parseRename());
         } else while (true) {
             try actions.append(self.alloc(), try self.parseAlterTableAction());
             if (!self.match(.comma)) break;
+        }
+        // That can be a view or a sequence.
+        if (actions.items.len == 1 and actions.items[0] == .owner) {
+            const kind: ast.AlterOwnerStmt.Kind = .table;
+            const name = table_name;
+            return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
         }
         return .{ .alter_table = .{
             .table_name = table_name,
@@ -3727,6 +3899,10 @@ pub const Parser = struct {
         if (self.matchWord("validate")) {
             _ = try self.expect(.kw_constraint);
             return .{ .validate_constraint = try self.expectIdentifier() };
+        }
+        if (self.matchOwner()) {
+            try self.expectOwner();
+            return .owner;
         }
         const token = self.peek();
         const change: ast.RowSecurity = if (self.match(.kw_enable))
@@ -3939,16 +4115,6 @@ pub const Parser = struct {
             .column_names = column_names.toOwnedSlice(a) catch return error.OutOfMemory,
             .check_option = check_option,
         };
-    }
-
-    fn parseDropView(self: *Parser) Error!ast.DropViewStmt {
-        _ = try self.expect(.kw_view);
-        var if_exists = false;
-        if (self.match(.kw_if)) {
-            _ = try self.expect(.kw_exists);
-            if_exists = true;
-        }
-        return .{ .if_exists = if_exists, .name = try self.expectName() };
     }
 
     // ── CREATE TYPE / DROP TYPE ────────────────────
@@ -6163,7 +6329,7 @@ test "parse CREATE TABLE with FOREIGN KEY" {
 test "parse DROP TABLE" {
     var r = try testParseWithArena("DROP TABLE users");
     defer r.deinit();
-    try std.testing.expectEqualStrings("users", r.stmt.drop_table.name);
+    try std.testing.expectEqualStrings("users", r.stmt.drop_table.names[0]);
     try std.testing.expect(!r.stmt.drop_table.if_exists);
 }
 
@@ -6176,7 +6342,7 @@ test "parse DROP TABLE IF EXISTS" {
 test "parse DROP INDEX" {
     var r = try testParseWithArena("DROP INDEX idx_name");
     defer r.deinit();
-    try std.testing.expectEqualStrings("idx_name", r.stmt.drop_index.name);
+    try std.testing.expectEqualStrings("idx_name", r.stmt.drop_index.names[0]);
 }
 
 // ── CREATE INDEX tests ───────────────────────
@@ -6977,7 +7143,7 @@ test "parse DROP VIEW" {
     var r = try testParseWithArena("DROP VIEW my_view");
     defer r.deinit();
     const dv = r.stmt.drop_view;
-    try std.testing.expectEqualStrings("my_view", dv.name);
+    try std.testing.expectEqualStrings("my_view", dv.names[0]);
     try std.testing.expect(!dv.if_exists);
 }
 
@@ -6985,7 +7151,7 @@ test "parse DROP VIEW IF EXISTS" {
     var r = try testParseWithArena("DROP VIEW IF EXISTS my_view");
     defer r.deinit();
     const dv = r.stmt.drop_view;
-    try std.testing.expectEqualStrings("my_view", dv.name);
+    try std.testing.expectEqualStrings("my_view", dv.names[0]);
     try std.testing.expect(dv.if_exists);
 }
 

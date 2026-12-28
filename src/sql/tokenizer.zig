@@ -126,7 +126,8 @@ pub fn isPlainName(name: []const u8) bool {
         'a'...'z', '0'...'9', '_' => {},
         else => return false,
     };
-    return !isKeyword(name);
+    // The only word that means something where a table can stand.
+    return !isKeyword(name) and !std.mem.eql(u8, name, "only");
 }
 
 /// Whether PostgreSQL reads a name without quotes in other letters.

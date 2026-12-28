@@ -1,0 +1,450 @@
+//! What a statement does to a table, a view, an index or a sequence as a whole: DROP with what
+//! depends on it, a new name for an index, OWNER TO, TRUNCATE ... CASCADE and COMMENT ON. The four
+//! share their names.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const catalog = @import("catalog.zig");
+const constraint_mod = @import("constraint.zig");
+const Database = @import("engine.zig").Database;
+const EngineError = @import("engine.zig").EngineError;
+const foreign_key = @import("foreign_key.zig");
+const hasName = foreign_key.hasTable;
+const sequence = @import("sequence.zig");
+const with_query = @import("with_query.zig");
+
+pub const Kind = enum { table, view, index, sequence };
+
+/// Null if nothing has the name.
+pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
+    if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) return .table;
+    if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return .view;
+    if (try db.findNamedIndex(name)) |found| {
+        found.table.deinit(db.allocator);
+        return .index;
+    }
+    return if (try sequence.exists(db, name)) .sequence else null;
+}
+
+fn checkKind(db: *Database, name: []const u8, wanted: Kind, found: Kind) EngineError!void {
+    if (found == wanted) return;
+    const article = if (wanted == .index) "an" else "a";
+    return db.refuse("42809", name, "\"{s}\" is not {s} {t}", .{ name, article, wanted });
+}
+
+/// The object that a statement other than DROP names.
+fn checkNamed(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
+    const found = try kindOf(db, name) orelse return notFound(db, name);
+    try checkKind(db, name, wanted, found);
+}
+
+fn notFound(db: *Database, name: []const u8) EngineError {
+    return db.fail(EngineError.TableNotFound, name, "relation \"{s}\" does not exist", .{name});
+}
+
+/// The object that DROP names, or null if the statement can do without it.
+fn dropped(
+    db: *Database,
+    name: []const u8,
+    wanted: Kind,
+    if_exists: bool,
+) EngineError!?Kind {
+    const found = try kindOf(db, name) orelse {
+        if (if_exists) return null;
+        const text = "{t} \"{s}\" does not exist";
+        const args = .{ wanted, name };
+        return if (wanted == .index)
+            db.fail(EngineError.IndexNotFound, name, text, args)
+        else
+            db.fail(EngineError.TableNotFound, name, text, args);
+    };
+    checkKind(db, name, wanted, found) catch |err| {
+        db.detail.suggest("Use DROP {s} to remove {s} {t}.", .{
+            switch (found) {
+                .table => "TABLE",
+                .view => "VIEW",
+                .index => "INDEX",
+                .sequence => "SEQUENCE",
+            },
+            if (found == .index) "an" else "a",
+            found,
+        });
+        return err;
+    };
+    return found;
+}
+
+// ── DROP ──
+
+/// DROP TABLE and DROP VIEW
+pub fn drop(
+    db: *Database,
+    arena: *ast.AstArena,
+    kind: Kind,
+    stmt: *const ast.DropStmt,
+) EngineError!void {
+    var going: Going = .{ .db = db, .arena = arena };
+    for (stmt.names) |name| {
+        _ = try dropped(db, name, kind, stmt.if_exists) orelse continue;
+        _ = try going.add(if (kind == .table) &going.tables else &going.views, name);
+    }
+    try going.addDependents();
+    const reasons = going.reasons.items;
+    if (reasons.len > 0 and !stmt.cascade) return going.refuse(kind, stmt);
+    try going.drop(stmt.cascade);
+}
+
+/// The tables and views that a DROP removes, with the foreign keys of tables that stay.
+const Going = struct {
+    db: *Database,
+    arena: *ast.AstArena,
+    tables: std.ArrayList([]const u8) = .empty,
+    views: std.ArrayList([]const u8) = .empty,
+    foreign_keys: std.ArrayList(foreign_key.Needing) = .empty,
+    /// Why each of them goes that the statement does not name.
+    reasons: std.ArrayList([]const u8) = .empty,
+
+    /// False if it is there already.
+    fn add(
+        self: *Going,
+        names: *std.ArrayList([]const u8),
+        name: []const u8,
+    ) Allocator.Error!bool {
+        if (hasName(names.items, name)) return false;
+        try names.append(self.arena.allocator(), name);
+        return true;
+    }
+
+    fn addReason(self: *Going, comptime format: []const u8, args: anytype) Allocator.Error!void {
+        const gpa = self.arena.allocator();
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, format, args));
+    }
+
+    fn addDependents(self: *Going) EngineError!void {
+        const all_views = try viewsOf(self.db, self.arena);
+        // Only views depend on what is found here, and nothing else depends on a foreign key.
+        for (self.tables.items) |name| try self.addForeignKeys(name);
+        for (self.tables.items) |name| try self.addReaders(all_views, .table, name);
+        const named_count = self.views.items.len;
+        for (0..named_count) |i| try self.addReaders(all_views, .view, self.views.items[i]);
+    }
+
+    fn addForeignKeys(self: *Going, name: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        const table = self.db.catalog.getTable(name) catch |err| switch (err) {
+            // A damaged table can go too, although nobody knows what names it.
+            error.InvalidSchemaData => return,
+            else => return Database.catalogError(err),
+        };
+        defer table.deinit(self.db.allocator);
+        for (try foreign_key.namingOf(self.db, gpa, &table, null)) |other| {
+            if (hasName(self.tables.items, other.table)) continue;
+            try self.foreign_keys.append(gpa, other);
+            const text = "constraint {s} on table {s} depends on table {s}";
+            try self.addReason(text, .{ other.constraint, other.table, name });
+        }
+    }
+
+    /// Adds the views that read `name`, and the ones that read those.
+    fn addReaders(
+        self: *Going,
+        all_views: []const View,
+        kind: Kind,
+        name: []const u8,
+    ) EngineError!void {
+        for (all_views) |*view| {
+            if (!with_query.readsTable(view.query, name)) continue;
+            if (!try self.add(&self.views, view.name)) continue;
+            try self.addReason("view {s} depends on {t} {s}", .{ view.name, kind, name });
+            try self.addReaders(all_views, .view, view.name);
+        }
+    }
+
+    fn refuse(self: *Going, kind: Kind, stmt: *const ast.DropStmt) EngineError {
+        const db = self.db;
+        const name = stmt.names[0];
+        const err = EngineError.DependentObjects;
+        const refused = if (stmt.names.len == 1)
+            db.fail(err, name, "cannot drop {t} {s}" ++ others_depend ++ "it", .{ kind, name })
+        else
+            db.fail(err, "", "cannot drop desired object(s)" ++ others_depend ++ "them", .{});
+        try explain(db, self.arena.allocator(), self.reasons.items);
+        return refused;
+    }
+
+    fn drop(self: *Going, cascade: bool) EngineError!void {
+        const db = self.db;
+        const gpa = self.arena.allocator();
+        try constraint_mod.dropAll(db, gpa, self.foreign_keys.items);
+        for (self.tables.items) |name| {
+            const table = db.catalog.getTable(name) catch |err| switch (err) {
+                error.InvalidSchemaData => continue,
+                else => return Database.catalogError(err),
+            };
+            defer table.deinit(db.allocator);
+            try foreign_key.forget(db, gpa, &table, &.{});
+        }
+        try sequence.dropOf(db, gpa, self.tables.items, null, cascade);
+        for (self.views.items) |name| {
+            db.catalog.dropView(name) catch |err| return Database.catalogError(err);
+        }
+        for (self.tables.items) |name| {
+            db.catalog.dropTable(name, false) catch |err| return Database.catalogError(err);
+        }
+    }
+};
+
+const View = struct { name: []const u8, query: *const ast.SelectStmt };
+
+/// The views whose queries can be read. A view that is damaged depends on nothing.
+fn viewsOf(db: *Database, arena: *ast.AstArena) EngineError![]const View {
+    const gpa = arena.allocator();
+    const names = db.catalog.listViews(gpa) catch |err| return Database.catalogError(err);
+    var views: std.ArrayList(View) = .empty;
+    for (names) |name| {
+        const query = db.catalog.viewQuery(arena, name) catch |err| switch (err) {
+            error.InvalidSchemaData => null,
+            else => return Database.catalogError(err),
+        };
+        if (query == null) continue;
+        try views.append(gpa, .{ .name = name, .query = query.? });
+    }
+    return views.items;
+}
+
+const others_depend = " because other objects depend on ";
+
+/// Refuses to drop a part of a table that foreign keys need. `name` is the one in the statement,
+/// `what` says what it names, and `needed` is what the foreign keys depend on.
+pub fn refusePart(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+    what: []const u8,
+    needed: []const u8,
+    others: []const foreign_key.Needing,
+) EngineError {
+    const err = db.fail(
+        EngineError.DependentObjects,
+        name,
+        "cannot drop {s}" ++ others_depend ++ "it",
+        .{what},
+    );
+    const reasons = try arena.alloc([]const u8, others.len);
+    const text = "constraint {s} on table {s} depends on {s}";
+    for (reasons, others) |*reason, other| {
+        const args = .{ other.constraint, other.table, needed };
+        reason.* = try std.fmt.allocPrint(arena, text, args);
+    }
+    try explain(db, arena, reasons);
+    return err;
+}
+
+/// Says in the failure what depends on the object, a line for each.
+fn explain(db: *Database, arena: Allocator, reasons: []const []const u8) Allocator.Error!void {
+    // A failure has not much room.
+    const len_max = 600;
+    var text: std.ArrayList(u8) = .empty;
+    for (reasons, 0..) |reason, i| {
+        if (i > 0) try text.append(arena, '\n');
+        if (text.items.len + reason.len > len_max) {
+            try text.print(arena, "and {d} other objects", .{reasons.len - i});
+            break;
+        }
+        try text.appendSlice(arena, reason);
+    }
+    db.detail.explain("{s}", .{text.items});
+    db.detail.suggest("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+}
+
+pub fn dropIndexes(db: *Database, arena: Allocator, stmt: *const ast.DropStmt) EngineError!void {
+    for (stmt.names, 0..) |name, i| {
+        if (hasName(stmt.names[0..i], name)) continue;
+        _ = try dropped(db, name, .index, stmt.if_exists) orelse continue;
+        try dropIndex(db, arena, name, stmt.cascade);
+    }
+}
+
+fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) EngineError!void {
+    const found = (try db.findNamedIndex(name)).?;
+    const table = &found.table;
+    defer table.deinit(db.allocator);
+    const index = &table.indexes[found.place];
+    if (table.isOfConstraint(index)) {
+        const text = "cannot drop index {s} because constraint {s} on table {s} requires it";
+        const err = db.refuse("2BP01", name, text, .{ name, name, table.name });
+        const hint = "You can drop constraint {s} on table {s} instead.";
+        db.detail.suggest(hint, .{ name, table.name });
+        return err;
+    }
+    var altered = table.*;
+    altered.indexes = try std.mem.concat(arena, catalog.IndexInfo, &.{
+        table.indexes[0..found.place],
+        table.indexes[found.place + 1 ..],
+    });
+    const needing = try foreign_key.needing(db, arena, &altered);
+    if (needing.len > 0) {
+        const what = try std.fmt.allocPrint(arena, "index {s}", .{name});
+        if (!cascade) return refusePart(db, arena, name, what, what, needing);
+        try constraint_mod.dropAll(db, arena, needing);
+        // The table can name itself.
+        return dropIndex(db, arena, name, cascade);
+    }
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// The name of an index that has none in its statement.
+pub fn nameForIndex(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.CreateIndexStmt,
+) EngineError![]const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stmt.columns) |*item| {
+        if (item.expr.* == .column_ref) try names.append(arena, item.expr.column_ref.name);
+    }
+    try names.appendSlice(arena, stmt.included_columns);
+    return madeIndexName(db, arena, stmt.table, names.items);
+}
+
+/// The name that PostgreSQL makes for an index of these columns, such as `orders_day_idx`.
+pub fn madeIndexName(
+    db: *Database,
+    arena: Allocator,
+    table: []const u8,
+    columns: []const []const u8,
+) EngineError![]const u8 {
+    const middle = try std.mem.join(arena, "_", columns);
+    var number: usize = 0;
+    while (true) : (number += 1) {
+        const name = try constraint_mod.joinedName(arena, table, middle, "idx", number);
+        if (try kindOf(db, name) == null) return name;
+    }
+}
+
+// ── TRUNCATE ──
+
+/// The tables of the statement, and with CASCADE the ones whose foreign keys name them.
+pub fn truncated(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.TruncateStmt,
+) EngineError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (stmt.names) |name| {
+        if (!hasName(names.items, name)) try names.append(arena, name);
+    }
+    if (!stmt.cascade) return names.items;
+    var next: usize = 0;
+    while (next < names.items.len) : (next += 1) {
+        const table = try db.openTable(names.items[next]);
+        defer table.deinit(db.allocator);
+        for (table.children) |child| {
+            if (hasName(names.items, child)) continue;
+            try names.append(arena, try arena.dupe(u8, child));
+        }
+    }
+    return names.items;
+}
+
+// ── ALTER ──
+
+/// ALTER INDEX ... RENAME TO
+pub fn renameIndex(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.AlterIndexStmt,
+) EngineError!void {
+    if (stmt.if_exists and try kindOf(db, stmt.name) == null) return;
+    try checkNamed(db, stmt.name, .index);
+    const found = (try db.findNamedIndex(stmt.name)).?;
+    const table = &found.table;
+    defer table.deinit(db.allocator);
+    // The one in the statement can have other letters.
+    const old_name = table.indexes[found.place].index_name;
+    // A constraint has the name of its index.
+    if (table.isOfConstraint(&table.indexes[found.place])) {
+        const names: ast.NewName = .{ .old_name = old_name, .new_name = stmt.new_name };
+        return constraint_mod.rename(db, arena, table, &names);
+    }
+    if (try kindOf(db, stmt.new_name) != null) return db.tableExists(stmt.new_name);
+    db.catalog.moveComment(old_name, stmt.new_name) catch |err|
+        return Database.catalogError(err);
+    const indexes = try arena.dupe(catalog.IndexInfo, table.indexes);
+    indexes[found.place].index_name = stmt.new_name;
+    var altered = table.*;
+    altered.indexes = indexes;
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+}
+
+/// ALTER ... OWNER TO. Everybody can do everything here, so an owner would mean nothing. The
+/// statement only has to name something that is there, so that a dump of PostgreSQL can be read.
+pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!void {
+    const name = stmt.name;
+    const wanted: Kind = switch (stmt.kind) {
+        .table => .table,
+        .view => .view,
+        .index => .index,
+        .sequence => .sequence,
+        .schema => return if (!std.mem.eql(u8, name, "public")) {
+            return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
+        },
+        .function, .type, .domain => {
+            const is_there = switch (stmt.kind) {
+                .function => db.catalog.functionExists(name),
+                .domain => db.catalog.domainExists(name),
+                else => db.catalog.enumTypeExists(name),
+            } catch |err| return Database.catalogError(err);
+            if (is_there or stmt.if_exists) return;
+            const code = if (stmt.kind == .function) "42883" else "42704";
+            return db.failAs(
+                code,
+                EngineError.TableNotFound,
+                name,
+                "{s} \"{s}\" does not exist",
+                .{ if (stmt.kind == .function) "function" else "type", name },
+            );
+        },
+    };
+    const found = try kindOf(db, name);
+    if (found == null and stmt.if_exists) return;
+    // ALTER TABLE is for all of them.
+    try checkNamed(db, name, if (wanted == .table) found orelse .table else wanted);
+}
+
+// ── COMMENT ON ──
+
+pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {
+    const name = stmt.name;
+    const text = stmt.text orelse "";
+    const wanted: Kind = switch (stmt.kind) {
+        .schema => return if (!std.mem.eql(u8, name, "public")) {
+            return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
+        },
+        .column => return commentOnColumn(db, name, stmt.column, text),
+        .table => .table,
+        .view => .view,
+        .index => .index,
+        .sequence => .sequence,
+    };
+    try checkNamed(db, name, wanted);
+    const index = if (wanted == .index) try db.findNamedIndex(name) else null;
+    defer if (index) |found| found.table.deinit(db.allocator);
+    const own_name = if (index) |found| found.table.indexes[found.place].index_name else name;
+    db.catalog.setComment(own_name, "", text) catch |err| return Database.catalogError(err);
+}
+
+fn commentOnColumn(
+    db: *Database,
+    name: []const u8,
+    column: []const u8,
+    text: []const u8,
+) EngineError!void {
+    const table = try db.openTable(name);
+    defer table.deinit(db.allocator);
+    const place = table.columnIndex(column) orelse return db.noColumn(name, column);
+    db.catalog.setComment(name, table.columns[place].name, text) catch |err|
+        return Database.catalogError(err);
+}

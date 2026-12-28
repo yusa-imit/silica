@@ -488,6 +488,7 @@ pub const Analyzer = struct {
             .copy => {}, // COPY needs no semantic analysis
             .truncate => {}, // TRUNCATE needs no semantic analysis
             .create_sequence, .alter_sequence, .drop_sequence => {}, // See `sequence.zig`.
+            .alter_index, .alter_owner, .comment => {}, // See `relation.zig`.
         }
     }
 
@@ -1016,7 +1017,7 @@ pub const Analyzer = struct {
     }
 
     /// A new row has a value for each column that is named. Without names, the columns that fill
-    /// themselves can be left out, or if there are none, the last ones.
+    /// themselves can be left out, or if none of these comes before the last value, all behind it.
     fn checkValueCount(
         self: *Analyzer,
         table: *const TableInfo,
@@ -1031,11 +1032,13 @@ pub const Analyzer = struct {
                 return self.addError(.column_count_mismatch, text, .{ table.name, wanted, count });
             }
             var own_count: usize = 0;
-            for (table.columns) |column| {
+            var plain_count: usize = wanted;
+            for (table.columns, 0..) |column, place| {
                 const fills_itself = column.isSerial() or column.flags.is_generated;
                 own_count += @intFromBool(!fills_itself);
+                if (fills_itself) plain_count = @min(plain_count, place);
             }
-            if (count == own_count or own_count == wanted) return;
+            if (count == own_count or count <= plain_count) return;
         }
         const text = "a new row needs {d} values, not {d}";
         self.addError(.column_count_mismatch, text, .{ wanted, count });
@@ -1195,10 +1198,9 @@ pub const Analyzer = struct {
         }
     }
 
-    fn analyzeDropTable(self: *Analyzer, stmt: *const ast.DropTableStmt) void {
-        if (!stmt.if_exists and !self.schema.tableExists(stmt.name)) {
-            self.noteMissingTable(stmt.name);
-        }
+    fn analyzeDropTable(self: *Analyzer, stmt: *const ast.DropStmt) void {
+        if (stmt.if_exists) return;
+        for (stmt.names) |name| if (!self.schema.tableExists(name)) self.noteMissingTable(name);
     }
 
     fn analyzeCreateIndex(self: *Analyzer, stmt: *const ast.CreateIndexStmt) void {

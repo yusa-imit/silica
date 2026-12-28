@@ -67,6 +67,15 @@ test "a new row can leave out the last columns" {
     // The column that fills itself can be left out here, so one value could mean two columns
     try session.expect("SELECT * FROM s", "1|1|2");
     try session.expectError(error.AnalysisError, "INSERT INTO s VALUES (1)");
+    // Behind the values, there is no question.
+    try session.run("CREATE TABLE g (a INTEGER, b INTEGER DEFAULT 5, id SERIAL, c INTEGER, " ++
+        "twice INTEGER GENERATED ALWAYS AS (a * 2) STORED)");
+    try session.run("INSERT INTO g VALUES (1)");
+    try session.run("INSERT INTO g SELECT 2, 6");
+    try session.run("INSERT INTO g VALUES (3, 7, 9)");
+    try session.expectError(error.AnalysisError, "INSERT INTO g VALUES (3, 7, 9, 9, 9, 9)");
+    const rows = "1|5|1|NULL|2;2|6|2|NULL|4;3|7|3|9|6";
+    try session.expect("SELECT * FROM g ORDER BY a", rows);
 }
 
 test "the rows of a SELECT become values of the columns" {

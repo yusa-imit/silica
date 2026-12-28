@@ -1136,13 +1136,13 @@ fn printStmtInfo(writer: anytype, stmt: silica.ast.Stmt) void {
             ) catch {};
         },
         .drop_table => |s| {
-            writer.print("Parsed: DROP TABLE {s}\n", .{s.name}) catch {};
+            writer.print("Parsed: DROP TABLE {s}\n", .{s.names[0]}) catch {};
         },
         .create_index => |s| {
             writer.print("Parsed: CREATE INDEX {s} ON {s}\n", .{ s.name, s.table }) catch {};
         },
         .drop_index => |s| {
-            writer.print("Parsed: DROP INDEX {s}\n", .{s.name}) catch {};
+            writer.print("Parsed: DROP INDEX {s}\n", .{s.names[0]}) catch {};
         },
         .transaction => |t| {
             switch (t) {
@@ -1181,7 +1181,7 @@ fn printStmtInfoObjects(writer: anytype, stmt: silica.ast.Stmt) void {
             writer.print("Parsed: CREATE VIEW {s}\n", .{v.name}) catch {};
         },
         .drop_view => |v| {
-            writer.print("Parsed: DROP VIEW {s}\n", .{v.name}) catch {};
+            writer.print("Parsed: DROP VIEW {s}\n", .{v.names[0]}) catch {};
         },
         .create_type => |t| {
             writer.print(
@@ -4339,7 +4339,7 @@ test "printStmtInfo formats statement types" {
     {
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        printStmtInfo(&w, .{ .drop_table = .{ .name = "test" } });
+        printStmtInfo(&w, .{ .drop_table = .{ .names = &.{"test"} } });
         const output = w.buffered();
         try std.testing.expect(std.mem.find(u8, output, "DROP TABLE test") != null);
     }

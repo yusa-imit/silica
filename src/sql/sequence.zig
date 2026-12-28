@@ -23,6 +23,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
+const foreign_key = @import("foreign_key.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
 const Options = ast.SequenceOptions;
@@ -143,6 +144,7 @@ fn store(db: *Database, name: []const u8, sequence: *const Sequence) EngineError
 
 fn remove(db: *Database, name: []const u8, sequence: *const Sequence) EngineError!void {
     db.catalog.removeEntry(.sequence, name) catch |err| return Database.catalogError(err);
+    db.catalog.setComment(name, "", "") catch |err| return Database.catalogError(err);
     db.sequences.forget(sequence.id);
 }
 
@@ -245,6 +247,16 @@ fn ofColumn(
     const found = try peek(db, gpa, table, column);
     if (db.pages.is_writing) try giveName(db, table, column, found.name, &found.sequence);
     return found;
+}
+
+/// The name of the sequence that a column takes its numbers from.
+pub fn nameOf(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    column: *const ColumnInfo,
+) EngineError![]const u8 {
+    return (try ofColumn(db, gpa, table, column)).name;
 }
 
 /// As `ofColumn`, but it changes nothing.
@@ -531,6 +543,7 @@ fn rename(
         },
     };
     db.catalog.removeEntry(.sequence, found.name) catch |err| return Database.catalogError(err);
+    db.catalog.moveComment(found.name, new_name) catch |err| return Database.catalogError(err);
     try storeAltered(db, new_name, &found.sequence);
 }
 
@@ -715,22 +728,22 @@ pub fn addToColumn(
     return .{ .identity = if (identity) |own| own.kind else null, .sequence = name };
 }
 
-/// Drops the sequences that go with a table, or with one of its columns.
+/// Drops the sequences that go with some tables, or with a column of one.
 pub fn dropOf(
     db: *Database,
     arena: Allocator,
-    table: []const u8,
+    tables: []const []const u8,
     /// Null for all.
     column: ?[]const u8,
     cascade: bool,
 ) EngineError!void {
     for (try list(db, arena)) |*found| {
         const owner = found.sequence.owner orelse continue;
-        if (!std.mem.eql(u8, owner.table, table)) continue;
+        if (!foreign_key.hasTable(tables, owner.table)) continue;
         if (column) |only| if (!std.ascii.eqlIgnoreCase(owner.column, only)) continue;
         var others: std.ArrayList(User) = .empty;
         for (try usersOf(db, arena, found.name)) |user| {
-            const goes_too = std.mem.eql(u8, user.table, table) and
+            const goes_too = foreign_key.hasTable(tables, user.table) and
                 (column == null or std.ascii.eqlIgnoreCase(user.column, column.?));
             if (!goes_too) try others.append(arena, user);
         }
@@ -738,9 +751,9 @@ pub fn dropOf(
             if (!cascade) {
                 const kind = if (column == null) "table" else "column";
                 const what = if (column) |name|
-                    try std.fmt.allocPrint(arena, "{s} of table {s}", .{ name, table })
+                    try std.fmt.allocPrint(arena, "{s} of table {s}", .{ name, owner.table })
                 else
-                    table;
+                    owner.table;
                 return neededByDefault(db, kind, what, found.name, others.items);
             }
             for (others.items) |user| try dropDefault(db, user);

@@ -32,6 +32,7 @@ follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what 
 CREATE TABLE table_name (
     column_name data_type [constraints],
     ...
+    [LIKE other_table [{INCLUDING | EXCLUDING} what] ...]
     [table_constraints]
 );
 ```
@@ -97,6 +98,15 @@ An action looks for the rows that name a row. Make an index on the columns of a 
 table is large: there is none by itself, and without one, each deleted row costs a look at the whole
 table.
 
+**The columns of another table:**
+
+`LIKE other_table` stands for the columns of a table or a view, with their types and NOT NULL. What else
+comes with them is a choice: `INCLUDING DEFAULTS`, `GENERATED`, `IDENTITY`, `CONSTRAINTS`, which are the
+CHECKs, `INDEXES`, which are the PRIMARY KEY and UNIQUE too, `COMMENTS`, or `ALL` of them.
+`INCLUDING ALL EXCLUDING INDEXES` leaves some out. Foreign keys never come with it. The two tables have
+nothing to do with each other after that, but for the numbers of a SERIAL column: with its DEFAULT, both
+take them from the same sequence. An identity column gets a sequence of its own.
+
 **Examples:**
 ```sql
 CREATE TABLE users (
@@ -115,6 +125,8 @@ CREATE TABLE posts (
     status TEXT DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'archived')),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE TABLE old_posts (LIKE posts INCLUDING ALL, archived_at TIMESTAMP);
 ```
 
 ### ALTER TABLE
@@ -149,8 +161,8 @@ their order in the statement: first what goes, then new types, new columns, NOT 
 other constraints and defaults. So a constraint can be about a column that comes behind it.
 
 `ADD COLUMN` with a constraint or a DEFAULT, `DROP COLUMN` and most new types write all rows again. A
-column that a foreign key names cannot be dropped. If a column of a foreign key goes, the foreign key
-goes with it.
+column that a foreign key names can be dropped only with `CASCADE`, and the foreign key goes with it. If a
+column of a foreign key itself goes, so does the foreign key.
 
 `TYPE` makes the values as an INSERT into the new column would: an INTEGER becomes a NUMERIC or a TEXT.
 A TEXT does not become an INTEGER by itself, so that needs `USING column_name::INTEGER`. The expression
@@ -214,17 +226,43 @@ ALTER SEQUENCE invoice_numbers RESTART WITH 2000;
 ### DROP TABLE
 
 ```text
-DROP TABLE [IF EXISTS] table_name;
+DROP TABLE [IF EXISTS] table_name [, ...] [CASCADE | RESTRICT];
+TRUNCATE [TABLE] table_name [, ...] [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT];
 ```
 
-It is an error if another table has a foreign key to this one. The same goes for `TRUNCATE`, unless it
-names both tables, and for the unique index that a foreign key needs.
+`DROP TABLE` is an error if another table has a foreign key to this one, or if a view reads it, unless the
+statement names those tables too. The error says what they are. `CASCADE` drops these foreign keys and
+views, and the views on the views. All that the statement names is dropped, or nothing.
+
+`TRUNCATE` removes all rows. It is an error for a table that others have a foreign key to, whatever their
+rows are, unless the statement names them too. `CASCADE` empties them as well.
 
 **Examples:**
 ```sql
 DROP TABLE temp_data;
-DROP TABLE IF EXISTS old_table;
+DROP TABLE IF EXISTS old_table, older_table CASCADE;
+TRUNCATE users, posts RESTART IDENTITY;
 ```
+
+### COMMENT ON
+
+```text
+COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE } name IS { 'text' | NULL };
+COMMENT ON COLUMN table_name.column_name IS { 'text' | NULL };
+```
+
+The comment stays with the object when that gets another name, and goes with it. `.dump` writes it. Nothing
+else reads it yet.
+
+### Statements of a Dump of PostgreSQL
+
+`pg_dump` writes some statements that mean nothing here. They are taken, and change nothing:
+
+- `ALTER TABLE users OWNER TO someone`, and the same for a view, an index, a sequence, a function, a type, a
+  domain and the schema `public`. The object has to be there, and the role does not. Nothing has an owner.
+- `ONLY` before the name of a table, as in `ALTER TABLE ONLY users` and `SELECT * FROM ONLY users`: no table
+  inherits from another one.
+- `COMMENT ON SCHEMA public`, and `SET` of the settings that it begins with.
 
 ### CREATE INDEX
 
@@ -1564,13 +1602,14 @@ the session that is changing something, and fails in a transaction that is READ 
 ### CREATE INDEX
 
 ```text
-CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] index_name
+CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] index_name]
 ON table_name [USING method] (column1 [ASC|DESC], ...) [INCLUDE (column, ...)];
 ```
 
 An index finds the rows for `column = value`. One of several columns finds them for its first column,
 or for its first columns with `AND` between them. A query that needs only the indexed columns and the
 included ones reads the index and not the table. The name of an index belongs to the whole database.
+Without one, the index gets the name that PostgreSQL would give it, such as `users_email_idx`.
 There are no partial indexes (`WHERE`) and no indexes of expressions.
 
 **Index methods:**
@@ -1603,8 +1642,13 @@ CREATE INDEX CONCURRENTLY idx_large_table ON large_table(name);
 ### DROP INDEX
 
 ```text
-DROP INDEX [IF EXISTS] index_name;
+DROP INDEX [CONCURRENTLY] [IF EXISTS] index_name [, ...] [CASCADE | RESTRICT];
+ALTER INDEX [IF EXISTS] index_name RENAME TO new_name;
 ```
+
+The index of a PRIMARY KEY or UNIQUE goes only with `ALTER TABLE ... DROP CONSTRAINT`, and gets another name
+together with the constraint. A unique index that a foreign key needs goes with `CASCADE`, and the foreign
+key with it.
 
 ### REINDEX
 
@@ -1637,8 +1681,12 @@ There are no materialized views. `CREATE TABLE ... AS SELECT` keeps the rows of 
 ### DROP VIEW
 
 ```text
-DROP VIEW [IF EXISTS] view_name;
+DROP VIEW [IF EXISTS] view_name [, ...] [CASCADE | RESTRICT];
 ```
+
+It is an error if another view reads this one, unless the statement names that too. `CASCADE` drops both.
+A view keeps the text of its query: if a table or a column in it gets another name, the view is an error
+until it is made again.
 
 ---
 

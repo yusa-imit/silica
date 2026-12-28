@@ -129,7 +129,7 @@ test "a type that is not there is named" {
 test "a view is told from a table that does not exist" {
     try expectFailures(&.{
         .{ "TRUNCATE v", "42809", no_table, "v" },
-        .{ "DROP TABLE v", "42809", no_table, "v" },
+        .{ "DROP TABLE v", "42809", "\"v\" is not a table", "v" },
         .{ "ALTER TABLE v ADD COLUMN c INTEGER", "42809", no_table, "v ADD COLUMN c INTEGER" },
         .{ "CREATE INDEX i ON v (id)", "42809", no_table, "v (id)" },
         .{
@@ -191,7 +191,7 @@ test "a name that does not exist has its place" {
         .{ "INSERT INTO tt VALUES (1)", "42P01", missing_table, "tt VALUES (1)" },
         .{ "UPDATE tt SET a = 1", "42P01", missing_table, "tt SET a = 1" },
         .{ "DELETE FROM tt", "42P01", missing_table, "tt" },
-        .{ "DROP TABLE tt", "42P01", missing_table, "tt" },
+        .{ "DROP TABLE tt", "42P01", "table \"tt\" does not exist", "tt" },
         .{ "ALTER TABLE tt DROP COLUMN a", "42P01", missing_table, "tt DROP COLUMN a" },
         .{
             "ALTER TABLE t DROP COLUMN nme",
@@ -489,7 +489,7 @@ test "a row that breaks a rule is named" {
         .{
             "DROP TABLE t",
             "2BP01",
-            "cannot drop table \"t\" because other objects depend on it",
+            "cannot drop table t because other objects depend on it",
             "t",
         },
         .{
@@ -517,7 +517,8 @@ test "the detail of an error says which values are in the way" {
         .{ "DELETE FROM t WHERE id = 1", "Key (id)=(1) is still referenced from table \"u\"." },
         .{
             "DROP TABLE t",
-            "constraint \"u_t_id_fkey\" on table \"u\" depends on table \"t\"",
+            "constraint u_t_id_fkey on table u depends on table t\n" ++
+                "view j depends on table t\nview v depends on table t",
         },
         .{ "INSERT INTO t VALUES (3, 'x', -5)", "" },
         .{ "SELECT nme FROM t", "" },

@@ -686,7 +686,7 @@ const RenameColumn = struct {
     }
 };
 
-fn hasTable(names: []const []const u8, wanted: []const u8) bool {
+pub fn hasTable(names: []const []const u8, wanted: []const u8) bool {
     for (names) |name| if (std.mem.eql(u8, name, wanted)) return true;
     return false;
 }
@@ -782,34 +782,32 @@ pub fn openTable(db: *Database, name: []const u8) EngineError!?TableInfo {
     };
 }
 
-/// Refuse to drop a table while another one names it. `name` is the one in the statement.
-pub fn checkDrop(db: *Database, name: []const u8, table: *const TableInfo) EngineError!void {
-    var naming: Naming = .{ .db = db, .parent = table };
-    defer naming.close();
-    while (try naming.next()) |constraint| {
-        const child = naming.child.?.name;
-        if (std.mem.eql(u8, child, table.name)) continue;
-        const needing_one: Needing = .{ .table = child, .constraint = constraint.name };
-        return isNeeded(db, "table", name, table.name, needing_one);
-    }
-}
-
 /// A foreign key, with the table that has it.
 pub const Needing = struct { table: []const u8, constraint: []const u8 };
 
-/// Refuse to drop a part of the table `parent`. `name` is the one in the statement.
-pub fn isNeeded(
+/// The foreign keys of other tables that name `parent`, or all of them that name one of its
+/// columns. `gpa` is an arena.
+pub fn namingOf(
     db: *Database,
-    comptime kind: []const u8,
-    name: []const u8,
-    parent: []const u8,
-    needing_one: Needing,
-) EngineError {
-    const text = "cannot drop " ++ kind ++ " \"{s}\" because other objects depend on it";
-    const err = db.fail(EngineError.DependentObjects, name, text, .{name});
-    const explained = "constraint \"{s}\" on table \"{s}\" depends on table \"{s}\"";
-    db.detail.explain(explained, .{ needing_one.constraint, needing_one.table, parent });
-    return err;
+    gpa: Allocator,
+    parent: *const TableInfo,
+    column: ?[]const u8,
+) EngineError![]const Needing {
+    var found: std.ArrayList(Needing) = .empty;
+    var naming: Naming = .{ .db = db, .parent = parent };
+    defer naming.close();
+    while (try naming.next()) |constraint| {
+        const child = naming.child.?.name;
+        if (column) |name| {
+            const names = constraint.rule.foreign_key.parent_columns;
+            if (!column_names.has(names, name)) continue;
+        } else if (std.mem.eql(u8, child, parent.name)) continue;
+        try found.append(gpa, .{
+            .table = try gpa.dupe(u8, child),
+            .constraint = try gpa.dupe(u8, constraint.name),
+        });
+    }
+    return found.items;
 }
 
 /// The foreign keys that find no unique index in `parent` for the columns that they name. `gpa` is
@@ -865,25 +863,12 @@ pub fn checkTruncate(db: *Database, names: []const []const u8) EngineError!void 
         defer table.deinit(db.allocator);
         for (table.children) |child| {
             if (hasTable(names, child)) continue;
-            const text = "a foreign key of \"{s}\" names rows of \"{s}\", TRUNCATE both together";
-            return db.failAs("0A000", EngineError.DependentObjects, name, text, .{ child, name });
+            const text = "cannot truncate a table referenced in a foreign key constraint";
+            const err = db.failAs("0A000", EngineError.DependentObjects, name, text, .{});
+            db.detail.explain("Table \"{s}\" references \"{s}\".", .{ child, name });
+            const hint = "Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.";
+            db.detail.suggest(hint, .{child});
+            return err;
         }
-    }
-}
-
-/// Refuse to drop a column that a foreign key names.
-pub fn checkDropColumn(
-    db: *Database,
-    table: *const TableInfo,
-    column: []const u8,
-) EngineError!void {
-    var naming: Naming = .{ .db = db, .parent = table };
-    defer naming.close();
-    while (try naming.next()) |constraint| {
-        const names = constraint.rule.foreign_key.parent_columns;
-        if (!column_names.has(names, column)) continue;
-        const child = naming.child.?.name;
-        const needing_one: Needing = .{ .table = child, .constraint = constraint.name };
-        return isNeeded(db, "column", column, table.name, needing_one);
     }
 }

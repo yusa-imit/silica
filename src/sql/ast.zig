@@ -951,14 +951,34 @@ pub const CreateTableStmt = struct {
     table_constraints: []const TableConstraint = &.{},
     without_rowid: bool = false,
     strict: bool = false,
+    likes: []const LikeClause = &.{},
     /// Optional SELECT statement for CREATE TABLE AS SELECT
     as_select: ?*const SelectStmt = null,
 };
 
-/// DROP TABLE statement.
-pub const DropTableStmt = struct {
+/// `LIKE table INCLUDING ...` among the columns of CREATE TABLE.
+pub const LikeClause = struct {
+    table: []const u8,
+    /// How many of the columns in the statement stand before it.
+    place: usize,
+    including: Including = .{},
+
+    pub const Including = struct {
+        comments: bool = false,
+        constraints: bool = false,
+        defaults: bool = false,
+        generated: bool = false,
+        identity: bool = false,
+        indexes: bool = false,
+    };
+};
+
+/// DROP TABLE, DROP VIEW and DROP INDEX.
+pub const DropStmt = struct {
+    names: []const []const u8,
     if_exists: bool = false,
-    name: []const u8,
+    /// What needs them goes too.
+    cascade: bool = false,
 };
 
 /// TRUNCATE TABLE statement.
@@ -966,6 +986,8 @@ pub const TruncateStmt = struct {
     names: []const []const u8,
     /// The sequences of the columns begin again.
     restarts_identity: bool = false,
+    /// The tables with foreign keys to them are emptied too.
+    cascade: bool = false,
 };
 
 /// CREATE INDEX statement.
@@ -974,6 +996,7 @@ pub const CreateIndexStmt = struct {
     unique: bool = false,
     /// Build index without blocking concurrent writes to the table
     concurrently: bool = false,
+    /// Empty if the statement has none.
     name: []const u8,
     table: []const u8,
     columns: []const OrderByItem = &.{},
@@ -981,12 +1004,6 @@ pub const CreateIndexStmt = struct {
     included_columns: []const []const u8 = &.{},
     /// Index type: "btree" or "hash" (null means default to btree)
     index_type: ?[]const u8 = null,
-};
-
-/// DROP INDEX statement.
-pub const DropIndexStmt = struct {
-    if_exists: bool = false,
-    name: []const u8,
 };
 
 /// Transaction control statement.
@@ -1084,10 +1101,32 @@ pub const CreateViewStmt = struct {
     check_option: CheckOption = .none,
 };
 
-/// DROP VIEW statement.
-pub const DropViewStmt = struct {
+/// ALTER INDEX ... RENAME TO.
+pub const AlterIndexStmt = struct {
     name: []const u8,
     if_exists: bool = false,
+    new_name: []const u8,
+};
+
+/// ALTER ... OWNER TO. Nothing has an owner, so it only looks whether the object is there.
+pub const AlterOwnerStmt = struct {
+    kind: Kind,
+    name: []const u8,
+    if_exists: bool = false,
+
+    pub const Kind = enum { table, view, sequence, index, function, type, domain, schema };
+};
+
+/// COMMENT ON.
+pub const CommentStmt = struct {
+    kind: Kind,
+    name: []const u8,
+    /// Empty for the object itself.
+    column: []const u8 = "",
+    /// Null takes the comment away.
+    text: ?[]const u8,
+
+    pub const Kind = enum { table, column, view, index, sequence, schema };
 };
 
 /// CREATE SCHEMA IF NOT EXISTS public, which does nothing.
@@ -1420,6 +1459,8 @@ pub const AlterTableAction = union(enum) {
         action: AlterColumnAction,
     },
     row_security: RowSecurity,
+    /// OWNER TO, which changes nothing.
+    owner,
     rename_column: NewName,
     rename_constraint: NewName,
     rename_to: []const u8,
@@ -1483,16 +1524,19 @@ pub const Stmt = union(enum) {
     delete: DeleteStmt,
     merge: MergeStmt,
     create_table: CreateTableStmt,
-    drop_table: DropTableStmt,
+    drop_table: DropStmt,
     create_index: CreateIndexStmt,
-    drop_index: DropIndexStmt,
+    drop_index: DropStmt,
+    alter_index: AlterIndexStmt,
+    alter_owner: AlterOwnerStmt,
+    comment: CommentStmt,
     transaction: TransactionStmt,
     explain: ExplainStmt,
     analyze: AnalyzeStmt,
     vacuum: VacuumStmt,
     reindex: ReindexStmt,
     create_view: CreateViewStmt,
-    drop_view: DropViewStmt,
+    drop_view: DropStmt,
     create_schema: CreateSchemaStmt,
     create_type: CreateTypeStmt,
     drop_type: DropTypeStmt,

@@ -32,6 +32,8 @@ pub const Dump = struct {
     arena: std.heap.ArenaAllocator,
     /// What was written last, for the message of an error.
     object: []const u8 = "",
+    /// The sequences that columns number their rows with. They come with their tables.
+    column_sequences: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// The number of roles whose password is not in the text.
     passwords_left_out: u32 = 0,
 
@@ -70,6 +72,7 @@ pub const Dump = struct {
             .policy => for (tables) |entry| try self.writePolicies(entry.name),
             .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
             .trigger => for (try self.entries(kind)) |entry| try self.writeTrigger(entry.name),
+            .comment => try self.writeComments(tables),
             // The table writes them.
             .column_default,
             .column_generated,
@@ -92,6 +95,7 @@ pub const Dump = struct {
         defer table.deinit(self.db.allocator);
         try self.writeDefinition(&table, table.constraints);
         try self.writeIndexes(&table);
+        try self.writeCommentsOf(&table);
     }
 
     fn entries(self: *Dump, kind: Catalog.EntryKind) ![]const Catalog.Entry {
@@ -105,7 +109,9 @@ pub const Dump = struct {
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
         try self.out.writeAll("\n");
-        try self.writeDefinition(&table, try self.withoutLate(&table));
+        var early = table;
+        early.columns = try self.withoutLateDefaults(&table);
+        try self.writeDefinition(&early, try self.withoutLate(&table));
         try self.writeRows(&table);
         try self.writeIndexes(&table);
         try self.writeSequences(&table);
@@ -115,6 +121,29 @@ pub const Dump = struct {
     /// after it, or be older than a constraint that is NOT VALID.
     fn isLate(constraint: *const Constraint) bool {
         return constraint.rule == .foreign_key or constraint.flags.is_not_valid;
+    }
+
+    /// Whether the DEFAULT comes behind all tables, because it takes numbers from a sequence that
+    /// comes with one of them.
+    fn hasLateDefault(self: *const Dump, column: *const ColumnInfo) bool {
+        if (column.default_expr.len == 0) return false;
+        for (self.column_sequences.keys()) |name| {
+            if (sequence_text.names(column.default_expr, name)) return true;
+        }
+        return false;
+    }
+
+    fn withoutLateDefaults(
+        self: *Dump,
+        table: *const TableInfo,
+    ) Allocator.Error![]const ColumnInfo {
+        const columns = try self.arena.allocator().dupe(ColumnInfo, table.columns);
+        for (columns) |*column| {
+            if (!self.hasLateDefault(column)) continue;
+            column.default_expr = "";
+            column.flags.has_default = false;
+        }
+        return columns;
     }
 
     fn withoutLate(
@@ -132,6 +161,11 @@ pub const Dump = struct {
         self.object = name;
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
+        for (table.columns) |*column| {
+            if (!self.hasLateDefault(column)) continue;
+            try self.writeAlterColumn(&table, column);
+            try self.writeExpression("SET DEFAULT ", column.default_expr, ";\n");
+        }
         for (table.constraints) |*constraint| {
             if (!isLate(constraint)) continue;
             try self.out.writeAll("ALTER TABLE ");
@@ -241,7 +275,7 @@ pub const Dump = struct {
 
     /// Writes a column with the constraints that can stand behind it, as long as these come first,
     /// so that they keep their order. Returns the others.
-    fn writeColumn(
+    pub fn writeColumn(
         self: *Dump,
         table: *const TableInfo,
         column: *const ColumnInfo,
@@ -319,24 +353,64 @@ pub const Dump = struct {
         }
     }
 
+    // ── Comments ──
+
+    fn writeComments(self: *Dump, tables: []const Catalog.Entry) anyerror!void {
+        for (tables) |entry| {
+            self.object = entry.name;
+            const table = try self.db.catalog.getTable(entry.name);
+            defer table.deinit(self.db.allocator);
+            try self.writeCommentsOf(&table);
+        }
+        for (try self.entries(.view)) |entry| try self.writeComment("VIEW", entry.name, "");
+        for (try self.entries(.sequence)) |entry| {
+            try self.writeComment("SEQUENCE", entry.name, "");
+        }
+    }
+
+    fn writeCommentsOf(self: *Dump, table: *const TableInfo) !void {
+        try self.writeComment("TABLE", table.name, "");
+        for (table.columns) |*column| try self.writeComment("COLUMN", table.name, column.name);
+        for (table.indexes) |*index| try self.writeComment("INDEX", index.index_name, "");
+    }
+
+    fn writeComment(
+        self: *Dump,
+        kind: []const u8,
+        name: []const u8,
+        column: []const u8,
+    ) !void {
+        const gpa = self.arena.allocator();
+        const text = try self.db.catalog.getComment(gpa, name, column) orelse return;
+        try self.out.print("COMMENT ON {s} ", .{kind});
+        try self.writeName(name);
+        if (column.len > 0) {
+            try self.out.writeAll(".");
+            try self.writeName(column);
+        }
+        try self.out.writeAll(" IS ");
+        try self.writeText(text);
+        try self.out.writeAll(";\n");
+    }
+
     // ── Sequences ──
 
     /// The sequences that no column numbers its rows with.
     fn loneSequences(self: *Dump) ![]const LoneSequence {
         const arena = self.arena.allocator();
-        var used: std.StringHashMapUnmanaged(void) = .empty;
         for (try self.entries(.table)) |entry| {
             // The table itself says later what is wrong with it.
             const table = self.db.catalog.getTable(entry.name) catch continue;
             defer table.deinit(self.db.allocator);
             for (table.columns) |*column| {
                 const name = column.numbering.sequence;
-                if (name.len > 0) try used.put(arena, try arena.dupe(u8, name), {});
+                if (name.len == 0) continue;
+                try self.column_sequences.put(arena, try arena.dupe(u8, name), {});
             }
         }
         var lone: std.ArrayList(LoneSequence) = .empty;
         for (try sequence.list(self.db, arena)) |found| {
-            if (used.contains(found.name)) continue;
+            if (self.column_sequences.contains(found.name)) continue;
             try lone.append(arena, .{ .name = found.name, .sequence = found.sequence });
         }
         return lone.items;
@@ -803,7 +877,12 @@ pub const Dump = struct {
     // ── Parts of statements ──
 
     /// Write the source of an expression, or nothing if there is none.
-    fn writeExpression(self: *Dump, before: []const u8, sql: []const u8, after: []const u8) !void {
+    pub fn writeExpression(
+        self: *Dump,
+        before: []const u8,
+        sql: []const u8,
+        after: []const u8,
+    ) !void {
         if (sql.len == 0) return;
         try self.out.writeAll(before);
         try self.out.writeAll(try self.withQuotes(sql));
@@ -846,7 +925,7 @@ pub const Dump = struct {
     }
 
     /// The catalog keeps a quote in a name doubled, as the statement had it.
-    fn writeName(self: *Dump, name: []const u8) !void {
+    pub fn writeName(self: *Dump, name: []const u8) !void {
         const quote = if (tokenizer.isPlainName(name)) "" else "\"";
         try self.out.writeAll(quote);
         try self.out.writeAll(name);
@@ -1206,6 +1285,28 @@ test "a dump makes the sequences and identity columns again" {
         \\INSERT INTO f DEFAULT VALUES;
         \\CREATE TABLE g (id SERIAL);
         \\ALTER TABLE g ALTER COLUMN id DROP DEFAULT;
+    );
+}
+
+test "a dump keeps the comments" {
+    try expectRoundTrip(
+        \\CREATE TABLE z (id SERIAL PRIMARY KEY, "Two words" TEXT DEFAULT 'x');
+        \\CREATE INDEX i ON z ("Two words");
+        \\CREATE VIEW v AS SELECT id FROM z;
+        \\CREATE SEQUENCE s;
+        \\COMMENT ON TABLE z IS 'it''s; the
+        \\table';
+        \\COMMENT ON COLUMN z."Two words" IS 'words';
+        \\COMMENT ON INDEX i IS 'index';
+        \\COMMENT ON INDEX z_pkey IS 'key';
+        \\COMMENT ON VIEW v IS 'view';
+        \\COMMENT ON SEQUENCE s IS 'sequence';
+        \\COMMENT ON SEQUENCE z_id_seq IS 'numbers';
+        \\CREATE TABLE a (LIKE z INCLUDING ALL);
+        \\CREATE TABLE "only" (LIKE a INCLUDING ALL EXCLUDING COMMENTS);
+        \\INSERT INTO a DEFAULT VALUES;
+        \\INSERT INTO z DEFAULT VALUES;
+        \\
     );
 }
 
