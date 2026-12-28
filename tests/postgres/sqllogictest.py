@@ -34,7 +34,7 @@ COMMIT = "c93ac416f05635ff5cc490009add936d9753d01d"
 COPY = f"https://raw.githubusercontent.com/gregrahn/sqllogictest/{COMMIT}/test"
 KEPT = pathlib.Path(__file__).resolve().parents[2] / ".zig-cache" / "sqllogictest" / COMMIT
 FILES = [
-    *["select1", "select2", "select3"],
+    *["select1", "select2", "select3", "select4", "select5"],
     *["evidence/in1", "evidence/in2", "evidence/slt_lang_aggfunc", "evidence/slt_lang_update"],
     *["evidence/slt_lang_createview", "evidence/slt_lang_dropview"],
     *["evidence/slt_lang_dropindex", "evidence/slt_lang_droptable"],
@@ -43,6 +43,11 @@ FILES = [
     *["index/between/10/slt_good_0", "index/commute/10/slt_good_0", "index/delete/10/slt_good_0"],
     *["index/in/10/slt_good_0", "index/orderby/10/slt_good_0", "index/random/10/slt_good_0"],
     *["index/orderby_nosort/10/slt_good_0"],
+    # With 1000 rows, a query that reads a whole table too often takes minutes.
+    *["index/between/1000/slt_good_0", "index/commute/1000/slt_good_0"],
+    *["index/delete/1000/slt_good_0", "index/in/1000/slt_good_0"],
+    *["index/orderby/1000/slt_good_0", "index/orderby_nosort/1000/slt_good_0"],
+    *["index/random/1000/slt_good_0", "index/view/1000/slt_good_0"],
 ]
 # The rows that PostgreSQL 16 gives where the files have others, by the line of the query.
 NEWER = {
