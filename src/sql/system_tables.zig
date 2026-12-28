@@ -29,6 +29,7 @@ pub const Table = struct {
             .pg_locks,
             .pg_roles,
             .pg_settings,
+            .pg_stat_activity,
             .pg_timezone_abbrevs,
             .pg_timezone_names,
             => true,
@@ -162,6 +163,7 @@ pub const Id = enum {
     pg_locks,
     pg_roles,
     pg_settings,
+    pg_stat_activity,
     pg_timezone_abbrevs,
     pg_timezone_names,
 };
@@ -376,6 +378,13 @@ pub const tables = [_]Table{
         \\extra_desc text?, context text?, vartype text?, source text?, min_val text?,
         \\max_val text?, enumvals text[]?, boot_val text?, reset_val text?, sourcefile text?,
         \\sourceline int4?, pending_restart bool?
+    ),
+    .of(.pg_stat_activity, 12222,
+        \\datid oid?, datname name?, pid int4?, leader_pid int4?, usesysid oid?, usename name?,
+        \\application_name text?, client_addr text?, client_hostname text?, client_port int4?,
+        \\backend_start timestamptz?, xact_start timestamptz?, query_start timestamptz?,
+        \\state_change timestamptz?, wait_event_type text?, wait_event text?, state text?,
+        \\backend_xid oid?, backend_xmin oid?, query_id int8?, query text?, backend_type text?
     ),
     .of(.pg_timezone_abbrevs, 12122,
         \\abbrev text?, utc_offset interval?, is_dst bool?

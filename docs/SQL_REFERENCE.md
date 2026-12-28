@@ -2472,6 +2472,7 @@ sees its own changes there.
 | `pg_type`, `pg_enum`, `pg_proc`, `pg_language`, `pg_collation` | Types and functions |
 | `pg_namespace`, `pg_database`, `pg_roles`, `pg_user`, `pg_settings`, `pg_tablespace` | Schemas, the database, roles and settings |
 | `pg_timezone_names`, `pg_timezone_abbrevs` | [Time zones](#time-zones) |
+| `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions, and the rows that this one has read with FOR UPDATE |
 
 Others, such as `pg_inherits` and `pg_extension`, are there and have no rows. The hidden columns `tableoid`,

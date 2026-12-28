@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const activity = @import("../tx/activity.zig");
 const ast = @import("ast.zig");
 const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
@@ -69,6 +70,7 @@ const Rows = struct {
             .pg_roles => try self.addRoles(),
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
+            .pg_stat_activity => try self.addSessions(),
             .pg_timezone_abbrevs, .pg_timezone_names => try self.addTimeZones(id),
             .pg_tablespace => {
                 for ([_][]const u8{ "pg_default", "pg_global" }, 1663..) |name, number| {
@@ -1208,6 +1210,61 @@ const Rows = struct {
             .granted = true,
             .fastpath = false,
         });
+    }
+
+    fn addSessions(self: *Rows) !void {
+        const db = self.snapshot.db;
+        for (try db.storage.advisory_locks.activities(db.io, self.arena)) |*doing| {
+            const facts = &doing.facts;
+            const is_own = facts.kind == .server;
+            const user = if (facts.kind == .client) facts.user.slice() else system_catalog.own_name;
+            // -1 is for a client that has not come over the network.
+            const port: ?i32 = switch (facts.kind) {
+                .program => -1,
+                .client => facts.port,
+                .server => null,
+            };
+            const wait: [2]?[]const u8 = if (facts.wait) |wait| switch (wait) {
+                .turn => .{ "Lock", "transactionid" },
+                .advisory_lock => .{ "Lock", "advisory" },
+                .sleep => .{ "Timeout", "PgSleep" },
+            } else if (facts.kind == .client and facts.state != .active)
+                .{ "Client", "ClientRead" }
+            else
+                .{ null, null };
+            try self.add(.pg_stat_activity, .{
+                .datid = system_catalog.database_number,
+                .datname = system_catalog.own_name,
+                .pid = doing.session,
+                .usesysid = if (is_own) null else system_text.roleNamed(self.snapshot, user),
+                .usename = if (is_own) null else user,
+                .application_name = facts.application.slice(),
+                .client_addr = if (facts.kind == .client) facts.address.slice() else null,
+                .client_port = port,
+                .backend_start = momentOf(facts.began_at),
+                .xact_start = momentOf(facts.transaction_began_at),
+                .query_start = momentOf(facts.query_began_at),
+                .state_change = if (is_own) null else momentOf(facts.state_began_at),
+                .wait_event_type = wait[0],
+                .wait_event = wait[1],
+                .state = if (is_own) null else stateName(facts.state),
+                .query = facts.query.slice(),
+                .backend_type = if (is_own) "background worker" else "client backend",
+            });
+        }
+    }
+
+    fn momentOf(micros: ?i64) Value {
+        return if (micros) |moment| .{ .timestamptz = moment } else .null_value;
+    }
+
+    fn stateName(state: activity.State) []const u8 {
+        return switch (state) {
+            .active => "active",
+            .idle => "idle",
+            .idle_in_transaction => "idle in transaction",
+            .idle_in_failed_transaction => "idle in transaction (aborted)",
+        };
     }
 
     /// The number of the table that begins at a page.

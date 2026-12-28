@@ -373,18 +373,31 @@ SELECT pid, usename, application_name, client_addr, state, query
 FROM pg_stat_activity;
 ```
 
-**Output columns:**
+It has a row for each session, and all sessions can see all of it. The columns are those of PostgreSQL 16:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `pid` | INTEGER | Process ID of backend |
-| `usename` | TEXT | Database user name |
-| `application_name` | TEXT | Client application name |
-| `client_addr` | TEXT | Client IP address |
-| `query` | TEXT | Current query text |
-| `state` | TEXT | Backend state (active, idle, idle in transaction) |
-| `query_start` | TIMESTAMPTZ | Query start time |
-| `state_change` | TIMESTAMPTZ | Last state change time |
+| `pid` | INTEGER | The session, as `pg_backend_pid()` gives it there |
+| `usename` | TEXT | The user name of the client. `silica` for a session in a program that has opened the file itself |
+| `application_name` | TEXT | What the client has set as `application_name` |
+| `client_addr`, `client_port` | TEXT, INTEGER | Where the client is. NULL and -1 without a server |
+| `backend_start` | TIMESTAMPTZ | When the session began |
+| `xact_start` | TIMESTAMPTZ | When its transaction began, NULL if there is none |
+| `query_start` | TIMESTAMPTZ | When its last query began |
+| `state_change` | TIMESTAMPTZ | When `state` changed the last time |
+| `state` | TEXT | `active`, `idle`, `idle in transaction`, or `idle in transaction (aborted)` after an error |
+| `query` | TEXT | The query that runs, or the last one: its first 1024 bytes |
+| `wait_event_type`, `wait_event` | TEXT | What the session waits for, or NULL. See below |
+| `backend_type` | TEXT | `client backend`, or `background worker` for the session that the server keeps for itself |
+
+`leader_pid`, `client_hostname`, `backend_xid`, `backend_xmin` and `query_id` are always NULL.
+
+| `wait_event_type` | `wait_event` | The session waits for |
+|--------|------|-------------|
+| `Client` | `ClientRead` | The next query of its client |
+| `Lock` | `transactionid` | The end of a transaction that changes something, to change something itself |
+| `Lock` | `advisory` | An [advisory lock](SQL_REFERENCE.md#advisory-locks) |
+| `Timeout` | `PgSleep` | The end of `pg_sleep` |
 
 **Common queries:**
 
@@ -401,8 +414,15 @@ FROM pg_stat_activity
 WHERE state = 'active'
   AND query_start < NOW() - INTERVAL '1 minute';
 
--- Kill stuck connection
-SELECT pg_terminate_backend(12345);  -- Replace with actual PID
+-- Find transactions that somebody has left open
+SELECT pid, usename, NOW() - xact_start AS age, query
+FROM pg_stat_activity
+WHERE state LIKE 'idle in transaction%'
+ORDER BY xact_start;
+
+-- Stop the query of a session, or end the session
+SELECT pg_cancel_backend(12345);  -- Replace with actual PID
+SELECT pg_terminate_backend(12345);
 ```
 
 #### 2. Lock Monitoring (`pg_locks`)

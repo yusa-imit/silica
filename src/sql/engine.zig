@@ -123,6 +123,7 @@ const IsolationLevel = mvcc_mod.IsolationLevel;
 const lock_mod = @import("../tx/lock.zig");
 const stats_mod = @import("stats.zig");
 const LockManager = lock_mod.LockManager;
+const activity = @import("../tx/activity.zig");
 const AdvisorySession = @import("../tx/advisory_lock.zig").Session;
 const LockTarget = lock_mod.LockTarget;
 const LockMode = lock_mod.LockMode;
@@ -740,10 +741,6 @@ pub const OperatorChain = struct {
     common_tables: std.ArrayList(*CommonTable) = .empty,
     common_scans: std.ArrayList(*CommonScanOp) = .empty,
     system_scans: std.ArrayList(*SystemScanOp) = .empty,
-    /// Activity tracker for pg_stat_activity (reference, not owned).
-    activity_tracker: ?*const executor_mod.ActivityTracker = null,
-    /// StatActivityScanOp for pg_stat_activity.
-    stat_activity_scan: ?*executor_mod.StatActivityScanOp = null,
     /// LATERAL join operator.
     lateral_join: ?*LateralJoinOp = null,
     arrange: ?*ArrangeOp = null,
@@ -785,7 +782,6 @@ pub const OperatorChain = struct {
     pub fn below(self: *const OperatorChain) OperatorChain {
         return .{
             .common = self.common,
-            .activity_tracker = self.activity_tracker,
             .outer_row = self.outer_row,
             .locking_clauses = self.locking_clauses,
             .needed = self.needed,
@@ -899,7 +895,6 @@ pub const OperatorChain = struct {
         self.unfold_ops.deinit(allocator);
         if (self.window) |w| allocator.destroy(w);
         if (self.match_recognize) |mr| allocator.destroy(mr);
-        if (self.stat_activity_scan) |s| allocator.destroy(s);
         if (self.lateral_join) |lj| allocator.destroy(lj);
         for (self.common_scans.items) |op| op.destroy(allocator);
         self.common_scans.deinit(allocator);
@@ -1000,7 +995,10 @@ const OpenRows = struct {
             .past => unreachable, // SAFETY: `inside.freeze` is for statements that read all rows.
         }
         self.source = .idle;
-        if (self.is_statement) self.db.endStatement(self.has_failed);
+        if (self.is_statement) {
+            self.db.endStatement(self.has_failed);
+            self.db.endQuery();
+        }
         self.is_statement = false;
     }
 
@@ -1269,6 +1267,8 @@ pub const Database = struct {
     time_zone: time_zone.Zone = .utc,
     /// The settings that `time_zone` is from.
     time_zone_revision: ?u64 = null,
+    /// Of the settings that the other sessions know.
+    noted_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
     standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
@@ -1954,6 +1954,8 @@ pub const Database = struct {
 
     fn waitForTurn(self: *Database, wait_ms: u32) EngineError!void {
         var left_ms = wait_ms;
+        const seen = &self.advisory_locks.activity;
+        defer if (seen.facts.wait != null) seen.setWait(self.io, null);
         while (true) {
             const time_ms = @min(left_ms, look_interval_ms);
             const timeout: Io.Duration = .fromMilliseconds(time_ms);
@@ -1961,8 +1963,41 @@ pub const Database = struct {
             if (outcome) |_| return else |err| if (err != error.Timeout) return storageError(err);
             left_ms -= time_ms;
             if (left_ms == 0) return EngineError.LockConflict;
+            if (seen.facts.wait == null) seen.setWait(self.io, .turn);
             try interrupt.look();
         }
+    }
+
+    // ── For pg_stat_activity ──
+
+    /// Tells the other sessions which query this one runs.
+    pub fn noteQuery(self: *Database, text: []const u8) void {
+        self.noteApplication();
+        self.advisory_locks.activity.beginQuery(self.io, text);
+    }
+
+    /// The query has ended. `has_failed` says that the transaction takes no other statement.
+    pub fn noteRest(self: *Database, has_failed: bool) void {
+        self.noteApplication();
+        const state: activity.State = if (self.current_txn == null)
+            .idle
+        else if (has_failed)
+            .idle_in_failed_transaction
+        else
+            .idle_in_transaction;
+        self.advisory_locks.activity.rest(self.io, state);
+    }
+
+    fn noteApplication(self: *Database) void {
+        if (self.noted_revision == self.config.revision) return;
+        self.noted_revision = self.config.revision;
+        const name = self.config.get("application_name").?;
+        self.advisory_locks.activity.setApplication(self.io, name);
+    }
+
+    /// Whether nobody else calls `noteQuery` and `noteRest`: a server does it for its clients.
+    fn notesItself(self: *const Database) bool {
+        return self.advisory_locks.host == null;
     }
 
     /// Commit the current transaction. Its changes are durable when this returns.
@@ -2425,6 +2460,8 @@ pub const Database = struct {
         skips_all: bool = false,
         /// The statement has to begin again as one that can write.
         has_to_write: bool = false,
+        /// Its rows are read after the end of the scope.
+        has_rows: bool = false,
     };
 
     fn enter(self: *Database, statement: []const u8) Scope {
@@ -2440,6 +2477,7 @@ pub const Database = struct {
             self.index_rules.forget();
             self.functions.forget(self.allocator);
             self.notices.clear();
+            if (self.notesItself()) self.noteQuery(statement);
         }
         if (scope.outer_watched != self) self.beginWork();
         self.statement = statement;
@@ -2467,10 +2505,17 @@ pub const Database = struct {
         self.statement = scope.outer_statement;
         // The user has not written this text, so a place in it says nothing to them.
         if (scope.outer_statement != null) self.detail.position = null;
+        if (scope.outer_statement == null and !scope.has_rows) self.endQuery();
         self.pages.source = scope.outer_source;
         interrupt.end(scope.outer_watched);
         if (scope.lease) |lease| self.pages.releaseLease(lease);
         scope.lease = null;
+    }
+
+    /// The statement of the user has ended, and nobody reads its rows any more.
+    fn endQuery(self: *Database) void {
+        if (!self.notesItself()) return;
+        self.noteRest(self.isTransactionFailed());
     }
 
     pub fn checkNotReadOnly(self: *Database) EngineError!void {
@@ -2550,6 +2595,7 @@ pub const Database = struct {
         if (scope.access != .write) {
             if (result.rows != null) {
                 try self.keepReading(&result, scope);
+                scope.has_rows = true;
             } else if (is_statement) {
                 self.endStatement(false);
             }
@@ -3157,11 +3203,6 @@ pub const Database = struct {
             return op.iterator();
         }
 
-        // Check for system tables
-        if (std.mem.eql(u8, scan.table, "pg_stat_activity")) {
-            return self.buildStatActivityScan(scan, ops);
-        }
-
         // Check if the name refers to a table
         if (self.catalog.getTable(scan.table)) |_table_info| {
             var table_info = _table_info;
@@ -3499,32 +3540,6 @@ pub const Database = struct {
         return result;
     }
 
-    /// Build a scan for pg_stat_activity system table
-    fn buildStatActivityScan(
-        self: *Database,
-        scan: PlanNode.Scan,
-        ops: *OperatorChain,
-    ) EngineError!RowIterator {
-        _ = scan; // scan.alias not used for now — column names are always pg_stat_activity.*
-
-        // Create StatActivityScanOp
-        const stat_op = self.allocator.create(
-            executor_mod.StatActivityScanOp,
-        ) catch return EngineError.OutOfMemory;
-        stat_op.* = executor_mod.StatActivityScanOp.init(self.allocator);
-
-        // Set the tracker from OperatorChain (will be null in embedded mode, populated in server
-        // mode)
-        if (ops.activity_tracker) |tracker| {
-            stat_op.setTracker(tracker);
-        }
-
-        // Store operator in chain for cleanup
-        ops.stat_activity_scan = stat_op;
-
-        return stat_op.iterator();
-    }
-
     // ── CTE execution ────────────────────────
 
     /// Lets a plan read its WITH queries. Each of them can read the ones before it.
@@ -3576,7 +3591,6 @@ pub const Database = struct {
         const ops = try self.allocator.create(OperatorChain);
         ops.* = .{
             .common = own orelse around.common,
-            .activity_tracker = around.activity_tracker,
             .outer_row = if (own) |table| &table.scope else around.outer_row,
             .needed = around.needed,
         };
@@ -6383,7 +6397,9 @@ pub const Database = struct {
     }
 
     fn setTransactionTime(self: *Database) void {
-        self.catalog.transaction_time = Io.Clock.real.now(self.io).toMicroseconds();
+        const now = Io.Clock.real.now(self.io).toMicroseconds();
+        self.catalog.transaction_time = now;
+        self.advisory_locks.activity.beginTransaction(self.io, now);
     }
 
     /// Has to run for each statement: a `Database` can be moved between two of them.
