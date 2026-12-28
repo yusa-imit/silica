@@ -58,7 +58,7 @@ const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
-const merge_mod = @import("merge.zig");
+const change_mod = @import("change.zig");
 const policy_mod = @import("policy.zig");
 const series_mod = @import("series.zig");
 const SeriesOp = series_mod.SeriesOp;
@@ -2240,6 +2240,7 @@ pub const Database = struct {
             .transaction, .set, .show, .reset => .none,
             .explain, .vacuum => .read,
             .select => |*select| access: {
+                for (select.with.queries) |cte| if (cte.body == .change) break :access .write;
                 const clauses = select.locking_clauses;
                 if (clauses.len > 0) break :access .ofClauses(clauses);
                 if (locksInside(select)) |access| break :access access;
@@ -2416,7 +2417,7 @@ pub const Database = struct {
         try self.advanceStatement();
         const gpa = arena.allocator();
         const typed = try self.withSharedTypes(arena, query);
-        const found = try self.readSelect(arena, &typed.select);
+        const found = try self.readSelect(arena, &typed.select, &.{});
         const rows = try gpa.alloc(ChangedRow, found.rows.len);
         for (rows, found.rows) |*row, from| {
             const values = try gpa.alloc(Value, columns.len);
@@ -2444,11 +2445,11 @@ pub const Database = struct {
             return err;
         };
         return switch (plan.plan_type) {
-            .select_query => self.executeSelect(arena, plan),
-            .insert => self.executeInsert(arena, plan),
-            .update => self.executeUpdate(arena, plan),
-            .delete => self.executeDelete(arena, plan),
-            .merge => merge_mod.execute(self, arena, plan),
+            .select_query => if (plan.hasChanges())
+                change_mod.execute(self, arena, plan)
+            else
+                self.executeSelect(arena, plan),
+            .insert, .update, .delete, .merge => change_mod.execute(self, arena, plan),
             .create_table => self.executeCreateTable(arena, plan),
             .drop_table => self.executeDropTable(arena, plan),
             else => {
@@ -2500,15 +2501,16 @@ pub const Database = struct {
         rows: []const []const Value,
     };
 
-    /// Reads all rows of a query. `arena` owns them.
+    /// Reads all rows of a query. `arena` owns them. The query can read what `around` can.
     pub fn readQuery(
         self: *Database,
         arena: *AstArena,
         plan: LogicalPlan,
+        around: *const OperatorChain,
     ) EngineError!QueryRows {
         const gpa = arena.allocator();
         const ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
+        ops.* = .{ .common = around.common, .outer_row = around.outer_row };
         defer ops.deinit(self.allocator);
         const iter = try self.openQuery(plan, ops);
         defer iter.close();
@@ -2531,17 +2533,19 @@ pub const Database = struct {
     }
 
     /// All rows of a query that has its types already.
-    fn readSelect(
+    pub fn readSelect(
         self: *Database,
         arena: *AstArena,
         query: *const ast_mod.SelectStmt,
+        around: *const OperatorChain,
     ) EngineError!QueryRows {
         var planner = Planner.init(arena, self.schemaProvider());
+        planner.common = around.common;
         const plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
-        return self.readQuery(arena, optimized);
+        return self.readQuery(arena, optimized, around);
     }
 
     /// Recursively translate a PlanNode tree into an executor RowIterator chain.
@@ -2958,7 +2962,7 @@ pub const Database = struct {
 
     /// Run a plan to its end and keep its rows. `names` replaces the names of the first columns.
     /// With `table`, the columns are called `table.column`.
-    fn materializePlan(
+    pub fn materializePlan(
         self: *Database,
         plan: *const PlanNode,
         ops: *OperatorChain,
@@ -3052,12 +3056,13 @@ pub const Database = struct {
     // ── CTE execution ────────────────────────
 
     /// Lets a plan read its WITH queries. Each of them can read the ones before it.
-    fn openCommonTables(
+    pub fn openCommonTables(
         self: *Database,
         ctes: []const planner_mod.CtePlan,
         ops: *OperatorChain,
     ) EngineError!void {
         for (ctes) |cte| {
+            assert(cte.change == null); // `change.zig` opens it.
             const chain = try self.childChain(ops);
             chain.locking_clauses = cte.locking_clauses; // Those of `ops` do not reach into WITH.
             try self.openCommonTables(cte.ctes, chain);
@@ -3066,7 +3071,9 @@ pub const Database = struct {
             else
                 try self.buildIterator(cte.plan, chain);
             errdefer rows.close();
-            const table: *CommonTable = try .create(self.allocator, cte, rows, ops);
+            const columns = try rows.columns(self.allocator);
+            defer self.allocator.free(columns);
+            const table: *CommonTable = try .create(self.allocator, cte, columns, ops);
             errdefer table.destroy();
             try ops.common_tables.append(self.allocator, table);
             table.source = rows;
@@ -3837,7 +3844,7 @@ pub const Database = struct {
 
     /// A chain for a part of the query that has its own operators: one chain has room for one
     /// operator of each kind. `ops` frees it.
-    fn childChain(self: *Database, ops: *OperatorChain) EngineError!*OperatorChain {
+    pub fn childChain(self: *Database, ops: *OperatorChain) EngineError!*OperatorChain {
         const child = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
         child.* = ops.below();
         ops.children.append(self.allocator, child) catch {
@@ -4000,6 +4007,9 @@ pub const Database = struct {
         generated: []const GeneratedColumn,
         /// What the policies of the table ask of a new row.
         row_policies: []const *const ast_mod.Expr,
+        /// Lets the expressions of the statement read the queries of its WITH. What the table
+        /// keeps, such as a policy or a default, does not see them.
+        scope: ?*const Row = null,
 
         /// `condition`, if its names are those of the table's columns.
         pub fn onTable(
@@ -4022,21 +4032,6 @@ pub const Database = struct {
         index: ?u16,
         expr: ?*const ast_mod.Expr = null,
     };
-
-    /// `writeTarget` for an UPDATE or a DELETE.
-    fn changeTarget(
-        self: *Database,
-        arena: *AstArena,
-        plan: LogicalPlan,
-        command: policy_mod.Write,
-    ) EngineError!WriteTarget {
-        const target = try self.writeTarget(arena, plan.target.?.table, command);
-        if (target.view == null or !plan.target.?.is_joined) return target;
-        defer target.table.deinit(self.allocator);
-        const text = "a statement with other tables beside it cannot change the view \"{s}\"";
-        const name = plan.target.?.table;
-        return self.failAs("0A000", EngineError.ViewNotUpdatable, name, text, .{name});
-    }
 
     /// The caller calls `deinit` on the `table` of the result. `arena` owns the rest.
     pub fn writeTarget(
@@ -4212,7 +4207,7 @@ pub const Database = struct {
         return if (has_own_values) targets.items else targets.items[0..@min(values_count, count)];
     }
 
-    fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {
+    pub fn wrongWidth(self: *Database, value_count: usize, column_count: usize) EngineError {
         const text = "a new row needs {d} values, not {d}";
         return self.refuse("42601", "", text, .{ column_count, value_count });
     }
@@ -4233,7 +4228,7 @@ pub const Database = struct {
     };
 
     /// The value of an expression for a row. Any error in it is an error of the statement.
-    fn valueOf(
+    pub fn valueOf(
         self: *Database,
         gpa: Allocator,
         expr: *const ast_mod.Expr,
@@ -4338,8 +4333,11 @@ pub const Database = struct {
         target: *const WriteTarget,
         values: []const Value,
     ) EngineError!Row {
-        const table_row = borrowedRow(arena, target.names, values);
-        if (target.view == null) return table_row;
+        var table_row = borrowedRow(arena, target.names, values);
+        if (target.view == null) {
+            table_row.outer = target.scope;
+            return table_row;
+        }
 
         const names = try arena.alloc([]const u8, target.columns.len);
         const shown = try arena.alloc(Value, target.columns.len);
@@ -4350,7 +4348,12 @@ pub const Database = struct {
             else
                 try self.valueOf(arena, column.expr.?, &table_row);
         }
-        return .{ .columns = names, .values = shown, .allocator = arena };
+        return .{
+            .columns = names,
+            .values = shown,
+            .allocator = arena,
+            .outer = target.scope,
+        };
     }
 
     /// The whole row that the values of an INSERT make. `targets` says which column of the table
@@ -4374,7 +4377,7 @@ pub const Database = struct {
     }
 
     /// A new row of a table. The columns that are not given get their default.
-    fn wholeRow(
+    pub fn wholeRow(
         self: *Database,
         arena: Allocator,
         target: *const WriteTarget,
@@ -4394,39 +4397,6 @@ pub const Database = struct {
         return values;
     }
 
-    /// The rows that INSERT writes. All are there before the first is written: a query in them
-    /// does not see the rows of this statement.
-    fn newRows(
-        self: *Database,
-        arena: *AstArena,
-        target: *const WriteTarget,
-        insert: PlanNode.Values,
-    ) EngineError![]ChangedRow {
-        const gpa = arena.allocator();
-        const found: QueryRows = if (insert.query) |query|
-            try self.readSelect(arena, query)
-        else
-            .{ .columns = &.{}, .rows = &.{} };
-        const rows = try gpa.alloc(ChangedRow, insert.rows.len + found.rows.len);
-        if (rows.len == 0) return rows;
-
-        const width = if (found.rows.len > 0) found.rows[0].len else insert.rows[0].len;
-        const targets = try self.insertTargets(gpa, target, insert.columns, width);
-        for (rows[0..insert.rows.len], insert.rows) |*row, exprs| {
-            const values = try self.evalInsertRow(gpa, target, targets, exprs, &no_columns);
-            row.* = .{ .old = null, .new = values };
-        }
-        for (rows[insert.rows.len..], found.rows) |*row, own| {
-            if (own.len != targets.len) return self.wrongWidth(own.len, targets.len);
-            const given = try gpa.alloc(?Value, target.table.columns.len);
-            @memset(given, null);
-            for (own, targets) |value, index| given[index] = value;
-            row.* = .{ .old = null, .new = try self.wholeRow(gpa, target, given) };
-        }
-        for (rows) |row| try self.checkNewRow(gpa, target, row.new.?);
-        return rows;
-    }
-
     /// The whole row that SET makes of a row. Each expression reads `row`, which has the values as
     /// they were before. The result shares the values that stay with `old_values`.
     fn assignValues(
@@ -4444,7 +4414,7 @@ pub const Database = struct {
             const is_default = assignment.expr.* == .column_default;
             const expr = if (is_default) target.defaults[index] else assignment.expr;
             values[index] = if (expr) |source|
-                try self.columnValueOf(arena, column, source, row)
+                try self.columnValueOf(arena, column, source, if (is_default) &no_columns else row)
             else
                 .null_value;
             if (is_default and column.flags.autoincrement) {
@@ -4598,98 +4568,6 @@ pub const Database = struct {
         };
     }
 
-    // ── RETURNING ─────────────────────────
-
-    /// What RETURNING gives for the rows that a statement writes. `rows` are rows of the table.
-    fn returningRows(
-        self: *Database,
-        target: *const WriteTarget,
-        returning: []const ast_mod.ResultColumn,
-        rows: []const Row,
-    ) EngineError!*MaterializedOp {
-        const gpa = self.allocator;
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer {
-            for (names.items) |name| gpa.free(name);
-            names.deinit(gpa);
-        }
-        for (returning) |item| switch (item) {
-            .all_columns, .table_all_columns => for (target.columns) |column| {
-                try names.append(gpa, try gpa.dupe(u8, column.name));
-            },
-            .expr => |e| {
-                const name = e.alias orelse ast_mod.outputName(e.value);
-                try names.append(gpa, try gpa.dupe(u8, name));
-            },
-        };
-
-        const results = try gpa.alloc([]Value, rows.len);
-        var results_count: usize = 0;
-        errdefer {
-            for (results[0..results_count]) |result| freeValues(gpa, result);
-            gpa.free(results);
-        }
-        for (rows) |row| {
-            results[results_count] = try self.returningRow(returning, &row, names.items.len);
-            results_count += 1;
-        }
-
-        const op = try gpa.create(MaterializedOp);
-        errdefer gpa.destroy(op);
-        op.* = MaterializedOp.init(gpa, try names.toOwnedSlice(gpa), results);
-        return op;
-    }
-
-    fn returningRow(
-        self: *Database,
-        returning: []const ast_mod.ResultColumn,
-        row: *const Row,
-        width: usize,
-    ) EngineError![]Value {
-        const gpa = self.allocator;
-        const values = try gpa.alloc(Value, width);
-        @memset(values, .null_value);
-        errdefer freeValues(gpa, values);
-        var count: usize = 0;
-        for (returning) |item| switch (item) {
-            .all_columns, .table_all_columns => for (row.values) |value| {
-                values[count] = try value.dupe(gpa);
-                count += 1;
-            },
-            .expr => |e| {
-                values[count] = try self.valueOf(gpa, e.value, row);
-                count += 1;
-            },
-        };
-        std.debug.assert(count == width);
-        return values;
-    }
-
-    /// The result of a statement that wrote `count` rows. `returned` is what RETURNING gives.
-    fn writeResult(
-        self: *Database,
-        message: []const u8,
-        count: usize,
-        returned: ?*MaterializedOp,
-    ) EngineError!QueryResult {
-        const op = returned orelse return .{ .rows_affected = count, .message = message };
-        const ops = try self.allocator.create(OperatorChain);
-        ops.* = .{};
-        ops.materialized = op;
-        return .{
-            .rows = op.iterator(),
-            .rows_affected = count,
-            .message = message,
-            ._ops = ops,
-        };
-    }
-
-    fn discardReturned(self: *Database, returned: ?*MaterializedOp) void {
-        const op = returned orelse return;
-        op.close();
-        self.allocator.destroy(op);
-    }
-
     /// Give a SERIAL column its next number, or count on from the number that it was given.
     fn fillSerial(
         self: *Database,
@@ -4715,72 +4593,6 @@ pub const Database = struct {
     }
 
     // ── INSERT execution ───────────────────────
-
-    fn executeInsert(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
-        defer {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-        try self.checkWriteAllowed();
-        const insert = switch (plan.root.*) {
-            .values => |v| v,
-            else => return EngineError.ExecutionError,
-        };
-
-        const target = try self.writeTarget(arena, insert.table, .{
-            .kind = .insert,
-            .reads_rows = insert.returning != null,
-        });
-        defer target.table.deinit(self.allocator);
-        const table = &target.table;
-        if (insert.on_conflict) |clause| {
-            try self.checkConflictTarget(table, clause.conflict_target);
-        }
-        // Register SSI write for SERIALIZABLE transactions
-
-        const triggers: Triggers = try .load(self, arena, &target, .{
-            .insert = true,
-            .update = try self.updatedOnConflict(arena.allocator(), &target, insert.on_conflict),
-        });
-        try triggers.beforeStatement();
-
-        const gpa = arena.allocator();
-        const rows = try self.newRows(arena, &target, insert);
-        _ = try triggers.beforeRows(rows);
-
-        const changes = try self.insertRows(arena, &target, rows, insert.on_conflict, &triggers);
-        const written = try gpa.alloc([]const Value, changes.len);
-        var inserted_count: u64 = 0;
-        for (written, changes) |*values, change| {
-            values.* = change.new.?;
-            if (change.old == null) inserted_count += 1;
-        }
-        const returned = if (insert.returning) |returning| returned: {
-            const shown = try gpa.alloc(Row, written.len);
-            for (shown, written) |*row, values| row.* = try self.namedRow(gpa, &target, values);
-            break :returned try self.returningRows(&target, returning, shown);
-        } else null;
-        errdefer self.discardReturned(returned);
-
-        try cascade.finish(table, &triggers, changes);
-        return self.writeResult("INSERT", written.len, returned);
-    }
-
-    /// The columns of the table that ON CONFLICT DO UPDATE sets, or null if it updates nothing.
-    fn updatedOnConflict(
-        self: *Database,
-        arena: Allocator,
-        target: *const WriteTarget,
-        on_conflict: ?*const ast_mod.OnConflictClause,
-    ) EngineError!?[]const []const u8 {
-        const clause = on_conflict orelse return null;
-        if (clause.action == .nothing) return null;
-        const names = try arena.alloc([]const u8, clause.assignments.len);
-        for (names, clause.assignments) |*name, assignment| name.* = assignment.column;
-        const columns = try self.assignedColumns(arena, target, names);
-        for (names, columns) |*name, index| name.* = target.names[index];
-        return names;
-    }
 
     /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
     /// CONFLICT DO UPDATE changed.
@@ -4960,7 +4772,7 @@ pub const Database = struct {
 
     /// The columns after ON CONFLICT have to be those of a unique index. Otherwise the clause would
     /// say nothing about the rows that are there.
-    fn checkConflictTarget(
+    pub fn checkConflictTarget(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
         conflict_target: ?[]const []const u8,
@@ -5324,6 +5136,7 @@ pub const Database = struct {
             .columns = names,
             .values = try std.mem.concat(arena, Value, &.{ old_row.values, new_row.values }),
             .allocator = arena,
+            .outer = target.scope,
         };
     }
 
@@ -5356,55 +5169,6 @@ pub const Database = struct {
     }
 
     // ── UPDATE execution ───────────────────────
-
-    fn executeUpdate(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
-        defer {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-        try self.checkWriteAllowed();
-
-        // Project(Filter(Scan)) or Project(Scan). The columns of Project are the assignments.
-        if (plan.root.* != .project) return EngineError.ExecutionError;
-        const assignments = plan.root.project.columns;
-
-        const target = try self.changeTarget(arena, plan, .{
-            .kind = .update,
-            .reads_rows = plan.root.project.input.* != .scan or plan.returning != null or
-                policy_mod.readsColumn(assignments),
-        });
-        defer target.table.deinit(self.allocator);
-        const table = &target.table;
-        const names = try arena.allocator().alloc([]const u8, assignments.len);
-        for (names, assignments) |*name, assignment| {
-            name.* = assignment.alias orelse return EngineError.ExecutionError;
-        }
-        const columns = try self.assignedColumns(arena.allocator(), &target, names);
-        for (names, columns) |*name, index| name.* = target.names[index];
-
-        // Register SSI read+write for SERIALIZABLE transactions (UPDATE reads then writes)
-
-        const triggers: Triggers = try .load(self, arena, &target, .{ .update = names });
-        try triggers.beforeStatement();
-
-        const changed = try self.collectUpdates(arena, &target, plan, columns);
-        const updates = changed.rows;
-        const changes = try updatedRows(arena.allocator(), updates);
-        if (try triggers.beforeRows(changes)) for (updates) |update| {
-            try self.checkUnchanged(table, update.key, update.old_data);
-        };
-        const returned = if (plan.returning) |returning|
-            try self.returningRows(&target, returning, changed.returned)
-        else
-            null;
-        errdefer self.discardReturned(returned);
-
-        try self.updateRows(table, updates);
-
-        // Track updates for auto-vacuum (each update creates a dead tuple)
-        try cascade.finish(table, &triggers, changes);
-        return self.writeResult("UPDATE", updates.len, returned);
-    }
 
     /// Refuse to write over what a trigger did to a row before the statement got to it.
     pub fn checkUnchanged(
@@ -5442,37 +5206,6 @@ pub const Database = struct {
             row.* = .{ .old = update.old_values, .new = update.new_values, .key = update.key };
         }
         return rows;
-    }
-
-    /// What an UPDATE or a DELETE does to a row, and what RETURNING reads for it.
-    fn Changed(comptime T: type) type {
-        return struct { rows: []const T, returned: []const Row };
-    }
-
-    /// The rows that an UPDATE changes, before and after. Nothing is written yet, so that every
-    /// expression reads the table as it was before the statement.
-    fn collectUpdates(
-        self: *Database,
-        arena: *AstArena,
-        target: *const WriteTarget,
-        plan: LogicalPlan,
-        columns: []const u16,
-    ) EngineError!Changed(RowUpdate) {
-        const gpa = arena.allocator();
-        const assignments = plan.root.project.columns;
-        var updates: std.ArrayList(RowUpdate) = .empty;
-        var returned: std.ArrayList(Row) = .empty;
-        var rows: ChangedRows = undefined;
-        try rows.init(self, target, plan.target.?.is_joined, plan.root.project.input);
-        defer rows.deinit();
-        while (try rows.next()) |found| {
-            const update =
-                try self.updateOf(gpa, target, found.stored, assignments, columns, &found.row);
-            try updates.append(gpa, update);
-            if (plan.returning == null) continue;
-            try returned.append(gpa, try rows.after(gpa, update.new_values));
-        }
-        return .{ .rows = updates.items, .returned = returned.items };
     }
 
     /// The change of one row. Each expression of SET reads `row`.
@@ -5652,43 +5385,6 @@ pub const Database = struct {
 
     // ── DELETE execution ───────────────────────
 
-    fn executeDelete(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!QueryResult {
-        defer {
-            arena.deinit();
-            self.allocator.destroy(arena);
-        }
-        try self.checkWriteAllowed();
-        const target = try self.changeTarget(arena, plan, .{
-            .kind = .delete,
-            .reads_rows = plan.root.* != .scan or plan.returning != null,
-        });
-        defer target.table.deinit(self.allocator);
-        const table = &target.table;
-
-        // Register SSI read+write for SERIALIZABLE transactions (DELETE reads then writes)
-
-        const triggers: Triggers = try .load(self, arena, &target, .{ .delete = true });
-        try triggers.beforeStatement();
-
-        const changed = try self.collectDeletes(arena.allocator(), &target, plan);
-        const deletes = changed.rows;
-        const changes = try deletedRows(arena.allocator(), deletes);
-        if (try triggers.beforeRows(changes)) for (deletes) |stored| {
-            try self.checkUnchanged(table, stored.key, stored.data);
-        };
-        const returned = if (plan.returning) |returning|
-            try self.returningRows(&target, returning, changed.returned)
-        else
-            null;
-        errdefer self.discardReturned(returned);
-
-        try self.deleteRows(table, deletes);
-
-        // Track deletes for auto-vacuum (each delete creates a dead tuple)
-        try cascade.finish(table, &triggers, changes);
-        return self.writeResult("DELETE", deletes.len, returned);
-    }
-
     pub fn deleteRows(
         self: *Database,
         table: *const catalog_mod.TableInfo,
@@ -5709,28 +5405,6 @@ pub const Database = struct {
             row.* = .{ .old = stored.values, .new = null, .key = stored.key };
         }
         return rows;
-    }
-
-    /// The rows that a DELETE removes. Nothing is removed yet, so that every expression reads the
-    /// table as it was before the statement.
-    fn collectDeletes(
-        self: *Database,
-        gpa: Allocator,
-        target: *const WriteTarget,
-        plan: LogicalPlan,
-    ) EngineError!Changed(RowScan.StoredEntry) {
-        var deletes: std.ArrayList(RowScan.StoredEntry) = .empty;
-        var returned: std.ArrayList(Row) = .empty;
-        var rows: ChangedRows = undefined;
-        try rows.init(self, target, plan.target.?.is_joined, plan.root);
-        defer rows.deinit();
-        while (try rows.next()) |found| {
-            const stored = try found.stored.dupe(gpa);
-            try deletes.append(gpa, stored);
-            if (plan.returning == null) continue;
-            try returned.append(gpa, try rows.after(gpa, stored.values));
-        }
-        return .{ .rows = deletes.items, .returned = returned.items };
     }
 
     // ── COPY statement execution ────────────────────
@@ -8674,7 +8348,7 @@ pub const Database = struct {
         if (view_select.set_operation != null) return null;
 
         // Must not have CTEs
-        if (view_select.ctes.len > 0) return null;
+        if (view_select.with.queries.len > 0) return null;
 
         // Must not have JOINs
         if (view_select.joins.len > 0) return null;

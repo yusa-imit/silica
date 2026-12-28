@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An alias for the table that a statement changes: `UPDATE t AS k`, `DELETE FROM t k`, `INSERT INTO t AS k`.
 - `SET (a, b) = (1, 2)`, `= ROW(1, 2)` and `= (SELECT x, y ...)`, also in MERGE and ON CONFLICT DO UPDATE.
 - `ON CONFLICT (id) DO UPDATE SET ... WHERE condition`, which leaves rows as they are.
+- **WITH before INSERT, UPDATE, DELETE and MERGE**, and INSERT, UPDATE and DELETE as queries of WITH:
+  `WITH old AS (DELETE FROM posts WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. All parts read
+  the tables as they were before the statement.
 
 ### Fixed
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
@@ -57,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RAFT STATUS` says `voter` for a new server only when the group can go on with it in the place of an old one.
   It said so a moment too early: whoever stopped one of two old servers then had two servers that could not elect
   a leader until the other one came back.
+- `SELECT DISTINCT ... ORDER BY` sorted all rows with all columns of their tables, and left out the duplicates
+  after that. It sorts only the rows that are left now, and takes a small part of the memory.
 - **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
   the whole stack, and so did two views that read each other after CREATE OR REPLACE VIEW. A statement can have
   1000 levels now, a query 1000 tables and 1000 parts of UNION, INTERSECT and EXCEPT, and 100 views can read

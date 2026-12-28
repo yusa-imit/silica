@@ -500,6 +500,35 @@ test "tags tell how many rows a statement changed" {
     );
 }
 
+test "the statement behind WITH has the tag" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)
+        \\=> C CREATE TABLE ; Z I
+        \\Q WITH q (a) AS (VALUES (1), (2)) INSERT INTO t SELECT a, a FROM q
+        \\=> C INSERT 0 2 ; Z I
+        \\Q WITH q AS (SELECT 2 AS a) UPDATE t SET x = 0 FROM q WHERE id >= a RETURNING id
+        \\=> T id:20 ; D 2 ; C UPDATE 1 ; Z I
+        \\Q WITH q AS (INSERT INTO t VALUES (3, 3), (4, 4) RETURNING id) SELECT max(id) FROM q
+        \\=> T max:20 ; D 4 ; C SELECT 1 ; Z I
+        \\Q WITH q AS (DELETE FROM t WHERE id = 4 RETURNING *) SELECT 1 FROM t LIMIT 0 FOR UPDATE
+        \\=> T ?column?:20 ; C SELECT 0 ; Z I
+        \\Q WITH q AS (SELECT 3 AS a) (SELECT a FROM q) FOR UPDATE
+        \\=> T a:20 ; D 3 ; C SELECT 1 ; Z I
+        \\Q WITH q AS (SELECT 3 AS a) MERGE INTO t USING q ON a = id WHEN MATCHED THEN DELETE
+        \\=> C MERGE 1 ; Z I
+        \\P ~WITH q AS (DELETE FROM t WHERE id = $1 RETURNING x) DELETE FROM t USING q RETURNING 1~
+        \\B ~~~1~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T ?column?:20 ; D 1 ; C DELETE 1 ; Z I
+        \\Q VALUES (1), (2)
+        \\=> T column1:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\Q TABLE t
+        \\=> T id:20 x:20 ; C SELECT 0 ; Z I
+    );
+}
+
 test "names of statements and portals" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)

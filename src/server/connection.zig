@@ -122,13 +122,36 @@ const Command = enum {
             if (isWord(sql, token, "START")) return .start;
             if (isWord(sql, token, "END")) return .commit;
             if (isWord(sql, token, "ABORT")) return .rollback;
-            return ofKeyword(token.type);
+            return if (token.type == .kw_with) afterWith(&tokenizer) else ofKeyword(token.type);
+        }
+    }
+
+    /// The statement behind the queries of WITH, which stand in parentheses.
+    fn afterWith(tokenizer: *Tokenizer) Command {
+        var depth: usize = 0;
+        var before: silica.tokenizer.TokenType = .kw_with;
+        while (true) {
+            const token = tokenizer.next();
+            defer before = token.type;
+            switch (token.type) {
+                .eof => return .select,
+                // `WITH q AS (...) (SELECT ...)`
+                .left_paren => if (depth == 0 and before == .right_paren) return .select else {
+                    depth += 1;
+                },
+                .right_paren => depth -|= 1,
+                .kw_select, .kw_values, .kw_table => if (depth == 0) return .select,
+                .kw_insert, .kw_update, .kw_delete, .kw_merge => {
+                    if (depth == 0) return ofKeyword(token.type);
+                },
+                else => {},
+            }
         }
     }
 
     fn ofKeyword(keyword: silica.tokenizer.TokenType) Command {
         return switch (keyword) {
-            .kw_select, .kw_with => .select,
+            .kw_select, .kw_values, .kw_table => .select,
             .kw_insert => .insert,
             .kw_update => .update,
             .kw_delete => .delete,

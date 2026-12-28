@@ -27,6 +27,18 @@ const RowScan = Database.RowScan;
 const Value = executor.Value;
 const WriteTarget = Database.WriteTarget;
 
+/// The rows that a statement changes. With changes in WITH, there can be several tables.
+pub const Taken = std.AutoHashMapUnmanaged(RowPlace, void);
+
+pub const RowPlace = struct {
+    table: u32,
+    key: [8]u8,
+
+    pub fn of(table: *const TableInfo, key: []const u8) RowPlace {
+        return .{ .table = table.data_root_page_id, .key = key[0..8].* };
+    }
+};
+
 /// The rows of the target, one after the other. Nothing may be written before the last one, so that
 /// every expression reads the tables as they were before the statement.
 pub const ChangedRows = struct {
@@ -36,6 +48,19 @@ pub const ChangedRows = struct {
     predicate: ?*const Expr,
     scan: RowScan,
     join: ?Join,
+    /// Gets each row that `next` gives. Null if no row can come twice.
+    taken: ?*Taken,
+    /// Is `taken` if the caller has none.
+    own_taken: Taken = .empty,
+
+    /// Where the rows come from.
+    pub const Source = struct {
+        plan: *const PlanNode,
+        /// Whether the plan has other tables than the target.
+        is_joined: bool,
+        /// Has the queries of WITH that the plan can read.
+        ops: *const engine.OperatorChain,
+    };
 
     pub const Found = struct {
         stored: RowScan.StoredEntry,
@@ -43,22 +68,27 @@ pub const ChangedRows = struct {
         row: Row,
     };
 
-    /// `rows` is the plan for the rows. In place, because the scan points to itself.
+    /// Rows that are in `taken` are left out. In place, because the scan points to itself.
     pub fn init(
         self: *ChangedRows,
         db: *Database,
         target: *const WriteTarget,
-        is_joined: bool,
-        rows: *const PlanNode,
+        source: Source,
+        taken: ?*Taken,
     ) EngineError!void {
+        const is_joined = source.is_joined;
+        const is_filter = source.plan.* == .filter;
         self.* = .{
             .db = db,
             .target = target,
-            .predicate = if (!is_joined and rows.* == .filter) rows.filter.predicate else null,
+            .predicate = if (!is_joined and is_filter) source.plan.filter.predicate else null,
             .scan = undefined,
             .join = null,
+            .taken = taken,
         };
-        if (is_joined) self.join = try .open(db, rows);
+        // A row of the target can have several partners.
+        if (is_joined and taken == null) self.taken = &self.own_taken;
+        if (is_joined) self.join = try .open(db, source);
         errdefer if (self.join) |*join| join.close();
         try self.scan.initFor(db, &target.table, target.onTable(self.predicate));
     }
@@ -66,6 +96,7 @@ pub const ChangedRows = struct {
     pub fn deinit(self: *ChangedRows) void {
         self.scan.deinit();
         if (self.join) |*join| join.close();
+        self.own_taken.deinit(self.db.allocator);
     }
 
     /// The result is valid until the next call.
@@ -73,6 +104,7 @@ pub const ChangedRows = struct {
         const db = self.db;
         if (self.join) |*join| {
             while (try join.next()) |key| {
+                if (!try self.take(key)) continue;
                 const stored = try self.scan.find(key) orelse continue;
                 try db.lockRow(&self.target.table, stored.key);
                 return .{ .stored = stored, .row = join.row.? };
@@ -82,11 +114,19 @@ pub const ChangedRows = struct {
         while (try self.scan.next()) |stored| {
             const scratch = self.scan.scratch.allocator();
             if (!try db.takesRow(scratch, self.target, self.predicate, stored.values)) continue;
+            if (!try self.take(stored.key)) continue;
             try db.lockRow(&self.target.table, stored.key);
             const row = try db.namedRow(scratch, self.target, stored.values);
             return .{ .stored = stored, .row = row };
         }
         return null;
+    }
+
+    /// False if the statement changes the row already.
+    fn take(self: *ChangedRows, key: []const u8) Allocator.Error!bool {
+        const taken = self.taken orelse return true;
+        const place: RowPlace = .of(&self.target.table, key);
+        return !(try taken.getOrPut(self.db.allocator, place)).found_existing;
     }
 
     /// What RETURNING reads for the row that `next` gave last. `values` are those of the target
@@ -104,16 +144,14 @@ const Join = struct {
     ops: *engine.OperatorChain,
     /// The last one that `rows` gave.
     row: ?Row = null,
-    /// The keys of the rows of the target that came already.
-    seen: std.AutoHashMapUnmanaged([8]u8, void) = .empty,
     /// The columns, once there is a row that RETURNING reads.
     names: ?[]const []const u8 = null,
 
-    fn open(db: *Database, rows: *const PlanNode) EngineError!Join {
+    fn open(db: *Database, source: ChangedRows.Source) EngineError!Join {
         const ops = try db.allocator.create(engine.OperatorChain);
-        ops.* = .{};
+        ops.* = .{ .common = source.ops.common, .outer_row = source.ops.outer_row };
         errdefer ops.deinit(db.allocator);
-        const plan: planner.LogicalPlan = .{ .root = rows, .plan_type = .select_query };
+        const plan: planner.LogicalPlan = .{ .root = source.plan, .plan_type = .select_query };
         return .{ .db = db, .rows = try db.openQuery(plan, ops), .ops = ops };
     }
 
@@ -121,20 +159,15 @@ const Join = struct {
         if (self.row) |*row| row.deinit();
         self.rows.close();
         self.ops.deinit(self.db.allocator);
-        self.seen.deinit(self.db.allocator);
     }
 
-    /// The key of the next row of the target that did not come before.
+    /// The key of the row of the target in the next row.
     fn next(self: *Join) EngineError!?[]const u8 {
-        while (true) {
-            if (self.row) |*row| row.deinit();
-            self.row = null;
-            self.row = self.rows.next() catch |err| return engine.rowError(err);
-            const row = self.row orelse return null;
-            const key = row.values[keyPlace(&row)].blob;
-            const entry = try self.seen.getOrPut(self.db.allocator, key[0..8].*);
-            if (!entry.found_existing) return key;
-        }
+        if (self.row) |*row| row.deinit();
+        self.row = null;
+        self.row = self.rows.next() catch |err| return engine.rowError(err);
+        const row = self.row orelse return null;
+        return row.values[keyPlace(&row)].blob;
     }
 
     /// The scan of the target gives its columns, and the key behind them.
@@ -160,7 +193,7 @@ const Join = struct {
         for (values, row.values, 0..) |*to, from, i| {
             to.* = if (i >= start and i < end) new_values[i - start] else try from.dupe(gpa);
         }
-        return .{ .columns = names, .values = values, .allocator = gpa };
+        return .{ .columns = names, .values = values, .allocator = gpa, .outer = row.outer };
     }
 };
 

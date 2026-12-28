@@ -661,16 +661,28 @@ pub const CycleClause = struct {
     }
 };
 
+/// The queries before a statement that it can read like tables.
+pub const With = struct {
+    queries: []const CteDefinition = &.{},
+    is_recursive: bool = false,
+};
+
 /// One query of WITH.
 pub const CteDefinition = struct {
     /// CTE name (used as table reference in main query)
     name: []const u8,
-    /// The SELECT query defining the CTE
-    select: *const SelectStmt,
+    body: Body,
     /// Optional explicit column names for the CTE
     column_names: []const []const u8 = &.{},
     /// Optional CYCLE clause for cycle detection in recursive CTEs
     cycle: ?CycleClause = null,
+
+    pub const Body = union(enum) {
+        select: *const SelectStmt,
+        /// An INSERT, an UPDATE or a DELETE. The rows are those of its RETURNING. Only the WITH of
+        /// a whole statement can have one.
+        change: *const Stmt,
+    };
 };
 
 /// Set operation type for UNION, INTERSECT, EXCEPT.
@@ -716,10 +728,7 @@ pub const GroupBySpec = union(enum) {
 
 /// SELECT statement.
 pub const SelectStmt = struct {
-    /// Common Table Expressions (WITH ... AS clauses)
-    ctes: []const CteDefinition = &.{},
-    /// Whether WITH RECURSIVE was used
-    recursive: bool = false,
+    with: With = .{},
     distinct: bool = false,
     /// DISTINCT ON expressions — when non-empty, dedup is based on these expressions only.
     /// The first row per unique combination of these expressions is returned.
@@ -811,6 +820,7 @@ pub const MergeWhenClause = struct {
 
 /// MERGE statement
 pub const MergeStmt = struct {
+    with: With = .{},
     target: []const u8,
     target_alias: ?[]const u8 = null,
     source: *const TableRef,
@@ -820,6 +830,8 @@ pub const MergeStmt = struct {
 
 /// INSERT statement.
 pub const InsertStmt = struct {
+    /// The statement can read these, also in `query` and in RETURNING.
+    with: With = .{},
     table: []const u8,
     /// What ON CONFLICT and RETURNING call the table. Null for its name.
     alias: ?[]const u8 = null,
@@ -833,6 +845,7 @@ pub const InsertStmt = struct {
 
 /// UPDATE statement.
 pub const UpdateStmt = struct {
+    with: With = .{},
     table: []const u8,
     /// What the statement calls the table. Null for its name.
     alias: ?[]const u8 = null,
@@ -851,6 +864,7 @@ pub const Assignment = struct {
 
 /// DELETE statement.
 pub const DeleteStmt = struct {
+    with: With = .{},
     table: []const u8,
     /// As in `UpdateStmt`.
     alias: ?[]const u8 = null,
@@ -1378,6 +1392,14 @@ pub const Stmt = union(enum) {
         _ = self;
         _ = allocator;
         // AST nodes are allocated in an arena; no individual deallocation needed.
+    }
+
+    /// The RETURNING of a statement that changes rows, or null.
+    pub fn returning(self: *const Stmt) ?[]const ResultColumn {
+        return switch (self.*) {
+            inline .insert, .update, .delete => |*stmt| stmt.returning,
+            else => null,
+        };
     }
 };
 

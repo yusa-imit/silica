@@ -428,7 +428,10 @@ pub const PlanNode = union(enum) {
 /// A planned CTE: name + its logical plan + optional explicit column names.
 pub const CtePlan = struct {
     name: []const u8,
+    /// With `change`, it only tells the columns.
     plan: *const PlanNode,
+    /// The INSERT, the UPDATE or the DELETE that gives the rows.
+    change: ?*const LogicalPlan = null,
     /// The WITH queries that only this one can read.
     ctes: []const CtePlan = &.{},
     column_names: []const []const u8 = &.{},
@@ -445,6 +448,9 @@ pub const LogicalPlan = struct {
     plan_type: PlanType,
     /// Planned CTEs (in definition order; each may reference earlier ones).
     ctes: []const CtePlan = &.{},
+    /// Which of the queries of WITH before this one change a table and give rows that it needs, or
+    /// that a query needs which it reads.
+    changes_read: []const usize = &.{},
     /// RETURNING clause for DML statements (INSERT/UPDATE/DELETE)
     returning: ?[]const ast.ResultColumn = null,
     /// Row-level locking clauses (FOR UPDATE / FOR SHARE ...)
@@ -453,6 +459,12 @@ pub const LogicalPlan = struct {
     merge: ?*const ast.MergeStmt = null,
     /// What an UPDATE or a DELETE changes.
     target: ?Target = null,
+
+    /// Whether a query of its WITH changes a table.
+    pub fn hasChanges(self: *const LogicalPlan) bool {
+        for (self.ctes) |cte| if (cte.change != null) return true;
+        return false;
+    }
 
     pub const Target = struct {
         table: []const u8,
@@ -933,10 +945,7 @@ pub const Planner = struct {
     pub fn plan(self: *Planner, stmt: ast.Stmt) PlanError!LogicalPlan {
         return switch (stmt) {
             .select => |s| self.planSelect(s),
-            .insert => |s| self.planInsert(s),
-            .update => |s| self.planUpdate(s),
-            .delete => |s| self.planDelete(s),
-            .merge => |s| self.planMerge(s),
+            .insert, .update, .delete, .merge => (try self.planChange(&stmt)).plan,
             .create_table => |s| self.planCreateTable(s),
             .drop_table => |s| self.planDropTable(s),
             .create_index => |s| self.planCreateIndex(s),
@@ -980,38 +989,69 @@ pub const Planner = struct {
     // ── SELECT planning ───────────────────────
 
     fn planSelect(self: *Planner, stmt: ast.SelectStmt) PlanError!LogicalPlan {
-        return self.planWith(&stmt, null);
+        return self.planSelectWith(&stmt, null);
     }
 
     /// `recursive` is as for `select_plan.planQuery`.
-    fn planWith(
+    fn planSelectWith(
         self: *Planner,
         stmt: *const ast.SelectStmt,
         recursive: ?*const ast.CteDefinition,
     ) PlanError!LogicalPlan {
         const ctes_len = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
-        const ctes = try self.arena.allocator().alloc(CtePlan, stmt.ctes.len);
-        for (ctes, stmt.ctes) |*to, *cte| {
-            const is_recursive = stmt.recursive and with_query.readsItself(cte);
-            const query = try self.planWith(cte.select, if (is_recursive) cte else null);
-            to.* = .{
-                .name = cte.name,
-                .plan = query.root,
-                .ctes = query.ctes,
-                .column_names = cte.column_names,
-                .locking_clauses = query.locking_clauses,
-                .recursive = is_recursive,
-                .cycle = cte.cycle,
-            };
-            try self.addCte(cte, query.root);
-        }
+        const arena = self.arena.allocator();
+        const queries = stmt.with.queries;
+        var rest = stmt.*;
+        rest.with = .{};
         return .{
+            .ctes = try self.planWith(&stmt.with),
             .root = try select_plan.planQuery(self, stmt, recursive),
             .plan_type = .select_query,
-            .ctes = ctes,
+            .changes_read = try with_query.changesRead(arena, queries, ast.SelectStmt, rest),
             .locking_clauses = stmt.locking_clauses,
         };
+    }
+
+    /// Plans the queries of `with`, and lets what follows read them, until `ctes` gets shorter
+    /// again.
+    fn planWith(self: *Planner, with: *const ast.With) PlanError![]const CtePlan {
+        const ctes = try self.arena.allocator().alloc(CtePlan, with.queries.len);
+        for (ctes, with.queries, 0..) |*to, *cte, i| {
+            to.* = switch (cte.body) {
+                .select => |select| plan: {
+                    const is_recursive = with.is_recursive and with_query.readsItself(cte);
+                    const query =
+                        try self.planSelectWith(select, if (is_recursive) cte else null);
+                    break :plan .{
+                        .name = cte.name,
+                        .plan = query.root,
+                        .ctes = query.ctes,
+                        .column_names = cte.column_names,
+                        .locking_clauses = query.locking_clauses,
+                        .recursive = is_recursive,
+                        .cycle = cte.cycle,
+                    };
+                },
+                .change => |change| plan: {
+                    var planned = try self.planChange(change);
+                    planned.plan.changes_read = try with_query.changesRead(
+                        self.arena.allocator(),
+                        with.queries[0..i],
+                        ast.Stmt,
+                        change.*,
+                    );
+                    break :plan .{
+                        .name = cte.name,
+                        .plan = planned.returned,
+                        .change = try self.arena.create(LogicalPlan, planned.plan),
+                        .column_names = cte.column_names,
+                    };
+                },
+            };
+            try self.addCte(cte, to.plan);
+        }
+        return ctes;
     }
 
     /// Let the queries that follow read a WITH query. `node` gives its rows.
@@ -1192,7 +1232,7 @@ pub const Planner = struct {
                 } });
             },
             .subquery => |sq| {
-                const query = try self.planWith(sq.select, null);
+                const query = try self.planSelectWith(sq.select, null);
                 return self.createNode(.{ .subquery_scan = .{
                     .input = query.root,
                     .alias = sq.alias,
@@ -1227,6 +1267,63 @@ pub const Planner = struct {
             },
             .joined => |joined| return select_plan.planJoins(self, joined),
         };
+    }
+
+    // ── Statements that change a table ───────────────
+
+    const PlannedChange = struct {
+        plan: LogicalPlan,
+        /// Has the columns of RETURNING. It is not there to run.
+        returned: *const PlanNode,
+    };
+
+    fn planChange(self: *Planner, stmt: *const ast.Stmt) PlanError!PlannedChange {
+        const ctes_len = self.ctes.items.len;
+        defer self.ctes.shrinkRetainingCapacity(ctes_len);
+        const with: *const ast.With = switch (stmt.*) {
+            inline .insert, .update, .delete, .merge => |*change| &change.with,
+            else => unreachable, // SAFETY: both callers have looked.
+        };
+        const ctes = try self.planWith(with);
+        var planned: LogicalPlan = switch (stmt.*) {
+            .insert => |s| try self.planInsert(s),
+            .update => |s| try self.planUpdate(s),
+            .delete => |s| try self.planDelete(s),
+            .merge => |s| try self.planMerge(s),
+            else => unreachable, // SAFETY: as above.
+        };
+        planned.ctes = ctes;
+        var rest = stmt.*;
+        switch (rest) {
+            inline .insert, .update, .delete, .merge => |*change| change.with = .{},
+            else => unreachable, // SAFETY: as above.
+        }
+        const arena = self.arena.allocator();
+        planned.changes_read = try with_query.changesRead(arena, with.queries, ast.Stmt, rest);
+        return .{ .plan = planned, .returned = try self.planReturned(stmt) };
+    }
+
+    /// `SELECT <what RETURNING says> FROM <the tables of the statement>`.
+    fn planReturned(self: *Planner, stmt: *const ast.Stmt) PlanError!*const PlanNode {
+        const items = stmt.returning() orelse return self.createNode(.{ .empty = .{} });
+        const alloc = self.arena.allocator();
+        const table = try alloc.create(ast.TableRef);
+        table.*, const beside: ?ast.JoinedTables = switch (stmt.*) {
+            .insert => |*s| .{ select_plan.targetRef(s.table, s.alias), null },
+            .update => |*s| .{ select_plan.targetRef(s.table, s.alias), s.from },
+            .delete => |*s| .{ select_plan.targetRef(s.table, s.alias), s.using },
+            else => unreachable, // SAFETY: no other statement has a RETURNING.
+        };
+        const select = try alloc.create(ast.SelectStmt);
+        select.* = .{ .columns = items, .from = table };
+        if (beside) |tables| {
+            const joined = try alloc.create(ast.TableRef);
+            joined.* = .{ .joined = tables };
+            const joins = try alloc.alloc(ast.JoinClause, 1);
+            joins[0] = .{ .join_type = .cross, .table = joined };
+            select.joins = joins;
+        }
+        return select_plan.planQuery(self, select, null);
     }
 
     // ── INSERT planning ───────────────────────
@@ -2782,24 +2879,11 @@ test "plan SELECT DISTINCT with ORDER BY" {
         &schema,
     );
 
-    // Should be: Distinct → Project → Sort → Scan
-    switch (plan.root.*) {
-        .distinct => |d| {
-            try testing.expectEqual(@as(usize, 0), d.on_exprs.len);
-            switch (d.input.*) {
-                .project => |p| {
-                    switch (p.input.*) {
-                        .sort => |s| {
-                            try testing.expectEqual(@as(usize, 1), s.order_by.len);
-                        },
-                        else => return error.InvalidPlan,
-                    }
-                },
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
+    // Only the rows that DISTINCT leaves are sorted.
+    try testing.expectEqual(1, plan.root.sort.order_by.len);
+    const distinct = plan.root.sort.input.distinct;
+    try testing.expectEqual(0, distinct.on_exprs.len);
+    try testing.expectEqual(.scan, std.meta.activeTag(distinct.input.project.input.*));
 }
 
 test "plan SELECT DISTINCT ON" {

@@ -56,7 +56,7 @@ pub const Optimizer = struct {
     }
 
     /// Optimize a logical plan by applying all rules.
-    pub fn optimize(self: *Optimizer, plan: LogicalPlan) !LogicalPlan {
+    pub fn optimize(self: *Optimizer, plan: LogicalPlan) error{OutOfMemory}!LogicalPlan {
         // Compute required columns for index-aware scan optimization
         self.required_columns = try self.collectRequiredColumns(self.arena.allocator(), plan.root);
 
@@ -70,6 +70,12 @@ pub const Optimizer = struct {
         if (ctes.len == 0) return ctes;
         const result = try self.arena.allocator().dupe(CtePlan, ctes);
         for (result) |*cte| {
+            if (cte.change) |change| {
+                // The other scans go by the columns that `self` has collected.
+                var own = self.*;
+                cte.change = try self.arena.create(LogicalPlan, try own.optimize(change.*));
+                continue;
+            }
             cte.plan = try self.optimizeNode(cte.plan);
             cte.ctes = try self.optimizeCtes(cte.ctes);
         }

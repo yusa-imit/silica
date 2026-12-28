@@ -33,13 +33,16 @@ const OperatorChain = engine.OperatorChain;
 
 /// Whether a query of WITH RECURSIVE names itself. If not, it is a query like all others.
 pub fn readsItself(cte: *const ast.CteDefinition) bool {
-    return references(cte.name, *const ast.SelectStmt, cte.select) > 0;
+    return references(cte.name, ast.CteDefinition.Body, cte.body) > 0;
 }
 
 /// What is wrong with a query that names itself, or null. These are the rules of PostgreSQL. The
 /// answer to a query that breaks one would hang on the order in which the rows come.
 pub fn mistake(cte: *const ast.CteDefinition) ?[]const u8 {
-    const stmt = cte.select;
+    const stmt = switch (cte.body) {
+        .select => |select| select,
+        .change => return "a query that reads itself cannot change a table",
+    };
     const last = lastOperation(stmt) orelse return needs_union;
     if (last.op != .@"union" and last.op != .union_all) return needs_union;
     if (stmt.order_by.len > 0 or stmt.limit != null or stmt.offset != null or
@@ -135,6 +138,42 @@ fn references(name: []const u8, comptime T: type, value: T) usize {
     return count;
 }
 
+/// The places of the queries among `before` that change a table and give rows that `part` needs, or
+/// that another query needs which it reads.
+pub fn changesRead(
+    arena: Allocator,
+    before: []const ast.CteDefinition,
+    comptime T: type,
+    part: T,
+) Allocator.Error![]const usize {
+    const has_changes = for (before) |cte| {
+        if (cte.body == .change) break true;
+    } else false;
+    if (!has_changes) return &.{};
+
+    const is_read = try arena.alloc(bool, before.len);
+    var count: usize = 0;
+    var i = before.len;
+    while (i > 0) {
+        i -= 1;
+        const name = before[i].name;
+        is_read[i] = references(name, T, part) > 0;
+        for (before[i + 1 ..], is_read[i + 1 ..]) |*later, is_later_read| {
+            if (!is_later_read or is_read[i]) continue;
+            is_read[i] = references(name, ast.CteDefinition.Body, later.body) > 0;
+        }
+        count += @intFromBool(is_read[i] and before[i].body == .change);
+    }
+    const places = try arena.alloc(usize, count);
+    count = 0;
+    for (before, is_read, 0..) |cte, is_one_read, place| {
+        if (!is_one_read or cte.body != .change) continue;
+        places[count] = place;
+        count += 1;
+    }
+    return places;
+}
+
 fn lastOperation(stmt: *const ast.SelectStmt) ?*const ast.SetOperation {
     var last = stmt.set_operation orelse return null;
     while (last.right.set_operation) |next| last = next;
@@ -177,16 +216,14 @@ pub const CommonTable = struct {
     /// queries inside their expressions find it too.
     scope: Row,
 
-    /// A table without rows. `rows` tells the names of the columns. `ops` is the chain of the query
-    /// that has the WITH.
+    /// A table without rows. `given` has the names of the columns, unless WITH renames them. `ops`
+    /// is the chain of the query that has the WITH.
     pub fn create(
         gpa: Allocator,
         cte: planner.CtePlan,
-        rows: RowIterator,
+        given: []const []const u8,
         ops: *const OperatorChain,
     ) EngineError!*CommonTable {
-        const given = try rows.columns(gpa);
-        defer gpa.free(given);
         if (cte.column_names.len > given.len) return EngineError.ExecutionError;
         const names = try gpa.alloc([]const u8, given.len);
         defer gpa.free(names);
@@ -221,6 +258,17 @@ pub const CommonTable = struct {
             },
         };
         return self;
+    }
+
+    /// Gives the table its rows, which now belong to it.
+    pub fn give(self: *CommonTable, rows: []const []Value) Allocator.Error!void {
+        assert(self.source == null and self.rows.items.len == 0);
+        errdefer {
+            for (rows) |values| freeValues(self.gpa, values);
+            self.gpa.free(rows);
+        }
+        try self.rows.appendSlice(self.gpa, rows);
+        self.gpa.free(rows);
     }
 
     pub fn destroy(self: *CommonTable) void {
@@ -338,7 +386,9 @@ pub fn openRecursion(
     errdefer db.allocator.destroy(op);
     const part = try db.openPart(operation.left, chain, null);
     errdefer part.close(db.allocator);
-    const working: *CommonTable = try .create(db.allocator, cte, part.rows, chain);
+    const columns = try part.rows.columns(db.allocator);
+    defer db.allocator.free(columns);
+    const working: *CommonTable = try .create(db.allocator, cte, columns, chain);
     errdefer working.destroy();
     op.* = .{
         .db = db,

@@ -237,6 +237,11 @@ pub fn planJoins(planner: *Planner, tables: ast.JoinedTables) PlanError!*const P
     return node;
 }
 
+/// The table that a statement changes, for a query. It is no WITH query.
+pub fn targetRef(table: []const u8, alias: ?[]const u8) ast.TableRef {
+    return .{ .table_name = .{ .name = table, .is_in_schema = true, .alias = alias } };
+}
+
 /// The rows of a table that a statement changes, together with those of the tables beside it.
 pub fn planBeside(
     planner: *Planner,
@@ -244,13 +249,7 @@ pub fn planBeside(
     command: ast.PolicyCommand,
     beside: ast.JoinedTables,
 ) PlanError!*const PlanNode {
-    const table: ast.TableRef = .{
-        .table_name = .{
-            .name = target.table,
-            .is_in_schema = true, // It is no WITH query.
-            .alias = target.alias,
-        },
-    };
+    const table = targetRef(target.table, target.alias);
     var scan = (try planner.planTableRef(&table)).scan;
     const key = [_]ColumnRef{.{ .table = target.table, .column = row_key, .col_type = .blob }};
     const gpa = planner.arena.allocator();
@@ -900,9 +899,10 @@ const SelectPlan = struct {
         const sort_keys = try self.resolveSortKeys(distinct_on);
         try self.checkDistinct(distinct_on, sort_keys);
 
-        for (outputs, self.outputs) |*to, output| {
+        // The rows are sorted after a plain DISTINCT, see `buildSortedDistinct`.
+        if (!stmt.distinct or distinct_on.len > 0) for (outputs, self.outputs) |*to, output| {
             to.* = sortedValue(self, sort_keys, output.expr) orelse to.*;
-        }
+        };
         for (distinct_on) |*to| {
             to.* = sortedValue(self, sort_keys, to.*) orelse try self.read(to.*);
         }
@@ -998,28 +998,64 @@ const SelectPlan = struct {
             } });
         }
         if (self.windows.items.len > 0) node = try self.buildWindow(node);
+        const is_plain_distinct = stmt.distinct and stmt.distinct_on.len == 0;
+        if (is_plain_distinct and clauses.sort_keys.len > 0) {
+            return self.buildSortedDistinct(node, clauses);
+        }
         if (clauses.sort_keys.len > 0) node = try self.buildSort(node, clauses.sort_keys);
-
-        const has_ties = self.is_whole and stmt.with_ties;
-        const is_distinct_early = stmt.distinct and (stmt.distinct_on.len > 0 or has_ties);
-        if (is_distinct_early) {
+        if (stmt.distinct_on.len > 0) {
             node = try planner.createNode(.{ .distinct = .{
                 .input = node,
-                .on_exprs = if (stmt.distinct_on.len > 0)
-                    clauses.distinct_on
-                else
-                    clauses.outputs,
+                .on_exprs = clauses.distinct_on,
             } });
         }
-        if (has_ties) node = try self.buildTies(node, clauses.sort_keys);
+        const has_ties = self.is_whole and stmt.with_ties;
+        if (has_ties) {
+            const items = try self.arena.alloc(ast.OrderByItem, clauses.sort_keys.len);
+            for (items, clauses.sort_keys) |*item, key| {
+                item.* = key.item;
+                item.expr = key.slot orelse key.item.expr;
+            }
+            node = try self.buildTies(node, items);
+        }
 
         node = try self.buildProject(node, clauses.outputs);
-        if (stmt.distinct and !is_distinct_early) {
+        if (is_plain_distinct) {
             node = try planner.createNode(.{ .distinct = .{ .input = node } });
         }
         if (!self.is_whole or has_ties) return node;
+        return self.buildLimit(node);
+    }
+
+    /// The sorted rows of a plain DISTINCT. ORDER BY reads nothing but the SELECT list, so only the
+    /// rows that DISTINCT leaves have to wait for it.
+    fn buildSortedDistinct(
+        self: *SelectPlan,
+        input: *const PlanNode,
+        clauses: Clauses,
+    ) PlanError!*const PlanNode {
+        const planner = self.planner;
+        const items = try self.arena.alloc(ast.OrderByItem, clauses.sort_keys.len);
+        for (items, clauses.sort_keys) |*item, key| {
+            const place = for (self.outputs, 0..) |output, i| {
+                if (self.same(output.expr, key.source)) break i;
+            } else unreachable; // SAFETY: `checkDistinct` refuses other keys.
+            item.* = key.item;
+            item.expr = try self.newExpr(.{ .column_ref = try placeName(self.arena, place) });
+        }
+        const rows = try self.buildProject(input, clauses.outputs);
+        const distinct = try planner.createNode(.{ .distinct = .{ .input = rows } });
+        const node = try planner.createNode(.{ .sort = .{
+            .input = distinct,
+            .order_by = items,
+        } });
+        return if (self.stmt.with_ties) self.buildTies(node, items) else self.buildLimit(node);
+    }
+
+    fn buildLimit(self: *SelectPlan, node: *const PlanNode) PlanError!*const PlanNode {
+        const stmt = self.stmt;
         if (stmt.limit == null and stmt.offset == null) return node;
-        return planner.createNode(.{ .limit = .{
+        return self.planner.createNode(.{ .limit = .{
             .input = node,
             .limit_expr = stmt.limit,
             .offset_expr = stmt.offset,
@@ -1079,13 +1115,8 @@ const SelectPlan = struct {
     fn buildTies(
         self: *SelectPlan,
         input: *const PlanNode,
-        keys: []const SortKey,
+        items: []const ast.OrderByItem,
     ) PlanError!*const PlanNode {
-        const items = try self.arena.alloc(ast.OrderByItem, keys.len);
-        for (items, keys) |*item, key| {
-            item.* = key.item;
-            item.expr = key.slot orelse key.item.expr;
-        }
         return self.planner.createNode(.{ .limit = .{
             .input = input,
             .limit_expr = self.stmt.limit,

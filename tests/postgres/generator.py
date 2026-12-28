@@ -1150,12 +1150,65 @@ class Generator:
         return node
 
     def change(self):
-        node = self.plain_change()
-        if self.random.random() < 0.4:
-            return Node(
-                "returning", node.text + " RETURNING *", node.children, node.pg + " RETURNING *"
+        if self.random.random() < 0.15:
+            return self.change_with_others()
+        table = self.random.choice(self.tables)
+        if self.random.random() < 0.15:
+            node = self.joined_change(table)
+        else:
+            node = self.plain_change(table)
+        return self.returning(node) if self.random.random() < 0.4 else node
+
+    @staticmethod
+    def returning(node):
+        """A change that gives its rows."""
+        return Node(
+            "returning", node.text + " RETURNING *", node.children, node.pg + " RETURNING *"
+        )
+
+    def change_with_others(self):
+        """Changes inside WITH. All parts read the tables as they were before the statement. No two
+        parts change one table, because PostgreSQL does not say which of them gets a row that both
+        want, or an id."""
+        self.names += 1
+        first, second = f"w{self.names}", f"x{self.names}"
+        free = self.random.sample(self.tables, len(self.tables))
+        parts = [self.returning(self.plain_change(free.pop()))]
+        heads = [f"{first} AS ({{0}})"]
+        if self.random.random() < 0.5:
+            table = free.pop()
+            if self.random.random() < 0.4:
+                text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + 1 FROM {first})"
+                node = Node("run", text)
+            else:
+                node = self.plain_change(table)
+            parts.append(self.returning(node))
+            heads.append(f"{second} AS ({{1}})")
+        head = "WITH " + ", ".join(heads) + " "
+        style = self.random.random()
+        if style < 0.2:
+            return Node("returning", head + f"SELECT * FROM {first}", parts)
+        if style < 0.4 or not free:
+            counts = [f"(SELECT count(*) FROM {name})" for name in (first, second)[: len(parts)]]
+            table = self.random.choice(self.tables)
+            text = f"SELECT {table.name}.*, {', '.join(counts)} FROM {table.name}"
+            return Node("returning", head + text, parts)
+        place = len(parts)
+        table = free.pop()
+        if style < 0.6:
+            text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + {place} FROM {first})"
+            return Node("returning", head + text + " RETURNING *", parts)
+        if style < 0.8:
+            name, kind = self.random.choice(table.columns[1:])
+            scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
+            parts.append(self.expression(kind, 1, scope))
+            text = (
+                f"UPDATE {table.name} SET {name} = {{{place}}} FROM {first}"
+                f" WHERE {first}.id = {table.name}.id RETURNING {table.name}.*"
             )
-        return node
+            return Node("returning", head + text, parts)
+        parts.append(self.returning(self.plain_change(table)))
+        return Node("returning", head + f"{{{place}}}", parts)
 
     def beside(self, table):
         """The start of an UPDATE or a DELETE with other tables: the name of the table that changes,
@@ -1212,10 +1265,7 @@ class Generator:
             return f"({', '.join(names)}) = ROW({', '.join(places)})", values
         return ", ".join(f"{name} = {place}" for name, place in zip(names, places)), values
 
-    def plain_change(self):
-        table = self.random.choice(self.tables)
-        if self.random.random() < 0.15:
-            return self.joined_change(table)
+    def plain_change(self, table):
         scope = [Node(kind, name) for name, kind in table.columns]
         choice = self.random.random()
         condition = (
