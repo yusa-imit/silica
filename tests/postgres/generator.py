@@ -1167,42 +1167,37 @@ class Generator:
         )
 
     def change_with_others(self):
-        """Changes inside WITH. All parts read the tables as they were before the statement. Two
-        parts change one table only if the later one reads all rows of the earlier one first,
-        because PostgreSQL does not say which of them changes a row, or takes an id, otherwise."""
+        """Changes inside WITH. All parts read the tables as they were before the statement. No two
+        parts change one table, because PostgreSQL does not say which of them gets a row that both
+        want, or an id."""
         self.names += 1
         first, second = f"w{self.names}", f"x{self.names}"
-        table = self.random.choice(self.tables)
-        others = list(self.tables)  # What the second part does not change.
-        parts = [self.returning(self.plain_change(table))]
+        free = self.random.sample(self.tables, len(self.tables))
+        parts = [self.returning(self.plain_change(free.pop()))]
         heads = [f"{first} AS ({{0}})"]
         if self.random.random() < 0.5:
-            other = self.random.choice([other for other in self.tables if other is not table])
+            table = free.pop()
             if self.random.random() < 0.4:
-                other = self.random.choice(self.tables)
-                text = f"DELETE FROM {other.name} WHERE id IN (SELECT id + 1 FROM {first})"
+                text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + 1 FROM {first})"
                 node = Node("run", text)
             else:
-                node = self.plain_change(other)
+                node = self.plain_change(table)
             parts.append(self.returning(node))
             heads.append(f"{second} AS ({{1}})")
-            others.remove(other)
         head = "WITH " + ", ".join(heads) + " "
-        free = [other for other in others if other is not table]
         style = self.random.random()
         if style < 0.2:
             return Node("returning", head + f"SELECT * FROM {first}", parts)
-        if style < 0.4 or (style >= 0.6 and not free):
+        if style < 0.4 or not free:
             counts = [f"(SELECT count(*) FROM {name})" for name in (first, second)[: len(parts)]]
             table = self.random.choice(self.tables)
             text = f"SELECT {table.name}.*, {', '.join(counts)} FROM {table.name}"
             return Node("returning", head + text, parts)
         place = len(parts)
+        table = free.pop()
         if style < 0.6:
-            table = self.random.choice(others)
             text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + {place} FROM {first})"
             return Node("returning", head + text + " RETURNING *", parts)
-        table = self.random.choice(free)
         if style < 0.8:
             name, kind = self.random.choice(table.columns[1:])
             scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
