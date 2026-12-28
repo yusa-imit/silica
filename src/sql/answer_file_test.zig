@@ -167,3 +167,7 @@ test "the texts of the catalog and the time zone of a session" {
 test "times without a zone beside those with one" {
     try expectAnswers("time_zone_compare");
 }
+
+test "settings in functions" {
+    try expectAnswers("plpgsql_setting");
+}
