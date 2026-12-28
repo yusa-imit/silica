@@ -1,0 +1,252 @@
+//! Functions that give a set of rows and not one value, like `unnest` and `generate_series`.
+//!
+//! In FROM such a function is a table. In a SELECT list it makes several rows of one:
+//! `SELECT id, unnest(tags) FROM posts` gives a row for each tag, and none for a post without tags.
+//! All such functions of a list go through their sets side by side. A set that ends before another
+//! one goes on with NULLs.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+const ast = @import("ast.zig");
+const Expr = ast.Expr;
+const engine = @import("engine.zig");
+const Database = engine.Database;
+const OperatorChain = engine.OperatorChain;
+const executor = @import("executor.zig");
+const ExecError = executor.ExecError;
+const Row = executor.Row;
+const RowIterator = executor.RowIterator;
+const Value = executor.Value;
+const PlanNode = @import("planner.zig").PlanNode;
+
+pub const Function = struct {
+    args_min: usize = 1,
+    args_max: usize = 1,
+    /// Whether its rows have a key and a value.
+    is_pairs: bool = false,
+    stands_for: StandsFor = .itself,
+
+    const StandsFor = union(enum) {
+        itself,
+        /// The elements of the array that a function with this name gives.
+        elements_of: []const u8,
+        /// The places in a dimension of an array.
+        subscripts,
+    };
+
+    pub fn takes(self: Function, args_count: usize) bool {
+        return args_count >= self.args_min and args_count <= self.args_max;
+    }
+};
+
+const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
+    .{ "generate_series", Function{ .args_min = 2, .args_max = 3 } },
+    .{ "generate_subscripts", Function{
+        .args_min = 2,
+        .args_max = 2,
+        .stands_for = .subscripts,
+    } },
+    .{ "json_array_elements", Function{} },
+    .{ "json_array_elements_text", Function{} },
+    .{ "json_each", Function{ .is_pairs = true } },
+    .{ "json_each_text", Function{ .is_pairs = true } },
+    .{ "json_object_keys", Function{} },
+    .{ "jsonb_array_elements", Function{} },
+    .{ "jsonb_array_elements_text", Function{} },
+    .{ "jsonb_each", Function{ .is_pairs = true } },
+    .{ "jsonb_each_text", Function{ .is_pairs = true } },
+    .{ "jsonb_object_keys", Function{} },
+    .{ "regexp_split_to_table", Function{
+        .args_min = 2,
+        .args_max = 3,
+        .stands_for = .{ .elements_of = "regexp_split_to_array" },
+    } },
+    .{ "string_to_table", Function{
+        .args_min = 2,
+        .args_max = 3,
+        .stands_for = .{ .elements_of = "string_to_array" },
+    } },
+    .{ "unnest", Function{} },
+});
+
+pub fn find(name: []const u8) ?Function {
+    return functions.get(name);
+}
+
+pub const Call = struct { name: []const u8, args: []const *const Expr };
+
+/// The same call for a function that is another way to write `unnest` or `generate_series`.
+pub fn standardCall(arena: Allocator, call: Call) Allocator.Error!Call {
+    const function = find(call.name) orelse return call;
+    if (!function.takes(call.args.len)) return call; // The analyzer refuses it.
+    switch (function.stands_for) {
+        .itself => return call,
+        .elements_of => |name| {
+            const args = try arena.alloc(*const Expr, 1);
+            args[0] = try exprOf(arena, .{ .name = name, .args = call.args });
+            return .{ .name = "unnest", .args = args };
+        },
+        .subscripts => {
+            const args = try arena.alloc(*const Expr, 2);
+            args[0] = try exprOf(arena, .{ .name = "array_lower", .args = call.args });
+            args[1] = try exprOf(arena, .{ .name = "array_upper", .args = call.args });
+            return .{ .name = "generate_series", .args = args };
+        },
+    }
+}
+
+fn exprOf(arena: Allocator, call: Call) Allocator.Error!*const Expr {
+    const expr = try arena.create(Expr);
+    expr.* = .{ .function_call = .{ .name = call.name, .args = call.args } };
+    return expr;
+}
+
+/// Gives the rows of its input once for each row of the sets that belong to them.
+pub const UnfoldOp = struct {
+    db: *Database,
+    unfold: PlanNode.Unfold,
+    input: RowIterator,
+    /// The chain that this is in.
+    chain: *const OperatorChain,
+    row: ?Row = null,
+    /// The names of `row` and of the sets.
+    names: []const []const u8 = &.{},
+    /// The values of `row`, which owns them, and those of the sets.
+    values: []Value = &.{},
+    sets: []Set,
+    /// How many of `sets` are open.
+    open_count: usize = 0,
+
+    const Set = struct { rows: RowIterator, chain: *OperatorChain, has_ended: bool = false };
+
+    pub fn create(
+        db: *Database,
+        unfold: PlanNode.Unfold,
+        input: RowIterator,
+        chain: *const OperatorChain,
+    ) Allocator.Error!*UnfoldOp {
+        assert(unfold.calls.len > 0 and unfold.calls.len == unfold.names.len);
+        const gpa = db.allocator;
+        const sets = try gpa.alloc(Set, unfold.calls.len);
+        errdefer gpa.free(sets);
+        const op = try gpa.create(UnfoldOp);
+        op.* = .{ .db = db, .unfold = unfold, .input = input, .chain = chain, .sets = sets };
+        return op;
+    }
+
+    pub fn destroy(self: *UnfoldOp) void {
+        const gpa = self.db.allocator;
+        gpa.free(self.sets);
+        gpa.destroy(self);
+    }
+
+    pub fn next(self: *UnfoldOp) ExecError!?Row {
+        while (self.row != null or try self.open()) {
+            if (try self.step()) return try self.combined();
+            self.end();
+        }
+        return null;
+    }
+
+    /// Reads the next row of the input. False if there is none.
+    fn open(self: *UnfoldOp) ExecError!bool {
+        assert(self.row == null and self.open_count == 0);
+        self.row = try self.input.next() orelse return false;
+        errdefer self.end();
+        const gpa = self.db.allocator;
+        const row = &self.row.?;
+        self.names = try std.mem.concat(gpa, []const u8, &.{ row.columns, self.unfold.names });
+        self.values = try gpa.alloc(Value, self.names.len);
+        @memset(self.values, .null_value);
+        const own_count = @min(row.values.len, row.columns.len);
+        @memcpy(self.values[0..own_count], row.values[0..own_count]);
+        for (self.unfold.calls) |call| try self.openSet(call);
+        return true;
+    }
+
+    fn openSet(self: *UnfoldOp, call: PlanNode.TableFunctionScan) ExecError!void {
+        const gpa = self.db.allocator;
+        const chain = try gpa.create(OperatorChain);
+        chain.* = self.chain.below();
+        chain.outer_row = &self.row.?;
+        errdefer chain.deinit(gpa); // Destroys itself too.
+        const rows = self.db.buildTableFunctionScan(call, chain) catch |err|
+            return Database.subqueryError(err);
+        self.sets[self.open_count] = .{ .rows = rows, .chain = chain };
+        self.open_count += 1;
+    }
+
+    fn setValues(self: *UnfoldOp) []Value {
+        return self.values[self.values.len - self.sets.len ..];
+    }
+
+    /// Goes to the next row of the sets. False if all of them have ended.
+    fn step(self: *UnfoldOp) ExecError!bool {
+        self.freeSetValues();
+        var has_row = false;
+        for (self.sets, self.setValues()) |*set, *value| {
+            if (set.has_ended) continue;
+            const row = try set.rows.next() orelse {
+                set.has_ended = true;
+                continue;
+            };
+            assert(row.values.len == 1);
+            value.* = row.values[0];
+            row.allocator.free(row.values);
+            row.allocator.free(row.columns);
+            has_row = true;
+        }
+        return has_row;
+    }
+
+    fn freeSetValues(self: *UnfoldOp) void {
+        for (self.setValues()) |*value| {
+            value.free(self.db.allocator);
+            value.* = .null_value;
+        }
+    }
+
+    fn combined(self: *UnfoldOp) ExecError!Row {
+        const row: Row = .{
+            .columns = self.names,
+            .values = self.values,
+            .allocator = self.db.allocator,
+            .is_lent = true,
+        };
+        return if (self.unfold.lends_rows) row else try row.clone(self.db.allocator);
+    }
+
+    /// Closes the row of the input and its sets.
+    fn end(self: *UnfoldOp) void {
+        const gpa = self.db.allocator;
+        if (self.values.len > 0) self.freeSetValues();
+        gpa.free(self.values);
+        self.values = &.{};
+        gpa.free(self.names);
+        self.names = &.{};
+        for (self.sets[0..self.open_count]) |set| {
+            set.rows.close();
+            set.chain.deinit(gpa);
+        }
+        self.open_count = 0;
+        if (self.row) |*row| row.deinit();
+        self.row = null;
+    }
+
+    pub fn close(self: *UnfoldOp) void {
+        self.end();
+        self.input.close();
+    }
+
+    pub fn columns(self: *UnfoldOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        const names = try self.input.columns(gpa);
+        defer gpa.free(names);
+        return std.mem.concat(gpa, []const u8, &.{ names, self.unfold.names });
+    }
+
+    pub fn iterator(self: *UnfoldOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};

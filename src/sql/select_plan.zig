@@ -16,6 +16,7 @@ const PlanError = planner_mod.PlanError;
 const PlanNode = planner_mod.PlanNode;
 const ColumnRef = planner_mod.ColumnRef;
 const rewrite = @import("rewrite.zig");
+const set_function = @import("set_function.zig");
 const using = @import("using.zig");
 
 /// The first byte of the names of slots. `SELECT *` leaves these columns out.
@@ -57,6 +58,8 @@ const Output = struct {
 /// Something that GROUP BY groups by.
 const Key = struct {
     expr: *const Expr,
+    /// What computes it, which reads the slots of functions that give sets.
+    value: *const Expr,
     /// The column that has the value in the row of a group. Null for a column of a table, which
     /// keeps its name.
     slot: ?*const Expr,
@@ -72,6 +75,16 @@ const WindowCall = struct {
     source: *const Expr,
     slot: *const Expr,
 };
+
+/// A call of a function that gives a set of rows, see `set_function.zig`.
+const SetCall = struct {
+    source: *const Expr,
+    slot: *const Expr,
+    /// More than the depth of the calls in its arguments, which come first.
+    depth: usize,
+};
+
+const SetCalls = std.ArrayListUnmanaged(SetCall);
 
 const SortKey = struct {
     /// What the statement says, to compare it with the other clauses.
@@ -364,6 +377,12 @@ const SelectPlan = struct {
     grouping_sets: ?[]const []const usize = null,
     aggregates: std.ArrayListUnmanaged(AggregateCall) = .empty,
     windows: std.ArrayListUnmanaged(WindowCall) = .empty,
+    /// The sets that make the rows for GROUP BY.
+    key_sets: SetCalls = .empty,
+    /// The ones that make rows of the result.
+    sets: SetCalls = .empty,
+    /// Whether ORDER BY or DISTINCT ON read the sets. Otherwise only their rows are unfolded.
+    has_early_sets: bool = false,
 
     fn plan(
         planner: *Planner,
@@ -602,15 +621,17 @@ const SelectPlan = struct {
     fn addKey(self: *SelectPlan, item: *const Expr) PlanError!usize {
         const expr = try self.resolveItem(item, .group_by);
         try refuseCalls(self.planner, expr, "GROUP BY");
-        return self.findKey(expr) orelse self.appendKey(expr);
+        return self.findKey(expr) orelse
+            self.appendKey(expr, try self.takeSets(&self.key_sets, expr));
     }
 
-    fn appendKey(self: *SelectPlan, expr: *const Expr) PlanError!usize {
+    fn appendKey(self: *SelectPlan, expr: *const Expr, value: *const Expr) PlanError!usize {
         const place = self.keys.items.len;
         const is_column = expr.* == .column_ref and placeOfName(expr.column_ref) == null and
             self.placeOf(expr.column_ref) != null;
         try self.keys.append(self.arena, .{
             .expr = expr,
+            .value = value,
             .slot = if (is_column) null else try self.newSlot("key", place),
         });
         return place;
@@ -789,6 +810,91 @@ const SelectPlan = struct {
         return rewrite.any(own, *const Expr, call);
     }
 
+    // ── Sets ────────────────────────
+
+    /// Puts slots in the place of the functions that give sets.
+    const SetReader = struct {
+        select: *SelectPlan,
+        calls: *SetCalls,
+
+        pub const Error = PlanError;
+        pub const enters_queries = false;
+
+        pub fn expr(self: *SetReader, from: *const Expr) Error!*const Expr {
+            const inner = try rewrite.children(self.select.arena, self, from);
+            if (inner.* != .function_call) return inner;
+            if (set_function.find(inner.function_call.name) == null) return inner;
+            return self.select.addSet(self.calls, inner);
+        }
+    };
+
+    fn takeSets(self: *SelectPlan, calls: *SetCalls, expr: *const Expr) PlanError!*const Expr {
+        if (!contains(.set, expr)) return expr;
+        var reader: SetReader = .{ .select = self, .calls = calls };
+        return reader.expr(expr);
+    }
+
+    fn addSet(self: *SelectPlan, calls: *SetCalls, source: *const Expr) PlanError!*const Expr {
+        var depth: usize = 0;
+        for (calls.items) |call| {
+            if (self.same(call.source, source)) return call.slot;
+            const reads_it: SlotSearch = .{ .name = call.slot.column_ref.name };
+            if (rewrite.any(reads_it, *const Expr, source)) depth = @max(depth, call.depth + 1);
+        }
+        if (self.stmt.locking_clauses.len > 0) {
+            const text = "FOR UPDATE is not allowed with a function that gives a set of rows";
+            return self.planner.refuse("0A000", source.function_call.name, text, .{});
+        }
+        const kind = if (calls == &self.sets) "set" else "keyset";
+        const slot = try self.newSlot(kind, calls.items.len);
+        try calls.append(self.arena, .{ .source = source, .slot = slot, .depth = depth });
+        return slot;
+    }
+
+    const SlotSearch = struct {
+        name: []const u8,
+
+        pub const enters_queries = false;
+
+        pub fn holds(self: SlotSearch, expr: *const Expr) ?bool {
+            if (expr.* != .column_ref) return null;
+            return std.mem.eql(u8, expr.column_ref.name, self.name);
+        }
+    };
+
+    /// The rows of `input`, with one for each row of the sets.
+    fn unfold(
+        self: *SelectPlan,
+        input: *const PlanNode,
+        sets: []const SetCall,
+        lends_rows: bool,
+    ) PlanError!*const PlanNode {
+        var node = input;
+        var done_count: usize = 0;
+        var depth: usize = 0;
+        while (done_count < sets.len) : (depth += 1) {
+            var calls: std.ArrayListUnmanaged(PlanNode.TableFunctionScan) = .empty;
+            var names: std.ArrayListUnmanaged([]const u8) = .empty;
+            for (sets) |set| {
+                if (set.depth != depth) continue;
+                const call = set.source.function_call;
+                try calls.append(self.arena, .{
+                    .function_name = try std.ascii.allocLowerString(self.arena, call.name),
+                    .args = call.args,
+                });
+                try names.append(self.arena, set.slot.column_ref.name);
+            }
+            done_count += calls.items.len;
+            node = try self.planner.createNode(.{ .unfold = .{
+                .input = node,
+                .calls = calls.items,
+                .names = names.items,
+                .lends_rows = lends_rows,
+            } });
+        }
+        return node;
+    }
+
     // ── Clauses after GROUP BY ─────────────────
 
     /// Writes an expression in terms of the rows after GROUP BY.
@@ -841,7 +947,7 @@ const SelectPlan = struct {
             return from;
         };
         if (!self.dependsOnKey(place)) return self.noKey(name);
-        const key = self.keys.items[try self.appendKey(from)];
+        const key = self.keys.items[try self.appendKey(from, from)];
         return key.slot orelse from;
     }
 
@@ -932,8 +1038,13 @@ const SelectPlan = struct {
             to.* = sortedValue(self, sort_keys, output.expr) orelse to.*;
         };
         for (distinct_on) |*to| {
-            to.* = sortedValue(self, sort_keys, to.*) orelse try self.read(to.*);
+            to.* = sortedValue(self, sort_keys, to.*) orelse
+                try self.takeSets(&self.sets, try self.read(to.*));
         }
+        // Without ORDER BY, DISTINCT ON goes over the unfolded rows too, as in PostgreSQL.
+        if (self.sets.items.len > 0) self.has_early_sets = true;
+        for (outputs) |*to| to.* = try self.takeSets(&self.sets, to.*);
+        if (distinct_on.len > 0 and sort_keys.len == 0) self.has_early_sets = true;
         return .{
             .outputs = outputs,
             .having = having,
@@ -951,7 +1062,7 @@ const SelectPlan = struct {
         for (keys, self.stmt.order_by, 0..) |*key, item, i| {
             const source = try self.resolveItem(item.expr, .order_by);
             var own = item;
-            own.expr = try self.read(source);
+            own.expr = try self.takeSets(&self.sets, try self.read(source));
             key.* = .{ .source = source, .item = own };
             if (own.expr.* == .column_ref) continue;
             const is_read_later = self.stmt.with_ties or self.isOutput(source) or
@@ -1018,7 +1129,10 @@ const SelectPlan = struct {
         const stmt = self.stmt;
         const planner = self.planner;
         var node = from;
-        if (self.is_grouped) node = try self.buildAggregate(node);
+        if (self.is_grouped) {
+            node = try self.unfold(node, self.key_sets.items, false);
+            node = try self.buildAggregate(node);
+        }
         if (clauses.having) |condition| {
             node = try planner.createNode(.{ .filter = .{
                 .input = node,
@@ -1028,8 +1142,10 @@ const SelectPlan = struct {
         if (self.windows.items.len > 0) node = try self.buildWindow(node);
         const is_plain_distinct = stmt.distinct and stmt.distinct_on.len == 0;
         if (is_plain_distinct and clauses.sort_keys.len > 0) {
+            node = try self.unfold(node, self.sets.items, true);
             return self.buildSortedDistinct(node, clauses);
         }
+        if (self.has_early_sets) node = try self.unfold(node, self.sets.items, false);
         if (clauses.sort_keys.len > 0) node = try self.buildSort(node, clauses.sort_keys);
         if (stmt.distinct_on.len > 0) {
             node = try planner.createNode(.{ .distinct = .{
@@ -1038,6 +1154,7 @@ const SelectPlan = struct {
             } });
         }
         const has_ties = self.is_whole and stmt.with_ties;
+        if (!self.has_early_sets) node = try self.unfold(node, self.sets.items, !has_ties);
         if (has_ties) {
             const items = try self.arena.alloc(ast.OrderByItem, clauses.sort_keys.len);
             for (items, clauses.sort_keys) |*item, key| {
@@ -1094,7 +1211,7 @@ const SelectPlan = struct {
         const group_by = try self.arena.alloc(*const Expr, self.keys.items.len);
         const names = try self.arena.alloc(?[]const u8, self.keys.items.len);
         for (group_by, names, self.keys.items) |*expr, *name, key| {
-            expr.* = key.expr;
+            expr.* = key.value;
             name.* = if (key.slot) |slot| slot.column_ref.name else null;
         }
         const calls = try self.arena.alloc(PlanNode.AggregateExpr, self.aggregates.items.len);
@@ -1214,7 +1331,9 @@ pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
     if (stmt.set_operation != null or stmt.group_by_spec != null or stmt.having != null or
         stmt.limit != null or stmt.offset != null) return stmt;
     for (stmt.columns) |column| {
-        if (column == .expr and contains(.aggregate, column.expr.value)) return stmt;
+        if (column != .expr) continue;
+        const value = column.expr.value;
+        if (contains(.aggregate, value) or contains(.set, value)) return stmt;
     }
     var query = stmt;
     query.columns = &one_column;
@@ -1225,9 +1344,10 @@ pub fn withoutOutputs(stmt: ast.SelectStmt) ast.SelectStmt {
     return query;
 }
 
-pub const Call = enum { aggregate, window };
+pub const Call = enum { aggregate, window, set };
 
-/// Whether an expression has an aggregate or a window function of its own query in it.
+/// Whether an expression has an aggregate, a window function or one that gives a set of rows, of
+/// its own query, in it.
 pub fn contains(call: Call, expr: *const Expr) bool {
     const Calls = struct {
         call: Call,
@@ -1236,8 +1356,11 @@ pub fn contains(call: Call, expr: *const Expr) bool {
 
         pub fn holds(context: @This(), inner: *const Expr) ?bool {
             const is_call = switch (inner.*) {
-                .function_call => |function| context.call == .aggregate and
-                    planner_mod.aggFuncFromName(function.name) != null,
+                .function_call => |function| switch (context.call) {
+                    .aggregate => planner_mod.aggFuncFromName(function.name) != null,
+                    .set => set_function.find(function.name) != null,
+                    .window => false,
+                },
                 .ordered_set_agg => context.call == .aggregate,
                 .window_function => context.call == .window,
                 else => false,

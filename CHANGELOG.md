@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`CHAR(n)`**, with `CHARACTER(n)`, `NCHAR(n)` and `BPCHAR`. The spaces at the end of a value mean nothing:
   `'ab '::CHAR(5)` is equal to `'ab'`. A client of the server gets all 5 characters.
 - `FLOAT(n)`, a REAL or a DOUBLE PRECISION.
+- **`SELECT id, unnest(tags) FROM articles`**, with a row for each element, and the other functions that give rows,
+  such as `generate_series` and `jsonb_array_elements`, in a SELECT list. They were only taken in FROM. ORDER BY,
+  GROUP BY and DISTINCT can read them, as in `SELECT unnest(tags) AS tag, count(*) FROM articles GROUP BY tag`.
+- `generate_subscripts`, `string_to_table`, `regexp_split_to_table`, `regexp_split_to_array` and
+  `json_object_keys`, also for JSONB.
+- A function that gives one value in FROM, as a table with one row: `SELECT * FROM current_schema()`.
 
 ### Fixed
 - A server of a group that began to lead in the middle of a SELECT gave the rows that it had as a standby, and
@@ -127,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an error.
 - `FROM t FETCH FIRST 2 ROWS ONLY` took FETCH for the alias of the table, and was an error.
 - An error in the query of a view, such as a division by zero, was "the statement failed".
+- An aggregate function in VALUES, UPDATE, DELETE, LIMIT or FROM was "the statement failed", without the reason.
 - `SELECT * FROM (SELECT ... FOR UPDATE) q` had no lock.
 - **`WHERE u.id = 7` read the whole table**, and `WHERE id = 7` only its row. The name of the table, which an ORM
   writes before each column, kept a condition from the index, also in UPDATE, DELETE and joins. So did a cast, as in

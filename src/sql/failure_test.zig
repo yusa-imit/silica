@@ -327,6 +327,18 @@ test "a rule of groups is told with the column that breaks it" {
             "count(*) > 1",
         },
         .{
+            "INSERT INTO t (id) VALUES (count(*))",
+            "42803",
+            "an aggregate function cannot be in VALUES",
+            "count(*))",
+        },
+        .{
+            "SELECT 1 FROM generate_series(1, max(3))",
+            "42803",
+            "an aggregate function cannot be in FROM",
+            "max(3))",
+        },
+        .{
             "SELECT max(count(*)) FROM t",
             "42803",
             "an aggregate function cannot be in the arguments of an aggregate function",

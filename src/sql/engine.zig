@@ -136,6 +136,7 @@ const relation = @import("relation.zig");
 const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
 const using_mod = @import("using.zig");
+const UnfoldOp = @import("set_function.zig").UnfoldOp;
 const upgrade = @import("upgrade.zig");
 const CommonScanOp = with_query.CommonScanOp;
 const CommonTable = with_query.CommonTable;
@@ -815,6 +816,7 @@ pub const OperatorChain = struct {
     lateral_join: ?*LateralJoinOp = null,
     arrange: ?*ArrangeOp = null,
     shared_columns: ?*using_mod.SharedColumnsOp = null,
+    unfold_ops: std.ArrayList(*UnfoldOp) = .empty,
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
@@ -838,7 +840,7 @@ pub const OperatorChain = struct {
     bitmap_inputs_slices: std.ArrayListUnmanaged([]executor_mod.BitmapPlan) = .empty,
 
     /// What the chain of an operator below this one starts with.
-    fn below(self: *const OperatorChain) OperatorChain {
+    pub fn below(self: *const OperatorChain) OperatorChain {
         return .{
             .common = self.common,
             .activity_tracker = self.activity_tracker,
@@ -944,6 +946,8 @@ pub const OperatorChain = struct {
         if (self.set_op) |s| allocator.destroy(s);
         if (self.arrange) |arrange| arrange.destroy();
         if (self.shared_columns) |shared| shared.destroy();
+        for (self.unfold_ops.items) |op| op.destroy();
+        self.unfold_ops.deinit(allocator);
         if (self.window) |w| allocator.destroy(w);
         if (self.match_recognize) |mr| allocator.destroy(mr);
         if (self.stat_activity_scan) |s| allocator.destroy(s);
@@ -2739,6 +2743,14 @@ pub const Database = struct {
                 ops.shared_columns = op;
                 return op.iterator();
             },
+            .unfold => |unfold| {
+                const input = try self.buildIterator(unfold.input, ops);
+                errdefer input.close();
+                try ops.unfold_ops.ensureUnusedCapacity(self.allocator, 1);
+                const op: *UnfoldOp = try .create(self, unfold, input, ops);
+                ops.unfold_ops.appendAssumeCapacity(op);
+                return op.iterator();
+            },
             .set_op => |s| self.buildSetOp(s, ops),
             .distinct => |d| self.buildDistinct(d, ops),
             .window => |w| self.buildWindow(w, ops),
@@ -2878,7 +2890,7 @@ pub const Database = struct {
         }
     }
 
-    fn buildTableFunctionScan(
+    pub fn buildTableFunctionScan(
         self: *Database,
         tfs: PlanNode.TableFunctionScan,
         ops: *OperatorChain,

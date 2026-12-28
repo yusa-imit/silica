@@ -142,6 +142,7 @@ pub const with_query_test = @import("sql/with_query_test.zig");
 pub const name_test = @import("sql/name_test.zig");
 pub const change_test = @import("sql/change_test.zig");
 pub const with_change_test = @import("sql/with_change_test.zig");
+pub const set_function_test = @import("sql/set_function_test.zig");
 pub const using_test = @import("sql/using_test.zig");
 pub const query_form_test = @import("sql/query_form_test.zig");
 pub const arithmetic_test = @import("sql/arithmetic_test.zig");

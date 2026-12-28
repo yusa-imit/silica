@@ -832,8 +832,12 @@ pub const Row = struct {
     outer: ?*const Row = null,
     /// The WITH queries that the queries of an expression can read. See `commonTables`.
     common: ?*const CommonTable = null,
+    /// Whether the row belongs to the operator that gives it, which only keeps it until the next
+    /// one. Then its reader frees nothing.
+    is_lent: bool = false,
 
     pub fn deinit(self: *Row) void {
+        if (self.is_lent) return;
         for (self.values) |v| v.free(self.allocator);
         self.allocator.free(self.values);
         self.allocator.free(self.columns);

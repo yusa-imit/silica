@@ -1123,7 +1123,7 @@ class Generator:
             where = " WHERE " + add(condition)
         tail = ""
         if style < 0.55:
-            columns = [add(self.expression(kind, depth, scope)) for kind in kinds]
+            columns = [add(self.output(kind, depth, scope)) for kind in kinds]
             head = "SELECT " + self.random.choice(["", "", "", "DISTINCT "])
         elif style < 0.70:
             columns = [add(self.aggregate(kind, depth, scope)) for kind in kinds]
@@ -1180,6 +1180,17 @@ class Generator:
             + tail
         )
         return Node("select", text, children), kinds, names
+
+    def output(self, kind, depth, scope):
+        """An expression for a SELECT list, where a function can give a set of rows."""
+        if kind not in ("integer", "text", "mood") or self.random.random() < 0.95:
+            return self.expression(kind, depth, scope)
+        if kind == "integer" and self.random.random() < 0.5:
+            argument = self.expression("integer", depth - 1, scope)
+            return Node(kind, "generate_series(1, {0} % 4)", [argument])
+        array = self.expression(kind + "[]", depth - 1, scope)
+        text, pg = typed(kind, "unnest(CAST({0} AS TYPE[]))")
+        return Node(kind, text, [array], pg)
 
     def aggregate(self, kind, depth, scope):
         rule = self.random.choice(AGGREGATES[kind])

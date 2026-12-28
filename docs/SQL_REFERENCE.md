@@ -586,11 +586,15 @@ SELECT id, tag FROM articles LEFT JOIN unnest(tags) AS tag ON true;
 | Function | Rows |
 |----------|------|
 | `generate_series(first, last [, step])` | Numbers or times. For two times, the step is an INTERVAL |
+| `generate_subscripts(array, 1)` | The places in an array: 1, 2 and so on |
 | `unnest(array [, array ...])` | The elements, with a column for each array |
+| `string_to_table(text, sep [, null])` | The parts of a text |
+| `regexp_split_to_table(text, pattern [, flags])` | The parts between the matches |
 | `json_array_elements(json)`, `json_array_elements_text(json)` | The elements, as a column `value` |
+| `json_object_keys(json)` | The names of the fields |
 | `json_each(json)`, `json_each_text(json)` | The fields, as `key` and `value` |
 
-The last two are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
+The last three are there for JSONB too. In `FROM generate_series(1, 3) AS n`, `n` is the name of the table and
 of its column, and `AS t (n)` names both. `WITH ORDINALITY` adds the number of the row:
 
 ```sql
@@ -599,6 +603,26 @@ SELECT name, nr FROM unnest(ARRAY['zig', 'c']) WITH ORDINALITY AS t (name, nr);
 
 -- Many rows with two parameters
 INSERT INTO tags SELECT * FROM unnest(ARRAY[1, 2], ARRAY['zig', 'c']);
+```
+
+These functions can stand in a SELECT list too, apart from `json_each`. There they make several rows of
+one, and none where the set is empty. Several of them go side by side, and the shorter ones end in NULLs:
+
+```sql
+SELECT id, unnest(tags) AS tag FROM articles;
+SELECT unnest(tags) AS tag, count(*) FROM articles GROUP BY tag ORDER BY count(*) DESC;
+
+-- Many rows with two parameters
+INSERT INTO tags SELECT unnest(ARRAY[1, 2]), unnest(ARRAY['zig', 'c']);
+```
+
+They cannot be in WHERE, HAVING, CASE, COALESCE or the arguments of an aggregate function.
+
+A function that gives one value can stand in FROM as well. It is a table with one row:
+
+```sql
+SELECT id, word FROM articles, upper(title) AS word;
+SELECT * FROM current_schema();
 ```
 
 A query in FROM can have a name, and names for its columns. A table can have them too:
@@ -1470,6 +1494,7 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | Function | Description | Example |
 |----------|-------------|---------|
 | `regexp_like(str, pattern [, flags])` | Whether a part matches | `regexp_like('Hello', '^h', 'i')` → true |
+| `regexp_split_to_array(str, pattern [, flags])` | The parts between the matches | `regexp_split_to_array('a1b22c', '\d+')` → {a,b,c} |
 | `regexp_match(str, pattern [, flags])` | What the groups of the first match have, or the match | `regexp_match('a=1', '(\w)=(\d)')` → {a,1} |
 | `regexp_replace(str, pattern, new [, flags])` | New text for the first match, or for all with `g` | `regexp_replace('hello', 'l', 'L', 'g')` → 'heLLo' |
 | `regexp_replace(str, pattern, new, start [, n [, flags]])` | New text for match `n`, or for all if it is 0 | `regexp_replace('aaa', 'a', 'b', 1, 2)` → 'aba' |

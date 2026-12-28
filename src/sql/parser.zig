@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const Catalog = @import("catalog.zig").Catalog;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const sequence_text = @import("sequence_text.zig");
+const set_function = @import("set_function.zig");
 const cast = @import("cast.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
@@ -1227,6 +1228,41 @@ pub const Parser = struct {
         return if (has_more or stmt.locking_clauses.len > 0) null else from.values_table.rows;
     }
 
+    /// The table that a function in FROM is. One that gives a value has one row.
+    fn functionTable(
+        self: *Parser,
+        written: set_function.Call,
+        alias: TableAlias,
+        with_ordinality: bool,
+    ) Error!*const ast.TableRef {
+        const call = try set_function.standardCall(self.alloc(), written);
+        const is_standard = call.name.ptr == written.name.ptr;
+        if (set_function.find(call.name) != null) {
+            return self.arena.create(ast.TableRef, .{ .table_function = .{
+                .name = call.name,
+                .args = call.args,
+                .alias = alias.name orelse if (is_standard) null else written.name,
+                .with_ordinality = with_ordinality,
+                .column_names = alias.column_names,
+            } });
+        }
+        const table = alias.name orelse call.name;
+        const names = try self.alloc().dupe([]const u8, &.{ table, "ordinality" });
+        const given_count = @min(alias.column_names.len, names.len);
+        @memcpy(names[0..given_count], alias.column_names[0..given_count]);
+        const values = try self.alloc().dupe(*const ast.Expr, &.{
+            try self.callOf(call.name, call.args),
+            try self.arena.create(ast.Expr, .{ .integer_literal = 1 }),
+        });
+        const width: usize = if (with_ordinality) 2 else 1;
+        return self.arena.create(ast.TableRef, .{ .values_table = .{
+            .rows = try self.alloc().dupe([]const *const ast.Expr, &.{values[0..width]}),
+            .alias = table,
+            .column_names = names[0..width],
+            .is_lateral = true,
+        } });
+    }
+
     fn parseTableRef(self: *Parser) Error!*const ast.TableRef {
         try self.enter();
         defer self.depth -= 1;
@@ -1303,16 +1339,11 @@ pub const Parser = struct {
                 }
             }
 
-            const alias = try self.parseTableAlias();
-            const func_ref = self.arena.create(ast.TableRef, .{
-                .table_function = .{
-                    .name = name,
-                    .args = args.toOwnedSlice(a) catch return error.OutOfMemory,
-                    .alias = alias.name,
-                    .with_ordinality = with_ordinality,
-                    .column_names = alias.column_names,
-                },
-            }) catch return error.OutOfMemory;
+            const func_ref = try self.functionTable(
+                .{ .name = name, .args = args.items },
+                try self.parseTableAlias(),
+                with_ordinality,
+            );
 
             // Check for MATCH_RECOGNIZE
             if (self.check(.kw_match_recognize)) {
@@ -5623,9 +5654,11 @@ pub const Parser = struct {
                 .function = name,
             } });
         };
+        const call = try set_function.standardCall(a, .{ .name = name, .args = call_args });
         return self.arena.create(ast.Expr, .{ .function_call = .{
-            .name = name,
-            .args = call_args,
+            .name = call.name,
+            .written = if (call.name.ptr == name.ptr) null else name,
+            .args = call.args,
             .distinct = distinct,
             .filter_clause = filter_clause,
             .order_by = agg_order_by,

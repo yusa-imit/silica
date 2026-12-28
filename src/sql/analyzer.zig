@@ -18,6 +18,7 @@ const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
+const set_function = @import("set_function.zig");
 const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
@@ -45,6 +46,8 @@ pub const ErrorKind = enum {
     /// No operator for the types of its sides.
     operator_not_found,
     function_not_found,
+    /// An aggregate where there are no groups of rows.
+    grouping,
     window_function_alone,
     type_mismatch,
     column_count_mismatch,
@@ -63,10 +66,60 @@ pub const ErrorKind = enum {
             .window_not_found => "42704",
             .duplicate_window => "42P20",
             .operator_not_found, .function_not_found => "42883",
+            .grouping => "42803",
             .window_function_alone => "42P20",
             .type_mismatch => "42804",
             .column_count_mismatch, .invalid_expression, .star_not_allowed => "42601",
             .not_supported => "0A000",
+        };
+    }
+};
+
+/// Where a function that gives a set of rows cannot be.
+const Place = enum {
+    aggregate,
+    case,
+    coalesce,
+    delete,
+    from,
+    having,
+    limit,
+    merge,
+    on,
+    statement,
+    update,
+    values,
+    where,
+    window,
+    window_function,
+
+    fn text(self: Place) []const u8 {
+        return switch (self) {
+            .aggregate => "an aggregate function",
+            .case => "CASE",
+            .coalesce => "COALESCE",
+            .delete => "DELETE",
+            .from => "FROM",
+            .having => "HAVING",
+            .limit => "LIMIT",
+            .merge => "MERGE",
+            .on => "ON",
+            .statement => "this statement",
+            .update => "UPDATE",
+            .values => "VALUES",
+            .where => "WHERE",
+            .window => "WINDOW",
+            .window_function => "a window function",
+        };
+    }
+
+    /// Whether an aggregate cannot be here either, and nothing after the analyzer says so.
+    fn refusesAggregates(self: Place) bool {
+        return switch (self) {
+            .delete, .from, .limit, .merge, .update, .values => true,
+            // Its plan refuses them, or they are allowed.
+            .aggregate, .case, .coalesce, .having, .on, .where, .window, .window_function => false,
+            .statement => false,
         };
     }
 };
@@ -183,6 +236,9 @@ pub const Analyzer = struct {
     /// `var.column` qualifiers while `mr_pattern_vars` is set. Null when the
     /// source has no known column list (e.g. an unresolved subquery source).
     mr_source_columns: ?[]const ColumnInfo = null,
+    /// The clause or the function that is being analyzed, if a function that gives a set of rows
+    /// cannot be in it.
+    set_place: ?Place = null,
 
     pub fn init(allocator: Allocator, schema: SchemaProvider) Analyzer {
         return .{
@@ -336,9 +392,11 @@ pub const Analyzer = struct {
     /// Register a table function's output columns in scope.
     fn addTableFunctionToScope(self: *Analyzer, ref: *const ast.TableRef) void {
         const call = ref.table_function;
-        if (!planner.isTableFunction(call.name)) {
-            const text = "table function \"{s}\" does not exist";
-            return self.addErrorAt(call.name, .function_not_found, text, .{call.name});
+        const function = set_function.find(call.name).?; // The parser makes no others.
+        // The arrays of `unnest` are side by side.
+        const is_unnest = std.ascii.eqlIgnoreCase(call.name, "unnest") and call.args.len > 0;
+        if (!function.takes(call.args.len) and !is_unnest) {
+            return self.noteArgumentCount(call.name, call.args.len);
         }
         self.addTableFunctionColumns(&call) catch self.noteOutOfMemory();
     }
@@ -462,6 +520,13 @@ pub const Analyzer = struct {
     /// Analyze a top-level statement.
     pub fn analyze(self: *Analyzer, stmt: ast.Stmt) void {
         self.clearScope();
+        self.set_place = switch (stmt) {
+            .insert => .values,
+            .update => .update,
+            .delete => .delete,
+            .merge => .merge,
+            else => .statement,
+        };
         switch (stmt) {
             .select => |s| _ = self.analyzeSelect(&s),
             .insert => |s| self.analyzeInsert(&s),
@@ -527,6 +592,9 @@ pub const Analyzer = struct {
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
         self.analyzeWith(&stmt.with);
 
+        const outer_place = self.set_place;
+        defer self.set_place = outer_place;
+        self.set_place = .limit;
         // There is one LIMIT for all rows, so it cannot read them. The tables are not there yet.
         assert(self.currentTables().len == 0);
         if (stmt.limit) |limit| self.analyzeExpr(limit);
@@ -550,6 +618,7 @@ pub const Analyzer = struct {
             self.addError(.column_count_mismatch, text, .{ columns.len, right.len });
         }
 
+        self.set_place = null;
         for (stmt.order_by) |item| {
             if (isOutputName(columns, item.expr)) continue;
             if (stmt.set_operation != null and item.expr.* != .integer_literal) {
@@ -666,9 +735,11 @@ pub const Analyzer = struct {
 
     /// Analyze the body of a SELECT (FROM, JOINs, columns, WHERE, GROUP BY, HAVING).
     fn analyzeSelectBody(self: *Analyzer, stmt: *const ast.SelectStmt) void {
+        self.set_place = .from;
         // Resolve FROM clause first (builds scope)
         if (stmt.from) |from| self.analyzeJoins(from, stmt.joins);
 
+        self.set_place = null;
         // Resolve SELECT columns
         for (stmt.columns) |col| {
             switch (col) {
@@ -700,7 +771,9 @@ pub const Analyzer = struct {
         }
 
         // WHERE
+        self.set_place = .where;
         if (stmt.where) |where| self.analyzeCondition(where);
+        self.set_place = null;
 
         const columns = self.outputColumns(stmt.columns);
         for (stmt.distinct_on) |expr| if (!isOutputName(columns, expr)) self.analyzeExpr(expr);
@@ -713,8 +786,10 @@ pub const Analyzer = struct {
         };
 
         // HAVING
+        self.set_place = .having;
         if (stmt.having) |having| self.analyzeCondition(having);
 
+        self.set_place = .window;
         // WINDOW clause — validate definitions and resolve references
         for (stmt.window_defs, 0..) |def, i| {
             // Check for duplicate window names
@@ -768,7 +843,12 @@ pub const Analyzer = struct {
         for (joins) |join| {
             const middle = self.scope_tables.items.len;
             self.resolveTableRef(join.table);
-            if (join.on_condition) |condition| self.analyzeCondition(condition);
+            if (join.on_condition) |condition| {
+                const place = self.set_place;
+                self.set_place = .on;
+                defer self.set_place = place;
+                self.analyzeCondition(condition);
+            }
             if (join.using) |using| self.shareColumns(using, start, middle);
         }
     }
@@ -1701,6 +1781,9 @@ pub const Analyzer = struct {
                     const scope = &self.scopes[self.scopes_len - 1];
                     scope.is_hidden = !vt.is_lateral;
                     defer scope.is_hidden = false;
+                    const place = self.set_place;
+                    self.set_place = if (vt.is_lateral) place else .values;
+                    defer self.set_place = place;
                     for (vt.rows) |row| {
                         for (row) |expr| self.analyzeExpr(expr);
                         if (row.len == vt.rows[0].len) continue;
@@ -1918,7 +2001,7 @@ pub const Analyzer = struct {
             },
             .function_call => |f| {
                 if (!isMatchRecognizeNavFunction(f.name)) {
-                    self.checkFunction(f.name, f.args.len);
+                    self.checkFunction(f.name, f.written orelse f.name, f.args.len);
                 } else if (self.mr_pattern_vars == null) {
                     self.addErrorAt(
                         f.name,
@@ -1927,6 +2010,14 @@ pub const Analyzer = struct {
                         .{f.name},
                     );
                 }
+                const place = self.set_place;
+                self.set_place = place orelse if (std.ascii.eqlIgnoreCase(f.name, "coalesce"))
+                    .coalesce
+                else if (planner.aggFuncFromName(f.name) != null)
+                    .aggregate
+                else
+                    null;
+                defer self.set_place = place;
                 for (f.args, 0..) |arg, arg_idx| {
                     // Skip resolution for * in aggregate functions like COUNT(*)
                     if (arg.* == .column_ref and std.mem.eql(u8, arg.column_ref.name, "*"))
@@ -1986,6 +2077,9 @@ pub const Analyzer = struct {
                 self.analyzeExpr(l.pattern);
             },
             .case_expr => |c| {
+                const place = self.set_place;
+                self.set_place = place orelse .case;
+                defer self.set_place = place;
                 if (c.operand) |op| self.analyzeExpr(op);
                 for (c.when_clauses) |wc| {
                     self.analyzeExpr(wc.condition);
@@ -2003,6 +2097,9 @@ pub const Analyzer = struct {
                 self.analyzeExpr(p);
             },
             .window_function => |wf| {
+                const place = self.set_place;
+                self.set_place = place orelse .window_function;
+                defer self.set_place = place;
                 // Analyze window function arguments
                 for (wf.args) |arg| {
                     if (arg.* == .column_ref and std.mem.eql(u8, arg.column_ref.name, "*"))
@@ -2035,6 +2132,9 @@ pub const Analyzer = struct {
             .array_subquery => |query| _ = self.analyzeArrayQuery(query),
             .exists => |exists| _ = self.analyzeSubquery(exists.subquery),
             .ordered_set_agg => |osa| {
+                const place = self.set_place;
+                self.set_place = place orelse .aggregate;
+                defer self.set_place = place;
                 // Analyze arguments and ORDER BY expressions
                 for (osa.args) |arg| self.analyzeExpr(arg);
                 for (osa.order_by) |ob| self.analyzeExpr(ob.expr);
@@ -2048,14 +2148,27 @@ pub const Analyzer = struct {
     }
 
     /// Refuse a function that does not exist, also if there is no row that would call it.
-    fn checkFunction(self: *Analyzer, name: []const u8, count: usize) void {
-        if (planner.aggFuncFromName(name) != null) return; // Its plan checks more of it.
+    /// `written` is how the statement names the function, which an error repeats.
+    fn checkFunction(
+        self: *Analyzer,
+        name: []const u8,
+        written: []const u8,
+        count: usize,
+    ) void {
+        if (planner.aggFuncFromName(name) != null) {
+            const place = self.set_place orelse return;
+            if (!place.refusesAggregates()) return;
+            const text = "an aggregate function cannot be in {s}";
+            return self.addErrorAt(written, .grouping, text, .{place.text()});
+        }
+        if (set_function.find(name)) |function| {
+            return self.checkSetFunction(written, function, count);
+        }
         if (function_mod.find(name)) |function| {
             const is_enough = count >= function.required;
             if (is_enough and (count == 0 or function.argument(count - 1) != null)) return;
             if (count == 1 and std.ascii.eqlIgnoreCase(name, "age")) return; // Until today.
-            const text = "function {s} does not take {d} arguments";
-            return self.addErrorAt(name, .function_not_found, text, .{ name, count });
+            return self.noteArgumentCount(name, count);
         }
         if (executor.isBuiltin(name) or self.schema.functionExists(name)) return;
         if (planner.WindowFunc.fromName(name) != null) {
@@ -2063,6 +2176,27 @@ pub const Analyzer = struct {
             return self.addErrorAt(name, .window_function_alone, text, .{name});
         }
         self.addErrorAt(name, .function_not_found, "function {s} does not exist", .{name});
+    }
+
+    fn noteArgumentCount(self: *Analyzer, name: []const u8, count: usize) void {
+        const text = "function {s} does not take {d} arguments";
+        self.addErrorAt(name, .function_not_found, text, .{ name, count });
+    }
+
+    fn checkSetFunction(
+        self: *Analyzer,
+        name: []const u8,
+        function: set_function.Function,
+        count: usize,
+    ) void {
+        if (self.set_place) |place| {
+            const text = "{s} gives a set of rows, which is not allowed in {s}";
+            return self.addErrorAt(name, .not_supported, text, .{ name, place.text() });
+        }
+        if (!function.takes(count)) return self.noteArgumentCount(name, count);
+        if (!function.is_pairs) return;
+        const text = "{s} gives rows of two columns, which is only supported in FROM";
+        self.addErrorAt(name, .not_supported, text, .{name});
     }
 
     fn checkArithmetic(
