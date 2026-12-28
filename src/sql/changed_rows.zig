@@ -90,7 +90,9 @@ pub const ChangedRows = struct {
         if (is_joined and taken == null) self.taken = &self.own_taken;
         if (is_joined) self.join = try .open(db, source);
         errdefer if (self.join) |*join| join.close();
-        try self.scan.initFor(db, &target.table, target.onTable(self.predicate));
+        const condition = target.onTable(self.predicate);
+        const name = if (condition == null) "" else source.plan.filter.input.scan.name();
+        try self.scan.initFor(db, &target.table, name, condition);
     }
 
     pub fn deinit(self: *ChangedRows) void {
@@ -227,13 +229,13 @@ pub const TargetScanOp = struct {
         const arena = self.arena.allocator();
         const names = try arena.alloc([]const u8, table.columns.len + 1);
         for (names[0..table.columns.len], table.columns) |*name, column| {
-            name.* = try executor.qualifiedName(arena, plan.alias orelse plan.table, column.name);
+            name.* = try executor.qualifiedName(arena, plan.name(), column.name);
         }
         const key = select_plan.row_key;
         names[table.columns.len] =
-            try executor.qualifiedName(arena, plan.alias orelse plan.table, key);
+            try executor.qualifiedName(arena, plan.name(), key);
         self.names = names;
-        try self.scan.initFor(db, &self.table, condition);
+        try self.scan.initFor(db, &self.table, plan.name(), condition);
         return self;
     }
 

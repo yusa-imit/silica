@@ -307,11 +307,74 @@ test "UPDATE and DELETE by key read no other row" {
     const five: ast.Expr = .{ .integer_literal = 5 };
     const condition: ast.Expr = .{ .binary_op = .{ .op = .equal, .left = &id, .right = &five } };
     var scan: Database.RowScan = undefined;
-    try scan.initFor(db, &table, &condition);
+    try scan.initFor(db, &table, "t", &condition);
     defer scan.deinit();
     const stored = (try scan.next()).?;
     try std.testing.expectEqual(5, stored.values[0].integer);
     try std.testing.expectEqual(null, try scan.next());
+}
+
+test "a condition finds the index of its column, however it names the table" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, day DATE UNIQUE, a INTEGER, b INTEGER)",
+        "CREATE INDEX i ON t (a, b)",
+        "INSERT INTO t VALUES (1, '2024-01-01', 1, 1), (2, '2024-01-02', 1, 2)",
+    });
+    defer session.deinit();
+    const Case = struct { []const u8, bool };
+    for ([_]Case{
+        .{ "SELECT * FROM t WHERE id = 2", true },
+        .{ "SELECT * FROM t WHERE t.id = 2", true },
+        .{ "SELECT * FROM t WHERE 2 = t.id", true },
+        .{ "SELECT * FROM t AS u WHERE u.id = 2", true },
+        .{ "SELECT * FROM public.t WHERE public.t.id = 2", true },
+        .{ "SELECT * FROM t WHERE t.a = 1 AND t.b = 2", true },
+        .{ "SELECT * FROM t WHERE t.a + 0 = 1 AND t.b = 2", false },
+        .{ "SELECT * FROM t WHERE day = '2024-01-02'", true },
+        .{ "SELECT * FROM t WHERE day = '2024-01-02'::date", true },
+        .{ "SELECT * FROM t WHERE day = DATE '2024-01-02'", true },
+        .{ "SELECT * FROM t WHERE day = '2024-01-02'::timestamp", true },
+        .{ "SELECT * FROM t WHERE id = '2'::integer", true },
+        .{ "SELECT * FROM t WHERE id = 2.0::numeric", false },
+        .{ "SELECT * FROM t TABLESAMPLE BERNOULLI (100) WHERE id = 2", false },
+    }) |case| {
+        const sql, const is_used = case;
+        errdefer std.log.err("{s}", .{sql});
+        try session.expect(sql, "2|2024-01-02|1|2");
+        var result = try session.db.execSQL(sql);
+        defer result.close(allocator);
+        try std.testing.expectEqual(is_used, result._ops.?.index_scan != null);
+    }
+    try session.expect("SELECT * FROM t TABLESAMPLE BERNOULLI (0) WHERE id = 2", "");
+    try session.expect("SELECT * FROM t WHERE day = '2024-01-02 10:00'::timestamp", "");
+    const twice = "SELECT id FROM t WHERE day = '2024-01-02 10:00'::date::timestamp";
+    try session.expect(twice, "2");
+}
+
+test "a condition about another table does not ask the index" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, t INTEGER)",
+        "INSERT INTO u VALUES (1, 3), (2, 2)",
+    });
+    defer session.deinit();
+    for ([_][2][]const u8{
+        .{ "SELECT u.id, (SELECT count(*) FROM t WHERE u.id = 1) FROM u ORDER BY 1", "1|3;2|0" },
+        .{ "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS b WHERE t.id = 2)", "2" },
+        .{ "SELECT a.id FROM t AS a WHERE EXISTS (SELECT 1 FROM t WHERE a.id = 2)", "2" },
+        .{ "SELECT a.id FROM t AS a WHERE EXISTS (SELECT 1 FROM t WHERE t.id = 2)", "1;2;3" },
+        .{ "SELECT t.a FROM u JOIN t ON t.id = u.t WHERE u.id = 1", "30" },
+        .{ "SELECT t.a FROM u LEFT JOIN t ON t.id = u.t AND u.id = 1 ORDER BY 1", "30;NULL" },
+        .{ "SELECT a.id, b.id FROM t a, t b WHERE a.id = 1 AND b.id = 2", "1|2" },
+    }) |case| {
+        errdefer std.log.err("{s}", .{case[0]});
+        try session.expect(case[0], case[1]);
+    }
+    try session.run("UPDATE t AS x SET a = 21 WHERE x.id = 2");
+    try session.run("UPDATE t SET a = 11 WHERE t.id = 1");
+    try session.run("DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.id = 3)");
+    try session.expect("SELECT id, a FROM t ORDER BY id", "1|11;2|21");
 }
 
 test "UPDATE of a view whose column has the name of another column" {

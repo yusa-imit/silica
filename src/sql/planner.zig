@@ -278,6 +278,11 @@ pub const PlanNode = union(enum) {
         /// The statement that changes the rows of the table, if the scan is there to find them.
         /// Then the last of `columns` is `select_plan.row_key`.
         command: ?ast.PolicyCommand = null,
+
+        /// The name that stands before the columns of the table, as in `u.id`.
+        pub fn name(scan: *const Scan) []const u8 {
+            return scan.alias orelse scan.table;
+        }
     };
 
     pub const TableFunctionScan = struct {
