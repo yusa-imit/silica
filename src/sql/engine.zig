@@ -72,6 +72,7 @@ const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
 const index_lookup = @import("index_lookup.zig");
 const index_join = @import("index_join.zig");
+const NeededColumns = @import("needed_columns.zig").NeededColumns;
 const query_once = @import("query_once.zig");
 const Hint = index_join.Hint;
 const index_search = @import("index_search.zig");
@@ -733,6 +734,9 @@ pub const OperatorChain = struct {
     hint: ?*index_join.Hint = null,
     join_side: ?*index_join.JoinSide = null,
     results: ?*query_once.Results = null,
+    /// Which columns the query reads that the chain belongs to. Null stands for all.
+    needed: ?*const NeededColumns = null,
+    own_needed: ?*NeededColumns = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     target_scan: ?*TargetScanOp = null,
@@ -760,6 +764,7 @@ pub const OperatorChain = struct {
             .activity_tracker = self.activity_tracker,
             .outer_row = self.outer_row,
             .locking_clauses = self.locking_clauses,
+            .needed = self.needed,
         };
     }
 
@@ -777,6 +782,7 @@ pub const OperatorChain = struct {
         // We just free the heap-allocated structs.
         if (self.scan) |s| {
             freeScanColNames(allocator, s);
+            if (s.needed) |needed| allocator.free(needed);
             allocator.destroy(s);
         }
         if (self.index_scan) |is| {
@@ -786,6 +792,7 @@ pub const OperatorChain = struct {
                 for (defaults) |val| val.free(allocator);
                 allocator.free(defaults);
             }
+            if (is.needed) |needed| allocator.free(needed);
             is.arena.deinit();
             allocator.destroy(is);
         }
@@ -853,6 +860,7 @@ pub const OperatorChain = struct {
         if (self.join) |j| allocator.destroy(j);
         if (self.join_side) |side| side.destroy();
         if (self.results) |results| results.destroy();
+        if (self.own_needed) |needed| needed.destroy(allocator);
         if (self.merge_join) |mj| allocator.destroy(mj);
         if (self.values) |v| allocator.destroy(v);
         if (self.empty) |e| allocator.destroy(e);
@@ -2685,12 +2693,24 @@ pub const Database = struct {
         plan: LogicalPlan,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const has_queries = query_once.hasQueries(*const PlanNode, plan.root) or
-            query_once.hasQueries([]const planner_mod.CtePlan, plan.ctes);
-        if (has_queries) try self.keepResults(ops);
+        try self.prepareQuery(&plan, ops);
         if (plan.ctes.len > 0) try self.openCommonTables(plan.ctes, ops);
 
         return self.buildIterator(plan.root, ops);
+    }
+
+    /// Lets `ops` have what the operators of a query share. The plan has to live as long.
+    fn prepareQuery(
+        self: *Database,
+        plan: *const LogicalPlan,
+        ops: *OperatorChain,
+    ) EngineError!void {
+        const has_queries = query_once.hasQueries(*const PlanNode, plan.root) or
+            query_once.hasQueries([]const planner_mod.CtePlan, plan.ctes);
+        if (has_queries) try self.keepResults(ops);
+        assert(ops.own_needed == null);
+        ops.own_needed = try .create(self.allocator, plan);
+        ops.needed = ops.own_needed;
     }
 
     /// Lets the operators of a query keep the answers of the queries in their expressions. The
@@ -2864,6 +2884,7 @@ pub const Database = struct {
         var whole = scan;
         // The policies can read columns that the statement does not.
         whole.index_only = false;
+        ops.needed = null;
         return self.readableRows(scan, try self.buildScan(whole, ops), ops);
     }
 
@@ -3224,7 +3245,7 @@ pub const Database = struct {
         const view_ops = self.allocator.create(OperatorChain) catch return EngineError.OutOfMemory;
         view_ops.* = .{};
         defer view_ops.deinit(self.allocator);
-        if (query_once.hasQueries(LogicalPlan, optimized)) try self.keepResults(view_ops);
+        try self.prepareQuery(&optimized, view_ops);
         if (optimized.ctes.len > 0) try self.openCommonTables(optimized.ctes, view_ops);
         const table = scan.name();
         const names = view_info.column_names;
@@ -3355,6 +3376,7 @@ pub const Database = struct {
             .common = own orelse around.common,
             .activity_tracker = around.activity_tracker,
             .outer_row = if (own) |table| &table.scope else around.outer_row,
+            .needed = around.needed,
         };
         errdefer ops.deinit(self.allocator);
         if (query_once.hasQueries(*const PlanNode, plan)) try self.keepResults(ops);
@@ -3436,6 +3458,19 @@ pub const Database = struct {
 
         // Default to null if unrecognized
         return .null_value;
+    }
+
+    /// Which columns of a table the query reads, or null for all. The caller frees it.
+    fn neededColumns(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        ops: *const OperatorChain,
+    ) EngineError!?[]const bool {
+        // A statement that changes a row needs all of it.
+        if (scan.command != null) return null;
+        const needed = ops.needed orelse return null;
+        return needed.ofTable(self.allocator, table, scan.name());
     }
 
     fn buildTableScan(
@@ -3526,6 +3561,7 @@ pub const Database = struct {
         const data_root = table_info.data_root_page_id;
         scan_op.* = ScanOp.init(self.allocator, self.pages, data_root, col_names);
         scan_op.col_defaults = col_defaults;
+        scan_op.needed = try self.neededColumns(scan, table_info, ops);
         // TABLESAMPLE: configure probabilistic row sampling
         if (scan.tablesample) |ts| {
             scan_op.sample_pct = ts.percent;
@@ -3825,6 +3861,9 @@ pub const Database = struct {
         errdefer freeNames(gpa, names);
         const defaults = try self.columnDefaults(table);
         errdefer freeValues(gpa, defaults);
+        if (try self.hasPolicies(scan)) ops.needed = null; // They can read other columns too.
+        const needed = try self.neededColumns(scan, table, ops);
+        errdefer if (needed) |columns| gpa.free(columns);
         const rows = try gpa.create(IndexScanOp);
         errdefer gpa.destroy(rows);
         rows.* = try .init(
@@ -3837,6 +3876,7 @@ pub const Database = struct {
         );
         // Rows can have fewer columns than the table has now.
         rows.col_defaults = defaults;
+        rows.needed = needed;
         rows.reader = self.rowReader();
         ops.index_scan = rows;
         self.index_scan_count += 1;

@@ -809,6 +809,11 @@ fn deserializeValue(allocator: Allocator, data: []const u8, start: usize) !Deser
 }
 
 pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
+    return deserializeColumns(allocator, data, null);
+}
+
+/// The values of a stored row, with NULL for those that are not `needed`. Null needs all.
+fn deserializeColumns(allocator: Allocator, data: []const u8, needed: ?[]const bool) ![]Value {
     if (data.len < 2) return error.InvalidRowData;
     var pos: usize = 0;
 
@@ -822,7 +827,13 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
         allocator.free(values);
     }
 
-    for (values) |*v| {
+    for (values, 0..) |*v, i| {
+        if (needed) |columns| if (i < columns.len and !columns[i]) {
+            v.* = .null_value;
+            pos += try sizeOfValue(data, pos);
+            inited += 1;
+            continue;
+        };
         const result = try deserializeValue(allocator, data, pos);
         v.* = result.value;
         pos += result.bytes_read;
@@ -830,6 +841,30 @@ pub fn deserializeRow(allocator: Allocator, data: []const u8) ![]Value {
     }
 
     return values;
+}
+
+/// How many bytes a stored value has.
+fn sizeOfValue(data: []const u8, start: usize) !usize {
+    if (start >= data.len) return error.InvalidRowData;
+    const size: usize = switch (data[start]) {
+        0x03, 0x04, 0x0F, 0x10, 0x11, 0x12 => 5 + try readLength(data, start + 1),
+        0x14 => 13 + try readLength(data, start + 9),
+        0x0C => size: {
+            var size: usize = 5;
+            for (0..try readLength(data, start + 1)) |_| {
+                size += try sizeOfValue(data, start + size);
+            }
+            break :size size;
+        },
+        // The others need no memory.
+        else => (try deserializeValue(Allocator.failing, data, start)).bytes_read,
+    };
+    return if (size > data.len - start) error.InvalidRowData else size;
+}
+
+fn readLength(data: []const u8, start: usize) !u32 {
+    if (start + 4 > data.len) return error.InvalidRowData;
+    return std.mem.readInt(u32, data[start..][0..4], .little);
 }
 
 // ── Expression Evaluator ───────────────────────
@@ -2574,8 +2609,10 @@ fn readStored(
     bytes: []const u8,
     names: []const []const u8,
     defaults: ?[]const Value,
+    /// Which columns somebody reads. The others are NULL.
+    needed: ?[]const bool,
 ) ExecError!Row {
-    const stored = deserializeRow(gpa, bytes) catch return ExecError.InvalidRowData;
+    const stored = deserializeColumns(gpa, bytes, needed) catch return ExecError.InvalidRowData;
     var values: std.ArrayList(Value) = .fromOwnedSlice(stored);
     errdefer {
         for (values.items) |value| value.free(gpa);
@@ -2600,6 +2637,8 @@ pub const ScanOp = struct {
     cursor: ?Cursor = null,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    /// Which columns the query reads, or null if it needs all. The others are NULL.
+    needed: ?[]const bool = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
     /// Row-level lock acquisition for SELECT FOR UPDATE/SHARE (null = no locking).
@@ -2677,7 +2716,13 @@ pub const ScanOp = struct {
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
             if (!try self.acquireLock(entry.key)) continue; // SKIP LOCKED
-            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+            return try readStored(
+                self.allocator,
+                stored.values,
+                self.col_names,
+                self.col_defaults,
+                self.needed,
+            );
         }
     }
 
@@ -2706,6 +2751,8 @@ pub const IndexScanOp = struct {
     entries: table_index.SpanReader,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
+    /// Which columns the query reads, or null if it needs all. The others are NULL.
+    needed: ?[]const bool = null,
     reader: stored_row.Reader = .{},
 
     pub fn init(
@@ -2750,7 +2797,13 @@ pub const IndexScanOp = struct {
         defer self.allocator.free(data);
         const stored = stored_row.split(data);
         if (!self.reader.sees(stored.header)) return null;
-        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+        return try readStored(
+            self.allocator,
+            stored.values,
+            self.col_names,
+            self.col_defaults,
+            self.needed,
+        );
     }
 
     pub fn close(self: *IndexScanOp) void {
@@ -2959,7 +3012,13 @@ pub const BitmapHeapScanOp = struct {
 
         const stored = stored_row.split(row_data.?);
         if (!self.reader.sees(stored.header)) return null;
-        return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+        return try readStored(
+            self.allocator,
+            stored.values,
+            self.col_names,
+            self.col_defaults,
+            null,
+        );
     }
 
     pub fn next(self: *BitmapHeapScanOp) ExecError!?Row {
@@ -3150,7 +3209,13 @@ pub const GinIndexScanOp = struct {
 
             const stored = stored_row.split(row_data);
             if (!self.reader.sees(stored.header)) continue;
-            return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
+            return try readStored(
+                self.allocator,
+                stored.values,
+                self.col_names,
+                self.col_defaults,
+                null,
+            );
         }
 
         return null;

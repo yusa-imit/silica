@@ -1318,7 +1318,7 @@ const SelectPlan = struct {
     }
 };
 
-fn isStar(expr: *const Expr) bool {
+pub fn isStar(expr: *const Expr) bool {
     return expr.* == .column_ref and std.mem.eql(u8, expr.column_ref.name, "*");
 }
 
