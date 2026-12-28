@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
 const Domain = @import("domain.zig").Domain;
@@ -655,28 +656,52 @@ const Rows = struct {
     // ── Comments ──
 
     fn addDescriptions(self: *Rows) !void {
+        const own_catalog = &self.snapshot.catalog;
         for (self.snapshot.relations.values()) |*relation| {
             if (relation.kind == .system or relation.kind == .system_view) continue;
-            try self.addDescription(relation, 0, "");
+            const text = try own_catalog.getComment(self.arena, relation.name, "");
+            if (text) |own| try self.addDescription(.pg_class, relation.number, 0, own);
             if (relation.kind != .table) continue;
             for (relation.kind.table.columns, 1..) |*column, number| {
-                try self.addDescription(relation, number, column.name);
+                const found = try own_catalog.getComment(self.arena, relation.name, column.name);
+                const own = found orelse continue;
+                try self.addDescription(.pg_class, relation.number, number, own);
             }
         }
+        for (try own_catalog.listEntries(self.arena, .comment)) |entry| {
+            const described = Catalog.Described.ofPlace(entry.name) orelse continue;
+            const table: Id, const number = try self.placeOf(&described) orelse continue;
+            const text = try own_catalog.descriptionOf(self.arena, &described) orelse continue;
+            try self.addDescription(table, number, 0, text);
+        }
+    }
+
+    /// The table of the system that has an object, and its number there.
+    fn placeOf(self: *Rows, described: *const Catalog.Described) !?struct { Id, u32 } {
+        const owner = described.owner;
+        const name = described.name;
+        const snapshot = self.snapshot;
+        return switch (described.kind) {
+            .function => .{ .pg_proc, try snapshot.numberFor("function", name, "") },
+            .type => .{ .pg_type, snapshot.type_numbers.get(name) orelse return null },
+            .constraint => .{ .pg_constraint, try constraintNumber(snapshot, owner, name) },
+            .domain_check => .{ .pg_constraint, try domainCheckNumber(snapshot, owner, name) },
+            .trigger => .{ .pg_trigger, try snapshot.numberFor("trigger", owner, name) },
+            .policy => .{ .pg_policy, try snapshot.numberFor("policy", owner, name) },
+        };
     }
 
     fn addDescription(
         self: *Rows,
-        relation: *const Relation,
-        number: usize,
-        column: []const u8,
+        table: Id,
+        number: u32,
+        column: usize,
+        text: []const u8,
     ) !void {
-        const own_catalog = &self.snapshot.catalog;
-        const text = try own_catalog.getComment(self.arena, relation.name, column) orelse return;
         try self.add(.pg_description, .{
-            .objoid = relation.number,
-            .classoid = numberOfTable(.pg_class),
-            .objsubid = number,
+            .objoid = number,
+            .classoid = numberOfTable(table),
+            .objsubid = column,
             .description = text,
         });
     }

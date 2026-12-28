@@ -188,6 +188,16 @@ pub fn finish(
             const from: Commented = .{ .name = table.name, .column = column.name };
             try copyComment(db, from, .{ .name = stmt.name, .column = column.name });
         };
+        if (like.including.comments and like.including.constraints) {
+            for (table.constraints) |*constraint| {
+                if (constraint.rule != .check) continue;
+                const name = constraint.name;
+                db.catalog.copyDescription(
+                    &.{ .kind = .constraint, .owner = table.name, .name = name },
+                    &.{ .kind = .constraint, .owner = stmt.name, .name = name },
+                ) catch |err| return Database.catalogError(err);
+            }
+        }
         if (!like.including.indexes) continue;
         for (table.indexes) |*index| {
             const name = try copyIndex(db, arena, table, index, stmt.name) orelse continue;

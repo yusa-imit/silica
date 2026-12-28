@@ -98,7 +98,8 @@ fn createFunction(
             const old = db.catalog.getFunction(stmt.name) catch |failed| {
                 return Database.catalogError(failed);
             };
-            if (!hasTypes(old, function.arguments())) break :exists refuseSecond(db, function);
+            const has_same_types = hasTypes(old.arguments(), function.arguments());
+            if (!has_same_types) break :exists refuseSecond(db, function);
             const text = "function \"{s}\" already exists with same argument types";
             break :exists db.refuse("42723", stmt.name, text, .{stmt.name});
         },
@@ -132,7 +133,7 @@ fn checkReplaced(db: *Database, new: *const StoredFunction) EngineError!void {
         db.detail.explain("\"{s}\" is a {t}.", .{ new.name, kindOf(old) });
         return failed;
     }
-    const failed = if (!hasTypes(old, new.arguments()))
+    const failed = if (!hasTypes(old.arguments(), new.arguments()))
         refuseSecond(db, new)
     else if (new.is_procedure and old.result.kind != .nothing and new.result.kind == .nothing or
         new.is_procedure and old.result.kind == .nothing and new.result.kind != .nothing)
@@ -174,10 +175,13 @@ fn refuseSecond(db: *Database, new: *const StoredFunction) EngineError {
     return db.refuse("0A000", new.name, text, .{ kindOf(new), new.name });
 }
 
-/// Whether the parameters of a function have the types of these.
-fn hasTypes(function: *const StoredFunction, wanted: []const stored_function.Parameter) bool {
-    if (function.arguments().len != wanted.len) return false;
-    return for (function.arguments(), wanted) |*own, *parameter| {
+/// Whether the parameters of a function have the types of others.
+fn hasTypes(
+    parameters: []const stored_function.Parameter,
+    wanted: []const stored_function.Parameter,
+) bool {
+    if (parameters.len != wanted.len) return false;
+    return for (parameters, wanted) |*own, *parameter| {
         if (!std.meta.eql(own.type, parameter.type)) break false;
     } else true;
 }
@@ -187,15 +191,12 @@ pub fn dropFunction(
     arena: Allocator,
     stmt: *const ast.DropFunctionStmt,
 ) EngineError!void {
-    const found = db.catalog.getFunction(stmt.name) catch |err| switch (err) {
-        error.TypeNotFound => null,
-        else => return Database.catalogError(err),
-    };
-    const is_there = if (found) |function|
-        isOfKind(function, stmt.kind) and try hasGivenTypes(arena, function, stmt.parameters)
-    else
-        false;
-    if (!is_there) return notThere(db, arena, stmt);
+    const wanted: Wanted = .{ .kind = stmt.kind, .name = stmt.name, .parameters = stmt.parameters };
+    if (!try wanted.isThere(db, arena)) {
+        const sign, const kind = .{ try wanted.sign(arena), wanted.shownKind() };
+        if (!stmt.if_exists) return wanted.refuse(db, arena);
+        return notice.tell(db, "{t} {s} does not exist, skipping", .{ kind, sign });
+    }
     const triggers = db.catalog.listTriggers(arena) catch |err| return Database.catalogError(err);
     for (triggers) |own| {
         if (own.action != .function) continue;
@@ -220,41 +221,77 @@ fn isOfKind(function: *const StoredFunction, kind: ast.RoutineKind) bool {
     return kind == .routine or kind == kindOf(function);
 }
 
-/// Whether the parameters of a DROP are those of the function. It need not have any. DROP PROCEDURE
-/// can leave out those that are only OUT.
-fn hasGivenTypes(
-    arena: Allocator,
-    function: *const StoredFunction,
-    given: ?[]const ast.FunctionParam,
-) Allocator.Error!bool {
-    return hasTypes(function, try inputsOf(arena, given orelse return true, function.is_procedure));
-}
+/// The function that DROP or COMMENT ON names.
+const Wanted = struct {
+    kind: ast.RoutineKind,
+    name: []const u8,
+    /// Null if the statement has none.
+    parameters: ?[]const ast.FunctionParam,
 
-fn inputsOf(
+    /// Whether there is a function of this kind with these parameters. The statement can leave out
+    /// those of a procedure that are only OUT.
+    fn isThere(self: *const Wanted, db: *Database, arena: Allocator) EngineError!bool {
+        const function = db.catalog.getFunction(self.name) catch |err| switch (err) {
+            error.TypeNotFound => return false,
+            else => return Database.catalogError(err),
+        };
+        if (!isOfKind(function, self.kind)) return false;
+        if (self.parameters == null) return true;
+        const has_outputs = function.is_procedure;
+        if (hasTypes(function.arguments(), try self.typesOf(arena, has_outputs))) return true;
+        return hasTypes(function.parameters, try self.typesOf(arena, false));
+    }
+
+    fn typesOf(
+        self: *const Wanted,
+        arena: Allocator,
+        has_outputs: bool,
+    ) Allocator.Error![]const stored_function.Parameter {
+        var types: std.ArrayList(stored_function.Parameter) = .empty;
+        for (self.parameters orelse &.{}) |*parameter| {
+            if (!has_outputs and !parameter.mode.isInput()) continue;
+            const target: cast.Target = .fromAst(parameter.type.data_type, parameter.type.modifier);
+            try types.append(arena, .{ .name = "", .type = target });
+        }
+        return types.items;
+    }
+
+    fn shownKind(self: *const Wanted) ast.RoutineKind {
+        return if (self.kind == .procedure) .procedure else .function;
+    }
+
+    fn sign(self: *const Wanted, arena: Allocator) Allocator.Error![]const u8 {
+        const types = try self.typesOf(arena, self.kind == .procedure);
+        return plpgsql.signOf(arena, self.name, types);
+    }
+
+    fn refuse(self: *const Wanted, db: *Database, arena: Allocator) EngineError {
+        const kind = self.shownKind();
+        if (self.parameters != null) {
+            const text = "{t} {s} does not exist";
+            return db.refuse("42883", self.name, text, .{ kind, try self.sign(arena) });
+        }
+        const text = "could not find a {t} named \"{s}\"";
+        return db.refuse("42883", self.name, text, .{ kind, self.name });
+    }
+};
+
+/// For COMMENT ON.
+pub fn checkThere(
+    db: *Database,
     arena: Allocator,
-    given: []const ast.FunctionParam,
-    has_outputs: bool,
-) Allocator.Error![]const stored_function.Parameter {
-    var inputs: std.ArrayList(stored_function.Parameter) = .empty;
-    for (given) |*parameter| if (has_outputs or parameter.mode.isInput()) {
-        const target: cast.Target = .fromAst(parameter.type.data_type, parameter.type.modifier);
-        try inputs.append(arena, .{ .name = "", .type = target });
+    stmt: *const ast.CommentStmt,
+) EngineError!void {
+    const wanted: Wanted = .{
+        .kind = switch (stmt.kind) {
+            .function => .function,
+            .procedure => .procedure,
+            else => .routine,
+        },
+        .name = stmt.name,
+        .parameters = stmt.parameters,
     };
-    return inputs.items;
-}
-
-fn notThere(db: *Database, arena: Allocator, stmt: *const ast.DropFunctionStmt) EngineError!void {
-    const kind: ast.RoutineKind = if (stmt.kind == .procedure) .procedure else .function;
-    const inputs = try inputsOf(arena, stmt.parameters orelse &.{}, kind == .procedure);
-    const sign = try plpgsql.signOf(arena, stmt.name, inputs);
-    if (stmt.if_exists) {
-        return notice.tell(db, "{t} {s} does not exist, skipping", .{ kind, sign });
-    }
-    if (stmt.parameters != null) {
-        return db.refuse("42883", stmt.name, "{t} {s} does not exist", .{ kind, sign });
-    }
-    const text = "could not find a {t} named \"{s}\"";
-    return db.refuse("42883", stmt.name, text, .{ kind, stmt.name });
+    if (!try wanted.isThere(db, arena)) return wanted.refuse(db, arena);
 }
 
 /// See `relation.checkOwned`.

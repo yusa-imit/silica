@@ -70,6 +70,14 @@ pub fn exists(db: *Database, name: []const u8) EngineError!bool {
         db.catalog.domainExists(name) catch |err| return Database.catalogError(err);
 }
 
+/// For a statement that names a type or a domain.
+pub fn checkThere(db: *Database, name: []const u8, wanted: Kind) EngineError!void {
+    const is_domain = db.catalog.domainExists(name) catch |err| return Database.catalogError(err);
+    if (is_domain) return;
+    if (!try exists(db, name)) return notFound(db, name);
+    if (wanted == .domain) return domain_type.isNoDomain(db, name);
+}
+
 fn nameTaken(db: *Database, name: []const u8) EngineError {
     const text = "type \"{s}\" already exists";
     return db.failAs("42710", EngineError.TableAlreadyExists, name, text, .{name});
@@ -277,6 +285,10 @@ fn renameRecords(
     domains: []const *const Domain,
 ) !void {
     const own = &db.catalog;
+    try own.moveDescription(
+        &.{ .kind = .type, .name = old_name },
+        &.{ .kind = .type, .name = new_name },
+    );
     const enumeration = try own.findEnumeration(old_name);
     if (enumeration) |old| {
         try own.storeEnumType(new_name, old.labels);
@@ -284,6 +296,10 @@ fn renameRecords(
         var domain = (try own.findDomain(old_name)).?.*;
         domain.name = new_name;
         try own.storeDomain(&domain);
+        for (domain.checks) |*check| try own.moveDescription(
+            &.{ .kind = .domain_check, .owner = old_name, .name = check.name },
+            &.{ .kind = .domain_check, .owner = new_name, .name = check.name },
+        );
     }
     var renamed: catalog.TypeModifier = .{};
     try own.addOwnType(&renamed, new_name);

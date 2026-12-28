@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const Catalog = catalog.Catalog;
 const ColumnInfo = catalog.ColumnInfo;
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
@@ -278,6 +279,12 @@ pub fn alter(
         .drop_constraint => |*dropped| {
             const index = domain.findCheck(dropped.name) orelse
                 return if (!dropped.if_exists) noCheck(db, domain, dropped.name);
+            const gone: Catalog.Described = .{
+                .kind = .domain_check,
+                .owner = domain.name,
+                .name = dropped.name,
+            };
+            db.catalog.describe(&gone, "") catch |err| return Database.catalogError(err);
             const parts = .{ domain.checks[0..index], domain.checks[index + 1 ..] };
             new.checks = try std.mem.concat(gpa, Check, &parts);
         },
@@ -289,6 +296,10 @@ pub fn alter(
             }
             const checks = try gpa.dupe(Check, domain.checks);
             checks[index].name = names.new_name;
+            db.catalog.moveDescription(
+                &.{ .kind = .domain_check, .owner = domain.name, .name = names.old_name },
+                &.{ .kind = .domain_check, .owner = domain.name, .name = names.new_name },
+            ) catch |err| return Database.catalogError(err);
             new.checks = checks;
         },
         .validate_constraint => |name| {
@@ -305,7 +316,7 @@ pub fn alter(
 }
 
 /// The domain that a statement names.
-fn open(db: *Database, name: []const u8) EngineError!*const Domain {
+pub fn open(db: *Database, name: []const u8) EngineError!*const Domain {
     const found = db.catalog.findDomain(name) catch |err| return Database.catalogError(err);
     if (found) |domain| return domain;
     if (try enum_type.exists(db, name)) return isNoDomain(db, name);

@@ -155,6 +155,7 @@ const with_query = @import("with_query.zig");
 const table_record = @import("table_record.zig");
 const alter_table = @import("alter_table.zig");
 const column_names = @import("column_names.zig");
+const comment = @import("comment.zig");
 const constraint_mod = @import("constraint.zig");
 const relation = @import("relation.zig");
 const table_like = @import("table_like.zig");
@@ -7313,7 +7314,7 @@ pub const Database = struct {
             },
             .comment => |co| {
                 try self.checkWriteAllowed();
-                try relation.comment(self, &co);
+                try comment.execute(self, arena.?, &co);
                 return .{ .message = "COMMENT" };
             },
             .reindex => |r| {

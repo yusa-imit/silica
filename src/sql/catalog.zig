@@ -754,6 +754,10 @@ pub const Catalog = struct {
         for (if (table) |info| info.indexes else &.{}) |index| {
             try self.setComment(index.index_name, "", "");
         }
+        for (if (table) |info| info.constraints else &.{}) |*constraint| {
+            const own = constraint.name;
+            try self.describe(&.{ .kind = .constraint, .owner = name, .name = own }, "");
+        }
         try self.setComment(name, "", "");
         try self.dropTableStats(name);
         try self.disableRLS(name);
@@ -803,6 +807,15 @@ pub const Catalog = struct {
                 if (std.mem.eql(u8, index.index_name, old_index.index_name)) break true;
             } else false;
             if (!is_there) try self.setComment(old_index.index_name, "", "");
+        }
+        for (old.constraints) |*constraint| {
+            if (table.findConstraint(constraint.name) != null) continue;
+            const gone: Described = .{
+                .kind = .constraint,
+                .owner = table.name,
+                .name = constraint.name,
+            };
+            try self.describe(&gone, "");
         }
         try self.freeUnused(&old, table);
     }
@@ -899,6 +912,12 @@ pub const Catalog = struct {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
         }
         try self.moveComment(old_name, new_name);
+        for (table.constraints) |*constraint| {
+            const name = constraint.name;
+            const from: Described = .{ .kind = .constraint, .owner = old_name, .name = name };
+            const to: Described = .{ .kind = .constraint, .owner = new_name, .name = name };
+            try self.moveDescription(&from, &to);
+        }
     }
 
     /// What a column has beside its entry in the table, each under a key of its own. Before there
@@ -1013,6 +1032,68 @@ pub const Catalog = struct {
         defer self.allocator.free(text);
         try self.setComment(old_name, "", "");
         try self.setComment(new_name, "", text);
+    }
+
+    /// What can have a comment beside a relation and its columns.
+    pub const Described = struct {
+        kind: Kind,
+        /// The table of a constraint, a trigger or a policy, or the domain of a check.
+        owner: []const u8 = "",
+        name: []const u8,
+
+        /// The letters stand in the file.
+        pub const Kind = enum(u8) {
+            function = 'f',
+            /// Domains too.
+            type = 't',
+            constraint = 'c',
+            domain_check = 'k',
+            trigger = 'r',
+            policy = 'p',
+        };
+
+        /// Where the text stands among the comments. No name has a zero byte.
+        fn place(self: *const Described, gpa: Allocator) Allocator.Error![]u8 {
+            const parts = .{ @backingInt(self.kind), self.owner, self.name };
+            return std.fmt.allocPrint(gpa, "\x00{c}{s}\x00{s}", parts);
+        }
+
+        /// Null for the place of the comment of a relation or a column.
+        pub fn ofPlace(own: []const u8) ?Described {
+            if (own.len < 2 or own[0] != 0) return null;
+            const kind = std.enums.fromInt(Kind, own[1]) orelse return null;
+            const owner, const name = std.mem.cutScalar(u8, own[2..], 0) orelse return null;
+            return .{ .kind = kind, .owner = owner, .name = name };
+        }
+    };
+
+    /// An empty text takes the comment away.
+    pub fn describe(self: *Catalog, described: *const Described, text: []const u8) !void {
+        const place = try described.place(self.allocator);
+        defer self.allocator.free(place);
+        if (text.len > 0) return self.setEntry(.comment, place, text);
+        const key = try std.mem.concat(self.allocator, u8, &.{ EntryKind.comment.prefix(), place });
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+    }
+
+    /// Null without a comment. The caller owns the text.
+    pub fn descriptionOf(self: *Catalog, gpa: Allocator, described: *const Described) !?[]u8 {
+        const place = try described.place(self.allocator);
+        defer self.allocator.free(place);
+        return self.getEntry(gpa, .comment, place);
+    }
+
+    /// The comment goes with an object that has another name or owner now.
+    pub fn moveDescription(self: *Catalog, from: *const Described, to: *const Described) !void {
+        try self.copyDescription(from, to);
+        try self.describe(from, "");
+    }
+
+    pub fn copyDescription(self: *Catalog, from: *const Described, to: *const Described) !void {
+        const text = try self.descriptionOf(self.allocator, from) orelse return;
+        defer self.allocator.free(text);
+        try self.describe(to, text);
     }
 
     // ── Entries of any kind ──
@@ -1601,6 +1682,7 @@ pub const Catalog = struct {
         if (!try self.enumTypeExists(name)) {
             return if (!if_exists) CatalogError.TypeNotFound;
         }
+        try self.describe(&.{ .kind = .type, .name = name }, "");
         try self.removeEntry(.type, name);
     }
 
@@ -1687,6 +1769,22 @@ pub const Catalog = struct {
     }
 
     pub fn dropDomain(self: *Catalog, name: []const u8) !void {
+        const record = try self.getEntry(self.allocator, .domain, name) orelse
+            return error.TypeNotFound;
+        defer self.allocator.free(record);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        // Not `findDomain`: the type that it is made of can be gone already.
+        const read = try domain_mod.read(arena.allocator(), name, record);
+        for (read.domain.checks) |*check| {
+            const described: Described = .{
+                .kind = .domain_check,
+                .owner = name,
+                .name = check.name,
+            };
+            try self.describe(&described, "");
+        }
+        try self.describe(&.{ .kind = .type, .name = name }, "");
         try self.removeEntry(.domain, name);
     }
 
@@ -1786,6 +1884,7 @@ pub const Catalog = struct {
         if (exists) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
+            try self.describe(&.{ .kind = .function, .name = name }, "");
         } else {
             if (!if_exists) return CatalogError.TypeNotFound;
         }
@@ -1906,6 +2005,12 @@ pub const Catalog = struct {
     }
 
     pub fn dropTrigger(self: *Catalog, trigger: *const StoredTrigger) !void {
+        const described: Described = .{
+            .kind = .trigger,
+            .owner = trigger.table,
+            .name = trigger.name,
+        };
+        try self.describe(&described, "");
         try self.removeEntry(.trigger, trigger.record_name);
     }
 
@@ -2166,6 +2271,12 @@ pub const Catalog = struct {
         if (value) |v| {
             self.allocator.free(v);
             try self.tree.delete(key);
+            const described: Described = .{
+                .kind = .policy,
+                .owner = table_name,
+                .name = policy_name,
+            };
+            try self.describe(&described, "");
         } else {
             if (!if_exists) return CatalogError.TypeNotFound;
         }

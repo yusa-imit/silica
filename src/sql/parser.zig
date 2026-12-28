@@ -3611,30 +3611,35 @@ pub const Parser = struct {
 
     fn parseComment(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_on);
-        const token = self.peek();
-        const kind: ast.CommentStmt.Kind = if (self.match(.kw_table))
-            .table
-        else if (self.match(.kw_column))
-            .column
-        else if (self.match(.kw_view))
-            .view
-        else if (self.match(.kw_index))
-            .index
-        else if (self.matchWord("sequence"))
-            .sequence
-        else if (self.matchWord("schema"))
-            .schema
-        else {
-            const text = "only a table, column, view, index or sequence can have a comment";
-            return self.refuse(token, not_supported, text, .{});
+        const token = self.advance();
+        const word = self.lexeme(token);
+        const kind = for (std.enums.values(ast.CommentStmt.Kind)) |kind| {
+            if (std.ascii.eqlIgnoreCase(@tagName(kind), word)) break kind;
+        } else {
+            const text = "COMMENT ON {s} is not supported yet";
+            return self.refuse(token, not_supported, text, .{word});
         };
         var comment: ast.CommentStmt = .{ .kind = kind, .name = "", .text = null };
-        if (kind == .column) {
-            const owner = try self.parseColumnPlace();
-            comment.name = owner.table;
-            comment.column = owner.column;
-        } else {
-            comment.name = try self.expectRelation();
+        switch (kind) {
+            .column => {
+                const owner = try self.parseColumnPlace();
+                comment.name = owner.table;
+                comment.column = owner.column;
+            },
+            .table, .view, .index, .sequence, .schema => comment.name = try self.expectRelation(),
+            .function, .procedure, .routine => {
+                comment.name = try self.expectName();
+                comment.parameters = try self.parseNamedParameters();
+            },
+            .type, .domain => comment.name = try self.expectName(),
+            .constraint, .trigger, .policy, .domain_constraint => {
+                comment.name = try self.expectIdentifier();
+                _ = try self.expect(.kw_on);
+                if (kind == .constraint and self.match(.kw_domain)) {
+                    comment.kind = .domain_constraint;
+                }
+                comment.owner = try self.expectRelation();
+            },
         }
         _ = try self.expect(.kw_is);
         if (!self.match(.kw_null)) {
@@ -5145,16 +5150,7 @@ pub const Parser = struct {
         const if_exists = self.match(.kw_if);
         if (if_exists) _ = try self.expect(.kw_exists);
         const name = try self.expectName();
-        var parameters: ?[]const ast.FunctionParam = null;
-        if (self.match(.left_paren)) {
-            var list: std.ArrayList(ast.FunctionParam) = .empty;
-            while (!self.check(.right_paren)) {
-                try list.append(self.alloc(), try self.parseFunctionParameter());
-                if (!try self.matchComma()) break;
-            }
-            _ = try self.expect(.right_paren);
-            parameters = list.items;
-        }
+        const parameters = try self.parseNamedParameters();
         const is_cascade = self.match(.kw_cascade);
         if (!is_cascade) _ = self.match(.kw_restrict);
         return .{ .drop_function = .{
@@ -5164,6 +5160,18 @@ pub const Parser = struct {
             .if_exists = if_exists,
             .is_cascade = is_cascade,
         } };
+    }
+
+    /// The parameters that say which function a statement means, or null if it has none.
+    fn parseNamedParameters(self: *Parser) Error!?[]const ast.FunctionParam {
+        if (!self.match(.left_paren)) return null;
+        var list: std.ArrayList(ast.FunctionParam) = .empty;
+        while (!self.check(.right_paren)) {
+            try list.append(self.alloc(), try self.parseFunctionParameter());
+            if (!try self.matchComma()) break;
+        }
+        _ = try self.expect(.right_paren);
+        return list.items;
     }
 
     fn parseStringLiteral(self: *Parser) Error![]const u8 {

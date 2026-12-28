@@ -640,5 +640,9 @@ pub fn rename(
     if (renamed.keyColumns() != null) {
         db.catalog.moveComment(old_name, new_name) catch |err| return Database.catalogError(err);
     }
+    db.catalog.moveDescription(
+        &.{ .kind = .constraint, .owner = table.name, .name = old_name },
+        &.{ .kind = .constraint, .owner = table.name, .name = new_name },
+    ) catch |err| return Database.catalogError(err);
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
 }

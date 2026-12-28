@@ -79,6 +79,7 @@ pub const stored_row = @import("sql/stored_row.zig");
 pub const record = @import("sql/record.zig");
 pub const table_record = @import("sql/table_record.zig");
 pub const upgrade = @import("sql/upgrade.zig");
+pub const comment = @import("sql/comment.zig");
 pub const constraint = @import("sql/constraint.zig");
 pub const table_rules = @import("sql/table_rules.zig");
 pub const value_key = @import("sql/value_key.zig");

@@ -1227,10 +1227,30 @@ pub const CommentStmt = struct {
     name: []const u8,
     /// Empty for the object itself.
     column: []const u8 = "",
+    /// The table of a constraint, a trigger or a policy, or the domain of a constraint.
+    owner: []const u8 = "",
+    /// Those of a function, if the statement names them.
+    parameters: ?[]const FunctionParam = null,
     /// Null takes the comment away.
     text: ?[]const u8,
 
-    pub const Kind = enum { table, column, view, index, sequence, schema };
+    pub const Kind = enum {
+        table,
+        column,
+        view,
+        index,
+        sequence,
+        schema,
+        function,
+        procedure,
+        routine,
+        type,
+        domain,
+        constraint,
+        domain_constraint,
+        trigger,
+        policy,
+    };
 };
 
 /// CREATE SCHEMA IF NOT EXISTS public, which does nothing.
