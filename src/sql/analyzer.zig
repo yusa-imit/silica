@@ -487,6 +487,7 @@ pub const Analyzer = struct {
             .explain => |s| self.analyze(s.stmt.*),
             .copy => {}, // COPY needs no semantic analysis
             .truncate => {}, // TRUNCATE needs no semantic analysis
+            .create_sequence, .alter_sequence, .drop_sequence => {}, // See `sequence.zig`.
         }
     }
 
@@ -1031,7 +1032,7 @@ pub const Analyzer = struct {
             }
             var own_count: usize = 0;
             for (table.columns) |column| {
-                const fills_itself = column.flags.autoincrement or column.flags.is_generated;
+                const fills_itself = column.isSerial() or column.flags.is_generated;
                 own_count += @intFromBool(!fills_itself);
             }
             if (count == own_count or own_count == wanted) return;

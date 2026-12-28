@@ -126,8 +126,8 @@ pub fn writeField(out: *Writer, format: Format, field: ?[]const u8) Writer.Error
     try out.writeByte('"');
 }
 
-/// The statement that inserts a record. The names stand in the catalog as in a statement, so a
-/// quote in them is doubled.
+/// The statement that inserts a record, also into a column that is GENERATED ALWAYS AS IDENTITY.
+/// The names stand in the catalog as in a statement, so a quote in them is doubled.
 pub fn insertStatement(
     arena: Allocator,
     table: []const u8,
@@ -141,7 +141,7 @@ pub fn insertStatement(
     for (columns, 0..) |column, i| {
         try sql.print(arena, "{s}\"{s}\"", .{ if (i > 0) ", " else "", column });
     }
-    try sql.appendSlice(arena, ") VALUES (");
+    try sql.appendSlice(arena, ") OVERRIDING SYSTEM VALUE VALUES (");
     for (record, 0..) |field, i| {
         if (i > 0) try sql.appendSlice(arena, ", ");
         // A text becomes a value of the type of the column.
@@ -233,7 +233,8 @@ test "an INSERT for a record keeps every byte of its fields" {
         &.{ "O'Hara; --", null, "" },
     );
     try testing.expectEqualStrings(
-        "INSERT INTO \"my t\" (\"a\", \"b\"\"c\", \"d\") VALUES ('O''Hara; --', NULL, '')",
+        "INSERT INTO \"my t\" (\"a\", \"b\"\"c\", \"d\") OVERRIDING SYSTEM VALUE " ++
+            "VALUES ('O''Hara; --', NULL, '')",
         sql,
     );
 }

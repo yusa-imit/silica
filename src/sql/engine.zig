@@ -47,6 +47,9 @@ const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const json_function = @import("json_function.zig");
+const sequence = @import("sequence.zig");
+const SequenceSession = @import("sequence_session.zig").Session;
+const sequence_text = @import("sequence_text.zig");
 const sql_function = @import("sql_function.zig");
 const trigger_mod = @import("trigger.zig");
 const typing = @import("typing.zig");
@@ -1228,6 +1231,8 @@ pub const Database = struct {
     statement: ?[]const u8 = null,
     /// See `failure`.
     detail: failure_mod.Detail = .{},
+    /// For `currval` and `lastval`.
+    sequences: SequenceSession = .{},
 
     /// Open or create a database file. One of an older version is brought to the current format:
     /// see `upgrade.zig`.
@@ -1356,6 +1361,7 @@ pub const Database = struct {
         self.finishTransaction();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
+        self.sequences.deinit(self.allocator);
         self.config.deinit();
         self.schema_arena.deinit();
         self.pages.deinit();
@@ -1510,7 +1516,7 @@ pub const Database = struct {
         @memset(bound_flags, false);
 
         return PreparedStatement{
-            .access = accessOf(&stmt),
+            .access = if (plan.changes_sequences) .write else accessOf(&stmt),
             .db = self,
             .allocator = allocator,
             .template_arena = arena,
@@ -1800,14 +1806,22 @@ pub const Database = struct {
     /// `TransactionError` means that a statement of the transaction could not be taken back before.
     pub fn commitTransaction(self: *Database) EngineError!void {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
+        defer self.sequences.forgetMoved(self.allocator);
         defer self.finishTransaction();
-        if (txn.is_failed) return EngineError.TransactionError;
+        if (txn.is_failed) {
+            try self.rollbackTransaction();
+            return EngineError.TransactionError;
+        }
         if (txn.deferred.broken.items.len > 0) {
             const outer_source = self.pages.source;
             defer self.pages.source = outer_source;
             self.pages.source = .{ .transaction = self.pages.transaction_count };
             try self.advanceStatement();
-            try txn.deferred.check(self);
+            txn.deferred.check(self) catch |err| {
+                self.finishTransaction();
+                self.keepNumbers();
+                return err;
+            };
         }
         if (self.pages.is_writing) self.pages.commit() catch |err| {
             log.warn("commit failed: {t}", .{err});
@@ -1820,6 +1834,27 @@ pub const Database = struct {
     pub fn rollbackTransaction(self: *Database) EngineError!void {
         if (self.current_txn == null) return EngineError.NoActiveTransaction;
         self.finishTransaction();
+        self.keepNumbers();
+    }
+
+    /// The numbers that a transaction has taken from sequences stay taken, although the rest of it
+    /// is taken back. If somebody else is writing now, they are given back: nobody waits for that.
+    fn keepNumbers(self: *Database) void {
+        defer self.sequences.forgetMoved(self.allocator);
+        self.sequences.takenBackTo(self.allocator, 0);
+        if (self.sequences.moved.items.len == 0) return;
+        const outer_source = self.pages.source;
+        defer self.pages.source = outer_source;
+        self.moveSequencesAgain() catch |err| log.debug("numbers are given back: {t}", .{err});
+    }
+
+    fn moveSequencesAgain(self: *Database) EngineError!void {
+        try self.beginTransaction(.read_committed);
+        errdefer self.finishTransaction();
+        try self.startWritingWithin(0);
+        self.pages.source = .{ .transaction = self.pages.transaction_count };
+        try sequence.moveAgain(self);
+        try self.commitTransaction();
     }
 
     /// Forget the current transaction. What it has not committed is taken back.
@@ -1866,7 +1901,7 @@ pub const Database = struct {
     pub fn releaseSavepoint(self: *Database, name: []const u8) EngineError!void {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
-        if (txn.savepoints.items[place].number) |number| self.pages.releaseSavepoint(number);
+        if (txn.savepoints.items[place].number) |number| self.endSavepoint(number);
         txn.forgetSavepoints(place);
     }
 
@@ -1875,14 +1910,24 @@ pub const Database = struct {
         const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         const place = txn.findSavepoint(name) orelse return EngineError.SavepointNotFound;
         try self.keepOpenRows();
-        if (txn.savepoints.items[place].number) |number| try self.takeBackTo(number);
+        if (txn.savepoints.items[place].number) |number| {
+            try self.takeBackTo(number);
+        }
         self.config.rollbackTo(txn.savepoints.items[place].settings);
         txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
         txn.forgetSavepoints(place + 1);
     }
 
     pub fn newSavepoint(self: *Database) EngineError!u32 {
-        return self.pages.savepoint() catch |err| storageError(err);
+        const number = self.pages.savepoint() catch |err| return storageError(err);
+        self.sequences.savepoint = number;
+        return number;
+    }
+
+    /// Forgets a savepoint and later ones. What has changed since stays.
+    pub fn endSavepoint(self: *Database, number: u32) void {
+        self.pages.releaseSavepoint(number);
+        self.sequences.savepointEnds(number);
     }
 
     /// Take back what has changed since a savepoint, which stays.
@@ -1891,6 +1936,15 @@ pub const Database = struct {
             log.warn("cannot go back to a savepoint: {t}", .{err});
             self.failTransaction();
             return storageError(err);
+        };
+        self.sequences.takenBackTo(self.allocator, number);
+        if (self.sequences.moved.items.len == 0) return;
+        const outer_source = self.pages.source;
+        defer self.pages.source = outer_source;
+        self.pages.source = .{ .transaction = self.pages.transaction_count };
+        sequence.moveAgain(self) catch |err| {
+            self.failTransaction();
+            return err;
         };
     }
 
@@ -2111,6 +2165,8 @@ pub const Database = struct {
         savepoint: ?u32 = null,
         /// Others have locked all rows that the statement may have.
         skips_all: bool = false,
+        /// The statement has to begin again as one that can write.
+        has_to_write: bool = false,
     };
 
     fn enter(self: *Database, statement: []const u8) Scope {
@@ -2208,17 +2264,20 @@ pub const Database = struct {
         if (scope.is_transaction) {
             try self.commitTransaction();
         } else if (scope.savepoint) |number| {
-            if (self.pages.is_writing) self.pages.releaseSavepoint(number);
+            if (self.pages.is_writing) self.endSavepoint(number);
         }
         return result;
     }
 
     fn takeBack(self: *Database, scope: *const Scope) void {
-        if (scope.is_transaction) return self.finishTransaction();
+        if (scope.is_transaction) {
+            self.finishTransaction();
+            return self.keepNumbers();
+        }
         const number = scope.savepoint orelse return;
         if (!self.pages.is_writing) return; // The transaction has failed as a whole.
         self.takeBackTo(number) catch return;
-        self.pages.releaseSavepoint(number);
+        self.endSavepoint(number);
     }
 
     /// The rows of a result are read when the caller asks for them. They come from the pages that
@@ -2247,15 +2306,23 @@ pub const Database = struct {
         return switch (stmt.*) {
             .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
             .set, .show, .reset => .none,
-            .explain, .vacuum => .read,
+            .vacuum => .read,
+            .explain => |*explain| if (explain.analyze and sequence_text.changesSequences(stmt))
+                .write
+            else
+                .read,
             .select => |*select| access: {
                 for (select.with.queries) |cte| if (cte.body == .change) break :access .write;
                 const clauses = select.locking_clauses;
                 if (clauses.len > 0) break :access .ofClauses(clauses);
                 if (locksInside(select)) |access| break :access access;
+                if (sequence_text.changesSequences(stmt)) break :access .write;
                 break :access if (needsId(stmt)) .lock else .read;
             },
-            .copy => |*copy| if (copy.direction == .from) .write else .read,
+            .copy => |*copy| if (copy.direction == .from or sequence_text.changesSequences(stmt))
+                .write
+            else
+                .read,
             else => .write,
         };
     }
@@ -2341,9 +2408,13 @@ pub const Database = struct {
         }
         try self.checkStatement(.{ .create_table = stmt.* });
         try table_rules.checkTable(self, arena, stmt);
-        for (stmt.columns) |*column| _ = try table_rules.checkedDefault(self, arena, column);
+        for (stmt.columns) |*column| {
+            try sequence.checkColumn(self, stmt.name, column);
+            _ = try table_rules.checkedDefault(self, arena, column);
+        }
         const foreign_keys = try foreign_key.ofTable(self, arena.allocator(), stmt);
         self.catalog.createTableFromAst(stmt) catch |err| return catalogError(err);
+        try sequence.addToTable(self, arena.allocator(), stmt.name, stmt.columns);
         if (foreign_keys.len > 0) {
             const table = try self.openTable(stmt.name);
             defer table.deinit(self.allocator);
@@ -2362,6 +2433,7 @@ pub const Database = struct {
             defer table.deinit(self.allocator);
             try foreign_key.checkDrop(self, stmt.name, &table);
             try foreign_key.forget(self, gpa, &table, &.{});
+            try sequence.dropOf(self, gpa, stmt.name, null, false);
         } else |err| switch (err) {
             error.TableNotFound, error.InvalidSchemaData => {},
             else => return catalogError(err),
@@ -2378,7 +2450,7 @@ pub const Database = struct {
         create: *const ast_mod.CreateTableStmt,
     ) EngineError!QueryResult {
         const message = "CREATE TABLE";
-        if (self.catalog.tableExists(create.name) catch return EngineError.StorageError) {
+        if (try constraint_mod.isRelation(self, create.name)) {
             return if (create.if_not_exists)
                 .{ .message = message }
             else
@@ -4030,6 +4102,14 @@ pub const Database = struct {
         /// Lets the expressions of the statement read the queries of its WITH. What the table
         /// keeps, such as a policy or a default, does not see them.
         scope: ?*const Row = null,
+        /// Whose values its identity columns get.
+        overriding: ast_mod.Overriding = .nothing,
+
+        /// Whether a value that the statement has for a column counts.
+        pub fn takesValueOf(self: *const WriteTarget, place: u16) bool {
+            const is_identity = self.table.columns[place].numbering.identity != null;
+            return !is_identity or self.overriding != .user_value;
+        }
 
         /// `condition`, if its names are those of the table's columns.
         pub fn onTable(
@@ -4216,12 +4296,12 @@ pub const Database = struct {
         const has_serial_values = values_count >= columns.len;
         var has_own_values = false;
         var targets: std.ArrayList(u16) = .empty;
-        for (columns) |column| {
-            const index = column.index orelse return self.computedColumn(column.name);
-            const flags = table.columns[index].flags;
-            if (flags.is_generated or flags.autoincrement) has_own_values = true;
-            if (flags.is_generated) continue;
-            if (flags.autoincrement and !has_serial_values) continue;
+        for (columns) |wanted| {
+            const index = wanted.index orelse return self.computedColumn(wanted.name);
+            const column = &table.columns[index];
+            if (column.flags.is_generated or column.isSerial()) has_own_values = true;
+            if (column.flags.is_generated) continue;
+            if (column.isSerial() and !has_serial_values) continue;
             try targets.append(arena, index);
         }
         const count = targets.items.len;
@@ -4397,7 +4477,8 @@ pub const Database = struct {
         const given = try arena.alloc(?Value, target.table.columns.len);
         @memset(given, null);
         for (exprs, targets) |expr, index| {
-            if (expr.* != .column_default) given[index] = try self.valueOf(arena, expr, row);
+            if (expr.* == .column_default or !target.takesValueOf(index)) continue;
+            given[index] = try self.valueOf(arena, expr, row);
         }
         return self.wholeRow(arena, target, given);
     }
@@ -4412,12 +4493,16 @@ pub const Database = struct {
         const table = &target.table;
         const values = try arena.alloc(Value, table.columns.len);
         for (table.columns, values, given, target.defaults) |*column, *value, own, default| {
+            if (own == null and default == null and column.flags.autoincrement) {
+                value.* = try sequence.numberFor(self, table, column);
+                continue;
+            }
             const source = own orelse if (default) |expr|
                 try self.valueOf(arena, expr, &no_columns)
             else
                 .null_value;
             value.* = try self.valueFor(arena, column, source);
-            if (column.flags.autoincrement) try self.fillSerial(table.name, column.name, value);
+            if (column.isSerial()) try sequence.fillSerial(self, table, column, value);
         }
         try self.generateColumns(arena, target, values);
         return values;
@@ -4444,7 +4529,7 @@ pub const Database = struct {
             else
                 .null_value;
             if (is_default and column.flags.autoincrement) {
-                try self.fillSerial(target.table.name, column.name, &values[index]);
+                values[index] = try sequence.numberFor(self, &target.table, column);
             }
         }
         try self.generateColumns(arena, target, values);
@@ -4609,30 +4694,6 @@ pub const Database = struct {
         };
     }
 
-    /// Give a SERIAL column its next number, or count on from the number that it was given.
-    pub fn fillSerial(
-        self: *Database,
-        table_name: []const u8,
-        column_name: []const u8,
-        value: *Value,
-    ) EngineError!void {
-        switch (value.*) {
-            .null_value => value.* = .{
-                .integer = self.catalog.getSeqNextVal(table_name, column_name) catch |err|
-                    return if (err == error.ValueOutOfRange)
-                        EngineError.ValueOutOfRange
-                    else
-                        catalogError(err),
-            },
-            .integer => |number| self.catalog.advanceSeqIfGreater(
-                table_name,
-                column_name,
-                number,
-            ) catch |err| return catalogError(err),
-            else => {},
-        }
-    }
-
     // ── INSERT execution ───────────────────────
 
     /// Writes new rows. Returns what became of them: the rows that are new, and those that ON
@@ -4661,7 +4722,7 @@ pub const Database = struct {
 
             const savepoint: ?u32 = if (on_conflict != null) try self.newSavepoint() else null;
             if (self.insertRow(&target.table, &row_key, row_data, values, header)) |_| {
-                if (savepoint) |number| self.pages.releaseSavepoint(number);
+                if (savepoint) |number| self.endSavepoint(number);
                 next_key += 1;
                 const own_key = try gpa.dupe(u8, &row_key);
                 try changes.append(gpa, .{ .old = row.old, .new = row.new, .key = own_key });
@@ -4672,7 +4733,7 @@ pub const Database = struct {
 
             // The row and the index entries that it got before the conflict have to go again.
             try self.takeBackTo(savepoint.?);
-            self.pages.releaseSavepoint(savepoint.?);
+            self.endSavepoint(savepoint.?);
             if (on_conflict.?.action == .nothing) {
                 const names = on_conflict.?.conflict_target;
                 const found = self.findConflictingRow(&target.table, values, names) catch |err|
@@ -5015,8 +5076,9 @@ pub const Database = struct {
     fn truncateTables(
         self: *Database,
         arena: *AstArena,
-        names: []const []const u8,
+        stmt: *const ast_mod.TruncateStmt,
     ) EngineError!void {
+        const names = stmt.names;
         const triggers = try arena.allocator().alloc(Triggers, names.len);
         for (triggers, names) |*of_table, name| {
             of_table.* = try .loadFor(self, arena, name, &.{}, .{ .truncate = true });
@@ -5026,6 +5088,11 @@ pub const Database = struct {
         for (names) |name| self.truncateTable(name) catch |err| return switch (err) {
             error.TableNotFound => self.noTable(name),
             else => rowWriteError(err),
+        };
+        if (stmt.restarts_identity) for (names) |name| {
+            const table = try self.openTable(name);
+            defer table.deinit(self.allocator);
+            try sequence.restartOf(self, arena.allocator(), &table);
         };
         for (triggers) |*of_table| try of_table.after(&.{});
     }
@@ -5686,6 +5753,7 @@ pub const Database = struct {
             .eval_array_fn = &Database.sqEvalArray,
             .setting_fn = &Database.sqSetting,
             .set_setting_fn = &Database.sqSetSetting,
+            .sequence_fn = &Database.sqSequence,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
         self.has_too_many_views = false;
@@ -5776,6 +5844,15 @@ pub const Database = struct {
             error.FixedParameter => error.FixedParameter,
             else => error.InvalidParameterValue,
         };
+    }
+
+    fn sqSequence(
+        ptr: *anyopaque,
+        gpa: Allocator,
+        function: sequence.Function,
+        arguments: []const Value,
+    ) executor_mod.EvalError!Value {
+        return sequence.call(@ptrCast(@alignCast(ptr)), gpa, function, arguments);
     }
 
     fn sqEvalScalar(
@@ -5886,9 +5963,16 @@ pub const Database = struct {
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
     fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
+        // A query can turn out to take numbers from a sequence only when its views are read.
+        {
+            var scope = self.enter(sql);
+            defer self.leave(&scope);
+            const outcome = self.finishStatement(&scope, self.runSQL(sql, &scope, null));
+            if (!scope.has_to_write) return outcome;
+        }
         var scope = self.enter(sql);
         defer self.leave(&scope);
-        return self.finishStatement(&scope, self.runSQL(sql, &scope));
+        return self.finishStatement(&scope, self.runSQL(sql, &scope, .write));
     }
 
     /// The one statement of a text.
@@ -6032,6 +6116,10 @@ pub const Database = struct {
         if (self.catalog.viewExists(name) catch false) {
             return self.refuse("42809", name, "\"{s}\" is a view, and not a table", .{name});
         }
+        if (sequence.exists(self, name) catch false) {
+            const text = "\"{s}\" is a sequence, and not a table";
+            return self.refuse("42809", name, text, .{name});
+        }
         const text = "relation \"{s}\" does not exist";
         return self.fail(EngineError.TableNotFound, name, text, .{name});
     }
@@ -6097,7 +6185,13 @@ pub const Database = struct {
         return self.fail(EngineError.IndexNotFound, name, text, .{name});
     }
 
-    fn runSQL(self: *Database, sql: []const u8, scope: *Scope) EngineError!QueryResult {
+    fn runSQL(
+        self: *Database,
+        sql: []const u8,
+        scope: *Scope,
+        /// Null for what the statement seems to need.
+        access: ?Access,
+    ) EngineError!QueryResult {
         // Reset schema arena from previous exec call
         _ = self.schema_arena.reset(.retain_capacity);
 
@@ -6121,7 +6215,7 @@ pub const Database = struct {
             return EngineError.TransactionError;
         }
         if (countParameters(&stmt) > 0) return EngineError.UnboundParameter;
-        try self.startStatement(scope, accessOf(&stmt));
+        try self.startStatement(scope, access orelse accessOf(&stmt));
         if (scope.access != .none) try self.restoreNames(&p);
         self.setStatementContext();
 
@@ -6161,7 +6255,7 @@ pub const Database = struct {
                     };
                 };
 
-                try self.truncateTables(arena.?, tr.names);
+                try self.truncateTables(arena.?, &tr);
                 return .{ .message = "TRUNCATE" };
             },
             .vacuum => |v| {
@@ -6277,6 +6371,7 @@ pub const Database = struct {
                     .local => 1,
                     .cascaded => 2,
                 };
+                if (try sequence.exists(self, cv.name)) return self.tableExists(cv.name);
                 self.catalog.createView(
                     cv.name,
                     sql,
@@ -6664,24 +6759,58 @@ pub const Database = struct {
             .copy => |c| {
                 return self.executeCopy(&c, infra_alloc.allocator());
             },
+            .create_sequence, .alter_sequence, .drop_sequence => {
+                try self.checkWriteAllowed();
+                return self.changeSequence(arena.?.allocator(), &stmt);
+            },
             else => {},
         }
 
         const plan = try self.planOf(arena.?, stmt);
+        if (plan.changes_sequences and scope.access != .write) {
+            scope.has_to_write = true;
+            return EngineError.ReadOnlyTransaction;
+        }
 
         const owned_arena = arena.?;
         arena = null;
         return self.executePlan(owned_arena, plan);
     }
 
+    fn changeSequence(
+        self: *Database,
+        arena: Allocator,
+        stmt: *const ast_mod.Stmt,
+    ) EngineError!QueryResult {
+        switch (stmt.*) {
+            .create_sequence => |*create| {
+                try sequence.create(self, arena, create);
+                return .{ .message = "CREATE SEQUENCE" };
+            },
+            .alter_sequence => |*alter| {
+                try sequence.alter(self, arena, alter);
+                return .{ .message = "ALTER SEQUENCE" };
+            },
+            .drop_sequence => |*drop| {
+                try sequence.drop(self, arena, drop);
+                return .{ .message = "DROP SEQUENCE" };
+            },
+            else => unreachable, // SAFETY: `runSQL` calls this for these three.
+        }
+    }
+
     /// The plan of a query, or of a statement that changes rows. `arena` owns it.
     fn planOf(self: *Database, arena: *AstArena, stmt: ast_mod.Stmt) EngineError!LogicalPlan {
+        self.catalog.changes_sequences = false;
         try self.checkStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
         const typed = try self.withSharedTypes(arena, stmt);
         const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
-        return optimizer.optimize(plan) catch EngineError.PlanError;
+        var best = optimizer.optimize(plan) catch return EngineError.PlanError;
+        best.changes_sequences = stmt == .select and
+            (self.catalog.changes_sequences or sequence_text.changesSequences(&stmt));
+        return best;
     }
 
     fn withSharedTypes(
@@ -7178,10 +7307,10 @@ pub const Database = struct {
         const number = try self.newSavepoint();
         self.replaceIndex(table_info, index, .refuse_duplicates) catch |err| {
             try self.takeBackTo(number);
-            self.pages.releaseSavepoint(number);
+            self.endSavepoint(number);
             return err;
         };
-        self.pages.releaseSavepoint(number);
+        self.endSavepoint(number);
         try self.commitPart();
     }
 
@@ -7634,7 +7763,7 @@ pub const Database = struct {
 
     /// An error of the disk is not one of the name. It comes back when the function is called.
     fn catalogFunctionExists(self: *Database, name: []const u8) bool {
-        return self.catalog.functionExists(name) catch true;
+        return self.catalog.callsFunction(name) catch true;
     }
 
     fn catalogGetTable(self: *Database, _: Allocator, name: []const u8) ?TableInfo {
@@ -37235,6 +37364,36 @@ test "COPY FROM leaves no rows if one of them is rejected" {
     var row = (try rows.rows.?.next()).?;
     defer row.deinit();
     try testing.expectEqual(1, row.values[0].integer);
+    try testing.expectEqual(null, try rows.rows.?.next());
+}
+
+test "COPY FROM gives an identity column the numbers of the file" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "rows.csv", .data = "5,b\n6,c\n" });
+    const csv_path = try tmp.dir.realPathFileAlloc(testing.io, "rows.csv", allocator);
+    defer allocator.free(csv_path);
+    const sql = try std.fmt.allocPrint(allocator, "COPY t FROM '{s}'", .{csv_path});
+    defer allocator.free(sql);
+
+    var db = try Database.open(testing.io, allocator, ":memory:", .{});
+    defer db.close();
+    for ([_][]const u8{
+        "CREATE TABLE t (id INTEGER GENERATED ALWAYS AS IDENTITY, v TEXT)",
+        sql,
+        "INSERT INTO t (v) VALUES ('a')",
+    }) |statement| {
+        var result = try db.execSQL(statement);
+        result.close(allocator);
+    }
+    var rows = try db.execSQL("SELECT id FROM t ORDER BY id");
+    defer rows.close(allocator);
+    for ([_]i64{ 1, 5, 6 }) |wanted| {
+        var row = (try rows.rows.?.next()).?;
+        defer row.deinit();
+        try testing.expectEqual(wanted, row.values[0].integer);
+    }
     try testing.expectEqual(null, try rows.rows.?.next());
 }
 

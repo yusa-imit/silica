@@ -14,6 +14,7 @@ const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
+const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 const Triggers = trigger.Triggers;
 
@@ -42,6 +43,7 @@ const Action = union(enum) {
     },
     insert: struct {
         columns: []const u16,
+        overriding: ast.Overriding,
         values: []const *const ast.Expr,
     },
 };
@@ -124,18 +126,24 @@ pub const Merge = struct {
                 .nothing => .nothing,
                 .delete => .delete,
                 .update => |update| try self.readUpdate(gpa, update.assignments),
-                .insert => |insert| .{ .insert = .{
-                    .columns = try self.db.insertTargets(
-                        gpa,
-                        self.target,
-                        insert.columns,
-                        insert.values.len,
-                    ),
-                    .values = insert.values,
-                } },
+                .insert => |*insert| try self.readInsert(gpa, insert),
             },
         };
         self.clauses = clauses;
+    }
+
+    fn readInsert(self: *Merge, gpa: Allocator, insert: *const ast.MergeInsert) EngineError!Action {
+        const db = self.db;
+        const columns =
+            try db.insertTargets(gpa, self.target, insert.columns, insert.values.len);
+        var target = self.insert_target;
+        target.overriding = insert.overriding;
+        try sequence.checkInserted(db, &target, columns, &.{insert.values}, false);
+        return .{ .insert = .{
+            .columns = columns,
+            .overriding = insert.overriding,
+            .values = insert.values,
+        } };
     }
 
     fn readUpdate(
@@ -149,10 +157,11 @@ pub const Merge = struct {
             name.* = assignment.column;
             value.* = .{ .expr = assignment.value, .alias = assignment.column };
         }
-        return .{ .update = .{
-            .columns = try self.db.assignedColumns(gpa, self.target, names),
-            .assignments = values,
-        } };
+        const columns = try self.db.assignedColumns(gpa, self.target, names);
+        for (columns, assignments) |index, assignment| {
+            try sequence.checkAssigned(self.db, &self.target.table, index, assignment.value);
+        }
+        return .{ .update = .{ .columns = columns, .assignments = values } };
     }
 
     fn readSource(
@@ -262,6 +271,7 @@ pub const Merge = struct {
                 .nothing => {},
                 .insert => |insert| {
                     const target = &self.insert_target;
+                    target.overriding = insert.overriding;
                     const values =
                         try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, &row);
                     try self.db.checkNewRow(gpa, target, values);

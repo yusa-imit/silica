@@ -1374,6 +1374,62 @@ class Generator:
             children.append(self.expression("boolean", 1, scope))
         return Node("run", text, children)
 
+    def sequence_options(self, is_new):
+        """Options of a sequence, most of them with numbers so small that it comes to its end."""
+        choices = [
+            f"INCREMENT BY {self.random.choice([1, 2, 3, -1, -2, 0])}",
+            f"MINVALUE {self.random.randint(-5, 3)}",
+            f"MAXVALUE {self.random.randint(2, 9)}",
+            f"START WITH {self.random.randint(-3, 7)}",
+            self.random.choice(["NO MINVALUE", "NO MAXVALUE"]),
+            self.random.choice(["CYCLE", "NO CYCLE"]),
+        ]
+        if not is_new:
+            choices.append(self.random.choice(["RESTART", "RESTART WITH 3"]))
+        options = self.random.sample(choices, self.random.randint(0 if is_new else 1, 4))
+        return " ".join(options)
+
+    def numbers(self):
+        """Statements that take numbers from a sequence of their own, or from an identity column."""
+        self.names += 1
+        name = f"n{self.names}"
+        has_table = self.random.random() < 0.5
+        options = self.sequence_options(is_new=True)
+        if has_table:
+            kind = self.random.choice(["ALWAYS", "BY DEFAULT"])
+            options = f"({options})" if options else ""
+            column = f"id BIGINT GENERATED {kind} AS IDENTITY {options}"
+            texts = [f"CREATE TABLE {name} ({column}, a INTEGER)"]
+        else:
+            texts = [f"CREATE SEQUENCE {name} {options}"]
+        sequence = f"{name}_id_seq" if has_table else name
+        for _ in range(self.random.randint(4, 14)):
+            number = self.random.randint(-4, 9)
+            choices = [
+                f"SELECT nextval('{sequence}')",
+                f"SELECT nextval('{sequence}') FROM generate_series(1, 3)",
+                f"SELECT setval('{sequence}', {number}, {self.random.choice(['true', 'false'])})",
+                f"SELECT currval('{sequence}'), lastval()",
+                f"ALTER SEQUENCE {sequence} {self.sequence_options(is_new=False)}",
+            ]
+            if has_table:
+                overriding = self.random.choice(["", "OVERRIDING SYSTEM VALUE "])
+                kind = self.random.choice(["ALWAYS", "BY DEFAULT"])
+                choices += [
+                    f"INSERT INTO {name} (a) VALUES (1), (2) RETURNING *",
+                    f"INSERT INTO {name} VALUES (DEFAULT, 3) RETURNING *",
+                    f"INSERT INTO {name} {overriding}VALUES ({number}, 4) RETURNING *",
+                    f"INSERT INTO {name} OVERRIDING USER VALUE VALUES ({number}, 5) RETURNING *",
+                    f"UPDATE {name} SET id = DEFAULT WHERE a = 4 RETURNING *",
+                    f"ALTER TABLE {name} ALTER id SET GENERATED {kind} SET CYCLE",
+                    f"TRUNCATE {name} RESTART IDENTITY",
+                ]
+            some = [self.random.choice(choices) for _ in range(self.random.randint(1, 3))]
+            if self.random.random() < 0.2:
+                some = ["BEGIN", *some, self.random.choice(["COMMIT", "ROLLBACK"])]
+            texts += some
+        return [Node("select" if text.startswith("SELECT") else "run", text) for text in texts]
+
     def session(self, count):
         statements = self.create_tables()
         for _ in range(count):
@@ -1389,6 +1445,8 @@ class Generator:
                 statements.append(self.other_constraint())
             elif chance < 0.035:
                 statements.append(self.new_values())
+            elif chance < 0.04:
+                statements += self.numbers()
             elif chance < 0.2:
                 statements.append(self.change())
                 table = self.random.choice(self.tables)

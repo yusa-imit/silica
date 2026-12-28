@@ -27,6 +27,7 @@ const executor = @import("executor.zig");
 const merge_mod = @import("merge.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
+const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
 const with_query = @import("with_query.zig");
@@ -358,6 +359,7 @@ const Change = struct {
             .kind = .insert,
             .reads_rows = insert.returning != null,
         });
+        self.target.overriding = insert.overriding;
         self.work = .{ .insert = &.{} };
         const clause = insert.on_conflict orelse return .{ .insert = true };
         const db = self.statement.db;
@@ -390,7 +392,7 @@ const Change = struct {
             assert(!entry.found_existing);
         }
         try db.takeBackTo(savepoint);
-        db.pages.releaseSavepoint(savepoint);
+        db.endSavepoint(savepoint);
     }
 
     /// The rows that INSERT writes. All are there before the first is written: a query in them
@@ -403,12 +405,11 @@ const Change = struct {
             try db.readSelect(arena, query, self.ops)
         else
             .{ .columns = &.{}, .rows = &.{} };
-        const rows = try gpa.alloc(ChangedRow, insert.rows.len + found.rows.len);
-        if (rows.len == 0) return rows;
-
         const target = &self.target;
-        const width = if (found.rows.len > 0) found.rows[0].len else insert.rows[0].len;
+        const width = if (insert.query != null) found.columns.len else insert.rows[0].len;
         const targets = try db.insertTargets(gpa, target, insert.columns, width);
+        try sequence.checkInserted(db, target, targets, insert.rows, insert.query != null);
+        const rows = try gpa.alloc(ChangedRow, insert.rows.len + found.rows.len);
         const no_columns: Row = .{
             .columns = &.{},
             .values = &.{},
@@ -423,7 +424,9 @@ const Change = struct {
             if (own.len != targets.len) return db.wrongWidth(own.len, targets.len);
             const given = try gpa.alloc(?Value, target.table.columns.len);
             @memset(given, null);
-            for (own, targets) |value, index| given[index] = value;
+            for (own, targets) |value, index| {
+                if (target.takesValueOf(index)) given[index] = value;
+            }
             row.* = .{ .old = null, .new = try db.wholeRow(gpa, target, given) };
         }
         for (rows) |row| try db.checkNewRow(gpa, target, row.new.?);
@@ -439,7 +442,11 @@ const Change = struct {
         const arena = self.statement.arena.allocator();
         const names = try arena.alloc([]const u8, clause.assignments.len);
         for (names, clause.assignments) |*name, assignment| name.* = assignment.column;
-        const columns = try self.statement.db.assignedColumns(arena, &self.target, names);
+        const db = self.statement.db;
+        const columns = try db.assignedColumns(arena, &self.target, names);
+        for (columns, clause.assignments) |index, assignment| {
+            try sequence.checkAssigned(db, &self.target.table, index, assignment.value);
+        }
         for (names, columns) |*name, index| name.* = self.target.names[index];
         return names;
     }
@@ -458,7 +465,11 @@ const Change = struct {
         for (names, set.columns) |*name, assignment| {
             name.* = assignment.alias orelse return EngineError.ExecutionError;
         }
-        const columns = try self.statement.db.assignedColumns(gpa, &self.target, names);
+        const db = self.statement.db;
+        const columns = try db.assignedColumns(gpa, &self.target, names);
+        for (columns, set.columns) |index, assignment| {
+            try sequence.checkAssigned(db, &self.target.table, index, assignment.expr);
+        }
         for (names, columns) |*name, index| name.* = self.target.names[index];
         self.work = .{ .update = .{ .columns = columns } };
         return .{ .update = names };

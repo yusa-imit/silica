@@ -45,6 +45,7 @@ CREATE TABLE table_name (
 - `DEFAULT value` — What a row gets that is inserted without a value for the column: any expression
   without columns, such as `0`, `CURRENT_TIMESTAMP` or `gen_random_uuid()`
 - `GENERATED ALWAYS AS (expression) STORED` — Computed from the columns that are not generated
+- `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]` — Numbered, see "Columns That Number the Rows"
 - `REFERENCES table [(column)] [ON DELETE action] [ON UPDATE action]` — The value has to be in this
   column of a row of the other table, see "Foreign keys"
 
@@ -132,7 +133,9 @@ ADD [COLUMN] [IF NOT EXISTS] column_name data_type [constraints]
 DROP [COLUMN] [IF EXISTS] column_name [CASCADE | RESTRICT]
 ALTER [COLUMN] column_name [SET DATA] TYPE data_type [USING expression]
 ALTER [COLUMN] column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL }
-ALTER [COLUMN] serial_column RESTART [WITH next_number]
+ALTER [COLUMN] column_name ADD GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)]
+ALTER [COLUMN] column_name { SET GENERATED {ALWAYS | BY DEFAULT} | SET option | RESTART [WITH number] } ...
+ALTER [COLUMN] column_name DROP IDENTITY [IF EXISTS]
 ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
     | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... } [NOT VALID]
 DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
@@ -173,6 +176,41 @@ ALTER TABLE posts ADD CONSTRAINT one_title UNIQUE (user_id, title);
 ALTER TABLE posts DROP CONSTRAINT posts_title_check;
 ```
 
+### CREATE SEQUENCE
+
+```text
+CREATE SEQUENCE [IF NOT EXISTS] name [AS {SMALLINT | INTEGER | BIGINT}] [option ...];
+ALTER SEQUENCE [IF EXISTS] name { option ... | RESTART [WITH number] | RENAME TO new_name };
+DROP SEQUENCE [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
+```
+
+A sequence gives one number after the other, see "Sequence Functions". It is no table, but no table, view or
+index can have the same name. The options:
+
+| Option | |
+|---|---|
+| `INCREMENT [BY] number` | What is between two numbers, 1 without it. The numbers go down if it is negative. |
+| `MINVALUE number`, `MAXVALUE number` | The first and last number of all. With `NO` before the word, those of the type |
+| `START [WITH] number` | The first one that it gives, without it the smallest, or the largest if they go down |
+| `CYCLE` | It begins again at the other end after the last one. Without it, that is an error. |
+| `OWNED BY table.column` | It goes when the column goes. `OWNED BY NONE` ends that. |
+| `CACHE number` | Changes nothing |
+
+A number stays taken if the statement that took it fails or its transaction is rolled back, so there can be gaps.
+Only one session at a time takes numbers, as with all other changes: a transaction that has taken one makes the
+others wait. `DROP SEQUENCE` is an error if a column has it for its DEFAULT, unless `CASCADE` drops that too.
+
+**Examples:**
+```sql
+CREATE SEQUENCE invoice_numbers START WITH 1000;
+CREATE TABLE invoices (
+    number INTEGER PRIMARY KEY DEFAULT nextval('invoice_numbers'),
+    total NUMERIC(10, 2)
+);
+INSERT INTO invoices (total) VALUES (12.50) RETURNING number;  -- 1000
+ALTER SEQUENCE invoice_numbers RESTART WITH 2000;
+```
+
 ### DROP TABLE
 
 ```text
@@ -200,6 +238,7 @@ See [Indexes](#indexes) section.
 
 ```text
 INSERT INTO table_name [AS alias] [(column1, column2, ...)]
+[OVERRIDING {SYSTEM | USER} VALUE]
 { VALUES (value1, value2, ...) [, ...] | SELECT ... }
 [ON CONFLICT [(column, ...) | ON CONSTRAINT name] DO NOTHING]
 [ON CONFLICT {(column, ...) | ON CONSTRAINT name} DO UPDATE SET column = value, ... [WHERE condition]]
@@ -208,7 +247,12 @@ INSERT INTO table_name [AS alias] [(column1, column2, ...)]
 
 Without a list of columns, the values are for the columns in their order. The last ones can be left out
 and get their defaults. In a table with a SERIAL or a generated column, those are the ones to leave out:
-give a value for each of the others, or name the columns.
+give a value for each of the others, or name the columns. An identity column is not left out: write `DEFAULT`
+in its place, or name the others.
+
+A column that is `GENERATED ALWAYS AS IDENTITY` takes no value but `DEFAULT`, unless the statement says
+`OVERRIDING SYSTEM VALUE`. `OVERRIDING USER VALUE` puts the next number in the place of each value for an
+identity column.
 
 The query of `INSERT ... SELECT` runs to its end before the first row is written, so it can read the
 same table. If one of the rows cannot be written, none is.
@@ -1100,21 +1144,30 @@ INSERT INTO articles VALUES (1, ARRAY['zig', 'database'], ARRAY[10, 20, 30]);
 SELECT tags[1] FROM articles WHERE id = 1;  -- 'zig'
 ```
 
-### Serial Types (Auto-increment)
+### Columns That Number the Rows
 
-| Type | Description |
-|------|-------------|
-| `SERIAL` | Auto-incrementing INTEGER |
-| `BIGSERIAL` | Auto-incrementing BIGINT |
+| Column | A row without a value for it | A value of its own |
+|------|-------------|---|
+| `INTEGER GENERATED ALWAYS AS IDENTITY` | The next number | An error |
+| `INTEGER GENERATED BY DEFAULT AS IDENTITY` | The next number | Is taken, and the numbers go on as before |
+| `SERIAL`, `BIGSERIAL` | The next number, also for NULL | Is taken, and the numbers go on behind it |
+
+Each of these columns has a sequence, `users_id_seq` for the column `id` of `users`. An identity takes the options
+of `CREATE SEQUENCE`, `ALTER TABLE` changes them, and `TRUNCATE users RESTART IDENTITY` begins again with the first
+number. `INTEGER PRIMARY KEY AUTOINCREMENT` is the same as `SERIAL PRIMARY KEY`.
+
+A SERIAL column differs from PostgreSQL in the last column of the table: there, the numbers do not go on behind a
+value of its own, and NULL is an error.
 
 **Example:**
 ```sql
 CREATE TABLE users (
-    id SERIAL PRIMARY KEY,  -- Auto-generates 1, 2, 3, ...
+    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,  -- 1, 2, 3, ...
     username TEXT
 );
 
-INSERT INTO users (username) VALUES ('alice');  -- id=1
+INSERT INTO users (username) VALUES ('alice') RETURNING id;  -- 1
+ALTER TABLE users ALTER COLUMN id SET INCREMENT BY 10 RESTART WITH 100;
 ```
 
 ---
@@ -1477,6 +1530,20 @@ too many digits for the template is shown as `#`.
 | `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
+
+### Sequence Functions
+
+| Function | Description | Example |
+|----------|-------------|---------|
+| `nextval(sequence)` | Takes the next number | `nextval('users_id_seq')` → 7 |
+| `currval(sequence)` | The last one that this session has taken | `currval('users_id_seq')` → 7 |
+| `lastval()` | The last one that this session has taken from any sequence | `lastval()` → 7 |
+| `setval(sequence, number [, is_taken])` | The numbers go on behind this one, or with it if `is_taken` is FALSE | `setval('users_id_seq', 20)` → 20 |
+| `pg_get_serial_sequence(table, column)` | The sequence of a column | `pg_get_serial_sequence('users', 'id')` → 'public.users_id_seq' |
+
+The name is a text with the name as in a statement: `nextval('"Orders_id_seq"')` with capital letters.
+`nextval('users_id_seq'::regclass)` is the same. A query that calls `nextval` or `setval` is a change, so it waits for
+the session that is changing something, and fails in a transaction that is READ ONLY.
 
 ### System Functions
 

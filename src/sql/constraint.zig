@@ -17,6 +17,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const sequence = @import("sequence.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
@@ -233,13 +234,15 @@ pub fn giveNames(
     }
 }
 
-/// The names of all tables and views, and of their indexes and constraints.
+/// The names of all tables, views and sequences, and of their indexes and constraints.
 fn collectNames(
     arena: Allocator,
     tables: *Catalog,
     names: *std.StringHashMapUnmanaged(void),
 ) !void {
-    for (try tables.listEntries(arena, .view)) |entry| try names.put(arena, entry.name, {});
+    for ([_]Catalog.EntryKind{ .view, .sequence }) |kind| {
+        for (try tables.listEntries(arena, kind)) |entry| try names.put(arena, entry.name, {});
+    }
     for (try tables.listEntries(arena, .table)) |entry| {
         try names.put(arena, entry.name, {});
         // A damaged table has no names to keep.
@@ -271,32 +274,42 @@ pub fn madeName(
         .check => "check",
         .foreign_key => "fkey",
     };
+    return joinedName(arena, table.name, try std.mem.join(arena, "_", columns), label, number);
+}
+
+/// `first_middle_label`, or `first_label` if `middle` is empty.
+pub fn joinedName(
+    arena: Allocator,
+    first: []const u8,
+    middle: []const u8,
+    label: []const u8,
+    number: usize,
+) Allocator.Error![]const u8 {
     const suffix = if (number == 0)
         label
     else
         try std.fmt.allocPrint(arena, "{s}{d}", .{ label, number });
-    const middle = try std.mem.join(arena, "_", columns);
 
     // Both parts end early if there is no room for them, the longer one first.
     var room: usize = made_name_max - suffix.len - 1;
     if (middle.len == 0) {
-        return std.fmt.allocPrint(arena, "{s}_{s}", .{ start(table.name, room), suffix });
+        return std.fmt.allocPrint(arena, "{s}_{s}", .{ start(first, room), suffix });
     }
     room -= 1;
-    var table_len = table.name.len;
+    var first_len = first.len;
     var middle_len = middle.len;
-    if (table_len + middle_len > room) {
+    if (first_len + middle_len > room) {
         const half = room / 2;
         if (middle_len <= half) {
-            table_len = room - middle_len;
-        } else if (table_len <= room - half) {
-            middle_len = room - table_len;
+            first_len = room - middle_len;
+        } else if (first_len <= room - half) {
+            middle_len = room - first_len;
         } else {
-            table_len = half;
+            first_len = half;
             middle_len = room - half;
         }
     }
-    const parts = .{ start(table.name, table_len), start(middle, middle_len), suffix };
+    const parts = .{ start(first, first_len), start(middle, middle_len), suffix };
     return std.fmt.allocPrint(arena, "{s}_{s}_{s}", parts);
 }
 
@@ -335,7 +348,12 @@ pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
     return db.refuse("42710", name, text, .{ name, table });
 }
 
+/// Whether a table, a view, an index or a sequence has the name.
 pub fn isRelation(db: *Database, name: []const u8) EngineError!bool {
+    return try isTableOrIndex(db, name) or try sequence.exists(db, name);
+}
+
+pub fn isTableOrIndex(db: *Database, name: []const u8) EngineError!bool {
     if (db.catalog.tableExists(name) catch |err| return Database.catalogError(err)) return true;
     if (db.catalog.viewExists(name) catch |err| return Database.catalogError(err)) return true;
     const found = try db.findNamedIndex(name) orelse return false;

@@ -11,6 +11,9 @@ const Writer = std.Io.Writer;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const sequence = @import("sequence.zig");
+const Sequence = sequence.Sequence;
+const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const engine = @import("engine.zig");
 const tokenizer = @import("tokenizer.zig");
@@ -45,6 +48,7 @@ pub const Dump = struct {
         const exclusive = self.db.acquire();
         defer exclusive.release();
         const tables = try self.entries(.table);
+        const sequences = try self.loneSequences();
         try self.out.writeAll("-- Silica database dump\n");
         if (tables.len == 0) try self.out.writeAll("-- No tables found.\n");
         try self.out.writeAll("BEGIN TRANSACTION;\n");
@@ -53,10 +57,12 @@ pub const Dump = struct {
             .domain => for (try self.entries(kind)) |entry| try self.writeDomain(entry.name),
             .role => for (try self.entries(kind)) |entry| try self.writeRole(entry.name),
             .role_member => for (try self.entries(kind)) |entry| try self.writeRoleMember(entry),
+            .sequence => for (sequences) |*lone| try self.writeSequence(lone),
             .function => for (try self.entries(kind)) |entry| try self.writeFunction(entry.name),
             .table => {
                 for (tables) |entry| try self.writeTable(entry.name);
                 for (tables) |entry| try self.writeLateConstraints(entry.name);
+                for (sequences) |*lone| try self.writeOwner(lone);
             },
             .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
             .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
@@ -70,6 +76,7 @@ pub const Dump = struct {
             .column_check,
             .column_modifier,
             .column_sequence,
+            .column_numbers,
             => {},
             // ANALYZE makes them again.
             .statistics => {},
@@ -242,7 +249,8 @@ pub const Dump = struct {
     ) ![]const Constraint {
         const flags = column.flags;
         const has_key = isBehind(table, column, constraints, .primary_key);
-        const is_serial = flags.autoincrement and !has_key;
+        const is_identity = column.numbering.identity != null;
+        const is_serial = flags.autoincrement and !has_key and !is_identity;
         var rest = constraints;
         const lost = [_]struct { bool, []const u8 }{
             .{ flags.has_default and column.default_expr.len == 0, "DEFAULT" },
@@ -262,13 +270,15 @@ pub const Dump = struct {
             try self.out.writeAll(" ");
             try writeType(self.out, .ofColumn(column));
         }
+        if (is_identity) try self.writeIdentity(table, column);
         if (has_key) {
             try self.writeConstraintName(table, &rest[0]);
             try self.out.writeAll(" PRIMARY KEY");
-            if (flags.autoincrement) try self.out.writeAll(" AUTOINCREMENT");
+            if (flags.autoincrement and !is_identity) try self.out.writeAll(" AUTOINCREMENT");
             rest = rest[1..];
         }
-        if (flags.not_null and !has_key and !is_serial) try self.out.writeAll(" NOT NULL");
+        const says_not_null = flags.not_null and !has_key and !flags.autoincrement;
+        if (says_not_null) try self.out.writeAll(" NOT NULL");
         while (isBehind(table, column, rest, .unique)) : (rest = rest[1..]) {
             try self.writeConstraintName(table, &rest[0]);
             try self.out.writeAll(" UNIQUE");
@@ -309,15 +319,155 @@ pub const Dump = struct {
         }
     }
 
-    /// The rows advance the sequences, but not beyond rows that are deleted.
+    // ── Sequences ──
+
+    /// The sequences that no column numbers its rows with.
+    fn loneSequences(self: *Dump) ![]const LoneSequence {
+        const arena = self.arena.allocator();
+        var used: std.StringHashMapUnmanaged(void) = .empty;
+        for (try self.entries(.table)) |entry| {
+            // The table itself says later what is wrong with it.
+            const table = self.db.catalog.getTable(entry.name) catch continue;
+            defer table.deinit(self.db.allocator);
+            for (table.columns) |*column| {
+                const name = column.numbering.sequence;
+                if (name.len > 0) try used.put(arena, try arena.dupe(u8, name), {});
+            }
+        }
+        var lone: std.ArrayList(LoneSequence) = .empty;
+        for (try sequence.list(self.db, arena)) |found| {
+            if (used.contains(found.name)) continue;
+            try lone.append(arena, .{ .name = found.name, .sequence = found.sequence });
+        }
+        return lone.items;
+    }
+
+    const LoneSequence = struct { name: []const u8, sequence: Sequence };
+
+    fn writeSequence(self: *Dump, lone: *const LoneSequence) !void {
+        self.object = lone.name;
+        try self.out.writeAll("CREATE SEQUENCE ");
+        try self.writeName(lone.name);
+        for (try self.optionsOf(&lone.sequence)) |option| try self.out.print(" {s}", .{option});
+        try self.out.writeAll(";\n");
+        const restart = try self.restartOf(lone.name, &lone.sequence) orelse return;
+        if (restart == .setval) return self.out.writeAll(restart.setval);
+        try self.out.writeAll("ALTER SEQUENCE ");
+        try self.writeName(lone.name);
+        try self.out.print(" RESTART WITH {d};\n", .{restart.with});
+    }
+
+    fn writeOwner(self: *Dump, lone: *const LoneSequence) !void {
+        const owner = lone.sequence.owner orelse return;
+        try self.out.writeAll("ALTER SEQUENCE ");
+        try self.writeName(lone.name);
+        try self.out.writeAll(" OWNED BY ");
+        try self.writeName(owner.table);
+        try self.out.writeAll(".");
+        try self.writeName(owner.column);
+        try self.out.writeAll(";\n");
+    }
+
+    /// What the sequence has beside the type and the increment that it would not have by itself.
+    fn optionsOf(self: *Dump, own: *const Sequence) ![]const []const u8 {
+        const gpa = self.arena.allocator();
+        const plain = sequence.plain(own.type, own.increment);
+        var options: std.ArrayList([]const u8) = .empty;
+        if (own.type != .bigint) {
+            try options.append(gpa, try std.fmt.allocPrint(gpa, "AS {t}", .{own.type}));
+        }
+        const start = if (own.increment > 0) own.min else own.max;
+        const numbers = [_]struct { []const u8, i64, i64 }{
+            .{ "INCREMENT BY", own.increment, 1 },
+            .{ "MINVALUE", own.min, plain.min },
+            .{ "MAXVALUE", own.max, plain.max },
+            .{ "START WITH", own.start, start },
+        };
+        for (numbers) |number| {
+            const text, const value, const usual = number;
+            if (value == usual) continue;
+            try options.append(gpa, try std.fmt.allocPrint(gpa, "{s} {d}", .{ text, value }));
+        }
+        if (own.cycles) try options.append(gpa, "CYCLE");
+        return options.items;
+    }
+
+    fn hasRows(self: *Dump, table: *const TableInfo) !bool {
+        var scan: Database.RowScan = undefined;
+        try scan.init(self.db, table);
+        defer scan.deinit();
+        return try scan.next() != null;
+    }
+
+    const Restart = union(enum) {
+        with: i64,
+        /// There is no number left.
+        setval: []const u8,
+    };
+
+    /// Where the sequence has to go on. Null if it is at its start.
+    fn restartOf(self: *Dump, name: []const u8, own: *const Sequence) !?Restart {
+        if (own.next()) |next| {
+            const is_at_start = !own.is_called and next == own.start;
+            return if (is_at_start) null else .{ .with = next };
+        }
+        const gpa = self.arena.allocator();
+        const text = try sequence_text.quoted(gpa, name);
+        const literal = try std.mem.replaceOwned(u8, gpa, text, "'", "''");
+        const setval = "SELECT setval('{s}', {d});\n";
+        return .{ .setval = try std.fmt.allocPrint(gpa, setval, .{ literal, own.last }) };
+    }
+
+    fn writeIdentity(self: *Dump, table: *const TableInfo, column: *const ColumnInfo) !void {
+        const gpa = self.arena.allocator();
+        const found = try sequence.peek(self.db, gpa, table, column);
+        try self.out.writeAll(switch (column.numbering.identity.?) {
+            .always => " GENERATED ALWAYS AS IDENTITY",
+            .by_default => " GENERATED BY DEFAULT AS IDENTITY",
+        });
+        const usual = try sequence.madeName(gpa, table.name, column.name, 0);
+        const has_usual_name = std.mem.eql(u8, usual, found.name);
+        const options = try self.optionsOf(&found.sequence);
+        if (has_usual_name and options.len == 0) return;
+        try self.out.writeAll(" (");
+        if (!has_usual_name) {
+            try self.out.writeAll("SEQUENCE NAME ");
+            try self.writeName(found.name);
+        }
+        for (options, 0..) |option, i| {
+            if (i > 0 or !has_usual_name) try self.out.writeAll(" ");
+            try self.out.writeAll(option);
+        }
+        try self.out.writeAll(")");
+    }
+
+    /// The rows advance the sequences of the columns, but not beyond rows that are deleted. The
+    /// definition of a SERIAL column has no room for more than the type.
     fn writeSequences(self: *Dump, table: *const TableInfo) !void {
+        const gpa = self.arena.allocator();
         for (table.columns) |*column| {
             if (!column.flags.autoincrement) continue;
-            const last = try self.db.catalog.sequenceValue(table.name, column.name) orelse continue;
-            // No number is left. The row that has the last one says the same.
-            const next = std.math.add(i64, last, 1) catch continue;
-            try self.writeAlterColumn(table, column);
-            try self.out.print("RESTART WITH {d};\n", .{next});
+            const found = try sequence.peek(self.db, gpa, table, column);
+            const restart = try self.restartOf(found.name, &found.sequence);
+            const with: ?i64 = if (restart) |how| if (how == .with) how.with else null else null;
+            const is_serial = column.numbering.identity == null;
+            const usual = try sequence.madeName(gpa, table.name, column.name, 0);
+            const has_other_name = is_serial and !std.mem.eql(u8, usual, found.name);
+            const options =
+                if (is_serial) try self.optionsOf(&found.sequence) else &.{};
+            // The rows have advanced it.
+            const is_moved = is_serial and restart == null and try self.hasRows(table);
+            if (with != null or has_other_name or options.len > 0 or is_moved) {
+                try self.writeAlterColumn(table, column);
+                if (has_other_name) {
+                    try self.out.writeAll("SET SEQUENCE NAME ");
+                    try self.writeName(found.name);
+                    try self.out.writeAll(" ");
+                }
+                for (options) |option| try self.out.print("SET {s} ", .{option});
+                try self.out.print("RESTART WITH {d};\n", .{with orelse found.sequence.start});
+            }
+            if (restart) |how| if (how == .setval) try self.out.writeAll(how.setval);
         }
     }
 
@@ -356,6 +506,10 @@ pub const Dump = struct {
             try self.out.writeAll(" ");
             try self.writeNames(names.items);
         }
+        for (table.columns) |*column| if (column.numbering.identity == .always) {
+            try self.out.writeAll(" OVERRIDING SYSTEM VALUE");
+            break;
+        };
         try self.out.writeAll(" VALUES (");
         var is_first = true;
         for (table.columns, values) |*column, value| {
@@ -821,8 +975,9 @@ fn dumpText(db: *Database) ![]u8 {
     return text.toOwnedSlice();
 }
 
-/// Both catalogs have the same objects with the same definitions. Only the pages differ, and the
-/// order of the constraints and indexes, which are new behind ALTER TABLE.
+/// Both catalogs have the same objects with the same definitions. Only the pages differ, the IDs of
+/// sequences and how these say which number is next, and the order of the constraints and indexes,
+/// which are new behind ALTER TABLE.
 fn expectSameCatalog(a: *Database, b: *Database) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -833,7 +988,16 @@ fn expectSameCatalog(a: *Database, b: *Database) !void {
         try testing.expectEqual(entries_a.len, entries_b.len);
         for (entries_a, entries_b) |entry_a, entry_b| {
             try testing.expectEqualStrings(entry_a.name, entry_b.name);
-            if (kind != .table) {
+            if (kind == .sequence) {
+                var numbers = try sequence.Sequence.read(entry_a.value);
+                const other = try sequence.Sequence.read(entry_b.value);
+                try testing.expectEqual(numbers.next(), other.next());
+                numbers.id = other.id;
+                numbers.last = other.last;
+                numbers.is_called = other.is_called;
+                try testing.expectEqualStrings(try numbers.write(arena), entry_b.value);
+                continue;
+            } else if (kind != .table) {
                 try testing.expectEqualStrings(entry_a.value, entry_b.value);
                 continue;
             }
@@ -1008,6 +1172,40 @@ test "a dump makes the definitions of tables again" {
         \\INSERT INTO numbers VALUES (7, 9223372036854775807);
         \\DELETE FROM numbers WHERE n = 7;
         \\INSERT INTO numbers VALUES (1, 9223372036854775807);
+    );
+}
+
+test "a dump makes the sequences and identity columns again" {
+    try expectRoundTrip(
+        \\CREATE SEQUENCE alone;
+        \\CREATE SEQUENCE "Odd one" AS smallint INCREMENT BY -3 MAXVALUE 50 START WITH 40 CYCLE;
+        \\SELECT nextval('"Odd one"');
+        \\SELECT nextval('"Odd one"');
+        \\CREATE SEQUENCE full_one MAXVALUE 2;
+        \\SELECT setval('full_one', 2);
+        \\CREATE SEQUENCE restarted;
+        \\SELECT setval('restarted', 9, false);
+        \\CREATE TABLE a (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, x TEXT);
+        \\INSERT INTO a (x) VALUES ('a'), ('b'), ('c');
+        \\DELETE FROM a WHERE id = 3;
+        \\CREATE TABLE b (id INTEGER GENERATED BY DEFAULT AS IDENTITY
+        \\  (START WITH 10 INCREMENT BY 10 MAXVALUE 30 CYCLE),
+        \\  n INTEGER DEFAULT (nextval('alone')));
+        \\INSERT INTO b VALUES (DEFAULT, 5), (1000, DEFAULT);
+        \\CREATE TABLE c (id SERIAL, n SERIAL, d INTEGER);
+        \\INSERT INTO c (d) VALUES (1), (2);
+        \\ALTER SEQUENCE c_id_seq RENAME TO "C numbers";
+        \\ALTER SEQUENCE c_n_seq INCREMENT BY 2 MAXVALUE 100;
+        \\ALTER SEQUENCE alone OWNED BY c.d;
+        \\ALTER TABLE c RENAME TO d;
+        \\CREATE TABLE c (id SERIAL);
+        \\CREATE SEQUENCE e_id_seq;
+        \\CREATE TABLE e (id SERIAL);
+        \\CREATE TABLE f (id INTEGER GENERATED ALWAYS AS IDENTITY (MAXVALUE 2));
+        \\INSERT INTO f DEFAULT VALUES;
+        \\INSERT INTO f DEFAULT VALUES;
+        \\CREATE TABLE g (id SERIAL);
+        \\ALTER TABLE g ALTER COLUMN id DROP DEFAULT;
     );
 }
 

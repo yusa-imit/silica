@@ -407,10 +407,10 @@ fn convertRow(
     db.indexUpdatedRow(table, update) catch |err| {
         if (err != error.UniqueConstraintViolation) return err;
         try db.takeBackTo(number);
-        db.pages.releaseSavepoint(number);
+        db.endSavepoint(number);
         return false;
     };
-    db.pages.releaseSavepoint(number);
+    db.endSavepoint(number);
     return true;
 }
 

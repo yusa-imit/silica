@@ -255,6 +255,32 @@ def check_deferred_constraints(server):
         expect(client.query("SELECT id FROM members"), [("1",)])
 
 
+def check_sequences(server):
+    with server.connect() as a, server.connect() as b:
+        a.query("CREATE TABLE orders (id INTEGER GENERATED ALWAYS AS IDENTITY, item TEXT)")
+        insert = "INSERT INTO orders (item) VALUES ($1) RETURNING id"
+        expect(a.query(insert, "nails"), [("1",)])
+        expect(b.query(insert, "screws"), [("2",)])
+        # Each session has its own last number.
+        last = "SELECT currval(pg_get_serial_sequence('orders', 'id')), lastval()"
+        expect((a.query(last), b.query(last)), ([("1", "1")], [("2", "2")]))
+        with expect_error("55000"), server.connect() as c:
+            c.query("SELECT lastval()")
+        with expect_error(
+            "428C9",
+            detail='Column "id" is an identity column defined as GENERATED ALWAYS.',
+            hint="Use OVERRIDING SYSTEM VALUE to override.",
+        ):
+            a.query("INSERT INTO orders VALUES ($1, $2)", 7, "glue")
+        expect(a.query("SELECT nextval($1)", "orders_id_seq"), [("3",)])
+        a.query("BEGIN")
+        expect(a.query("SELECT nextval($1)", "orders_id_seq"), [("4",)])
+        # Another session can read, and waits for the end of the transaction to take a number.
+        expect(b.query("SELECT count(*) FROM orders"), [("2",)])
+        a.query("ROLLBACK")
+        expect(b.query("SELECT nextval($1)", "orders_id_seq"), [("5",)])
+
+
 def check_transactions(server):
     with server.connect() as a, server.connect() as b:
         a.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -484,6 +510,7 @@ CHECKS = [
     check_values,
     check_constraint_names,
     check_deferred_constraints,
+    check_sequences,
     check_transactions,
     check_waiting,
     check_lost_client,

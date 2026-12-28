@@ -464,6 +464,38 @@ test "a session of a database in memory" {
     try b.expect("SELECT count(*) FROM t", "2");
 }
 
+test "each session knows the last number that it has taken from a sequence" {
+    var a: Session = try .init(&.{ "CREATE SEQUENCE s", "CREATE TABLE t (id SERIAL, v INTEGER)" });
+    defer a.deinit();
+    var b: Session = .{ .db = try a.db.openSession(allocator, .{ .lock_timeout_ms = 20 }) };
+    defer b.deinit();
+    try a.expect("SELECT nextval('s')", "1");
+    try b.expectError(error.InvalidArgument, "SELECT currval('s')");
+    try b.expectError(error.InvalidArgument, "SELECT lastval()");
+    try b.expect("SELECT nextval('s')", "2");
+    try b.expect("INSERT INTO t (v) VALUES (0) RETURNING id", "1");
+    try a.expect("SELECT currval('s'), lastval()", "1|1");
+    try b.expect("SELECT currval('s'), lastval()", "2|1");
+
+    // A transaction that has taken a number is the only one that does. It stays taken.
+    try a.run("BEGIN");
+    try a.expect("SELECT nextval('s')", "3");
+    try b.expectError(error.LockConflict, "SELECT nextval('s')");
+    try b.expect("SELECT currval('s')", "2");
+    try a.run("ROLLBACK");
+    try b.expect("SELECT nextval('s')", "4");
+
+    // A transaction with an older view of the database takes none, as it changes nothing else.
+    try a.run("BEGIN");
+    try b.run("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    try b.expect("SELECT count(*) FROM t", "1");
+    try a.expect("SELECT nextval('s')", "5");
+    try a.run("COMMIT");
+    try b.expectError(error.SerializationFailure, "SELECT nextval('s')");
+    try b.run("ROLLBACK");
+    try b.expect("SELECT nextval('s')", "6");
+}
+
 test "a session of a file that is open exclusively" {
     var pair = try Pair.init(&.{});
     defer pair.deinit();

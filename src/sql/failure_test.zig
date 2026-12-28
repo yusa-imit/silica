@@ -79,7 +79,7 @@ test "a syntax error has its place" {
         .{
             "CREATE TEMP TABLE x (id INTEGER)",
             "0A000",
-            "temporary tables are not supported",
+            "temporary tables, views and sequences are not supported",
             "TEMP TABLE x (id INTEGER)",
         },
     });

@@ -36,6 +36,7 @@ const json = @import("json.zig");
 const json_function = @import("json_function.zig");
 const numeric_math = @import("numeric.zig");
 const select_plan = @import("select_plan.zig");
+const sequence_mod = @import("sequence.zig");
 const sql_function = @import("sql_function.zig");
 const sort_key = @import("sort_key.zig");
 const btree_mod = @import("../storage/btree.zig");
@@ -1310,6 +1311,13 @@ pub const SubqueryEvaluator = struct {
         value: ?[]const u8,
         is_local: bool,
     ) EvalError!void,
+    /// For nextval() and the others that know sequences.
+    sequence_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        function: sequence_mod.Function,
+        arguments: []const Value,
+    ) EvalError!Value,
 
     /// How many rows a query that stands for one value can have.
     pub const Rows = enum {
@@ -2417,6 +2425,46 @@ fn setConfig(
     return .{ .text = try allocator.dupe(u8, new) };
 }
 
+const sequence_functions = std.StaticStringMapWithEql(
+    sequence_mod.Function,
+    std.ascii.eqlIgnoreCase,
+).initComptime(.{
+    .{ "currval", .currval },
+    .{ "lastval", .lastval },
+    .{ "nextval", .nextval },
+    .{ "pg_get_serial_sequence", .pg_get_serial_sequence },
+    .{ "setval", .setval },
+});
+
+fn sequenceFunction(
+    io: Io,
+    allocator: Allocator,
+    function: sequence_mod.Function,
+    args: []const *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const types: []const cast.ColumnType = switch (function) {
+        .nextval, .currval => &.{.text},
+        .lastval => &.{},
+        .setval => &.{ .text, .integer, .boolean },
+        .pg_get_serial_sequence => &.{ .text, .text },
+    };
+    const has_all = args.len == types.len or (function == .setval and args.len == 2);
+    if (!has_all) return error.TypeError;
+    var values: [3]Value = undefined;
+    var count: usize = 0;
+    defer for (values[0..count]) |value| value.free(allocator);
+    for (args, types[0..args.len]) |arg, wanted| {
+        const value = try evalExpr(io, allocator, arg, row, catalog);
+        defer value.free(allocator);
+        values[count] = try cast.cast(allocator, value, .{ .column_type = wanted }, .assignment);
+        count += 1;
+    }
+    const evaluator = try SubqueryEvaluator.of(catalog);
+    return evaluator.sequence_fn(evaluator.ptr, allocator, function, values[0..count]);
+}
+
 /// The functions that `evalBuiltin` calls itself, beside those of `function.zig`.
 const special_functions = names: {
     const names = [_][]const u8{
@@ -2436,7 +2484,7 @@ const special_functions = names: {
 /// Whether the name is one of a function for the values of one row that every database has.
 pub fn isBuiltin(name: []const u8) bool {
     return function_mod.find(name) != null or system_functions.has(name) or
-        special_functions.has(name);
+        sequence_functions.has(name) or special_functions.has(name);
 }
 
 fn evalBuiltin(
@@ -2455,6 +2503,9 @@ fn evalBuiltin(
     }
     if (system_functions.get(fc.name)) |function| {
         return systemFunction(io, allocator, function, fc.args, row, catalog);
+    }
+    if (sequence_functions.get(fc.name)) |function| {
+        return sequenceFunction(io, allocator, function, fc.args, row, catalog);
     }
     // One that is missing there would be refused before it gets here.
     if (!special_functions.has(fc.name)) return error.UnknownFunction;

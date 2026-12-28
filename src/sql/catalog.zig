@@ -12,6 +12,7 @@ const pages_mod = @import("../storage/pages.zig");
 const ast = @import("ast.zig");
 const constraint_mod = @import("constraint.zig");
 const stats_mod = @import("stats.zig");
+const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 
 const BTree = btree_mod.BTree;
@@ -221,10 +222,19 @@ pub const ColumnInfo = struct {
     generated_expr: []const u8 = "",
     /// Empty with `has_default` in a table of v1.0.x: CREATE TABLE did not keep the expression.
     default_expr: []const u8 = "",
+    /// Where the numbers come from, with `autoincrement`.
+    numbering: Numbering = .{},
+
+    /// A column that gets the next number if it has no value, also if that is NULL: a SERIAL or
+    /// AUTOINCREMENT, and no identity column.
+    pub fn isSerial(self: *const ColumnInfo) bool {
+        return self.flags.autoincrement and self.numbering.identity == null;
+    }
 
     /// The column of a definition in CREATE TABLE or ALTER TABLE. It borrows from the definition.
     pub fn fromAst(definition: *const ast.ColumnDef) ColumnInfo {
         var flags = constraintFlagsFromAst(definition.constraints);
+        var column_numbering: Numbering = .{};
         const is_serial = if (definition.data_type) |data_type| switch (data_type) {
             .type_serial, .type_bigserial => true,
             else => false,
@@ -232,6 +242,11 @@ pub const ColumnInfo = struct {
         if (is_serial) {
             flags.autoincrement = true;
             flags.not_null = true;
+        }
+        if (definition.identity) |*identity| {
+            flags.autoincrement = true;
+            flags.not_null = true;
+            column_numbering = .{ .identity = identity.kind };
         }
         flags.is_generated = definition.generated_expr_sql != null;
         const modifier: TypeModifier = .fromAst(definition.modifier);
@@ -242,12 +257,21 @@ pub const ColumnInfo = struct {
             .flags = flags,
             .modifier = modifier,
             .generated_expr = definition.generated_expr_sql orelse "",
+            .numbering = column_numbering,
         };
         for (definition.constraints) |constraint| {
             if (constraint.rule == .default) column.default_expr = constraint.rule.default.sql;
         }
         return column;
     }
+};
+
+/// How a column numbers its rows.
+pub const Numbering = struct {
+    /// Null for a SERIAL and an AUTOINCREMENT.
+    identity: ?ast.Identity = null,
+    /// The name of the sequence. Empty for a column of Silica 2.0 whose counter has no name yet.
+    sequence: []const u8 = "",
 };
 
 /// Metadata for a secondary index on a table column.
@@ -410,6 +434,7 @@ pub const TableInfo = struct {
             allocator.free(col.name);
             if (col.generated_expr.len > 0) allocator.free(col.generated_expr);
             if (col.default_expr.len > 0) allocator.free(col.default_expr);
+            if (col.numbering.sequence.len > 0) allocator.free(col.numbering.sequence);
         }
         allocator.free(self.columns);
         allocator.free(self.name);
@@ -473,6 +498,9 @@ pub const Catalog = struct {
     transaction: u64 = 0,
     /// When the transaction began, in microseconds since 1970, for now(). Set by `Database`.
     transaction_time: ?i64 = null,
+    /// Whether a view or a function that takes numbers from a sequence, or sets one, has been named
+    /// since `Database` has set this to false.
+    changes_sequences: bool = false,
 
     /// The catalog of a database that has one, if only an empty one.
     pub fn open(allocator: Allocator, pages: *Pages) Catalog {
@@ -654,7 +682,10 @@ pub const Catalog = struct {
 
     /// Whether something has the name, in the same letters.
     pub fn hasName(self: *Catalog, name: []const u8) !bool {
-        const kinds = [_]EntryKind{ .table, .view, .type, .domain, .role, .function, .trigger };
+        const kinds = [_]EntryKind{
+            .table,    .view,     .type,    .domain, .role,
+            .function, .sequence, .trigger,
+        };
         for (kinds) |kind| {
             const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
             defer self.allocator.free(key);
@@ -679,8 +710,11 @@ pub const Catalog = struct {
         }
     }
 
-    /// What a column has beside its entry in the table, each under a key of its own.
-    const column_entry_kinds = [_][]const u8{ "default", "generated", "check", "modifier", "seq" };
+    /// What a column has beside its entry in the table, each under a key of its own. Before there
+    /// were sequences, `seq` had the last number of a column.
+    const column_entry_kinds = [_][]const u8{
+        "default", "generated", "check", "modifier", "seq", "numbers",
+    };
 
     /// Store what a new column has beside its entry in the table.
     pub fn storeColumnEntries(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
@@ -696,6 +730,81 @@ pub const Catalog = struct {
             try self.deleteEntry(key);
             if (entry.value.len > 0) try self.tree.insert(key, entry.value);
         }
+        try self.setNumbering(table, column.name, column.numbering);
+    }
+
+    /// Say where the numbers of a column come from. Without a sequence, nothing is stored.
+    pub fn setNumbering(
+        self: *Catalog,
+        table: []const u8,
+        column: []const u8,
+        numbering: Numbering,
+    ) !void {
+        const key = try self.columnEntryKey("numbers", table, column);
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+        if (numbering.sequence.len == 0) return;
+        const kind: u8 = if (numbering.identity) |identity| @backingInt(identity) else 0;
+        const value = try std.mem.concat(self.allocator, u8, &.{ &.{kind}, numbering.sequence });
+        defer self.allocator.free(value);
+        try self.tree.insert(key, value);
+        // The sequence counts from now on.
+        const old_key = try self.columnEntryKey("seq", table, column);
+        defer self.allocator.free(old_key);
+        try self.deleteEntry(old_key);
+    }
+
+    /// The caller owns the name of the sequence, unless it is empty.
+    pub fn getNumbering(
+        self: *Catalog,
+        gpa: Allocator,
+        table: []const u8,
+        column: []const u8,
+    ) !Numbering {
+        const key = try self.columnEntryKey("numbers", table, column);
+        defer self.allocator.free(key);
+        const value = try self.tree.get(self.allocator, key) orelse return .{};
+        defer self.allocator.free(value);
+        if (value.len < 2) return error.InvalidSchemaData;
+        return .{
+            .identity = if (value[0] == 0)
+                null
+            else
+                std.enums.fromInt(ast.Identity, value[0]) orelse return error.InvalidSchemaData,
+            .sequence = try gpa.dupe(u8, value[1..]),
+        };
+    }
+
+    /// The last number that a column of Silica 2.0 has given, or null if it gave none.
+    pub fn oldCounter(self: *Catalog, table: []const u8, column: []const u8) !?i64 {
+        const key = try self.columnEntryKey("seq", table, column);
+        defer self.allocator.free(key);
+        const bytes = try self.tree.get(self.allocator, key) orelse return null;
+        defer self.allocator.free(bytes);
+        if (bytes.len != 8) return error.InvalidSchemaData;
+        return std.mem.readInt(i64, bytes[0..8], .big);
+    }
+
+    // ── Entries of any kind ──
+
+    /// What stands under a name. The caller owns it.
+    pub fn getEntry(self: *Catalog, gpa: Allocator, kind: EntryKind, name: []const u8) !?[]u8 {
+        const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
+        defer self.allocator.free(key);
+        return self.tree.get(gpa, key);
+    }
+
+    pub fn setEntry(self: *Catalog, kind: EntryKind, name: []const u8, value: []const u8) !void {
+        const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
+        try self.tree.insert(key, value);
+    }
+
+    pub fn removeEntry(self: *Catalog, kind: EntryKind, name: []const u8) !void {
+        const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
+        defer self.allocator.free(key);
+        try self.deleteEntry(key);
     }
 
     pub fn storeDefault(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
@@ -785,6 +894,9 @@ pub const Catalog = struct {
             if (col.flags.has_default) {
                 col.default_expr = try self.columnEntry("default", result.name, col.name);
             }
+            if (col.flags.autoincrement) {
+                col.numbering = try self.getNumbering(self.allocator, result.name, col.name);
+            }
             if (col.flags.old_check) {
                 col.flags.old_check = !try self.addOldCheck(&result, col.name);
             }
@@ -827,6 +939,7 @@ pub const Catalog = struct {
         domain,
         role,
         role_member,
+        sequence,
         function,
         table,
         column_default,
@@ -834,6 +947,7 @@ pub const Catalog = struct {
         column_check,
         column_modifier,
         column_sequence,
+        column_numbers,
         view,
         permission,
         policy,
@@ -848,6 +962,7 @@ pub const Catalog = struct {
                 .domain => "domain:",
                 .role => "role:",
                 .role_member => "rolemember:",
+                .sequence => "sequence:",
                 .function => "func:",
                 .table => "",
                 .column_default => "default:",
@@ -855,6 +970,7 @@ pub const Catalog = struct {
                 .column_check => "check:",
                 .column_modifier => "modifier:",
                 .column_sequence => "seq:",
+                .column_numbers => "numbers:",
                 .view => VIEW_KEY_PREFIX,
                 .permission => "perm:",
                 .policy => "policy:",
@@ -1123,6 +1239,8 @@ pub const Catalog = struct {
         offset += 1;
 
         const sql_text = try self.allocator.dupe(u8, value[offset..]);
+        errdefer self.allocator.free(sql_text);
+        try self.noteSequences(sql_text);
 
         return .{
             .name = try self.allocator.dupe(u8, name),
@@ -1175,51 +1293,6 @@ pub const Catalog = struct {
         }
 
         return names.toOwnedSlice(allocator);
-    }
-
-    // ── Sequences (SERIAL / BIGSERIAL) ──────────────────
-
-    fn makeSeqKey(self: *Catalog, table: []const u8, col: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "seq:{s}:{s}", .{ table, col });
-    }
-
-    /// The last value that a sequence gave, or null if it gave none.
-    pub fn sequenceValue(self: *Catalog, table: []const u8, col: []const u8) !?i64 {
-        const key = try self.makeSeqKey(table, col);
-        defer self.allocator.free(key);
-        const bytes = try self.tree.get(self.allocator, key) orelse return null;
-        defer self.allocator.free(bytes);
-        if (bytes.len != 8) return error.InvalidSchemaData;
-        return std.mem.readInt(i64, bytes[0..8], .big);
-    }
-
-    /// The next value of the sequence is `value + 1`.
-    pub fn setSequence(self: *Catalog, table: []const u8, col: []const u8, value: i64) !void {
-        const key = try self.makeSeqKey(table, col);
-        defer self.allocator.free(key);
-        var bytes: [8]u8 = undefined;
-        std.mem.writeInt(i64, &bytes, value, .big);
-        try self.deleteEntry(key);
-        try self.tree.insert(key, &bytes);
-    }
-
-    /// Take the next value of the sequence. The first is 1.
-    pub fn getSeqNextVal(self: *Catalog, table: []const u8, col: []const u8) !i64 {
-        const last = try self.sequenceValue(table, col) orelse 0;
-        const next = std.math.add(i64, last, 1) catch return error.ValueOutOfRange;
-        try self.setSequence(table, col, next);
-        return next;
-    }
-
-    /// Let the sequence go on after `value`, which a statement gave for the column.
-    pub fn advanceSeqIfGreater(
-        self: *Catalog,
-        table: []const u8,
-        col: []const u8,
-        value: i64,
-    ) !void {
-        const last = try self.sequenceValue(table, col) orelse 0;
-        if (value > last) try self.setSequence(table, col, value);
     }
 
     // ── ENUM Types ─────────────────────────
@@ -1816,6 +1889,46 @@ pub const Catalog = struct {
         } else {
             if (!if_exists) return CatalogError.TypeNotFound;
         }
+    }
+
+    /// Sets `changes_sequences` if the SQL of a view or a function changes one, or calls a function
+    /// that does.
+    fn noteSequences(self: *Catalog, sql: []const u8) !void {
+        if (self.changes_sequences) return;
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        var functions: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var next: usize = 0;
+        var text = sql;
+        while (true) : (next += 1) {
+            if (sequence_text.mayChangeSequences(text)) self.changes_sequences = true;
+            if (self.changes_sequences) return;
+            try sequence_text.addCalls(arena.allocator(), text, &functions);
+            while (next < functions.count()) : (next += 1) {
+                const name = functions.keys()[next];
+                text = try self.functionBody(arena.allocator(), name) orelse continue;
+                break;
+            } else return;
+        }
+    }
+
+    /// The SQL of a function, or null if the database has none with this name.
+    fn functionBody(self: *Catalog, arena: Allocator, name: []const u8) !?[]const u8 {
+        const function = self.getFunction(name) catch |err| switch (err) {
+            CatalogError.TypeNotFound => return null,
+            else => return err,
+        };
+        defer function.deinit();
+        return try arena.dupe(u8, function.body);
+    }
+
+    /// Whether a statement can call a function. If the function changes a sequence, this notes it.
+    pub fn callsFunction(self: *Catalog, name: []const u8) !bool {
+        if (!try self.functionExists(name)) return false;
+        const call = try std.fmt.allocPrint(self.allocator, "\"{s}\"(", .{name});
+        defer self.allocator.free(call);
+        try self.noteSequences(call);
+        return true;
     }
 
     /// Check if a function exists.

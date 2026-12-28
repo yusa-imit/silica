@@ -1326,7 +1326,7 @@ test "RESTART sets the next number of a SERIAL column, and the last number is an
     try session.expect("SELECT id FROM t ORDER BY a", "100;101;1;9223372036854775807");
     try session.expectError(error.ValueOutOfRange, "INSERT INTO t (a) VALUES (5)");
     try session.expectError(error.AnalysisError, "ALTER TABLE t ALTER COLUMN a RESTART WITH 5");
-    try session.expectError(error.ParseError, "ALTER TABLE t ALTER COLUMN id RESTART WITH -5");
+    try session.expectError(error.AnalysisError, "ALTER TABLE t ALTER COLUMN id RESTART WITH -5");
 }
 
 test "CREATE INDEX takes the method before the columns, or behind them" {

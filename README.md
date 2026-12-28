@@ -48,7 +48,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
   GIN index has room for a few dozen different elements, and an INSERT after that fails.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
-  tables, sequences, schemas, materialized views, columns of an enum type or a domain, `CHAR(n)`,
+  tables, schemas, materialized views, columns of an enum type or a domain, `CHAR(n)`,
   indexes on an expression or with a WHERE, a `DEFERRABLE` UNIQUE, PREPARE, COMMENT, LISTEN,
   `information_schema` and most of `pg_catalog`.
 - **In the library and the shell, a statement that fails in a transaction does not end it.** COMMIT keeps
