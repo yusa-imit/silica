@@ -40,6 +40,7 @@ pub const functions = [_]Entry{
             .others = &.{search_function.both},
         },
     },
+    .{ "trim_array", strict(&.{ .array, .integer }, 2, trim) },
     .{ "cardinality", strict(&.{.array}, 1, cardinality) },
     // `typing.zig` puts the ones below in their place, see `enum_functions`.
     .{ "enum_first", withNull(&.{.any}, 1, noEnum) },
@@ -76,6 +77,15 @@ fn withNull(comptime arguments: []const Argument, required: usize, call: Call) F
 const length_max = 134_217_727;
 
 // ── Dimensions ────────────────────────
+
+/// Without so many elements at the end.
+fn trim(gpa: Allocator, values: []const Value) Error!Value {
+    const array = values[0].array;
+    const count = values[1].integer;
+    if (count < 0 or count > array.len) return error.InvalidArgument;
+    const kept: Value = .{ .array = array[0 .. array.len - @as(usize, @intCast(count))] };
+    return kept.dupe(gpa);
+}
 
 fn cardinality(_: Allocator, values: []const Value) Error!Value {
     return .{ .integer = countOf(values[0]) };

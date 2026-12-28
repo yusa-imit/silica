@@ -201,3 +201,34 @@ test "format puts values into a template" {
         .{ "format('abc', 'x')", "abc" },
     });
 }
+
+test "checksums of bytes" {
+    try expectCases(&.{
+        .{
+            "encode(sha224('a'), 'hex')",
+            "abd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5",
+        },
+        .{ "sha256('abc')", "\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        .{
+            "encode(sha384('abc'), 'base64')",
+            "ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn",
+        },
+        .{ "length(sha512(''))", "64" },
+        .{ "sha256(NULL)", "NULL" },
+    });
+}
+
+test "single bits and bytes" {
+    try expectCases(&.{
+        .{ "bit_count('\\x0fff'::BYTEA)", "12" },
+        .{ "bit_length('가a')", "32" },
+        .{ "bit_length('\\x0102'::BYTEA)", "16" },
+        .{ "get_bit('\\x0f02'::BYTEA, 0)", "1" },
+        .{ "get_bit('\\x0f02'::BYTEA, 9)", "1" },
+        .{ "get_byte('\\x0f02'::BYTEA, 1)", "2" },
+        .{ "set_bit('\\x0f02'::BYTEA, 0, 0)", "\\x0e02" },
+        .{ "set_bit('\\x0f02'::BYTEA, 15, 1)", "\\x0f82" },
+        .{ "set_byte('\\x0f02'::BYTEA, 1, 256)", "\\x0f00" },
+        .{ "set_bit('\\x0f'::BYTEA, 1, 2)", error.InvalidArgument },
+    });
+}

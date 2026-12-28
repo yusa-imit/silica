@@ -46,6 +46,7 @@ pub const Argument = enum {
     moment,
     /// The same, or TIME or INTERVAL.
     time,
+    interval,
     /// What `to_char` shows: a time or a number.
     shown,
     boolean,
@@ -78,6 +79,7 @@ pub const Argument = enum {
             .decimal => .numeric,
             .array => return .{ .column_type = .array, .modifier = .{ .element = element } },
             .moment, .time, .shown => .timestamp,
+            .interval => .interval,
             .boolean => .boolean,
             .json => .json,
             .jsonb, .new_jsonb => .jsonb,
@@ -95,6 +97,7 @@ pub const Argument = enum {
         const holds_json = own == .json or own == .jsonb or own == .text;
         return switch (self) {
             .json => if (holds_json and own != .json) .{ .column_type = .json } else null,
+            .interval => if (own == .time) .{ .column_type = .interval } else null,
             .jsonb => if (holds_json and own != .jsonb) .{ .column_type = .jsonb } else null,
             .new_jsonb => if (own == .json) .{ .column_type = .jsonb } else null,
             .texts => if (own == .array or own == .text) texts_target else null,
@@ -134,6 +137,7 @@ pub const Argument = enum {
                 .date, .timestamp, .timestamptz, .time, .interval => true,
                 else => false,
             },
+            .interval => own == .interval,
             .shown => switch (own) {
                 .date, .timestamp, .timestamptz, .time, .interval => true,
                 .integer, .numeric, .real => true,

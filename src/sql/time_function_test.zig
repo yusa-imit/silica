@@ -509,3 +509,66 @@ test "each date can be read back, and one that is too late is no TIMESTAMP" {
         .{ "to_timestamp('5874897', 'YYYY')", error.ValueOutOfRange },
     });
 }
+
+test "intervals with days and hours that fit" {
+    try expectCases(&.{
+        .{ "justify_days('35 days')", "1 mon 5 days" },
+        .{ "justify_days('-35 days 1 mon')", "-5 days" },
+        .{ "justify_hours('27 hours')", "1 day 03:00:00" },
+        .{ "justify_hours('1 day -25 hours')", "-01:00:00" },
+        .{ "justify_interval('1 mon -1 hour')", "29 days 23:00:00" },
+        .{ "justify_interval('-1 mon 40 days -30 hours')", "8 days 18:00:00" },
+        .{ "justify_interval('1 day -1 hour')", "23:00:00" },
+        .{ "justify_interval('-1 mon 1 hour')", "-29 days -23:00:00" },
+        .{ "justify_interval('61 days 48:00:01')", "2 mons 3 days 00:00:01" },
+        .{ "justify_interval('1 mon -30 days')", "00:00:00" },
+        .{ "justify_days(TIME '10:00')", "10:00:00" },
+    });
+}
+
+test "make_interval takes its parts by place or by name" {
+    try expectCases(&.{
+        .{ "make_interval()", "00:00:00" },
+        .{ "make_interval(1)", "1 year" },
+        .{ "make_interval(1, 2, 3, 4, 5, 6, 7.891234)", "1 year 2 mons 25 days 05:06:07.891234" },
+        .{ "make_interval(days => 3)", "3 days" },
+        .{ "make_interval(secs => 90.5, hours => 1)", "01:01:30.5" },
+        .{ "make_interval(1, days => 2)", "1 year 2 days" },
+        .{ "make_interval(mins => -5)", "-00:05:00" },
+        .{ "make_interval(days => NULL)", "NULL" },
+        .{ "make_interval(days => 3, days => 4)", error.ParseError },
+        .{ "make_interval(foo => 3)", error.ParseError },
+        .{ "TIMESTAMP '2024-01-31' + make_interval(months => 1)", "2024-02-29 00:00:00" },
+    });
+}
+
+test "date_bin gives the begin of a part of time" {
+    try expectCases(&.{
+        .{
+            "date_bin('15 minutes', TIMESTAMP '2024-02-11 15:44:17', TIMESTAMP '2001-01-01')",
+            "2024-02-11 15:30:00",
+        },
+        .{
+            "date_bin('15 minutes', TIMESTAMP '2024-02-11 15:44:17', " ++
+                "TIMESTAMP '2001-01-01 00:02:30')",
+            "2024-02-11 15:32:30",
+        },
+        .{
+            "date_bin('1 day', TIMESTAMP '2000-02-11 15:44:17', TIMESTAMP '2024-01-01 12:00')",
+            "2000-02-11 12:00:00",
+        },
+        .{
+            "date_bin('1 day', TIMESTAMP '2000-02-11', TIMESTAMP '2024-01-01')",
+            "2000-02-11 00:00:00",
+        },
+        .{ "pg_typeof(date_bin('1 hour', now(), now()))", "timestamp with time zone" },
+        .{ "date_add('2024-01-31 00:00:00+00'::TIMESTAMPTZ, '1 month')", "2024-02-29 00:00:00+00" },
+        .{
+            "date_subtract('2024-03-31 00:00:00+00'::TIMESTAMPTZ, '1 month')",
+            "2024-02-29 00:00:00+00",
+        },
+        .{ "make_timestamptz(2024, 1, 2, 3, 4, 5.5)", "2024-01-02 03:04:05.5+00" },
+        .{ "isfinite(DATE '2024-01-01')", "t" },
+        .{ "isfinite(NULL::DATE)", "NULL" },
+    });
+}

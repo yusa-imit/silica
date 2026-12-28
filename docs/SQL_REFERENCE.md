@@ -1432,7 +1432,7 @@ of one line go from left to right.
 | `^` |
 | `*` `/` `%` |
 | `+` `-` |
-| all others, such as `\|\|` `&` `<<` `->` and `~` |
+| all others, such as `\|\|` `&` `<<` `->` and `~`, also in front of a value: `@ -5 + 3` is 2 |
 | `BETWEEN` `IN` `LIKE` `ILIKE` `SIMILAR TO` |
 | `=` `<>` `<` `>` `<=` `>=` |
 | `IS NULL` `IS TRUE` `IS DISTINCT FROM` `IS JSON` |
@@ -1511,6 +1511,14 @@ type cannot hold and a division by zero are errors.
 
 A text in the statement takes the type that fits: `ts + '1 day'` adds an interval, and `'5' + 1` is 6.
 A TEXT column does not: `CAST(name AS INTEGER) + 1`.
+
+| Operator | Description |
+|----------|-------------|
+| `&`, `\|`, `#` | And, or, and exclusive or of the bits of two whole numbers: `5 # 3` is 6 |
+| `~` | The other bits: `~5` is -6 |
+| `<<`, `>>` | Move the bits: `1 << 4` is 16 |
+| `@` | Absolute value: `@ -5` is 5 |
+| `\|/`, `\|\|/` | Square and cube root, as a REAL: `\|/ 25` is 5 |
 
 ### String Operators
 
@@ -1617,6 +1625,10 @@ Lengths and positions count characters, from 1. An argument of another type is a
 | `ascii(str)`, `chr(n)` | Code of a character and back | `chr(44032)` → '가' |
 | `to_hex(n)`, `md5(str)` | Hexadecimal, MD5 checksum | `to_hex(255)` → 'ff' |
 | `hashtext(str)`, `hashtextextended(str, seed)` | A number for a text, an INTEGER or a BIGINT, as in PostgreSQL | `hashtext('abc')` → -785388649 |
+| `sha224(blob)`, `sha256(blob)`, `sha384(blob)`, `sha512(blob)` | Checksum of bytes, a BLOB | `encode(sha256('abc'), 'hex')` |
+| `bit_length(value)`, `bit_count(blob)` | Number of bits, and of those that are 1 | `bit_count(x'0f')` → 4 |
+| `get_byte(blob, n)`, `set_byte(blob, n, new)` | Byte `n`, counted from 0 | `get_byte(x'01ff', 1)` → 255 |
+| `get_bit(blob, n)`, `set_bit(blob, n, new)` | Bit `n`, from the lowest one of the first byte | `get_bit(x'0f', 0)` → 1 |
 | `encode(blob, format)` | As `hex`, `base64` or `escape` | `encode(x'01ff', 'hex')` → '01ff' |
 | `decode(str, format)` | A BLOB from such a text | `decode('01ff', 'hex')` → x'01ff' |
 
@@ -1650,8 +1662,9 @@ Expressions have the syntax and the rules of PostgreSQL's advanced regular expre
 
 ### Math Functions
 
-`abs`, `ceil`, `floor`, `mod`, `round`, `sign` and `trunc` are exact for a NUMERIC. The other
-functions give a REAL. An argument without a result, such as in `ln(0)` or `sqrt(-1)`, is an error.
+`abs`, `ceil`, `floor`, `mod`, `div`, `gcd`, `lcm`, `round`, `sign` and `trunc` are exact for a NUMERIC.
+Roots, powers, logarithms and the functions of an angle give a REAL. An argument without a result, such as
+in `ln(0)` or `sqrt(-1)`, is an error.
 
 | Function | Description | Example |
 |----------|-------------|---------|
@@ -1661,12 +1674,20 @@ functions give a REAL. An argument without a result, such as in `ln(0)` or `sqrt
 | `round(x, digits)` | Round | `round(3.14159, 2)` → 3.14, `round(2.5)` → 3 |
 | `trunc(x)` | Truncate | `trunc(4.8)` → 4 |
 | `mod(x, y)` | Remainder, as `%` | `mod(10, 3)` → 1 |
+| `div(x, y)` | How often y fits in x, a NUMERIC | `div(9, 4)` → 2 |
+| `gcd(x, y)`, `lcm(x, y)` | Greatest common divisor, least common multiple | `gcd(12, 18)` → 6 |
+| `factorial(n)` | A NUMERIC, up to 33 | `factorial(5)` → 120 |
 | `power(x, y)` | Exponentiation | `power(2, 3)` → 8 |
-| `sqrt(x)` | Square root | `sqrt(16)` → 4 |
-| `log(x)` | Base-10 logarithm | `log(100)` → 2 |
+| `sqrt(x)`, `cbrt(x)` | Square root, cube root | `sqrt(16)` → 4 |
+| `log(x)`, `log10(x)` | Base-10 logarithm | `log(100)` → 2 |
 | `ln(x)` | Natural logarithm | `ln(2.71828)` → 1 |
 | `exp(x)` | e^x | `exp(1)` → 2.71828 |
 | `pi()` | Pi constant | `pi()` → 3.14159... |
+| `sind(x)`, `cosd(x)`, `tand(x)`, `cotd(x)` | Of an angle in degrees, without the error of radians | `sind(30)` → 0.5 |
+| `asind(x)`, `acosd(x)`, `atand(x)`, `atan2d(y, x)` | The angle in degrees | `atan2d(1, -1)` → 135 |
+| `sinh(x)`, `cosh(x)`, `tanh(x)`, `asinh(x)`, `acosh(x)`, `atanh(x)` | Hyperbolic functions | `cosh(0)` → 1 |
+| `scale(x)`, `min_scale(x)` | How many decimals x has, and how many it needs | `scale(1.50)` → 2 |
+| `trim_scale(x)` | Without zeros at the end | `trim_scale(1.50)` → 1.5 |
 | `random()` | Random [0, 1) | `random()` → 0.73829... |
 | `greatest(x, y, ...)` | Maximum | `greatest(1, 5, 3)` → 5 |
 | `least(x, y, ...)` | Minimum | `least(1, 5, 3)` → 1 |
@@ -1694,6 +1715,13 @@ TIMESTAMPTZ and a DATE.
 | `make_date(y, m, d)` | A DATE | `make_date(2024, 3, 25)` |
 | `make_time(h, min, s)` | A TIME | `make_time(14, 30, 0.5)` |
 | `make_timestamp(y,m,d,h,min,s)` | A TIMESTAMP | `make_timestamp(2024,3,25,14,30,0)` |
+| `make_timestamptz(y,m,d,h,min,s)` | A TIMESTAMPTZ | `make_timestamptz(2024,3,25,14,30,0)` |
+| `make_interval(years, months, weeks, days, hours, mins, secs)` | An INTERVAL. Each part can be left out or have its name | `make_interval(days => 3)` → 3 days |
+| `date_add(time, interval)`, `date_subtract(time, interval)` | A TIMESTAMPTZ later or earlier | `date_add(now(), '1 month')` |
+| `date_bin(interval, time, origin)` | Begin of the part of time, counted from the origin | `date_bin('15 minutes', at, '2024-01-01')` |
+| `justify_days(interval)`, `justify_hours(interval)` | 30 days as a month, 24 hours as a day | `justify_days('35 days')` → 1 mon 5 days |
+| `justify_interval(interval)` | Both, with one sign for all parts | `justify_interval('1 mon -1 hour')` → 29 days 23:00:00 |
+| `isfinite(time)` | Always true | `isfinite(now())` → true |
 | `to_char(time, template)` | A text | `to_char(now(), 'YYYY-MM-DD')` |
 | `to_date(text, template)` | A DATE | `to_date('25 Mar 2024', 'DD Mon YYYY')` |
 | `to_timestamp(text, template)` | A TIMESTAMPTZ | `to_timestamp('2024-03-25', 'YYYY-MM-DD')` |
@@ -1731,6 +1759,7 @@ and `array_cat`.
 | `enum_range(value)` | All values of the enum | `enum_range(NULL::status)` → {open,running,done} |
 | `enum_range(from, to)` | Those between two, NULL for no limit | `enum_range(NULL, 'running'::status)` → {open,running} |
 | `enum_first(value)`, `enum_last(value)` | The first and the last value | `enum_last(NULL::status)` → done |
+| `trim_array(array, n)` | Without the last n elements | `trim_array(ARRAY[5,6,7], 1)` → {5,6} |
 | `array_fill(value, ARRAY[n])` | The value n times | `array_fill(0, ARRAY[3])` → {0,0,0} |
 | `array_to_string(array, sep, null)` | As a text | `array_to_string(ARRAY[1,2], '-')` → '1-2' |
 | `string_to_array(text, sep, null)` | From a text | `string_to_array('a,b', ',')` → {a,b} |
@@ -1854,6 +1883,8 @@ too many digits for the template is shown as `#`.
 | `json_object_agg(key, value)`, `jsonb_object_agg(key, value)` | JSON object | `SELECT json_object_agg(name, age) FROM users` |
 | `bool_and(expr)` | Logical AND | `SELECT bool_and(active) FROM users` |
 | `bool_or(expr)` | Logical OR | `SELECT bool_or(premium) FROM users` |
+| `bit_and(expr)`, `bit_or(expr)`, `bit_xor(expr)` | Of the bits of whole numbers | `SELECT bit_or(flags) FROM users` |
+| `any_value(expr)` | One of the values that are not NULL | `SELECT any_value(name) FROM users` |
 
 ### Sequence Functions
 

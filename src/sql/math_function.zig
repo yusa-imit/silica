@@ -24,32 +24,55 @@ const Value = @import("executor.zig").Value;
 pub const functions = [_]Entry{
     .{ "abs", numeral(&.{.number}, 1, abs) },
     .{ "acos", ofReal(acos) },
+    .{ "acosd", ofReal(angle_in_degrees.acos) },
+    .{ "acosh", ofReal(acosh) },
     .{ "asin", ofReal(asin) },
+    .{ "asind", ofReal(angle_in_degrees.asin) },
+    .{ "asinh", ofReal(asinh) },
     .{ "atan", ofReal(atan) },
     .{ "atan2", ofReals(atan2) },
+    .{ "atan2d", ofReals(angle_in_degrees.atan2) },
+    .{ "atand", ofReal(angle_in_degrees.atan) },
+    .{ "atanh", ofReal(atanh) },
+    .{ "cbrt", ofReal(cbrt) },
     .{ "ceil", numeral(&.{.number}, 1, ceil) },
     .{ "ceiling", numeral(&.{.number}, 1, ceil) },
     .{ "cos", ofReal(cos) },
+    .{ "cosd", ofReal(angle_in_degrees.cos) },
+    .{ "cosh", ofReal(cosh) },
     .{ "cot", ofReal(cot) },
+    .{ "cotd", ofReal(angle_in_degrees.cot) },
     .{ "degrees", ofReal(degrees) },
+    .{ "div", numeral(&.{ .decimal, .decimal }, 2, div) },
     .{ "exp", ofReal(exp) },
+    .{ "factorial", numeral(&.{.integer}, 1, factorial) },
     .{ "floor", numeral(&.{.number}, 1, floor) },
+    .{ "gcd", numeral(&.{ .decimal, .decimal }, 2, gcd) },
     .{ "int2shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i16)) },
     .{ "int2shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
     .{ "int4shl", numeral(&.{ .integer, .integer }, 2, shiftedLeft(i32)) },
     .{ "int4shr", numeral(&.{ .integer, .integer }, 2, shiftedRight) },
+    .{ "lcm", numeral(&.{ .decimal, .decimal }, 2, lcm) },
     .{ "ln", ofReal(ln) },
     .{ "log", numeral(&.{ .number, .number }, 1, log) },
+    .{ "log10", ofReal(log10) },
+    .{ "min_scale", numeral(&.{.decimal}, 1, minScale) },
     .{ "mod", numeral(&.{ .decimal, .decimal }, 2, mod) },
     .{ "pi", numeral(&.{}, 0, pi) },
     .{ "pow", ofReals(power) },
     .{ "power", ofReals(power) },
     .{ "radians", ofReal(radians) },
     .{ "round", numeral(&.{ .number, .integer }, 1, round) },
+    .{ "scale", numeral(&.{.decimal}, 1, scaleOf) },
     .{ "sign", numeral(&.{.number}, 1, sign) },
     .{ "sin", ofReal(sin) },
+    .{ "sind", ofReal(angle_in_degrees.sin) },
+    .{ "sinh", ofReal(sinh) },
     .{ "sqrt", ofReal(sqrt) },
     .{ "tan", ofReal(tan) },
+    .{ "tand", ofReal(angle_in_degrees.tan) },
+    .{ "tanh", ofReal(tanh) },
+    .{ "trim_scale", numeral(&.{.decimal}, 1, trimScale) },
     .{ "trunc", numeral(&.{ .number, .integer }, 1, trunc) },
     .{ "width_bucket", numeral(&.{ .number, .number, .number, .integer }, 4, widthBucket) },
 };
@@ -181,6 +204,58 @@ fn mod(arguments: []const Value) Error!Value {
     return arithmetic.apply(.remainder, arguments[0], arguments[1]);
 }
 
+// ── Whole numbers ──
+
+/// The whole part of a quotient.
+fn div(arguments: []const Value) Error!Value {
+    const dividend = try asNumeric(arguments[0]);
+    return .{ .numeric = try numeric.wholeQuotient(dividend, try asNumeric(arguments[1])) };
+}
+
+fn gcd(arguments: []const Value) Error!Value {
+    if (arguments[0] == .integer and arguments[1] == .integer) {
+        const a, const b = .{ @abs(arguments[0].integer), @abs(arguments[1].integer) };
+        const divisor = if (a == 0 or b == 0) a | b else std.math.gcd(a, b);
+        return .{ .integer = std.math.cast(i64, divisor) orelse return error.ValueOutOfRange };
+    }
+    const other = try asNumeric(arguments[1]);
+    return .{ .numeric = try numeric.commonDivisor(try asNumeric(arguments[0]), other) };
+}
+
+fn lcm(arguments: []const Value) Error!Value {
+    if (arguments[0] == .integer and arguments[1] == .integer) {
+        const a: u128 = @abs(arguments[0].integer);
+        const b: u128 = @abs(arguments[1].integer);
+        if (a == 0 or b == 0) return .{ .integer = 0 };
+        const multiple = a / std.math.gcd(a, b) * b;
+        return .{ .integer = std.math.cast(i64, multiple) orelse return error.ValueOutOfRange };
+    }
+    const other = try asNumeric(arguments[1]);
+    return .{ .numeric = try numeric.commonMultiple(try asNumeric(arguments[0]), other) };
+}
+
+/// A NUMERIC has room for the one of 33.
+fn factorial(arguments: []const Value) Error!Value {
+    const number = arguments[0].integer;
+    if (number < 0 or number > 33) return error.ValueOutOfRange;
+    var product: i128 = 1;
+    for (1..@intCast(number + 1)) |factor| product *= @intCast(factor);
+    return .{ .numeric = .{ .value = product, .scale = 0 } };
+}
+
+fn scaleOf(arguments: []const Value) Error!Value {
+    return .{ .integer = (try asNumeric(arguments[0])).scale };
+}
+
+/// How many decimals it needs.
+fn minScale(arguments: []const Value) Error!Value {
+    return .{ .integer = numeric.trimmed(try asNumeric(arguments[0])).scale };
+}
+
+fn trimScale(arguments: []const Value) Error!Value {
+    return .{ .numeric = numeric.trimmed(try asNumeric(arguments[0])) };
+}
+
 // ── Powers and logarithms ──
 
 fn pi(arguments: []const Value) Error!Value {
@@ -190,6 +265,14 @@ fn pi(arguments: []const Value) Error!Value {
 
 fn sqrt(number: f64) Error!f64 {
     return if (number < 0) error.InvalidArgument else @sqrt(number);
+}
+
+fn cbrt(number: f64) Error!f64 {
+    return std.math.cbrt(number);
+}
+
+fn log10(number: f64) Error!f64 {
+    return if (number <= 0) error.InvalidArgument else @log10(number);
 }
 
 fn exp(number: f64) Error!f64 {
@@ -278,6 +361,136 @@ fn atan(number: f64) Error!f64 {
 fn atan2(y: f64, x: f64) Error!f64 {
     return std.math.atan2(y, x);
 }
+
+fn sinh(number: f64) Error!f64 {
+    return std.math.sinh(number);
+}
+
+fn cosh(number: f64) Error!f64 {
+    return std.math.cosh(number);
+}
+
+fn tanh(number: f64) Error!f64 {
+    return std.math.tanh(number);
+}
+
+fn asinh(number: f64) Error!f64 {
+    return std.math.asinh(number);
+}
+
+fn acosh(number: f64) Error!f64 {
+    return if (number < 1) error.ValueOutOfRange else std.math.acosh(number);
+}
+
+fn atanh(number: f64) Error!f64 {
+    return if (@abs(number) > 1) error.ValueOutOfRange else std.math.atanh(number);
+}
+
+/// The functions of an angle in degrees. `sind(30)` is exactly 0.5, which `sin(radians(30))` is
+/// not: like PostgreSQL, they divide by what the function gives for an angle that is known.
+const angle_in_degrees = struct {
+    fn sin(angle: f64) Error!f64 {
+        const place: Place = .of(try turned(angle));
+        return (if (angle < 0) -place.vertical else place.vertical) * sinOfQuarter(place.angle);
+    }
+
+    fn cos(angle: f64) Error!f64 {
+        const place: Place = .of(try turned(angle));
+        return place.horizontal * cosOfQuarter(place.angle);
+    }
+
+    fn tan(angle: f64) Error!f64 {
+        const place: Place = .of(try turned(angle));
+        const slope = sinOfQuarter(place.angle) / cosOfQuarter(place.angle);
+        const direction = place.vertical * place.horizontal;
+        const result = (if (angle < 0) -direction else direction) *
+            (slope / (sinOfQuarter(45) / cosOfQuarter(45)));
+        return if (result == 0) 0 else result; // Not -0.
+    }
+
+    fn cot(angle: f64) Error!f64 {
+        const place: Place = .of(try turned(angle));
+        const slope = cosOfQuarter(place.angle) / sinOfQuarter(place.angle);
+        const direction = place.vertical * place.horizontal;
+        const result = (if (angle < 0) -direction else direction) *
+            (slope / (cosOfQuarter(45) / sinOfQuarter(45)));
+        return if (result == 0) 0 else result;
+    }
+
+    fn asin(number: f64) Error!f64 {
+        if (@abs(number) > 1) return error.ValueOutOfRange;
+        return if (number < 0) -asinOfPositive(-number) else asinOfPositive(number);
+    }
+
+    fn acos(number: f64) Error!f64 {
+        if (@abs(number) > 1) return error.ValueOutOfRange;
+        if (number < 0) return 90 + asinOfPositive(-number);
+        if (number <= 0.5) return 90 - (std.math.asin(number) / std.math.asin(@as(f64, 0.5))) * 30;
+        return (std.math.acos(number) / std.math.acos(@as(f64, 0.5))) * 60;
+    }
+
+    fn atan(number: f64) Error!f64 {
+        return (std.math.atan(number) / std.math.atan(@as(f64, 1))) * 45;
+    }
+
+    fn atan2(y: f64, x: f64) Error!f64 {
+        return (std.math.atan2(y, x) / std.math.atan(@as(f64, 1))) * 45;
+    }
+
+    /// An angle in the first quarter of the circle, and on which side of the two axes it was.
+    const Place = struct {
+        angle: f64,
+        vertical: f64 = 1,
+        horizontal: f64 = 1,
+
+        fn of(turn: f64) Place {
+            var place: Place = .{ .angle = turn };
+            if (place.angle > 180) {
+                place.angle = 360 - place.angle;
+                place.vertical = -1;
+            }
+            if (place.angle > 90) {
+                place.angle = 180 - place.angle;
+                place.horizontal = -1;
+            }
+            return place;
+        }
+    };
+
+    /// How far it is on the circle, without the direction.
+    fn turned(angle: f64) Error!f64 {
+        return @rem(@abs(try finite(angle)), 360);
+    }
+
+    fn sinOfQuarter(angle: f64) f64 {
+        return if (angle <= 30) sinUpTo30(angle) else cosUpTo60(90 - angle);
+    }
+
+    fn cosOfQuarter(angle: f64) f64 {
+        return if (angle <= 60) cosUpTo60(angle) else sinUpTo30(90 - angle);
+    }
+
+    fn sinUpTo30(angle: f64) f64 {
+        return @sin(angle * radians_per_degree) / @sin(known(30) * radians_per_degree) / 2;
+    }
+
+    fn cosUpTo60(angle: f64) f64 {
+        const cosine_of_60 = @cos(known(60) * radians_per_degree);
+        return 1 - (1 - @cos(angle * radians_per_degree)) / (1 - cosine_of_60) / 2;
+    }
+
+    /// Keeps the compiler from finding the sine itself. Its last digit could be another one.
+    fn known(angle: f64) f64 {
+        var place = angle;
+        const same: *volatile f64 = &place;
+        return same.*;
+    }
+
+    fn asinOfPositive(number: f64) f64 {
+        if (number <= 0.5) return (std.math.asin(number) / std.math.asin(@as(f64, 0.5))) * 30;
+        return 90 - (std.math.acos(number) / std.math.acos(@as(f64, 0.5))) * 60;
+    }
+};
 
 // ── Buckets ──
 

@@ -167,7 +167,11 @@ pub const TokenType = enum {
     concat, // ||
     bitwise_and,
     bitwise_or,
+    bitwise_xor, // #
     bitwise_not, // ~, also between two texts
+    square_root, // |/
+    cube_root, // ||/
+    absolute, // @
     regex_match_any_case, // ~*
     regex_no_match, // !~
     regex_no_match_any_case, // !~*
@@ -672,7 +676,7 @@ pub const Tokenizer = struct {
                         else => {},
                     }
                 }
-                return .{ .type = .invalid, .start = start, .len = 1 };
+                return .{ .type = .absolute, .start = start, .len = 1 };
             },
             '>' => {
                 self.pos += 1;
@@ -693,9 +697,18 @@ pub const Tokenizer = struct {
             },
             '|' => {
                 self.pos += 1;
-                if (self.pos < self.source.len and self.source[self.pos] == '|') {
+                const rest = self.source[self.pos..];
+                if (std.mem.startsWith(u8, rest, "|/") and !beginsComment(rest[1..])) {
+                    self.pos += 2;
+                    return .{ .type = .cube_root, .start = start, .len = 3 };
+                }
+                if (std.mem.startsWith(u8, rest, "|")) {
                     self.pos += 1;
                     return .{ .type = .concat, .start = start, .len = 2 };
+                }
+                if (std.mem.startsWith(u8, rest, "/") and !beginsComment(rest)) {
+                    self.pos += 1;
+                    return .{ .type = .square_root, .start = start, .len = 2 };
                 }
                 return .{ .type = .bitwise_or, .start = start, .len = 1 };
             },
@@ -765,7 +778,7 @@ pub const Tokenizer = struct {
                         else => {},
                     }
                 }
-                return .{ .type = .invalid, .start = start, .len = 1 };
+                return .{ .type = .bitwise_xor, .start = start, .len = 1 };
             },
             '\'' => return self.scanString(),
             'e', 'E' => if (std.mem.startsWith(u8, self.source[start + 1 ..], "'")) {
@@ -818,6 +831,10 @@ pub const Tokenizer = struct {
     }
 
     // --- Private scanning methods ---
+
+    fn beginsComment(text: []const u8) bool {
+        return std.mem.startsWith(u8, text, "/*");
+    }
 
     fn singleChar(self: *Tokenizer, token_type: TokenType) Token {
         const start = self.pos;
@@ -1777,7 +1794,7 @@ test "isKeyword" {
 }
 
 test "invalid character" {
-    var tokenizer = Tokenizer.init("@");
+    var tokenizer = Tokenizer.init("`");
     const tok = tokenizer.next();
     try std.testing.expectEqual(TokenType.invalid, tok.type);
 }
