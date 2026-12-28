@@ -153,6 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Joins use indexes.** The posts of one user, `users u JOIN posts p ON p.user_id = u.id WHERE u.id = 5`, took 0.09
   seconds with 100,000 posts, and take 0.001 now. It works for each table of a longer join, and for
   `ORDER BY p.created_at DESC LIMIT 20` with a table that is joined to `p`, which took 0.26 seconds.
+- **A subquery that reads no column of the query around it runs once**, and not for each row. `SELECT count(*) FROM
+  users WHERE id IN (SELECT user_id FROM posts WHERE score = 7)` read 100,000 posts for each of 10,000 users. It
+  takes 0.1 seconds now. An index finds the rows that the subquery lists. `= ANY (SELECT ...)`, `NOT IN`, EXISTS,
+  a subquery that stands for a value, and those in the conditions of policies run once too.
 - Row security does not keep a query from its indexes any more. Only `column = value` alone used one there.
 
 ### Fixed

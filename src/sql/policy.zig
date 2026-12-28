@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
+const query_once = @import("query_once.zig");
 const rewrite = @import("rewrite.zig");
 
 const Database = engine.Database;
@@ -139,6 +140,8 @@ pub const PolicyOp = struct {
     /// The columns without the name of the table: a policy names the table itself, and not the
     /// alias that it has in the statement.
     names: []const []const u8 = &.{},
+    /// The answers of the queries in `predicate`.
+    results: *query_once.Results,
 
     /// The caller calls `destroy` on the result, after the last row.
     pub fn create(
@@ -146,8 +149,13 @@ pub const PolicyOp = struct {
         input: RowIterator,
         scan: PlanNode.Scan,
     ) EngineError!*PolicyOp {
-        const op = try db.allocator.create(PolicyOp);
-        op.* = .{ .db = db, .input = input, .arena = .init(db.allocator) };
+        const gpa = db.allocator;
+        const results: *query_once.Results = try .create(gpa, null);
+        const op = gpa.create(PolicyOp) catch |err| {
+            results.destroy();
+            return err;
+        };
+        op.* = .{ .db = db, .input = input, .arena = .init(gpa), .results = results };
         errdefer op.destroy();
         op.predicate = (try condition(db, &op.arena, scan.table, .select, .existing)).?;
         if (scan.command) |command| {
@@ -165,6 +173,7 @@ pub const PolicyOp = struct {
 
     pub fn destroy(self: *PolicyOp) void {
         const gpa = self.db.allocator;
+        self.results.destroy();
         self.arena.deinit();
         gpa.destroy(self);
     }
@@ -188,6 +197,7 @@ pub const PolicyOp = struct {
             .columns = self.names,
             .values = row.values,
             .allocator = Allocator.failing,
+            .outer = &self.results.scope,
         };
         const gpa = db.allocator;
         const catalog = &db.catalog;

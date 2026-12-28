@@ -789,6 +789,10 @@ SELECT username, ARRAY(SELECT title FROM posts WHERE user_id = users.id ORDER BY
 A subquery that stands for a value has one column and at most one row. More rows are an error
 (`CardinalityViolation`, SQLSTATE 21000), and no row is NULL.
 
+A subquery that reads no column of the query around it runs once, as in PostgreSQL, also if it calls `random()` or
+`nextval()`. One that reads a column, such as `users.id` above, runs for each row, so an index on what it compares
+with that column makes it much faster.
+
 ### Common Table Expressions (CTEs)
 
 ```text
@@ -1932,8 +1936,9 @@ An index finds the rows for these conditions, in WHERE of a SELECT, an UPDATE an
 - `<`, `<=`, `>`, `>=` and `BETWEEN`, also of rows: `(created_at, id) < ('2024-05-01', 17)`
 - `column LIKE 'abc%'`, with a text at the beginning of the pattern
 
-A value is a constant, a parameter, or a column of the query around a subquery: `WHERE p.user_id = u.id`. An index
-of several columns finds the rows for its first column, or for its first columns with `AND` between them. All but
+A value is a constant, a parameter, or a column of the query around a subquery: `WHERE p.user_id = u.id`. It can be
+a subquery too, and so can the list of IN, if it does not read the table: `user_id IN (SELECT id FROM banned)`. An
+index of several columns finds the rows for its first column, or for its first columns with `AND` between them. All but
 the last of these need values, and the last one can have a range: `user_id = 5 AND created_at > '2024-05-01'` for
 an index on `(user_id, created_at)`.
 

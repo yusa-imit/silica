@@ -92,7 +92,7 @@ pub const ChangedRows = struct {
         errdefer if (self.join) |*join| join.close();
         const condition = target.onTable(self.predicate);
         const name = if (condition == null) "" else source.plan.filter.input.scan.name();
-        try self.scan.initFor(db, &target.table, name, condition);
+        try self.scan.initFor(db, &target.table, name, condition, target.scope);
     }
 
     pub fn deinit(self: *ChangedRows) void {
@@ -212,6 +212,7 @@ pub const TargetScanOp = struct {
         db: *Database,
         plan: PlanNode.Scan,
         condition: ?*const Expr,
+        outer: ?*const Row,
     ) EngineError!*TargetScanOp {
         const gpa = db.allocator;
         const self = try gpa.create(TargetScanOp);
@@ -235,7 +236,7 @@ pub const TargetScanOp = struct {
         names[table.columns.len] =
             try executor.qualifiedName(arena, plan.name(), key);
         self.names = names;
-        try self.scan.initFor(db, &self.table, plan.name(), condition);
+        try self.scan.initFor(db, &self.table, plan.name(), condition, outer);
         return self;
     }
 
