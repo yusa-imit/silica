@@ -34,6 +34,7 @@ const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
+const query_once = @import("query_once.zig");
 const json = @import("json.zig");
 const json_function = @import("json_function.zig");
 const numeric_math = @import("numeric.zig");
@@ -369,6 +370,10 @@ pub const Row = struct {
     outer: ?*const Row = null,
     /// The WITH queries that the queries of an expression can read. See `commonTables`.
     common: ?*const CommonTable = null,
+    /// See `query_once.zig`.
+    results: ?*query_once.Results = null,
+    /// Is set when a query below this row reads one above it that is of the same query as this.
+    is_read: ?*bool = null,
     /// Whether the row belongs to the operator that gives it, which only keeps it until the next
     /// one. Then its reader frees nothing.
     is_lent: bool = false,
@@ -390,8 +395,13 @@ pub const Row = struct {
     /// The value that a name in an expression means, see `findColumn`. The row keeps the value.
     pub fn get(self: *const Row, name: ast.Name) ?Value {
         var next: ?*const Row = self;
+        var is_read: ?*bool = null;
         while (next) |row| : (next = row.outer) {
+            // The rows above `results` stay the same as long as these are there.
+            if (row.results != null) is_read = null;
+            if (row.is_read) |flag| is_read = flag;
             const index = findColumn(row.columns, name) orelse continue;
+            if (is_read) |flag| flag.* = true;
             // A row from before ALTER TABLE ADD COLUMN is shorter.
             return if (index < row.values.len) row.values[index] else .null_value;
         }
@@ -401,6 +411,12 @@ pub const Row = struct {
     /// The value of a column by its name without a table.
     pub fn getColumn(self: *const Row, name: []const u8) ?Value {
         return self.get(.{ .name = name });
+    }
+
+    /// What IN compares with a value of so many columns. The row keeps it.
+    pub fn asValue(self: *const Row, width: usize) error{TypeError}!Value {
+        if (self.values.len == 1) return self.values[0];
+        return if (self.values.len == width) .{ .array = self.values } else error.TypeError;
     }
 
     /// Create a deep copy of this row.
@@ -1039,7 +1055,7 @@ pub const Operand = struct {
     }
 
     /// The value for a comparison with `other`. The caller frees it.
-    fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
+    pub fn valueBeside(operand: Operand, gpa: Allocator, other: Value) EvalError!Value {
         if (operand.isUntyped() and other != .null_value) {
             const target: cast.Target = .ofValue(other);
             return cast.cast(gpa, operand.value, target, .assignment);
@@ -1272,6 +1288,17 @@ noinline fn evalQuantified(
     const value = try evalExpr(io, allocator, quantified.expr, row, catalog);
     defer value.free(allocator);
     const operand: Operand = .{ .value = value, .expr = quantified.expr };
+    // `= ANY (SELECT ...)` is IN, and `<> ALL (SELECT ...)` is NOT IN.
+    if (quantified.array.* == .array_subquery) {
+        const evaluator: *const SubqueryEvaluator = try .of(catalog);
+        const query = quantified.array.array_subquery;
+        if (quantifier == .any and quantified.op == .equal) {
+            return truthValue(try evaluator.evalContains(allocator, query, row, operand));
+        }
+        if (quantifier == .all and quantified.op == .not_equal) {
+            return truthValue(truthNot(try evaluator.evalContains(allocator, query, row, operand)));
+        }
+    }
 
     var array = try evalExpr(io, allocator, quantified.array, row, catalog);
     defer array.free(allocator);
@@ -4794,7 +4821,7 @@ pub const JoinOp = struct {
 };
 
 /// Values that are equal have the same hash, also if one is an integer and the other a real number.
-fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
+pub fn hashValue(hasher: *std.hash.Wyhash, value: Value) void {
     switch (value) {
         .integer, .real, .numeric => {
             const number = value.toReal().?;

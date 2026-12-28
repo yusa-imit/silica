@@ -27,6 +27,7 @@ const executor = @import("executor.zig");
 const merge_mod = @import("merge.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
+const query_once = @import("query_once.zig");
 const sequence = @import("sequence.zig");
 const trigger = @import("trigger.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
@@ -61,6 +62,7 @@ pub fn execute(
     const ops = try db.allocator.create(OperatorChain);
     ops.* = .{};
     defer ops.deinit(db.allocator);
+    if (query_once.hasQueries(LogicalPlan, plan)) try db.keepResults(ops);
     var statement: Statement = .{ .db = db, .arena = arena, .ops = ops };
     defer statement.deinit();
     return statement.run(plan);

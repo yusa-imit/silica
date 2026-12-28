@@ -307,7 +307,7 @@ test "UPDATE and DELETE by key read no other row" {
     const five: ast.Expr = .{ .integer_literal = 5 };
     const condition: ast.Expr = .{ .binary_op = .{ .op = .equal, .left = &id, .right = &five } };
     var scan: Database.RowScan = undefined;
-    try scan.initFor(db, &table, "t", &condition);
+    try scan.initFor(db, &table, "t", &condition, null);
     defer scan.deinit();
     const stored = (try scan.next()).?;
     try std.testing.expectEqual(5, stored.values[0].integer);

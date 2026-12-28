@@ -390,6 +390,10 @@ const Indexed = struct {
             },
             .in_list => |list| {
                 if (list.negated or !self.is(condition, list.expr)) return false;
+                if (list.list.len == 1 and list.list[0].* == .subquery) {
+                    const found = try condition.listOf(list.list[0].subquery) orelse return false;
+                    return self.addAll(condition, found, values);
+                }
                 for (list.list) |item| {
                     if (!try self.addValue(condition, item, values)) return false;
                 }
@@ -397,6 +401,11 @@ const Indexed = struct {
             },
             .any => |any| {
                 if (any.op != .equal or !self.is(condition, any.expr)) return false;
+                if (any.array.* == .array_subquery) {
+                    const query = any.array.array_subquery;
+                    const found = try condition.listOf(query) orelse return false;
+                    return self.addAll(condition, found, values);
+                }
                 const array = try condition.valueOfConstant(any.array) orelse return false;
                 const elements = switch (array) {
                     .null_value => return true,
@@ -405,11 +414,7 @@ const Indexed = struct {
                     .text => |text| cast.parseArray(arena, text, self.type) catch return false,
                     else => return false,
                 };
-                for (elements) |element| {
-                    if (element == .null_value) continue;
-                    try values.append(arena, valueToFind(self.type, element) orelse return false);
-                }
-                return true;
+                return self.addAll(condition, elements, values);
             },
             .is_null => |test_of| {
                 if (test_of.negated or !self.is(condition, test_of.expr)) return false;
@@ -418,6 +423,17 @@ const Indexed = struct {
             },
             else => return false,
         }
+    }
+
+    fn addAll(
+        self: *const Indexed,
+        condition: *const Condition,
+        listed: []const Value,
+        values: *std.ArrayList(Value),
+    ) EngineError!bool {
+        const found = try self.valuesOf(condition.arena.allocator(), listed) orelse return false;
+        try values.appendSlice(condition.arena.allocator(), found);
+        return true;
     }
 
     /// Nothing is equal to NULL.

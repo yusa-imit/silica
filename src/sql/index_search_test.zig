@@ -55,7 +55,8 @@ const conditions = [_]struct { []const u8, enum { index, table } }{
     .{ "lower(name) > 'name 995'", .index },
     .{ "lower(name) LIKE 'name 99%'", .index },
     .{ "id % 10 = 3 AND n > 98", .index },
-    .{ "id > (SELECT 1990)", .table },
+    .{ "id > (SELECT 1990)", .index },
+    .{ "id > (SELECT 10)", .table },
 };
 
 test "a condition gives the same rows with and without an index" {

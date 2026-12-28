@@ -43,6 +43,8 @@ pub const Condition = struct {
     outer: ?*const Row = null,
     /// What else the rows have to have in some columns.
     listed: []const ListedColumn = &.{},
+    /// Whether the queries behind IN may run to have their rows looked for.
+    runs_lists: bool = false,
 
     pub const ListedColumn = struct { place: u16, values: []const Value };
 
@@ -117,7 +119,12 @@ pub const Condition = struct {
 
     /// The value of an expression that is the same for all rows, or null.
     pub fn valueOfConstant(self: *const Condition, expr: *const Expr) EngineError!?Value {
-        if (literalValue(rewrite.bare(expr))) |value| return value;
+        const inner = rewrite.bare(expr);
+        if (literalValue(inner)) |value| return value;
+        if (inner.* == .subquery) {
+            const row = try self.unknownRow(inner.subquery) orelse return null;
+            return self.db.valueOnce(inner.subquery, &row);
+        }
         if (rewrite.any(NeedsRow{ .condition = self }, *const Expr, expr)) return null;
         if (try stability.changing(self.db, expr, .in_statement) != null) return null;
         const gpa = self.arena.allocator();
@@ -125,6 +132,46 @@ pub const Condition = struct {
         // An error belongs to the rows, and there may be none.
         return self.db.valueOf(gpa, expr, self.outer orelse &none) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    }
+
+    /// The rows of the query that a column has to be IN, or null if they are not the same for all
+    /// rows of the table. They stay as long as the operators around the table.
+    pub fn listOf(self: *const Condition, query: *const ast.SelectStmt) EngineError!?[]const Value {
+        if (!self.runs_lists) return null;
+        const row = try self.unknownRow(query) orelse return null;
+        const list = try self.db.listOnce(query, &row) orelse return null;
+        return list.values.items;
+    }
+
+    /// Whether a column has to be IN the rows of a query.
+    pub fn hasLists(self: *const Condition) bool {
+        for (self.parts) |part| switch (part.*) {
+            .in_list => |list| {
+                const is_query = list.list.len == 1 and list.list[0].* == .subquery;
+                if (is_query and !list.negated) return true;
+            },
+            .any => |any| if (any.op == .equal and any.array.* == .array_subquery) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// A row of the table for a query that may not need it. A query that reads it has no answer
+    /// yet. Null if this one does for sure.
+    fn unknownRow(self: *const Condition, query: *const ast.SelectStmt) EngineError!?Row {
+        const outer = self.outer orelse return null;
+        const reads_table = ReadsTable{ .name = self.name };
+        if (rewrite.any(reads_table, *const ast.SelectStmt, query)) return null;
+        const expr: Expr = .{ .subquery = query };
+        if (try stability.changing(self.db, &expr, .in_statement) != null) return null;
+        const gpa = self.arena.allocator();
+        const names = try gpa.alloc([]const u8, self.table.columns.len);
+        const values = try gpa.alloc(Value, names.len);
+        @memset(values, .null_value);
+        for (names, self.table.columns) |*name, *column| {
+            name.* = try executor.qualifiedName(gpa, self.name, column.name);
+        }
+        return .{ .columns = names, .values = values, .allocator = gpa, .outer = outer };
     }
 
     /// The index that lists what the condition wants to be in the values.
@@ -285,6 +332,19 @@ const NeedsRow = struct {
 
     pub fn holdsForQuery(_: NeedsRow, _: *const ast.SelectStmt) bool {
         return true;
+    }
+};
+
+/// Whether a query names a column with the name of a table around it.
+const ReadsTable = struct {
+    name: []const u8,
+
+    pub const enters_queries = true;
+
+    pub fn holds(self: ReadsTable, expr: *const Expr) ?bool {
+        if (expr.* != .column_ref) return null;
+        const prefix = expr.column_ref.prefix orelse return null;
+        return if (std.mem.eql(u8, prefix, self.name)) true else null;
     }
 };
 
