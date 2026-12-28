@@ -830,6 +830,7 @@ const Typing = struct {
                 try self.mergeRows(&merge);
                 return null;
             },
+            .call => |*call| return self.outputsOf(call),
             .explain => |explain| {
                 _ = try self.statement(explain.stmt.*);
                 return try self.textColumns(&.{"QUERY PLAN"});
@@ -844,6 +845,22 @@ const Typing = struct {
             },
             else => return null,
         }
+    }
+
+    /// The columns that a procedure gives, or null if it gives none.
+    fn outputsOf(self: *Typing, call: *const ast.CallStmt) Error!?[]const Column {
+        const own = self.source.catalog;
+        const procedure = own.getFunction(call.name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const parameters = procedure.arguments();
+        const count = @min(call.args.len, parameters.len);
+        for (call.args[0..count], parameters[0..count]) |arg, *parameter| {
+            _ = try self.typeOf(arg, &self.outer);
+            self.giveParameter(arg, parameter.type);
+        }
+        const arena = self.arena.allocator();
+        return function_rows.columnsOf(own, arena, procedure) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else null;
     }
 
     fn textColumns(self: *Typing, names: []const []const u8) Error![]const Column {

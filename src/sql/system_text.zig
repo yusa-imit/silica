@@ -415,12 +415,24 @@ pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Err
     try out.print(" {s};", .{std.mem.trim(u8, info.sql[start..end], " \t\r\n")});
 }
 
+/// Which parameters to write.
+const ParameterKind = enum {
+    /// The columns of RETURNS TABLE.
+    table,
+    others,
+    /// All of them, and IN before those that have it.
+    of_procedure,
+};
+
+pub fn kindOf(function: *const StoredFunction) ParameterKind {
+    return if (function.is_procedure) .of_procedure else .others;
+}
+
 pub fn writeParameters(
     out: *Writer,
     snapshot: *const Snapshot,
     parameters: []const stored_function.Parameter,
-    /// Whether it writes the columns of TABLE, or all others.
-    kind: enum { table, others },
+    kind: ParameterKind,
 ) Writer.Error!void {
     var is_first = true;
     for (parameters) |*parameter| {
@@ -428,7 +440,8 @@ pub fn writeParameters(
         if (!is_first) try out.writeAll(", ");
         is_first = false;
         try out.writeAll(switch (parameter.mode) {
-            .in, .table => "",
+            .in => if (kind == .of_procedure) "IN " else "",
+            .table => "",
             .out => "OUT ",
             .inout => "INOUT ",
             .variadic => "VARIADIC ",
@@ -467,12 +480,19 @@ pub fn writeFunction(
     snapshot: *const Snapshot,
     function: *const StoredFunction,
 ) Writer.Error!void {
-    try out.writeAll("CREATE OR REPLACE FUNCTION public.");
+    const word, const quote = if (function.is_procedure)
+        .{ "PROCEDURE", "$procedure$" }
+    else
+        .{ "FUNCTION", "$function$" };
+    try out.print("CREATE OR REPLACE {s} public.", .{word});
     try writeName(out, function.name);
     try out.writeAll("(");
-    try writeParameters(out, snapshot, function.declared, .others);
-    try out.writeAll(")\n RETURNS ");
-    try writeResult(out, snapshot, function);
+    try writeParameters(out, snapshot, function.declared, kindOf(function));
+    try out.writeAll(")");
+    if (!function.is_procedure) {
+        try out.writeAll("\n RETURNS ");
+        try writeResult(out, snapshot, function);
+    }
     try out.print("\n LANGUAGE {s}\n", .{function.language_name});
     const volatility = switch (function.volatility) {
         .vol => "",
@@ -481,7 +501,7 @@ pub fn writeFunction(
     };
     const strict = if (function.is_strict) " STRICT" else "";
     if (volatility.len + strict.len > 0) try out.print("{s}{s}\n", .{ volatility, strict });
-    try out.print("AS $function${s}$function$\n", .{function.body});
+    try out.print("AS {s}{s}{s}\n", .{ quote, function.body, quote });
 }
 
 /// The statement that makes a trigger.

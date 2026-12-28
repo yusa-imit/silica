@@ -21,6 +21,7 @@ const Domain = domain_mod.Domain;
 const engine = @import("engine.zig");
 const rewrite = @import("rewrite.zig");
 const stored_function = @import("stored_function.zig");
+const StoredFunction = stored_function.StoredFunction;
 const stored_text = @import("stored_text.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
 const tokenizer = @import("tokenizer.zig");
@@ -884,26 +885,16 @@ pub const Dump = struct {
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
         const function = try self.db.catalog.getFunction(name);
-        try self.out.writeAll("CREATE FUNCTION ");
+        const word = if (function.is_procedure) "PROCEDURE" else "FUNCTION";
+        try self.out.print("CREATE {s} ", .{word});
         try self.writeName(name);
         var count = function.declared.len;
         while (count > 0 and function.declared[count - 1].mode == .table) count -= 1;
         try self.writeParameters("(", function.declared[0..count]);
-        try self.out.writeAll(" RETURNS ");
-        if (count < function.declared.len) {
-            try self.writeParameters("TABLE (", function.declared[count..]);
-        } else {
-            if (function.result.is_set) try self.out.writeAll("SETOF ");
-            switch (function.result.kind) {
-                .value => |target| try writeType(self.out, target),
-                .row => |table| try self.writeName(table),
-                .record, .trigger => |_, tag| try self.out.writeAll(@tagName(tag)),
-                .nothing => try self.out.writeAll("void"),
-            }
-        }
+        if (!function.is_procedure) try self.writeReturns(function, function.declared[count..]);
         try self.out.writeAll(" LANGUAGE ");
         try self.writeName(function.language_name);
-        try self.out.writeAll(switch (function.volatility) {
+        if (!function.is_procedure) try self.out.writeAll(switch (function.volatility) {
             .immutable => " IMMUTABLE",
             .stable => " STABLE",
             .vol => " VOLATILE",
@@ -913,6 +904,22 @@ pub const Dump = struct {
         // The names in the text of another language are not those of a statement.
         const is_sql = function.language == .sql;
         try self.writeText(if (is_sql) try self.withQuotes(function.body) else function.body);
+    }
+
+    fn writeReturns(
+        self: *Dump,
+        function: *const StoredFunction,
+        columns: []const stored_function.Parameter,
+    ) !void {
+        try self.out.writeAll(" RETURNS ");
+        if (columns.len > 0) return self.writeParameters("TABLE (", columns);
+        if (function.result.is_set) try self.out.writeAll("SETOF ");
+        switch (function.result.kind) {
+            .value => |target| try writeType(self.out, target),
+            .row => |table| try self.writeName(table),
+            .record, .trigger => |_, tag| try self.out.writeAll(@tagName(tag)),
+            .nothing => try self.out.writeAll("void"),
+        }
     }
 
     fn writeParameters(

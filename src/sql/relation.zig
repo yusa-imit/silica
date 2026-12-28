@@ -446,21 +446,15 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
         .schema => return if (!std.mem.eql(u8, name, "public")) {
             return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
         },
-        .function, .type, .domain => {
+        .function, .procedure, .routine => return routine.checkOwned(db, stmt),
+        .type, .domain => {
             const is_there = switch (stmt.kind) {
-                .function => db.catalog.functionExists(name),
                 .domain => db.catalog.domainExists(name),
                 else => db.catalog.enumTypeExists(name),
             } catch |err| return Database.catalogError(err);
             if (is_there or stmt.if_exists) return;
-            const code = if (stmt.kind == .function) "42883" else "42704";
-            return db.failAs(
-                code,
-                EngineError.TableNotFound,
-                name,
-                "{s} \"{s}\" does not exist",
-                .{ if (stmt.kind == .function) "function" else "type", name },
-            );
+            const err = EngineError.TableNotFound;
+            return db.failAs("42704", err, name, "type \"{s}\" does not exist", .{name});
         },
     };
     const found = try kindOf(db, name);

@@ -143,3 +143,11 @@ test "functions in PL/pgSQL that give rows" {
 test "functions that give rows in all places" {
     try expectAnswers("set_function_places");
 }
+
+test "procedures" {
+    try expectAnswers("procedure");
+}
+
+test "procedures that end the transaction" {
+    try expectAnswers("procedure_commit");
+}

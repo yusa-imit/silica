@@ -872,6 +872,7 @@ const Rows = struct {
         const modes = try self.arena.alloc([]const u8, info.declared.len);
         var has_names = false;
         var has_modes = false;
+        var default_count: usize = 0;
         for (all_types, names, modes, info.declared) |*number, *name, *mode, *parameter| {
             number.* = self.snapshot.typeNumber(parameter.type);
             name.* = parameter.name;
@@ -884,6 +885,7 @@ const Rows = struct {
             };
             if (parameter.name.len > 0) has_names = true;
             if (parameter.mode != .in) has_modes = true;
+            if (parameter.default_sql.len > 0) default_count += 1;
         }
         const has_rows = info.result.is_set;
         try self.add(.pg_proc, .{
@@ -894,7 +896,7 @@ const Rows = struct {
             .prolang = @as(u32, if (info.language == .plpgsql) plpgsql_language else sql_language),
             .procost = 100.0,
             .prorows = @as(f64, if (has_rows) 1000 else 0),
-            .prokind = "f",
+            .prokind = if (info.is_procedure) "p" else "f",
             .proisstrict = info.is_strict,
             .proretset = has_rows,
             .provolatile = switch (info.volatility) {
@@ -904,7 +906,7 @@ const Rows = struct {
             },
             .proparallel = "u",
             .pronargs = types.len,
-            .pronargdefaults = types.len - info.requiredCount(),
+            .pronargdefaults = default_count,
             .prorettype = switch (info.result.kind) {
                 .value => |target| self.snapshot.typeNumber(target),
                 .row => |table| if (self.snapshot.findRelation(table)) |relation|

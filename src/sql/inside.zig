@@ -45,6 +45,8 @@ pub fn read(
         const text = "a function cannot change rows where it is called here";
         return db.refuse("0A000", "", text, .{});
     }
+    // SET TRANSACTION READ ONLY can stand before it.
+    if (stmt != .select) try db.checkNotReadOnly();
     // The statement around this one still reads its tables.
     const outer_schemas = db.schema_arena;
     db.schema_arena = .init(db.allocator);

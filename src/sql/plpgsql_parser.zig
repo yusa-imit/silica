@@ -35,6 +35,7 @@ pub const Source = struct {
     pub const Returns = struct {
         /// Any number of rows, and not one.
         is_set: bool = false,
+        is_procedure: bool = false,
         value: enum {
             /// RETURN has it.
             one,
@@ -607,15 +608,15 @@ pub const Reader = struct {
     const Read = *const fn (*Reader) Error!tree.Action;
 
     const readers = [_]struct { []const u8, Read }{
-        .{ "if", readIf },                  .{ "case", readCase },
-        .{ "exit", readExit },              .{ "continue", readContinue },
-        .{ "return", readReturn },          .{ "raise", readRaise },
-        .{ "perform", readPerform },        .{ "execute", readExecute },
-        .{ "get", readDiagnostics },        .{ "assert", readAssert },
-        .{ "null", readNothing },           .{ "open", refuseCursor },
-        .{ "fetch", refuseCursor },         .{ "move", refuseCursor },
-        .{ "close", refuseCursor },         .{ "commit", refuseTransaction },
-        .{ "rollback", refuseTransaction },
+        .{ "if", readIf },           .{ "case", readCase },
+        .{ "exit", readExit },       .{ "continue", readContinue },
+        .{ "return", readReturn },   .{ "raise", readRaise },
+        .{ "perform", readPerform }, .{ "execute", readExecute },
+        .{ "get", readDiagnostics }, .{ "assert", readAssert },
+        .{ "null", readNothing },    .{ "open", refuseCursor },
+        .{ "fetch", refuseCursor },  .{ "move", refuseCursor },
+        .{ "close", refuseCursor },  .{ "call", readCall },
+        .{ "commit", readCommit },   .{ "rollback", readRollback },
     };
 
     fn readAction(self: *Reader, label: []const u8) Error!tree.Action {
@@ -820,6 +821,10 @@ pub const Reader = struct {
             return self.sql.refuse(start, "42601", text, .{});
         }
         if (has_no_value) {
+            if (returns.is_procedure) {
+                const text = "RETURN cannot have a parameter in a procedure";
+                return self.sql.refuse(start, "42601", text, .{});
+            }
             const kind: []const u8 = if (returns.is_set)
                 "returning set"
             else if (returns.value == .nothing)
@@ -910,10 +915,27 @@ pub const Reader = struct {
         return self.sql.refuse(self.sql.peek(), "0A000", "cursors are not supported yet", .{});
     }
 
-    fn refuseTransaction(self: *Reader) Error!tree.Action {
+    fn readCall(self: *Reader) Error!tree.Action {
         self.sql.pos -= 1;
-        const text = "invalid transaction termination";
-        return self.sql.refuse(self.sql.peek(), "2D000", text, .{});
+        return .{ .call = try self.readSql(null) };
+    }
+
+    fn readCommit(self: *Reader) Error!tree.Action {
+        return self.readFinish(true);
+    }
+
+    fn readRollback(self: *Reader) Error!tree.Action {
+        return self.readFinish(false);
+    }
+
+    fn readFinish(self: *Reader, is_commit: bool) Error!tree.Action {
+        var is_chained = false;
+        if (self.sql.match(.kw_and)) {
+            is_chained = !self.sql.matchWord("no");
+            try self.sql.expectWord("chain");
+        }
+        try self.endStatement();
+        return .{ .finish = .{ .is_commit = is_commit, .is_chained = is_chained } };
     }
 
     // ── Loops ──

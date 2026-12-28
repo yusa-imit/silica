@@ -37,6 +37,8 @@ pub const StoredFunction = struct {
     volatility: ast.FunctionVolatility = .vol,
     /// The result is NULL if an argument is, without a call.
     is_strict: bool = false,
+    /// Whether CREATE PROCEDURE has made it, so that only CALL runs it.
+    is_procedure: bool = false,
     /// Whether the body runs statement after statement. Otherwise it is a query in SQL that can run
     /// like a subquery.
     has_statements: bool = false,
@@ -51,9 +53,14 @@ pub const StoredFunction = struct {
         return self.outputs.len > 0 and self.outputs[0].mode == .table;
     }
 
+    /// The parameters that have an argument in a call: in CALL also those that are only OUT.
+    pub fn arguments(self: *const StoredFunction) []const Parameter {
+        return if (self.is_procedure) self.declared else self.parameters;
+    }
+
     pub fn isVariadic(self: *const StoredFunction) bool {
-        const count = self.parameters.len;
-        return count > 0 and self.parameters[count - 1].mode == .variadic;
+        const parameters = self.arguments();
+        return parameters.len > 0 and parameters[parameters.len - 1].mode == .variadic;
     }
 
     /// Whether a call can change rows, and sees what the statement around it has done so far.
@@ -63,8 +70,9 @@ pub const StoredFunction = struct {
 
     /// How many arguments a call has to have at least.
     pub fn requiredCount(self: *const StoredFunction) usize {
-        var count = self.parameters.len;
-        while (count > 0 and self.parameters[count - 1].default_sql.len > 0) count -= 1;
+        const parameters = self.arguments();
+        var count = parameters.len;
+        while (count > 0 and parameters[count - 1].default_sql.len > 0) count -= 1;
         return count;
     }
 };
@@ -115,7 +123,8 @@ const version_now = 1;
 const Flags = packed struct(u8) {
     volatility: enum(u2) { immutable, stable, vol },
     is_strict: bool,
-    _: u5 = 0,
+    is_procedure: bool,
+    _: u4 = 0,
 };
 
 /// The kinds of `Result`, as a record has them.
@@ -150,6 +159,7 @@ fn writeRecord(
             inline else => |volatility| @field(Volatility, @tagName(volatility)),
         },
         .is_strict = stmt.is_strict,
+        .is_procedure = stmt.is_procedure,
     };
     try out.writeAll(&.{ version_now, @bitCast(flags) });
     try writeText(out, stmt.language);
@@ -237,6 +247,7 @@ pub fn ofStatement(
         .body = stmt.body,
         .volatility = stmt.volatility,
         .is_strict = stmt.is_strict,
+        .is_procedure = stmt.is_procedure,
     };
     try finish(arena, function);
     return function;
@@ -304,6 +315,7 @@ const Reader = struct {
                 .vol => .vol,
             },
             .is_strict = flags.is_strict,
+            .is_procedure = flags.is_procedure,
         };
     }
 
