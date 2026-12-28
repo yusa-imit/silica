@@ -15,6 +15,7 @@ const ast = @import("ast.zig");
 const planner_mod = @import("planner.zig");
 const cost_mod = @import("cost.zig");
 const catalog_mod = @import("catalog.zig");
+const push_down = @import("push_down.zig");
 const rewrite = @import("rewrite.zig");
 
 const PlanNode = planner_mod.PlanNode;
@@ -322,7 +323,7 @@ pub const Optimizer = struct {
         return switch (node.*) {
             .filter => |f| self.optimizeFilter(f),
             .project => |p| self.optimizeProject(p),
-            .join => |j| self.optimizeJoin(j),
+            .join => self.optimizeJoins(node, null),
             .sort => |s| self.optimizeSort(s),
             .aggregate => |a| self.optimizeAggregate(a),
             .limit => |l| self.optimizeLimit(l),
@@ -356,69 +357,12 @@ pub const Optimizer = struct {
     // ── Filter Optimization ──────────────────────
 
     fn optimizeFilter(self: *Optimizer, filter: PlanNode.Filter) !*const PlanNode {
-        // First optimize the input
-        const opt_input = try self.optimizeNode(filter.input);
-
-        // Try constant folding on the predicate
-        if (self.isAlwaysTrue(filter.predicate)) {
-            // Filter is always true — eliminate it
-            return opt_input;
-        }
-
-        // Try predicate pushdown: if input is a join, push filter into one side
-        switch (opt_input.*) {
-            .join => |j| {
-                return self.pushFilterIntoJoin(filter.predicate, j);
-            },
-            else => {},
-        }
-
-        // Return optimized filter
+        if (self.isAlwaysTrue(filter.predicate)) return self.optimizeNode(filter.input);
+        if (filter.input.* == .join) return self.optimizeJoins(filter.input, filter.predicate);
         return self.createNode(.{ .filter = .{
-            .input = opt_input,
+            .input = try self.optimizeNode(filter.input),
             .predicate = filter.predicate,
         } });
-    }
-
-    fn pushFilterIntoJoin(
-        self: *Optimizer,
-        predicate: *const ast.Expr,
-        join: PlanNode.Join,
-    ) !*const PlanNode {
-        // The rows of a side that gets NULLs from the join (the right side of a LEFT JOIN) have to
-        // go into the join, whatever WHERE says about them.
-        const can_push_left = join.join_type == .inner or join.join_type == .cross or
-            join.join_type == .left;
-        const can_push_right = join.join_type == .inner or join.join_type == .cross or
-            join.join_type == .right;
-        var pushed = join;
-        if (can_push_left and exprReadsOnly(predicate, join.left)) {
-            pushed.left = try self.createNode(.{ .filter = .{
-                .input = join.left,
-                .predicate = predicate,
-            } });
-            return self.createNode(.{ .join = pushed });
-        }
-        if (can_push_right and exprReadsOnly(predicate, join.right)) {
-            pushed.right = try self.createNode(.{ .filter = .{
-                .input = join.right,
-                .predicate = predicate,
-            } });
-            return self.createNode(.{ .join = pushed });
-        }
-
-        // Keep the filter above the join
-        const opt_join = try self.createNode(.{ .join = join });
-        return self.createNode(.{ .filter = .{
-            .input = opt_join,
-            .predicate = predicate,
-        } });
-    }
-
-    /// Whether the expression needs nothing but the rows of this scan.
-    fn exprReadsOnly(expr: *const ast.Expr, node: *const PlanNode) bool {
-        if (node.* != .scan) return false;
-        return exprUsesOnlyTable(expr, node.scan.alias orelse node.scan.table);
     }
 
     // ── Project Optimization ─────────────────────
@@ -485,9 +429,29 @@ pub const Optimizer = struct {
 
     // ── Join Optimization ──────────────────────
 
+    /// A join and those that it reads, with the condition of WHERE for their rows.
+    fn optimizeJoins(
+        self: *Optimizer,
+        join: *const PlanNode,
+        condition: ?*const ast.Expr,
+    ) !*const PlanNode {
+        const node = try push_down.filterJoin(self.arena, join, condition);
+        return self.optimizePushed(node);
+    }
+
+    /// Below the top one, the conditions of joins are where they belong already.
+    fn optimizePushed(self: *Optimizer, node: *const PlanNode) error{OutOfMemory}!*const PlanNode {
+        if (node.* == .join) return self.optimizeJoin(node.join);
+        if (node.* != .filter or node.filter.input.* != .join) return self.optimizeNode(node);
+        return self.createNode(.{ .filter = .{
+            .input = try self.optimizeJoin(node.filter.input.join),
+            .predicate = node.filter.predicate,
+        } });
+    }
+
     fn optimizeJoin(self: *Optimizer, join: PlanNode.Join) !*const PlanNode {
-        const opt_left = try self.optimizeNode(join.left);
-        const opt_right = try self.optimizeNode(join.right);
+        const opt_left = try self.optimizePushed(join.left);
+        const opt_right = try self.optimizePushed(join.right);
 
         if (join.is_lateral) {
             var lateral = join;
@@ -734,37 +698,6 @@ pub fn isCovered(
     return true;
 }
 
-/// Whether every column in the expression is written as a column of this table. False when in
-/// doubt: a name without a table, a subquery, a function such as random().
-fn exprUsesOnlyTable(expr: *const ast.Expr, table: []const u8) bool {
-    return switch (expr.*) {
-        .integer_literal,
-        .float_literal,
-        .numeric_literal,
-        .string_literal,
-        .blob_literal,
-        .boolean_literal,
-        .null_literal,
-        => true,
-        .column_ref => |name| std.mem.eql(u8, name.prefix orelse return false, table),
-        .binary_op => |op| exprUsesOnlyTable(op.left, table) and exprUsesOnlyTable(op.right, table),
-        .unary_op => |op| exprUsesOnlyTable(op.operand, table),
-        .paren => |inner| exprUsesOnlyTable(inner, table),
-        .function_call => |call| call.args.len > 0 and exprsUseOnlyTable(call.args, table),
-        .between => |b| exprsUseOnlyTable(&.{ b.expr, b.low, b.high }, table),
-        .in_list => |in| exprUsesOnlyTable(in.expr, table) and exprsUseOnlyTable(in.list, table),
-        .is_null => |is| exprUsesOnlyTable(is.expr, table),
-        .like => |like| exprsUseOnlyTable(&.{ like.expr, like.pattern }, table),
-        .cast => |cast| exprUsesOnlyTable(cast.expr, table),
-        else => false,
-    };
-}
-
-fn exprsUseOnlyTable(exprs: []const *const ast.Expr, table: []const u8) bool {
-    for (exprs) |expr| if (!exprUsesOnlyTable(expr, table)) return false;
-    return true;
-}
-
 /// Shallow equality check for constant expressions.
 fn exprsEqual(a: *const ast.Expr, b: *const ast.Expr) bool {
     const a_tag = @as(std.meta.Tag(ast.Expr), a.*);
@@ -918,171 +851,6 @@ test "optimize LIMIT 0 → empty" {
     }
 }
 
-test "optimize predicate pushdown: filter into left side of join" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    // Build: Filter(u.age > 18) → Join(Scan(users AS u), Scan(orders AS o))
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{
-        .table = "users",
-        .alias = "u",
-    } });
-    const right_scan = try arena.create(PlanNode, .{ .scan = .{
-        .table = "orders",
-        .alias = "o",
-    } });
-    const join_on = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .equal,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "id", .prefix = "u" } }),
-        .right = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "user_id", .prefix = "o" } },
-        ),
-    } });
-    const join_node = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-        .on_condition = join_on,
-    } });
-
-    // Filter referencing only the left table (u.age > 18)
-    const filter_pred = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .greater_than,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "age", .prefix = "u" } }),
-        .right = try arena.create(ast.Expr, .{ .integer_literal = 18 }),
-    } });
-    const filter_node = try arena.create(PlanNode, .{ .filter = .{
-        .input = join_node,
-        .predicate = filter_pred,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = filter_node, .plan_type = .select_query });
-
-    // After pushdown: Join(Filter(Scan(users)), Scan(orders))
-    switch (optimized.root.*) {
-        .join => |j| {
-            // Filter should be pushed to left
-            switch (j.left.*) {
-                .filter => |f| {
-                    switch (f.input.*) {
-                        .scan => |s| try testing.expectEqualStrings("users", s.table),
-                        else => return error.InvalidPlan,
-                    }
-                },
-                else => return error.InvalidPlan,
-            }
-            // Right should remain a scan
-            switch (j.right.*) {
-                .scan => |s| try testing.expectEqualStrings("orders", s.table),
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "optimize predicate pushdown: filter into right side of join" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users", .alias = "u" } });
-    const right_scan = try arena.create(
-        PlanNode,
-        .{ .scan = .{ .table = "orders", .alias = "o" } },
-    );
-    const join_node = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-    } });
-
-    // Filter referencing only the right table (o.amount > 100)
-    const filter_pred = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .greater_than,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "amount", .prefix = "o" } }),
-        .right = try arena.create(ast.Expr, .{ .integer_literal = 100 }),
-    } });
-    const filter_node = try arena.create(PlanNode, .{ .filter = .{
-        .input = join_node,
-        .predicate = filter_pred,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = filter_node, .plan_type = .select_query });
-
-    // Filter should be pushed to right
-    switch (optimized.root.*) {
-        .join => |j| {
-            switch (j.left.*) {
-                .scan => {},
-                else => return error.InvalidPlan,
-            }
-            switch (j.right.*) {
-                .filter => |f| {
-                    switch (f.input.*) {
-                        .scan => |s| try testing.expectEqualStrings("orders", s.table),
-                        else => return error.InvalidPlan,
-                    }
-                },
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "optimize keeps filter above join when referencing both sides" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    const left_scan = try arena.create(PlanNode, .{ .scan = .{ .table = "users", .alias = "u" } });
-    const right_scan = try arena.create(
-        PlanNode,
-        .{ .scan = .{ .table = "orders", .alias = "o" } },
-    );
-    const join_node = try arena.create(PlanNode, .{ .join = .{
-        .left = left_scan,
-        .right = right_scan,
-        .join_type = .inner,
-    } });
-
-    // Filter referencing both tables (u.id = o.user_id)
-    const filter_pred = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .equal,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "id", .prefix = "u" } }),
-        .right = try arena.create(
-            ast.Expr,
-            .{ .column_ref = .{ .name = "user_id", .prefix = "o" } },
-        ),
-    } });
-    const filter_node = try arena.create(PlanNode, .{ .filter = .{
-        .input = join_node,
-        .predicate = filter_pred,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = filter_node, .plan_type = .select_query });
-
-    // Filter should stay above join
-    switch (optimized.root.*) {
-        .filter => |f| {
-            switch (f.input.*) {
-                .join => {},
-                else => return error.InvalidPlan,
-            }
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
 test "optimize eliminates 1=1 filter" {
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();
@@ -1151,27 +919,6 @@ test "exprsEqual with different types" {
         &ast.Expr{ .integer_literal = 1 },
         &ast.Expr{ .string_literal = "1" },
     ));
-}
-
-test exprUsesOnlyTable {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    const cases = [_]struct { []const u8, bool }{
-        .{ "a.x = 1", true },
-        .{ "A.x BETWEEN 1 AND a.y + 2", true },
-        .{ "upper(a.p) LIKE 'k%' OR a.x IN (1, a.y)", true },
-        .{ "a.x = b.x", false },
-        .{ "a.x = 1 AND y = 2", false }, // `y` can be a column of another table.
-        .{ "a.x < random()", false },
-        .{ "a.x = (SELECT 1)", false },
-        .{ "a.x IN (1, b.x)", false },
-    };
-    for (cases) |case| {
-        var parser = try parser_mod.Parser.init(testing.allocator, case[0], &arena);
-        defer parser.deinit();
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        try testing.expectEqual(case[1], exprUsesOnlyTable(try parser.parseExpr(0), "a"));
-    }
 }
 
 test "optimize full query with pushdown" {
@@ -1361,60 +1108,6 @@ test "optimize handles multiple stacked filters" {
                 .filter => {},
                 else => return error.InvalidPlan,
             }
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
-test "optimize handles nested joins with filter" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-    var schema = testSchema(testing.allocator);
-    defer schema.deinit();
-
-    // Build: Join(Join(Scan(a), Scan(b)), Scan(c)) with filter on table 'a'
-    const scan_a = try arena.create(PlanNode, .{ .scan = .{ .table = "users", .alias = "a" } });
-    const scan_b = try arena.create(PlanNode, .{ .scan = .{ .table = "orders", .alias = "b" } });
-    const scan_c = try arena.create(PlanNode, .{ .scan = .{ .table = "products", .alias = "c" } });
-
-    const inner_join = try arena.create(PlanNode, .{ .join = .{
-        .left = scan_a,
-        .right = scan_b,
-        .join_type = .inner,
-    } });
-    const outer_join = try arena.create(PlanNode, .{ .join = .{
-        .left = inner_join,
-        .right = scan_c,
-        .join_type = .inner,
-    } });
-
-    // Filter referencing table 'a' (should be pushed all the way down)
-    const filter_pred = try arena.create(ast.Expr, .{ .binary_op = .{
-        .op = .greater_than,
-        .left = try arena.create(ast.Expr, .{ .column_ref = .{ .name = "age", .prefix = "a" } }),
-        .right = try arena.create(ast.Expr, .{ .integer_literal = 25 }),
-    } });
-    const filter_node = try arena.create(PlanNode, .{ .filter = .{
-        .input = outer_join,
-        .predicate = filter_pred,
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = filter_node, .plan_type = .select_query });
-
-    // Filter should be pushed down through nested joins
-    // Current optimizer pushes one level at a time, so it ends up above the outer join
-    // or pushed into the nested join's left side
-    switch (optimized.root.*) {
-        .join => |j_outer| {
-            // Filter was pushed into outer join's left (the nested join)
-            switch (j_outer.left.*) {
-                .join, .filter => {},
-                else => return error.InvalidPlan,
-            }
-        },
-        .filter => {
-            // Filter remained above if it references multiple tables
         },
         else => return error.InvalidPlan,
     }
@@ -1850,42 +1543,6 @@ test "join reordering: FULL JOIN not reordered" {
     }
 }
 
-test "join reordering: complex join tree not reordered" {
-    var arena = ast.AstArena.init(testing.allocator);
-    defer arena.deinit();
-
-    // Create scan JOIN (scan JOIN scan)
-    const scan1 = try arena.create(PlanNode, .{ .scan = .{ .table = "t1" } });
-    const scan2 = try arena.create(PlanNode, .{ .scan = .{ .table = "t2" } });
-    const scan3 = try arena.create(PlanNode, .{ .scan = .{ .table = "t3" } });
-
-    const inner_join = try arena.create(PlanNode, .{ .join = .{
-        .left = scan2,
-        .right = scan3,
-        .join_type = .inner,
-        .on_condition = try arena.create(ast.Expr, .{ .boolean_literal = true }),
-    } });
-
-    const outer_join = try arena.create(PlanNode, .{ .join = .{
-        .left = scan1,
-        .right = inner_join,
-        .join_type = .inner,
-        .on_condition = try arena.create(ast.Expr, .{ .boolean_literal = true }),
-    } });
-
-    var opt = Optimizer.init(&arena);
-    const optimized = try opt.optimize(.{ .root = outer_join, .plan_type = .select_query });
-
-    // Complex join tree should not trigger simple two-table reordering
-    switch (optimized.root.*) {
-        .join => |j| {
-            try testing.expect(j.left.* == .scan);
-            try testing.expect(j.right.* == .join); // right side is still a join
-        },
-        else => return error.InvalidPlan,
-    }
-}
-
 test "join reordering: join with no condition preserved" {
     var arena = ast.AstArena.init(testing.allocator);
     defer arena.deinit();
@@ -1908,7 +1565,7 @@ test "join reordering: join with no condition preserved" {
     // Cross join should be handled correctly
     switch (optimized.root.*) {
         .join => |j| {
-            try testing.expectEqual(j.join_type, .inner);
+            try testing.expectEqual(j.join_type, .cross);
             try testing.expect(j.on_condition == null);
         },
         else => return error.InvalidPlan,

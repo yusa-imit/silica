@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'1'::pg_catalog.int4`. There is no other schema. `CREATE SCHEMA IF NOT EXISTS public` does nothing.
 
 ### Fixed
+- **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
+  table. A join of 50,000 rows with 1,000 took 21 seconds, and takes 0.02 now, as with JOIN ... ON. Each part of
+  WHERE goes to the first table or join that has what it reads, and tables that equal columns tie together are
+  joined first, whatever their order in FROM.
 - **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
   the whole stack, and so did two views that read each other after CREATE OR REPLACE VIEW. A statement can have
   1000 levels now, a query 1000 tables and 1000 parts of UNION, INTERSECT and EXCEPT, and 100 views can read

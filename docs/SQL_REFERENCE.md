@@ -1619,9 +1619,11 @@ other in a circle after CREATE OR REPLACE VIEW.
 1. An index finds the rows of `column = value`, also with AND and OR between several, and those that
    UNIQUE and foreign keys ask for. A GIN index does so for `@>` and `@@`. `<`, `>`, BETWEEN, LIKE,
    ORDER BY and joins read the whole table.
-2. A prepared statement is parsed and planned once.
-3. Each commit waits for the disk, so put many INSERTs into one transaction.
-4. `EXPLAIN` shows the plan, but not which index a scan uses.
+2. A join on equal columns reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. It
+   compares every pair of rows if the condition has no `column = column` for the two tables.
+3. A prepared statement is parsed and planned once.
+4. Each commit waits for the disk, so put many INSERTs into one transaction.
+5. `EXPLAIN` shows the plan, but not which index a scan uses.
 
 ---
 

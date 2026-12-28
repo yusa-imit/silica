@@ -84,6 +84,7 @@ pub const window = @import("sql/window.zig");
 pub const analyzer = @import("sql/analyzer.zig");
 pub const planner = @import("sql/planner.zig");
 pub const optimizer = @import("sql/optimizer.zig");
+pub const push_down = @import("sql/push_down.zig");
 pub const executor = @import("sql/executor.zig");
 pub const engine = @import("sql/engine.zig");
 pub const dump = @import("sql/dump.zig");
