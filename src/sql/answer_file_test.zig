@@ -203,3 +203,7 @@ test "temporary tables" {
 test "tables with the rows of a query" {
     try expectAnswers("table_as");
 }
+
+test "materialized views" {
+    try expectAnswers("materialized_view");
+}

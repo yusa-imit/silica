@@ -55,7 +55,7 @@ fn checkLabel(db: *Database, label: []const u8) EngineError!void {
 /// A table and a view are types of their rows, so a type cannot have the name of one.
 pub fn checkNewName(db: *Database, name: []const u8) EngineError!void {
     const found = try relation.kindOf(db, name);
-    if (found == .table or found == .view or try exists(db, name)) return nameTaken(db, name);
+    if (relation.hasRowType(found) or try exists(db, name)) return nameTaken(db, name);
 }
 
 /// Refuse the name for a new table or view, see `checkNewName`.
@@ -93,7 +93,7 @@ fn open(db: *Database, name: []const u8) EngineError!*const Enumeration {
     const found = db.catalog.findEnumeration(name) catch |err| return Database.catalogError(err);
     if (found) |enumeration| return enumeration;
     const kind = try relation.kindOf(db, name);
-    if (kind == .table or kind == .view or try exists(db, name)) {
+    if (relation.hasRowType(kind) or try exists(db, name)) {
         return db.refuse("42809", name, "{s} is not an enum", .{name});
     }
     return notFound(db, name);
@@ -333,7 +333,7 @@ fn findValues(
     finder: Finder,
 ) EngineError!void {
     switch (text.owner) {
-        .view => for (parsed.root.stmts) |stmt| {
+        .view, .materialized_view => for (parsed.root.stmts) |stmt| {
             const query: ast.Stmt = switch (stmt) {
                 .create_view => |view| .{ .select = view.select },
                 else => stmt,
@@ -436,7 +436,7 @@ pub fn drop(
     var names: std.ArrayList([]const u8) = .empty;
     for (stmt.names) |name| {
         const kind = try relation.kindOf(db, name);
-        if (kind == .table or kind == .view) {
+        if (relation.hasRowType(kind)) {
             const text = "cannot drop type {s} because {t} {s} requires it";
             const err = db.refuse("2BP01", name, text, .{ name, kind.?, name });
             db.detail.suggest("You can drop {t} {s} instead.", .{ kind.?, name });

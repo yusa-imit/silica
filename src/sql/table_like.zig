@@ -67,7 +67,8 @@ const Source = struct {
 
     fn open(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!Source {
         const kind = try relation.kindOf(db, name) orelse .table;
-        if (kind == .table) return .{ .table = try db.openTable(name), .is_view = false };
+        const has_rows = kind == .table or kind == .@"materialized view";
+        if (has_rows) return .{ .table = try db.openTable(name), .is_view = false };
         if (kind != .view) {
             const text = "relation \"{s}\" is invalid in LIKE clause";
             const err = db.refuse("42809", name, text, .{name});

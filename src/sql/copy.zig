@@ -20,6 +20,7 @@ const executor = @import("executor.zig");
 const failure = @import("failure.zig");
 const foreign_key = @import("foreign_key.zig");
 const interrupt = @import("interrupt.zig");
+const materialized_view = @import("materialized_view.zig");
 const Parser = @import("parser.zig").Parser;
 const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -177,6 +178,7 @@ pub fn write(
     const name = stmt.source.table.name;
     var target = try db.writeTarget(arena, name, .{ .kind = .insert, .reads_rows = false });
     defer target.table.deinit(db.allocator);
+    try materialized_view.checkUse(db, &target.table, .copy);
     // It writes the numbers of an identity as they are.
     target.overriding = .system_value;
     const given = stmt.source.table.columns;

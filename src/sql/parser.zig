@@ -801,6 +801,7 @@ pub const Parser = struct {
             return error.ParseFailed;
         }
         if (self.matchWord("COMMENT")) return self.parseComment();
+        if (self.matchWord("REFRESH")) return .{ .refresh = try self.parseRefresh() };
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
         try self.addError(t, "expected statement");
         return error.ParseFailed;
@@ -2616,6 +2617,9 @@ pub const Parser = struct {
             return .{ .create_table = try self.parseCreateTable() };
         }
         if (self.matchTemporary()) return self.parseTemporary();
+        if (self.match(.kw_materialized)) {
+            return .{ .create_table = try self.parseMaterializedView() };
+        }
         if (self.matchWord("unlogged")) {
             // Its rows are as safe as those of any other table.
             if (self.check(.kw_table)) return .{ .create_table = try self.parseCreateTable() };
@@ -2648,6 +2652,46 @@ pub const Parser = struct {
                 "SCHEMA, EXTENSION or POLICY after CREATE",
         );
         return error.ParseFailed;
+    }
+
+    /// Behind CREATE MATERIALIZED.
+    fn parseMaterializedView(self: *Parser) Error!ast.CreateTableStmt {
+        _ = try self.expect(.kw_view);
+        const if_not_exists = try self.matchIfNotExists();
+        const name = try self.expectNewName();
+        const names = if (self.check(.left_paren)) try self.parseNameList() else &.{};
+        _ = try self.expect(.kw_as);
+        self.names_temporary = false;
+        const start = self.peek();
+        const query = try self.arena.create(ast.SelectStmt, try self.parseSelect());
+        if (self.names_temporary and self.path.is_of_session) {
+            const text = "materialized views must not use temporary tables or views";
+            return self.refuse(start, not_supported, text, .{});
+        }
+        const text = try self.sourceSince(start.start);
+        return .{
+            .name = name,
+            .if_not_exists = if_not_exists,
+            .as_select = query,
+            .column_names = names,
+            .has_data = try self.parseWithData(),
+            .view_text = text,
+        };
+    }
+
+    /// Behind REFRESH.
+    fn parseRefresh(self: *Parser) Error!ast.RefreshStmt {
+        _ = try self.expect(.kw_materialized);
+        _ = try self.expect(.kw_view);
+        const is_concurrent = self.matchWord("concurrently");
+        const name = try self.expectRelation();
+        const start = self.peek();
+        const has_data = try self.parseWithData();
+        if (is_concurrent and !has_data) {
+            const text = "CONCURRENTLY and WITH NO DATA options cannot be used together";
+            return self.refuse(start, syntax_error, text, .{});
+        }
+        return .{ .name = name, .is_concurrent = is_concurrent, .has_data = has_data };
     }
 
     fn matchTemporary(self: *Parser) bool {
@@ -3730,6 +3774,10 @@ pub const Parser = struct {
         _ = try self.expect(.kw_drop);
         if (self.match(.kw_table)) return .{ .drop_table = try self.parseDropped(.relation) };
         if (self.match(.kw_view)) return .{ .drop_view = try self.parseDropped(.relation) };
+        if (self.match(.kw_materialized)) {
+            _ = try self.expect(.kw_view);
+            return .{ .drop_materialized_view = try self.parseDropped(.relation) };
+        }
         if (self.match(.kw_index)) {
             _ = self.matchWord("concurrently"); // Nobody else changes anything at the same time.
             return .{ .drop_index = try self.parseDropped(.index) };
@@ -3817,7 +3865,11 @@ pub const Parser = struct {
         _ = try self.expect(.kw_alter);
         if (self.check(.kw_trigger)) return .{ .alter_trigger = try self.parseAlterTrigger() };
         if (self.check(.kw_role)) return .{ .alter_role = try self.parseAlterRole() };
-        if (self.check(.kw_table)) return try self.parseAlterTable();
+        if (self.match(.kw_table)) return self.parseAlterTable(false);
+        if (self.match(.kw_materialized)) {
+            _ = try self.expect(.kw_view);
+            return self.parseAlterTable(true);
+        }
         if (self.matchWord("sequence")) return self.parseAlterSequence();
         if (self.match(.kw_index)) return self.parseAlterIndex();
         if (self.match(.kw_view)) return self.parseNewOwner(.view);
@@ -3867,7 +3919,7 @@ pub const Parser = struct {
             .schema => try self.expectIdentifier(),
             .function, .procedure, .routine => try self.expectName(.routine),
             .type, .domain => try self.expectName(.type),
-            .table, .view, .index, .sequence => try self.expectRelation(),
+            .table, .view, .materialized_view, .index, .sequence => try self.expectRelation(),
         };
         const is_routine = kind == .function or kind == .procedure or kind == .routine;
         if (is_routine and self.check(.left_paren)) try self.skipParentheses();
@@ -3950,10 +4002,13 @@ pub const Parser = struct {
     }
 
     fn parseComment(self: *Parser) Error!ast.Stmt {
+        const kinds = std.enums.values(ast.CommentStmt.Kind);
         _ = try self.expect(.kw_on);
         const token = self.advance();
         const word = self.lexeme(token);
-        const kind = for (std.enums.values(ast.CommentStmt.Kind)) |kind| {
+        const is_materialized = token.type == .kw_materialized;
+        if (is_materialized) _ = try self.expect(.kw_view);
+        const kind = if (is_materialized) .materialized_view else for (kinds) |kind| {
             if (std.ascii.eqlIgnoreCase(@tagName(kind), word)) break kind;
         } else {
             const text = "COMMENT ON {s} is not supported yet";
@@ -3967,7 +4022,9 @@ pub const Parser = struct {
                 comment.column = owner.column;
             },
             .index => comment.name = try self.expectRelationOf(.index),
-            .table, .view, .sequence => comment.name = try self.expectRelation(),
+            .table, .view, .materialized_view, .sequence => {
+                comment.name = try self.expectRelation();
+            },
             .function, .procedure, .routine => {
                 comment.name = try self.expectName(.routine);
                 comment.parameters = try self.parseNamedParameters();
@@ -4641,8 +4698,8 @@ pub const Parser = struct {
         };
     }
 
-    fn parseAlterTable(self: *Parser) Error!ast.Stmt {
-        _ = try self.expect(.kw_table);
+    /// Behind ALTER TABLE or ALTER MATERIALIZED VIEW.
+    fn parseAlterTable(self: *Parser, is_of_view: bool) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
         const table_name = try self.expectOnly();
         self.row_table = table_name;
@@ -4655,12 +4712,13 @@ pub const Parser = struct {
         }
         // That can be a view or a sequence.
         if (actions.items.len == 1 and actions.items[0] == .owner) {
-            const kind: ast.AlterOwnerStmt.Kind = .table;
+            const kind: ast.AlterOwnerStmt.Kind = if (is_of_view) .materialized_view else .table;
             const name = table_name;
             return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
         }
         return .{ .alter_table = .{
             .table_name = table_name,
+            .is_of_view = is_of_view,
             .if_exists = if_exists,
             .actions = actions.items,
         } };

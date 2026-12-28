@@ -52,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FILTER behind WITHIN GROUP: `mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE b)`.
 - **Subqueries can read the WITH queries of the statement**: `WITH w AS (...) SELECT ... WHERE id IN (SELECT id FROM w)`.
   That was an error. Each query in parentheses can have a WITH of its own too, and so can a query of WITH.
+- **`CREATE MATERIALIZED VIEW`** and `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`, with indexes, `WITH NO DATA`,
+  `pg_matviews`, and the ones in the files of `pg_dump`. A trigger can call REFRESH.
 - `WITH w AS MATERIALIZED (...)` and `NOT MATERIALIZED`. Both keep the rows of `w`, as WITH does without a word.
 - **`VALUES (1, 'a'), (2, 'b')` is a query**: a statement, a subquery, a part of UNION or a query of WITH.
   `LATERAL (VALUES (t.a), (t.b))` reads the tables before it. `TABLE t` is `SELECT * FROM t`.

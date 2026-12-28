@@ -453,7 +453,12 @@ pub fn writeView(out: *Writer, info: *const catalog.Catalog.ViewInfo) Writer.Err
             if (std.ascii.eqlIgnoreCase(next, word)) end = @min(end, token.start);
         }
     }
-    try out.print(" {s};", .{std.mem.trim(u8, info.sql[start..end], " \t\r\n")});
+    try writeQuery(out, info.sql[start..end]);
+}
+
+/// The query of a view, as `pg_get_viewdef` gives it.
+pub fn writeQuery(out: *Writer, sql: []const u8) Writer.Error!void {
+    try out.print(" {s};", .{std.mem.trim(u8, sql, " \t\r\n")});
 }
 
 /// Which parameters to write.

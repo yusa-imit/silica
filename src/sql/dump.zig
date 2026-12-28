@@ -18,6 +18,7 @@ const extension = @import("extension.zig");
 const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
+const relation = @import("relation.zig");
 const temporary = @import("temporary.zig");
 const domain_mod = @import("domain.zig");
 const Domain = domain_mod.Domain;
@@ -60,7 +61,8 @@ pub const Dump = struct {
     pub fn writeDatabase(self: *Dump) anyerror!void {
         const exclusive = self.db.acquire();
         defer exclusive.release();
-        const tables = try self.entries(.table);
+        const tables = try self.tableEntries();
+        const views = try self.viewsInOrder();
         const sequences = try self.loneSequences();
         try self.out.writeAll("-- Silica database dump\n");
         if (tables.len == 0) try self.out.writeAll("-- No tables found.\n");
@@ -88,7 +90,7 @@ pub const Dump = struct {
                 const no_check = "SET LOCAL check_function_bodies = false;\n";
                 if (functions.len > 0) try self.out.writeAll(no_check);
                 for (functions) |entry| {
-                    if (!try self.needsTables(entry.name)) try self.writeFunction(entry.name);
+                    if (try self.neededBy(entry.name) == null) try self.writeFunction(entry.name);
                 }
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
@@ -98,16 +100,29 @@ pub const Dump = struct {
                 for (try self.domains()) |domain| try self.writeNotValidChecks(domain);
                 for (sequences) |*lone| try self.writeOwner(lone);
                 for (try self.entries(.function)) |entry| {
-                    if (try self.needsTables(entry.name)) try self.writeFunction(entry.name);
+                    if (try self.neededBy(entry.name) == .table) try self.writeFunction(entry.name);
                 }
             },
-            .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
+            .view => {
+                for (views) |*view| if (view.kind == .view)
+                    try self.writeView(view.name)
+                else
+                    try self.writeMaterializedView(view.name);
+                for (try self.entries(.function)) |entry| {
+                    const needed = try self.neededBy(entry.name);
+                    if (needed == .materialized_view) try self.writeFunction(entry.name);
+                }
+            },
             .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
             // Only after all rows, because they apply to INSERT.
             .policy => for (tables) |entry| try self.writePolicies(entry.name),
             .row_security => for (tables) |entry| try self.writeRowSecurity(entry.name),
             .trigger => try self.writeTriggers(),
-            .comment => try self.writeComments(tables),
+            .comment => try self.writeComments(),
+            // Only now, as a view can call a function that reads any of the tables.
+            .materialized_view => for (views) |*view| {
+                if (view.kind != .view) try self.writeRefresh(view.name);
+            },
             // The table writes them.
             .column_default,
             .column_generated,
@@ -128,8 +143,12 @@ pub const Dump = struct {
         defer exclusive.release();
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
-        try self.writeDefinition(&table, table.constraints);
-        try self.writeIndexes(&table);
+        if (table.isView()) {
+            try self.writeMaterializedView(name);
+        } else {
+            try self.writeDefinition(&table, table.constraints);
+            try self.writeIndexes(&table);
+        }
         try self.writeCommentsOf(&table);
     }
 
@@ -143,6 +162,25 @@ pub const Dump = struct {
             else
                 temporary.isName(entry.name);
             if (!is_temporary) try lasting.append(arena, entry);
+        }
+        return lasting.items;
+    }
+
+    fn tableEntries(self: *Dump) ![]const Catalog.Entry {
+        var tables: std.ArrayList(Catalog.Entry) = .empty;
+        for (try self.entries(.table)) |entry| {
+            const is_view = try self.db.catalog.hasEntry(.materialized_view, entry.name);
+            if (!is_view) try tables.append(self.arena.allocator(), entry);
+        }
+        return tables.items;
+    }
+
+    fn viewsInOrder(self: *Dump) ![]const relation.View {
+        const arena = self.arena.allocator();
+        var tree: ast.AstArena = .init(arena); // Goes with the arena.
+        var lasting: std.ArrayList(relation.View) = .empty;
+        for (try relation.viewsInOrder(self.db, &tree)) |view| {
+            if (!temporary.isName(view.name)) try lasting.append(arena, view);
         }
         return lasting.items;
     }
@@ -414,8 +452,8 @@ pub const Dump = struct {
 
     // ── Comments ──
 
-    fn writeComments(self: *Dump, tables: []const Catalog.Entry) anyerror!void {
-        for (tables) |entry| {
+    fn writeComments(self: *Dump) anyerror!void {
+        for (try self.entries(.table)) |entry| {
             self.object = entry.name;
             const table = try self.db.catalog.getTable(entry.name);
             defer table.deinit(self.db.allocator);
@@ -466,7 +504,8 @@ pub const Dump = struct {
     }
 
     fn writeCommentsOf(self: *Dump, table: *const TableInfo) !void {
-        try self.writeComment("TABLE", table.name, "");
+        const kind = if (table.isView()) "MATERIALIZED VIEW" else "TABLE";
+        try self.writeComment(kind, table.name, "");
         for (table.columns) |*column| try self.writeComment("COLUMN", table.name, column.name);
         for (table.indexes) |*index| try self.writeComment("INDEX", index.index_name, "");
     }
@@ -938,10 +977,13 @@ pub const Dump = struct {
         try self.out.writeAll(";\n");
     }
 
-    /// Whether a function gives rows of a table, which has to be there first.
-    fn needsTables(self: *Dump, name: []const u8) !bool {
+    /// The kind of the table whose rows a function gives. It has to be there first.
+    fn neededBy(self: *Dump, name: []const u8) !?Catalog.EntryKind {
         self.object = name;
-        return (try self.db.catalog.getFunction(name)).result.kind == .row;
+        const kind = (try self.db.catalog.getFunction(name)).result.kind;
+        if (kind != .row) return null;
+        const is_view = try self.db.catalog.hasEntry(.materialized_view, kind.row);
+        return if (is_view) .materialized_view else .table;
     }
 
     /// An empty path is no name in a statement.
@@ -1025,6 +1067,36 @@ pub const Dump = struct {
         try self.out.writeAll(sql);
         // The statement can end with a comment.
         try self.out.writeAll(if (std.mem.find(u8, sql, "--") == null) ";\n" else "\n;\n");
+    }
+
+    /// Without its rows: `writeRefresh` is for these.
+    fn writeMaterializedView(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const gpa = self.arena.allocator();
+        const table = try self.db.catalog.getTable(name);
+        defer table.deinit(self.db.allocator);
+        const query = try self.db.catalog.getEntry(gpa, .materialized_view, name);
+        const names = try gpa.alloc([]const u8, table.columns.len);
+        for (names, table.columns) |*column_name, *column| column_name.* = column.name;
+        try self.out.writeAll("\nCREATE MATERIALIZED VIEW ");
+        try self.writeFullName(name);
+        try self.out.writeAll(" ");
+        try self.writeNames(names);
+        try self.out.writeAll(" AS ");
+        try self.out.writeAll(try self.withQuotes(query orelse return error.InvalidSchemaData));
+        // The query can end with a comment.
+        try self.out.writeAll("\nWITH NO DATA;\n");
+        try self.writeIndexes(&table);
+    }
+
+    fn writeRefresh(self: *Dump, name: []const u8) !void {
+        self.object = name;
+        const table = try self.db.catalog.getTable(name);
+        defer table.deinit(self.db.allocator);
+        if (!table.is_filled.?) return;
+        try self.out.writeAll("REFRESH MATERIALIZED VIEW ");
+        try self.writeFullName(name);
+        try self.out.writeAll(";\n");
     }
 
     fn writePermission(self: *Dump, entry: Catalog.Entry) !void {

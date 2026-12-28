@@ -32,6 +32,7 @@ pub const Owner = union(enum) {
     index: OfIndex,
     policy: OfTable,
     view: []const u8,
+    materialized_view: []const u8,
     trigger: *const StoredTrigger,
     function: []const u8,
     /// The DEFAULT of a domain.
@@ -71,6 +72,7 @@ pub const Owner = union(enum) {
             .trigger => |trigger| {
                 try writer.print("trigger {s} on table {s}", .{ trigger.name, trigger.table });
             },
+            .materialized_view => |name| try writer.print("materialized view {s}", .{name}),
             inline .view, .function => |name, kind| try writer.print("{t} {s}", .{ kind, name }),
         }
     }
@@ -102,6 +104,13 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
             .sql = try arena.dupe(u8, view.sql),
             .is_expression = false,
             .owner = .{ .view = entry.name },
+        });
+    }
+    for (try catalog.listEntries(arena, .materialized_view)) |entry| {
+        try texts.append(arena, .{
+            .sql = entry.value,
+            .is_expression = false,
+            .owner = .{ .materialized_view = entry.name },
         });
     }
     for (try catalog.listTriggers(arena)) |trigger| {
@@ -219,6 +228,7 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             defer view.deinit();
             try catalog.createView(name, sql, true, false, view.column_names, view.check_option);
         },
+        .materialized_view => |name| try catalog.setEntry(.materialized_view, name, sql),
         .default, .generated => |of| {
             const table = try catalog.getTable(of.table);
             defer table.deinit(catalog.allocator);

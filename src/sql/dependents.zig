@@ -101,6 +101,11 @@ pub const Dependents = struct {
         const gpa = self.arena.allocator();
         for (try domainsOf(self.db, gpa, name)) |domain| try self.addDomain(domain.name, name);
         for (try columnsOf(self.db, gpa, name, .name)) |column| {
+            if (try self.isOfView(&column)) {
+                const owner: stored_text.Owner = .{ .materialized_view = column.table };
+                try self.addTypedText(owner, name);
+                continue;
+            }
             try self.columns.append(gpa, column);
             const text = "column {s} of table {s} depends on type {s}{s}";
             const suffix = if (column.is_array) "[]" else "";
@@ -119,11 +124,30 @@ pub const Dependents = struct {
                 continue;
             }
             if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
-            try self.texts.append(gpa, text.owner);
-            const reason = "{f} depends on type {s}";
-            const args = .{ text.owner, name };
-            try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+            try self.addTypedText(text.owner, name);
         }
+    }
+
+    /// Such a view cannot lose a column.
+    fn isOfView(self: *Dependents, column: *const UsingColumn) EngineError!bool {
+        return self.db.catalog.hasEntry(.materialized_view, column.table) catch |err|
+            return Database.catalogError(err);
+    }
+
+    fn addTypedText(
+        self: *Dependents,
+        owner: stored_text.Owner,
+        name: []const u8,
+    ) EngineError!void {
+        const is_view = owner == .materialized_view;
+        if (is_view) for (self.texts.items) |*known| {
+            if (known.* != .materialized_view) continue;
+            if (std.mem.eql(u8, known.materialized_view, owner.materialized_view)) return;
+        };
+        const gpa = self.arena.allocator();
+        try self.texts.append(gpa, owner);
+        const reason = "{f} depends on type {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ owner, name }));
     }
 
     /// A domain that needs the type with the name.
@@ -218,13 +242,16 @@ pub const Dependents = struct {
     fn drop(self: *Dependents) EngineError!void {
         const db = self.db;
         const gpa = self.arena.allocator();
-        const views = db.catalog.listViews(gpa) catch |err| return Database.catalogError(err);
         var working: std.ArrayList([]const u8) = .empty;
-        for (views) |view| if (try self.canRead(view)) try working.append(gpa, view);
+        for (try relation.viewsOf(db, self.arena)) |*view| {
+            if (try self.canRead(view.name)) try working.append(gpa, view.name);
+        }
 
         var gone: std.ArrayList([]const u8) = .empty;
         for (self.texts.items) |owner| switch (owner) {
-            .view => |name| if (!hasName(gone.items, name)) try gone.append(gpa, name),
+            .view, .materialized_view => |name| {
+                if (!hasName(gone.items, name)) try gone.append(gpa, name);
+            },
             else => try self.dropOwner(owner),
         };
         try relation.dropViews(db, self.arena, gone.items);
@@ -233,8 +260,7 @@ pub const Dependents = struct {
         // The views that read one of the columns.
         gone.clearRetainingCapacity();
         for (working.items) |view| {
-            const is_there = db.catalog.viewExists(view) catch |err|
-                return Database.catalogError(err);
+            const is_there = try relation.kindOf(db, view) != null;
             if (is_there and !try self.canRead(view)) try gone.append(gpa, view);
         }
         try relation.dropViews(db, self.arena, gone.items);
@@ -280,7 +306,8 @@ pub const Dependents = struct {
                 return Database.catalogError(err),
             .function => |name| db.catalog.dropFunction(name, true) catch |err|
                 return Database.catalogError(err),
-            .view => unreachable, // `drop` has the views together.
+            // SAFETY: `drop` has the views together.
+            .view, .materialized_view => unreachable,
         }
     }
 };

@@ -24,6 +24,7 @@ const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const index_rule = @import("index_rule.zig");
+const materialized_view = @import("materialized_view.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
@@ -48,6 +49,9 @@ pub fn execute(
             return Database.catalogError(err);
         if (!is_there) return schema.tellMissing(db, "relation", stmt.table_name);
     }
+    if (stmt.is_of_view) {
+        try relation.checkNamed(db, stmt.table_name, .@"materialized view");
+    }
     try db.current_txn.?.deferred.checkTable(db, stmt.table_name);
     const actions = try arena.allocator().dupe(ast.AlterTableAction, stmt.actions);
     std.mem.sort(ast.AlterTableAction, actions, stmt, comesBefore);
@@ -55,6 +59,7 @@ pub fn execute(
     while (rest.len > 0) {
         const table = try db.openTable(stmt.table_name);
         defer table.deinit(db.allocator);
+        if (table.isView()) try materialized_view.checkAction(db, &table, &rest[0]);
         // The rows that the action before this one wrote are there too.
         try db.advanceStatement();
         const count = countOfNewTypes(rest);

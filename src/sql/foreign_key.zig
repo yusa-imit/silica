@@ -22,6 +22,7 @@ const IndexInfo = catalog.IndexInfo;
 const StoredEntry = Database.RowScan.StoredEntry;
 const schema = @import("schema.zig");
 const table_index = @import("table_index.zig");
+const materialized_view = @import("materialized_view.zig");
 const temporary = @import("temporary.zig");
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
@@ -93,6 +94,7 @@ fn resolve(
     }
     const parent = try db.openTable(references.table);
     defer parent.deinit(db.allocator);
+    try materialized_view.checkUse(db, &parent, .reference);
     return resolveIn(db, gpa, child, &parent, definition);
 }
 

@@ -24,6 +24,7 @@ const ChangedRows = changed_rows.ChangedRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const inside = @import("inside.zig");
+const materialized_view = @import("materialized_view.zig");
 const merge_mod = @import("merge.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
@@ -295,10 +296,12 @@ const Statement = struct {
         self: *Statement,
         name: []const u8,
         write: policy.Write,
+        use: materialized_view.Use,
     ) EngineError!WriteTarget {
         try self.tables.ensureUnusedCapacity(self.arena.allocator(), 1);
         const target = try self.db.writeTarget(self.arena, name, write);
         self.tables.appendAssumeCapacity(target.table);
+        try materialized_view.checkUse(self.db, &target.table, use);
         return target;
     }
 };
@@ -361,7 +364,7 @@ const Change = struct {
         self.target = try self.statement.openTarget(insert.table, .{
             .kind = .insert,
             .reads_rows = insert.returning != null,
-        });
+        }, .change);
         self.target.overriding = insert.overriding;
         self.work = .insert;
         const clause = insert.on_conflict orelse return .{ .insert = true };
@@ -545,7 +548,7 @@ const Change = struct {
 
     fn openChanged(self: *Change, write_policy: policy.Write) EngineError!WriteTarget {
         const named = self.plan.target.?;
-        const target = try self.statement.openTarget(named.table, write_policy);
+        const target = try self.statement.openTarget(named.table, write_policy, .change);
         if (target.view == null or !named.is_joined) return target;
         const text = "a statement with other tables beside it cannot change the view \"{s}\"";
         const db = self.statement.db;
@@ -570,7 +573,7 @@ const Change = struct {
         self.target = try statement.openTarget(stmt.target, .{
             .kind = .update,
             .reads_rows = false,
-        });
+        }, .merge);
         self.work = .{ .merge = undefined };
         try self.work.merge.init(statement.db, statement.arena, stmt, &self.target);
         return self.work.merge.events();

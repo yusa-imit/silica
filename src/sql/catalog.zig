@@ -557,6 +557,12 @@ pub const TableInfo = struct {
     indexes: []const IndexInfo = &.{},
     /// The names of the tables with a foreign key to this one. It can be one of them itself.
     children: []const []const u8 = &.{},
+    /// Of a materialized view, whether it has the rows of its query. Null for a table.
+    is_filled: ?bool = null,
+
+    pub fn isView(self: *const TableInfo) bool {
+        return self.is_filled != null;
+    }
 
     /// The place of a column.
     pub fn columnIndex(self: *const TableInfo, name: []const u8) ?u16 {
@@ -789,6 +795,7 @@ pub const Catalog = struct {
         try self.dropTriggersOf(name);
         try self.movePermissions(name, null);
         if (temporary_mod.isName(name)) try self.removeEntry(.on_commit, name);
+        if (table == null or table.?.isView()) try self.removeEntry(.materialized_view, name);
         self.table_version += 1;
         try self.tree.delete(name);
         if (table) |*info| try self.freeUnused(info, null);
@@ -946,7 +953,8 @@ pub const Catalog = struct {
         }
         try self.moveComment(old_name, new_name);
         try self.movePermissions(old_name, new_name);
-        if (temporary_mod.isName(old_name)) try self.moveOnCommit(old_name, new_name);
+        if (temporary_mod.isName(old_name)) try self.moveEntry(.on_commit, old_name, new_name);
+        if (table.isView()) try self.moveEntry(.materialized_view, old_name, new_name);
         for (table.constraints) |*constraint| {
             const name = constraint.name;
             const from: Described = .{ .kind = .constraint, .owner = old_name, .name = name };
@@ -955,11 +963,16 @@ pub const Catalog = struct {
         }
     }
 
-    fn moveOnCommit(self: *Catalog, old_name: []const u8, new_name: []const u8) !void {
-        const entry = try self.getEntry(self.allocator, .on_commit, old_name) orelse return;
+    fn moveEntry(
+        self: *Catalog,
+        kind: EntryKind,
+        old_name: []const u8,
+        new_name: []const u8,
+    ) !void {
+        const entry = try self.getEntry(self.allocator, kind, old_name) orelse return;
         defer self.allocator.free(entry);
-        try self.removeEntry(.on_commit, old_name);
-        try self.setEntry(.on_commit, new_name, entry);
+        try self.removeEntry(kind, old_name);
+        try self.setEntry(kind, new_name, entry);
     }
 
     /// What a column has beside its entry in the table, each under a key of its own. Before there
@@ -1169,6 +1182,12 @@ pub const Catalog = struct {
         return self.tree.get(gpa, key);
     }
 
+    pub fn hasEntry(self: *Catalog, kind: EntryKind, name: []const u8) !bool {
+        const entry = try self.getEntry(self.allocator, kind, name) orelse return false;
+        self.allocator.free(entry);
+        return true;
+    }
+
     pub fn setEntry(self: *Catalog, kind: EntryKind, name: []const u8, value: []const u8) !void {
         const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
         defer self.allocator.free(key);
@@ -1352,6 +1371,8 @@ pub const Catalog = struct {
         statistics,
         /// What the end of a transaction does with a temporary table.
         on_commit,
+        /// The query of a materialized view, which has an entry as a table too.
+        materialized_view,
 
         /// What the key has before the name. The names of tables stand alone.
         fn prefix(kind: EntryKind) []const u8 {
@@ -1379,6 +1400,7 @@ pub const Catalog = struct {
                 .comment => "comment:",
                 .statistics => STATS_KEY_PREFIX,
                 .on_commit => "oncommit:",
+                .materialized_view => "matview:",
             };
         }
 
@@ -1639,16 +1661,18 @@ pub const Catalog = struct {
         };
     }
 
-    /// The query of a view, or null if nobody can read it.
+    /// The query of a view or a materialized view, or null if nobody can read it.
     pub fn viewQuery(
         self: *Catalog,
         arena: *ast.AstArena,
         name: []const u8,
     ) !?*const ast.SelectStmt {
-        const view = try self.getView(name);
-        defer view.deinit();
         const gpa = arena.allocator();
-        const sql = try gpa.dupe(u8, view.sql);
+        const sql = try self.getEntry(gpa, .materialized_view, name) orelse own: {
+            const view = try self.getView(name);
+            defer view.deinit();
+            break :own try gpa.dupe(u8, view.sql);
+        };
         var parser = Parser.init(gpa, sql, arena) catch |err|
             return if (err == error.OutOfMemory) err else null;
         try self.restoreNames(&parser);
