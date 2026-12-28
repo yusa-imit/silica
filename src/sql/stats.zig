@@ -51,6 +51,9 @@ pub const MostCommonValue = struct {
     }
 };
 
+/// How many bytes of a value the histogram keeps. The order of what is left stays the same.
+pub const bound_length_max = 1024;
+
 /// Histogram bucket for equi-depth histograms.
 pub const HistogramBucket = struct {
     /// Lower bound value (inclusive).
