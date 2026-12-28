@@ -20,6 +20,7 @@ follows PostgreSQL, and [the README](../README.md#what-is-not-there) lists what 
 - [Functions](#functions)
 - [Row Level Security](#row-level-security)
 - [System Catalog](#system-catalog)
+- [Limits](#limits)
 
 ---
 
@@ -1549,6 +1550,22 @@ RAFT STATUS;
 RAFT ADD 4=10.0.0.4:5433;
 RAFT REMOVE 1;
 ```
+
+---
+
+## Limits
+
+| Part of a statement | At most |
+|---|---|
+| Levels of parentheses, calls, operators and subqueries inside each other | 1000 |
+| Tables in one FROM | 1000 |
+| Queries put together with UNION, INTERSECT and EXCEPT | 1000 |
+| Queries in one WITH | 1000 |
+| Views that read each other | 100 |
+
+`a + b + c` is two levels. A subquery takes a few of them. AND, OR, IN and VALUES take lists of any
+length. A statement that goes over a limit is an error with SQLSTATE `54001`, also when two views read each
+other in a circle after CREATE OR REPLACE VIEW.
 
 ---
 

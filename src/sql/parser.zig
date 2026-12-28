@@ -2,6 +2,7 @@
 //! reports syntax problems as `ParseError` values.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const tokenizer = @import("tokenizer.zig");
 const Token = tokenizer.Token;
@@ -22,6 +23,15 @@ pub const ParseError = struct {
 const syntax_error = "42601";
 const not_supported = "0A000";
 const no_such_type = "42704";
+const too_complex = "54001";
+
+/// How many levels of expressions and queries a statement can have. Each one takes a part of the
+/// stack while the statement is read, checked and run, and a debug build takes more of it.
+pub const depth_max = if (builtin.mode == .debug) 400 else 1000;
+
+/// How many queries UNION, INTERSECT and EXCEPT can put together, how many tables a FROM can join,
+/// and how many queries a WITH can have.
+pub const parts_max = 1000;
 
 /// Recursive descent SQL parser.
 /// Produces a typed AST from a token stream. Uses arena allocation for all AST nodes.
@@ -37,6 +47,12 @@ pub const Parser = struct {
     bind_param_index: u32,
     /// Flag indicating whether this statement uses numbered params ($N).
     uses_numbered_params: bool,
+    /// The levels around the part that is being read.
+    depth: u32 = 0,
+    /// The levels of what `parseExpr` has read of the expression so far.
+    height: u32 = 0,
+    /// The tables of the FROM that is being read.
+    tables_count: u32 = 0,
 
     pub const Error = error{
         ParseFailed,
@@ -79,6 +95,24 @@ pub const Parser = struct {
     /// The text of the statement from `start` up to the next token.
     fn sourceSince(self: *const Parser, start: usize) []const u8 {
         return std.mem.trim(u8, self.source[start..self.peek().start], " \t\n\r");
+    }
+
+    /// Begin a part of the statement one level below. The caller takes that back from `depth`.
+    fn enter(self: *Parser) Error!void {
+        self.depth += 1;
+        try self.checkDepth();
+    }
+
+    /// Put a level on top of what `parseExpr` has read, as `+ 1` does in `a * b + 1`.
+    fn addLevels(self: *Parser, count: u32) Error!void {
+        self.height += count;
+        try self.checkDepth();
+    }
+
+    fn checkDepth(self: *Parser) Error!void {
+        if (self.depth + self.height <= depth_max) return;
+        const text = "the statement is nested deeper than {d} levels";
+        return self.refuse(self.peek(), too_complex, text, .{depth_max});
     }
 
     // ── Token helpers ────────────────────────
@@ -281,6 +315,8 @@ pub const Parser = struct {
     /// Parse the next statement, up to its semicolon or the end of the text. Returns null if there
     /// is no statement left.
     pub fn parseStatement(self: *Parser) Error!?ast.Stmt {
+        try self.enter();
+        defer self.depth -= 1;
         while (self.match(.semicolon)) {}
 
         if (self.check(.eof)) return null;
@@ -374,6 +410,8 @@ pub const Parser = struct {
     // ── SELECT ──────────────────────────
 
     fn parseSelect(self: *Parser) Error!ast.SelectStmt {
+        try self.enter();
+        defer self.depth -= 1;
         var stmt = ast.SelectStmt{};
         const a = self.alloc();
 
@@ -386,6 +424,7 @@ pub const Parser = struct {
             }
             var cte_list = std.ArrayListUnmanaged(ast.CteDefinition).empty;
             while (true) {
+                try self.checkParts(cte_list.items.len, "a WITH can have {d} queries at most");
                 cte_list.append(a, try self.parseCteDefinition()) catch return error.OutOfMemory;
                 if (!self.match(.comma)) break;
             }
@@ -467,6 +506,8 @@ pub const Parser = struct {
         const Side = struct { op: ast.SetOpType, query: *ast.SelectStmt };
         var sides = std.ArrayListUnmanaged(Side).empty;
         while (self.peekIsSetOpKeyword()) {
+            const text = "{d} queries at most can be put together with UNION, INTERSECT and EXCEPT";
+            try self.checkParts(sides.items.len + 1, text);
             const op = try self.parseSetOpKeyword();
             // Parse the right-hand SELECT body (no CTEs, no ORDER BY / LIMIT)
             const query = try a.create(ast.SelectStmt);
@@ -829,6 +870,10 @@ pub const Parser = struct {
 
     /// The tables of FROM. A JOIN binds tighter than a comma.
     fn parseTables(self: *Parser) Error!ast.JoinedTables {
+        // Those of a query around this one do not count.
+        const tables_count = self.tables_count;
+        self.tables_count = 0;
+        defer self.tables_count = tables_count;
         const first = try self.parseJoinedTables();
         if (!self.check(.comma)) return first;
         var joins: std.ArrayList(ast.JoinClause) = .fromOwnedSlice(@constCast(first.joins));
@@ -872,7 +917,16 @@ pub const Parser = struct {
         return .{ .name = name, .column_names = column_names.items };
     }
 
+    /// Refuse one more part after `count` of them.
+    fn checkParts(self: *Parser, count: usize, comptime text: []const u8) Error!void {
+        if (count >= parts_max) return self.refuse(self.peek(), too_complex, text, .{parts_max});
+    }
+
     fn parseTableRef(self: *Parser) Error!*const ast.TableRef {
+        try self.enter();
+        defer self.depth -= 1;
+        try self.checkParts(self.tables_count, "a query can join {d} tables at most");
+        self.tables_count += 1;
         // Check for LATERAL keyword
         const is_lateral = self.match(.kw_lateral);
 
@@ -1370,6 +1424,8 @@ pub const Parser = struct {
     /// Parse primary pattern: identifier or grouped expression
     fn parsePatternPrimary(self: *Parser) Error!*const ast.PatternNode {
         if (self.match(.left_paren)) {
+            try self.enter();
+            defer self.depth -= 1;
             const inner = try self.parsePatternExpr();
             _ = try self.expect(.right_paren);
             return self.arena.create(ast.PatternNode, .{
@@ -4014,10 +4070,12 @@ pub const Parser = struct {
                     .array = value,
                     .index = index,
                 } });
+                try self.addLevels(1);
             } else if (self.match(.type_cast)) {
                 const target = try self.parseTypeName() orelse
                     return self.noType("expected a type after ::");
                 value = try self.castTo(value, target);
+                try self.addLevels(1);
             } else if (self.matchWord("collate")) {
                 try self.parseCollation();
             } else return value;
@@ -4035,10 +4093,21 @@ pub const Parser = struct {
         return self.refuse(token, not_supported, text, .{name});
     }
 
+    /// An expression with the operators that bind as `min_prec` does or tighter.
     pub fn parseExpr(self: *Parser, min_prec: u8) Error!*const ast.Expr {
+        try self.enter();
+        defer self.depth -= 1;
+        const height_before = self.height;
+        self.height = 0;
+        const expr = try self.parseOperators(min_prec);
+        self.height = @max(height_before, self.height + 1);
+        return expr;
+    }
+
+    fn parseOperators(self: *Parser, min_prec: u8) Error!*const ast.Expr {
         var left = try self.parsePostfix();
 
-        while (true) {
+        while (true) : (try self.addLevels(1)) {
             const prec = self.currentPrecedence();
             if (prec < min_prec) break;
 
@@ -4086,6 +4155,10 @@ pub const Parser = struct {
             const op = self.currentBinaryOp() orelse break;
             _ = self.advance();
 
+            if (op == .@"and" or op == .@"or") {
+                left = try self.parseTerms(left, op, prec);
+                continue;
+            }
             if (self.check(.kw_any) or self.check(.kw_all)) {
                 left = try self.parseQuantified(left, op);
                 continue;
@@ -4100,6 +4173,43 @@ pub const Parser = struct {
         }
 
         return left;
+    }
+
+    /// The rest of `a AND b AND c` or `a OR b OR c`. Programs write lists of thousands of terms in
+    /// this way, so many of them become a low tree, and not one with a level for each term. That
+    /// tree has the same answer, and looks at the terms in the same order.
+    fn parseTerms(
+        self: *Parser,
+        first: *const ast.Expr,
+        op: ast.BinaryOp,
+        prec: u8,
+    ) Error!*const ast.Expr {
+        var terms: std.ArrayList(*const ast.Expr) = .empty;
+        try terms.append(self.alloc(), first);
+        while (true) {
+            try terms.append(self.alloc(), try self.parseExpr(prec + 1));
+            if (self.currentBinaryOp() != op) break;
+            _ = self.advance();
+        }
+        const count: u32 = @intCast(terms.items.len);
+        try self.addLevels(@min(count, few_terms + std.math.log2_int(u32, count)));
+        return self.joinTerms(terms.items, op);
+    }
+
+    const few_terms = 8;
+
+    fn joinTerms(
+        self: *Parser,
+        terms: []const *const ast.Expr,
+        op: ast.BinaryOp,
+    ) Error!*const ast.Expr {
+        if (terms.len == 1) return terms[0];
+        const middle = if (terms.len <= few_terms) terms.len - 1 else terms.len / 2;
+        return self.arena.create(ast.Expr, .{ .binary_op = .{
+            .op = op,
+            .left = try self.joinTerms(terms[0..middle], op),
+            .right = try self.joinTerms(terms[middle..], op),
+        } });
     }
 
     /// The rest of `value op ANY (array or query)` and `value op ALL (array or query)`.

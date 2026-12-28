@@ -1503,7 +1503,12 @@ fn holds(op: ast.BinaryOp, order: std.math.Order) bool {
 }
 
 /// `left op right` for an operator with two operands.
-fn evalOperands(gpa: Allocator, op: ast.BinaryOp, left: Operand, right: Operand) EvalError!Value {
+noinline fn evalOperands(
+    gpa: Allocator,
+    op: ast.BinaryOp,
+    left: Operand,
+    right: Operand,
+) EvalError!Value {
     if (isComparisonOp(op)) return truthValue(try compareOperands(gpa, op, left, right));
     if (op == .concat) return joinOperands(gpa, left, right);
     const has_array = left.value == .array or right.value == .array;
@@ -1579,7 +1584,7 @@ fn evalWithText(
 }
 
 /// `expr IN (list)`. A list with one subquery stands for the rows of the subquery.
-fn evalInList(
+noinline fn evalInList(
     io: Io,
     allocator: Allocator,
     expr: *const ast.Expr,
@@ -1613,7 +1618,7 @@ fn evalInList(
 }
 
 /// `expr op ANY(array)` and `expr op ALL(array)`: OR and AND over the elements.
-fn evalQuantified(
+noinline fn evalQuantified(
     io: Io,
     allocator: Allocator,
     quantifier: enum { any, all },
@@ -1660,7 +1665,7 @@ fn isComparable(left: Value, right: Value) bool {
 }
 
 /// Evaluates a simple (`CASE x WHEN ...`) or searched (`CASE WHEN cond ...`) CASE expression.
-fn evalCaseExpr(
+noinline fn evalCaseExpr(
     io: Io,
     allocator: Allocator,
     ce: anytype,
@@ -1752,19 +1757,7 @@ pub fn evalExpr(
         },
 
         .is_distinct_from => |idf| {
-            const lv = try evalExpr(io, allocator, idf.left, row, catalog);
-            defer lv.free(allocator);
-            const rv = try evalExpr(io, allocator, idf.right, row, catalog);
-            defer rv.free(allocator);
-            const is_equal = if (lv == .null_value or rv == .null_value)
-                lv == .null_value and rv == .null_value
-            else
-                try compareOperands(
-                    allocator,
-                    .equal,
-                    .{ .value = lv, .expr = idf.left },
-                    .{ .value = rv, .expr = idf.right },
-                ) orelse false;
+            const is_equal = try evalSame(io, allocator, idf.left, idf.right, row, catalog);
             return .{ .boolean = if (idf.negated) is_equal else !is_equal };
         },
 
@@ -1779,19 +1772,7 @@ pub fn evalExpr(
         },
 
         .between => |bt| {
-            const val = try evalExpr(io, allocator, bt.expr, row, catalog);
-            defer val.free(allocator);
-            const low = try evalExpr(io, allocator, bt.low, row, catalog);
-            defer low.free(allocator);
-            const high = try evalExpr(io, allocator, bt.high, row, catalog);
-            defer high.free(allocator);
-            const value: Operand = .{ .value = val, .expr = bt.expr };
-            const low_end: Operand = .{ .value = low, .expr = bt.low };
-            const high_end: Operand = .{ .value = high, .expr = bt.high };
-            const in_range = truthAnd(
-                try compareOperands(allocator, .greater_than_or_equal, value, low_end),
-                try compareOperands(allocator, .less_than_or_equal, value, high_end),
-            );
+            const in_range = try evalInRange(io, allocator, bt, row, catalog);
             return truthValue(if (bt.negated) truthNot(in_range) else in_range);
         },
 
@@ -1800,18 +1781,9 @@ pub fn evalExpr(
             return truthValue(if (il.negated) truthNot(found) else found);
         },
 
-        .like => |lk| {
-            const val = try evalExpr(io, allocator, lk.expr, row, catalog);
-            defer val.free(allocator);
-            const pat = try evalExpr(io, allocator, lk.pattern, row, catalog);
-            defer pat.free(allocator);
-            if (val == .null_value or pat == .null_value) return .null_value;
-            if (val != .text or pat != .text) return EvalError.TypeError;
-            const matches = if (lk.similar)
-                try pattern_mod.isSimilar(allocator, val.text, pat.text)
-            else
-                try pattern_mod.isLike(val.text, pat.text, .{ .ignore_case = lk.ilike });
-            return .{ .boolean = if (lk.negated) !matches else matches };
+        .like => |like| {
+            const matches = try evalLike(io, allocator, like, row, catalog);
+            return truthValue(if (like.negated) truthNot(matches) else matches);
         },
 
         .case_expr => |ce| return evalCaseExpr(io, allocator, ce, row, catalog),
@@ -1873,7 +1845,70 @@ pub fn evalExpr(
     }
 }
 
-fn evalElements(
+// The next functions are not in the frame of `evalExpr`, which takes its part of the stack for each
+// level of an expression.
+
+/// Whether two values are the same, and NULL is the same as NULL.
+noinline fn evalSame(
+    io: Io,
+    gpa: Allocator,
+    left_expr: *const ast.Expr,
+    right_expr: *const ast.Expr,
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!bool {
+    const left = try evalExpr(io, gpa, left_expr, row, catalog);
+    defer left.free(gpa);
+    const right = try evalExpr(io, gpa, right_expr, row, catalog);
+    defer right.free(gpa);
+    if (left == .null_value or right == .null_value) {
+        return left == .null_value and right == .null_value;
+    }
+    const left_side: Operand = .{ .value = left, .expr = left_expr };
+    const right_side: Operand = .{ .value = right, .expr = right_expr };
+    return try compareOperands(gpa, .equal, left_side, right_side) orelse false;
+}
+
+noinline fn evalInRange(
+    io: Io,
+    gpa: Allocator,
+    between: @FieldType(ast.Expr, "between"),
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Truth {
+    const value = try evalExpr(io, gpa, between.expr, row, catalog);
+    defer value.free(gpa);
+    const low = try evalExpr(io, gpa, between.low, row, catalog);
+    defer low.free(gpa);
+    const high = try evalExpr(io, gpa, between.high, row, catalog);
+    defer high.free(gpa);
+    const operand: Operand = .{ .value = value, .expr = between.expr };
+    const low_end: Operand = .{ .value = low, .expr = between.low };
+    const high_end: Operand = .{ .value = high, .expr = between.high };
+    return truthAnd(
+        try compareOperands(gpa, .greater_than_or_equal, operand, low_end),
+        try compareOperands(gpa, .less_than_or_equal, operand, high_end),
+    );
+}
+
+noinline fn evalLike(
+    io: Io,
+    gpa: Allocator,
+    like: @FieldType(ast.Expr, "like"),
+    row: *const Row,
+    catalog: ?*Catalog,
+) EvalError!Truth {
+    const value = try evalExpr(io, gpa, like.expr, row, catalog);
+    defer value.free(gpa);
+    const pattern = try evalExpr(io, gpa, like.pattern, row, catalog);
+    defer pattern.free(gpa);
+    if (value == .null_value or pattern == .null_value) return null;
+    if (value != .text or pattern != .text) return EvalError.TypeError;
+    if (like.similar) return try pattern_mod.isSimilar(gpa, value.text, pattern.text);
+    return try pattern_mod.isLike(value.text, pattern.text, .{ .ignore_case = like.ilike });
+}
+
+noinline fn evalElements(
     io: Io,
     gpa: Allocator,
     exprs: []const *const ast.Expr,
@@ -1911,7 +1946,7 @@ fn evalAndOr(
 }
 
 /// As in PostgreSQL, 1 is the first element, and there is nothing outside of the array.
-fn evalSubscript(gpa: Allocator, array: Value, subscript: Value) EvalError!Value {
+noinline fn evalSubscript(gpa: Allocator, array: Value, subscript: Value) EvalError!Value {
     if (array == .null_value or subscript == .null_value) return .null_value;
     if (array != .array) return EvalError.TypeError;
     const index = try wholeNumber(gpa, subscript);
@@ -1943,7 +1978,7 @@ fn evalRowComparison(op: ast.BinaryOp, left: []const Value, right: []const Value
     return if (has_unknown) .null_value else .{ .boolean = holds(op, .eq) };
 }
 
-fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalError!Value {
+noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalError!Value {
     if (op == .not) return truthValue(truthNot(try truthOf(gpa, side)));
     const operand = side.value;
     if (operand == .null_value) return .null_value;
@@ -2420,6 +2455,18 @@ fn evalBuiltin(
         }
         return .null_value;
     }
+    return evalSpecial(io, allocator, fc, row, catalog);
+}
+
+/// It has a function of its own, not in the frame of the others, because calls inside of calls
+/// would take that much of the stack for each level.
+noinline fn evalSpecial(
+    io: Io,
+    allocator: Allocator,
+    fc: anytype,
+    row: *const Row,
+    catalog: ?*Catalog,
+) (EvalError || error{UnknownFunction})!Value {
     if (std.ascii.eqlIgnoreCase(fc.name, "nullif")) {
         if (fc.args.len != 2) return EvalError.TypeError;
         const val1 = try evalExpr(io, allocator, fc.args[0], row, catalog);

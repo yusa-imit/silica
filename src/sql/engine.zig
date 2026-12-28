@@ -136,6 +136,7 @@ const evalExpr = executor_mod.evalExpr;
 
 const ColumnRef = planner_mod.ColumnRef;
 const planColumns = planner_mod.planColumns;
+const view_depth_max = planner_mod.view_depth_max;
 
 // ── Index Key Encoding ───────────────────────
 
@@ -1200,6 +1201,10 @@ pub const Database = struct {
     policy_depth: u8 = 0,
     /// How many triggers are running, each fired by a statement of the one before.
     trigger_depth: u8 = 0,
+    /// How many views are being read, each in the query of the one before.
+    view_depth: u8 = 0,
+    /// Whether `resolveViewAsTable` has given up because of `view_depth`.
+    has_too_many_views: bool = false,
     /// Currently active transaction (null = auto-commit mode).
     current_txn: ?TransactionContext = null,
     /// The open results that read the pages of a transaction, while it goes on changing them.
@@ -2860,6 +2865,9 @@ pub const Database = struct {
         ops: *OperatorChain,
         view_info: catalog_mod.Catalog.ViewInfo,
     ) EngineError!RowIterator {
+        if (self.view_depth == view_depth_max) return self.tooManyViews();
+        self.view_depth += 1;
+        defer self.view_depth -= 1;
         // Temporary arenas for parsing/planning. The rows are copied.
         var view_arena = AstArena.init(self.allocator);
         defer view_arena.deinit();
@@ -6475,6 +6483,7 @@ pub const Database = struct {
             .set_setting_fn = &Database.sqSetSetting,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
+        self.has_too_many_views = false;
         // For txid_current(). A transaction that has changed nothing has no ID.
         self.catalog.transaction = if (self.current_txn) |txn| txn.xid else 0;
         if (self.current_txn == null) self.setTransactionTime();
@@ -6710,13 +6719,21 @@ pub const Database = struct {
     /// Fails with the first mistake that the analyzer has found.
     pub fn checkAnalysis(self: *Database, analyzer: *const Analyzer) EngineError!void {
         if (analyzer.is_out_of_memory) return EngineError.OutOfMemory;
+        if (self.has_too_many_views) return self.tooManyViews();
         if (analyzer.errors.items.len == 0) return;
         const first = &analyzer.errors.items[0];
         return self.refuse(first.kind.sqlstate(), first.part, "{s}", .{first.message});
     }
 
+    fn tooManyViews(self: *Database) EngineError {
+        self.has_too_many_views = false;
+        const text = "more than {d} views read each other, or they do so in a circle";
+        return self.failAs("54001", EngineError.AnalysisError, "", text, .{view_depth_max});
+    }
+
     fn planError(self: *Database, planner: *const Planner, err: planner_mod.PlanError) EngineError {
         if (err == error.OutOfMemory) return EngineError.OutOfMemory;
+        if (self.has_too_many_views) return self.tooManyViews();
         const code = EngineError.PlanError;
         const why = planner.mistake orelse return code;
         return self.failAs(why.sqlstate, code, why.part, "{s}", .{why.message});
@@ -7473,7 +7490,7 @@ pub const Database = struct {
     pub fn typingError(self: *Database, err: typing.Error) EngineError {
         return switch (err) {
             error.OutOfMemory => EngineError.OutOfMemory,
-            error.StatementTooComplex => self.refuse("54001", "", "the statement is too long", .{}),
+            error.TooManyViews => self.tooManyViews(),
             error.TypesDiffer => {
                 const text = "values that need one type have different ones, as in CASE, " ++
                     "COALESCE, VALUES or UNION";
@@ -8399,6 +8416,12 @@ pub const Database = struct {
     fn resolveViewAsTable(self: *Database, name: []const u8) ?TableInfo {
         const view_info = self.catalog.getView(name) catch return null;
         defer view_info.deinit();
+        if (self.view_depth == view_depth_max) {
+            self.has_too_many_views = true;
+            return null;
+        }
+        self.view_depth += 1;
+        defer self.view_depth -= 1;
 
         var view_arena = AstArena.init(self.allocator);
         defer view_arena.deinit();

@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FILTER behind WITHIN GROUP: `mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE b)`.
 
 ### Fixed
+- **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
+  the whole stack, and so did two views that read each other after CREATE OR REPLACE VIEW. A statement can have
+  1000 levels now, a query 1000 tables and 1000 parts of UNION, INTERSECT and EXCEPT, and 100 views can read
+  each other. More is an error with SQLSTATE 54001.
+- AND and OR take lists of any length. 4000 terms ended the server too.
 - `SELECT 1_000` was 1, with the name `_000`, and `SELECT 12abc` was 12. A name right after a number is an error now.
 - The server told a client that `$1` in `at + $1` is a text. It is an INTERVAL beside `+` and `-` of an INTERVAL,
   and has the type of the other side for `at - $1`, as in PostgreSQL.

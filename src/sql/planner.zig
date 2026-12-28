@@ -24,6 +24,9 @@ const ColumnType = catalog_mod.ColumnType;
 const TableInfo = catalog_mod.TableInfo;
 const SchemaProvider = analyzer_mod.SchemaProvider;
 
+/// How many views can read each other. Nothing keeps two of them from doing so in a circle.
+pub const view_depth_max = 100;
+
 // ── Value Type ──────────────────────────
 
 /// Runtime value types in the query engine.
