@@ -9,6 +9,7 @@ const cast = @import("cast.zig");
 const condition_names = @import("condition_names.zig");
 const parser_mod = @import("parser.zig");
 const Parser = parser_mod.Parser;
+const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
 const Token = tokenizer.Token;
 const Tokenizer = tokenizer.Tokenizer;
@@ -66,7 +67,8 @@ pub const Reader = struct {
         const tokens = try readTokens(gpa, sql.written);
         sql.tokens = tokens;
         const scope = try gpa.create(Scope);
-        scope.* = .{ .label = source.name, .kind = .function, .outer = null };
+        const label = schema.ownName(source.name);
+        scope.* = .{ .label = label, .kind = .function, .outer = null };
         var reader: Reader = .{
             .sql = sql,
             .tokens = tokens,
@@ -327,17 +329,22 @@ pub const Reader = struct {
             if (!sql.match(.dot)) break;
         }
         if (names.items.len > 0 and sql.match(.percent)) {
-            const has_schema = names.items.len > 1 and std.mem.eql(u8, names.items[0], "public");
-            const path = if (has_schema) names.items[1..] else names.items;
+            const path = names.items;
             const is_row = sql.matchWord("rowtype");
             if (!is_row) try sql.expectWord("type");
-            if (is_row and path.len == 1) return .{ .row = path[0] };
-            if (!is_row and path.len == 2) {
-                return .{ .column = .{ .table = path[0], .name = path[1] } };
-            }
             if (!is_row and path.len == 1) if (self.scope.find("", path[0])) |variable| {
                 return self.variables.items[variable].type;
             };
+            const table_parts = if (is_row) path else path[0 .. path.len - 1];
+            const table: ?[]const u8 = switch (table_parts.len) {
+                1 => try schema.find(sql, .relation, table_parts[0]),
+                2 => try schema.joined(sql, table_parts[0], table_parts[1]),
+                else => null,
+            };
+            if (table) |own| {
+                if (is_row) return .{ .row = own };
+                return .{ .column = .{ .table = own, .name = path[path.len - 1] } };
+            }
             const text = "variable \"{s}\" does not exist";
             return sql.refuse(token, "42704", text, .{sql.nameOf(token)});
         }

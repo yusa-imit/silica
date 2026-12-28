@@ -14,6 +14,8 @@ const catalog = @import("catalog.zig");
 const TypeModifier = catalog.TypeModifier;
 const sequence = @import("sequence.zig");
 const Sequence = sequence.Sequence;
+const extension = @import("extension.zig");
+const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const domain_mod = @import("domain.zig");
@@ -63,9 +65,15 @@ pub const Dump = struct {
         if (tables.len == 0) try self.out.writeAll("-- No tables found.\n");
         try self.out.writeAll("BEGIN TRANSACTION;\n");
         for (std.enums.values(Catalog.EntryKind)) |kind| switch (kind) {
+            .schema => for (try self.entries(kind)) |entry| try self.writeSchemaOf(entry.name),
             .extension => for (try self.entries(kind)) |entry| {
                 try self.out.writeAll("CREATE EXTENSION IF NOT EXISTS ");
                 try self.writeName(entry.name);
+                const schema = extension.schemaIn(entry.value);
+                if (!std.mem.eql(u8, schema, schema_mod.public)) {
+                    try self.out.writeAll(" WITH SCHEMA ");
+                    try self.writeName(schema);
+                }
                 try self.out.writeAll(";\n");
             },
             .type => for (try self.entries(kind)) |entry| try self.writeEnumType(entry.name),
@@ -195,7 +203,7 @@ pub const Dump = struct {
         for (table.constraints) |*constraint| {
             if (!isLate(constraint)) continue;
             try self.out.writeAll("ALTER TABLE ");
-            try self.writeName(table.name);
+            try self.writeFullName(table.name);
             try self.out.writeAll(" ADD");
             try self.writeConstraint(&table, constraint);
             try self.out.writeAll(";\n");
@@ -206,7 +214,7 @@ pub const Dump = struct {
         try self.out.writeAll(" FOREIGN KEY ");
         try self.writeNames(key.columns);
         try self.out.writeAll(" REFERENCES ");
-        try self.writeName(key.parent);
+        try self.writeFullName(key.parent);
         try self.out.writeAll(" ");
         try self.writeNames(key.parent_columns);
         const events = [_][]const u8{ "DELETE", "UPDATE" };
@@ -228,7 +236,7 @@ pub const Dump = struct {
         constraints: []const Constraint,
     ) !void {
         try self.out.writeAll("CREATE TABLE ");
-        try self.writeName(table.name);
+        try self.writeFullName(table.name);
         try self.out.writeAll(" (\n");
         var rest: []const Constraint = constraints;
         for (table.columns, 1..) |*column, number| {
@@ -364,9 +372,9 @@ pub const Dump = struct {
             // PRIMARY KEY and UNIQUE make theirs.
             if (table.isOfConstraint(&index)) continue;
             try self.out.writeAll(if (index.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
-            try self.writeName(index.index_name);
+            try self.writeName(schema_mod.ownName(index.index_name));
             try self.out.writeAll(" ON ");
-            try self.writeName(table.name);
+            try self.writeFullName(table.name);
             if (index.index_type != .btree) {
                 try self.out.writeAll(" USING ");
                 try writeUpper(self.out, @tagName(index.index_type));
@@ -426,12 +434,14 @@ pub const Dump = struct {
             .trigger => "TRIGGER",
             .policy => "POLICY",
             .extension => "EXTENSION",
+            .schema => "SCHEMA",
         }});
-        try self.writeName(name);
+        const is_in_schema = described.kind == .function or described.kind == .type;
+        if (is_in_schema) try self.writeFullName(name) else try self.writeName(name);
         if (described.owner.len > 0) {
             const is_of_domain = described.kind == .domain_check;
             try self.out.writeAll(if (is_of_domain) " ON DOMAIN " else " ON ");
-            try self.writeName(described.owner);
+            try self.writeFullName(described.owner);
         }
         try self.writeCommentText(text);
     }
@@ -457,7 +467,7 @@ pub const Dump = struct {
         const gpa = self.arena.allocator();
         const text = try self.db.catalog.getComment(gpa, name, column) orelse return;
         try self.out.print("COMMENT ON {s} ", .{kind});
-        try self.writeName(name);
+        try self.writeFullName(name);
         if (column.len > 0) {
             try self.out.writeAll(".");
             try self.writeName(column);
@@ -493,7 +503,7 @@ pub const Dump = struct {
     fn writeSequence(self: *Dump, lone: *const LoneSequence) !void {
         self.object = lone.name;
         try self.out.writeAll("CREATE SEQUENCE ");
-        try self.writeName(lone.name);
+        try self.writeFullName(lone.name);
         for (try self.optionsOf(&lone.sequence, .bigint)) |option| {
             try self.out.print(" {s}", .{option});
         }
@@ -501,16 +511,16 @@ pub const Dump = struct {
         const restart = try self.restartOf(lone.name, &lone.sequence) orelse return;
         if (restart == .setval) return self.out.writeAll(restart.setval);
         try self.out.writeAll("ALTER SEQUENCE ");
-        try self.writeName(lone.name);
+        try self.writeFullName(lone.name);
         try self.out.print(" RESTART WITH {d};\n", .{restart.with});
     }
 
     fn writeOwner(self: *Dump, lone: *const LoneSequence) !void {
         const owner = lone.sequence.owner orelse return;
         try self.out.writeAll("ALTER SEQUENCE ");
-        try self.writeName(lone.name);
+        try self.writeFullName(lone.name);
         try self.out.writeAll(" OWNED BY ");
-        try self.writeName(owner.table);
+        try self.writeFullName(owner.table);
         try self.out.writeAll(".");
         try self.writeName(owner.column);
         try self.out.writeAll(";\n");
@@ -585,7 +595,7 @@ pub const Dump = struct {
         try self.out.writeAll(" (");
         if (!has_usual_name) {
             try self.out.writeAll("SEQUENCE NAME ");
-            try self.writeName(found.name);
+            try self.writeFullName(found.name);
         }
         for (options, 0..) |option, i| {
             if (i > 0 or !has_usual_name) try self.out.writeAll(" ");
@@ -615,7 +625,7 @@ pub const Dump = struct {
                 try self.writeAlterColumn(table, column);
                 if (has_other_name) {
                     try self.out.writeAll("SET SEQUENCE NAME ");
-                    try self.writeName(found.name);
+                    try self.writeFullName(found.name);
                     try self.out.writeAll(" ");
                 }
                 for (options) |option| try self.out.print("SET {s} ", .{option});
@@ -627,7 +637,7 @@ pub const Dump = struct {
 
     fn writeAlterColumn(self: *Dump, table: *const TableInfo, column: *const ColumnInfo) !void {
         try self.out.writeAll("ALTER TABLE ");
-        try self.writeName(table.name);
+        try self.writeFullName(table.name);
         try self.out.writeAll(" ALTER COLUMN ");
         try self.writeName(column.name);
         try self.out.writeAll(" ");
@@ -654,7 +664,7 @@ pub const Dump = struct {
             if (!column.flags.is_generated) try names.append(gpa, column.name);
         }
         try self.out.writeAll("INSERT INTO ");
-        try self.writeName(table.name);
+        try self.writeFullName(table.name);
         if (names.items.len == 0) return self.out.writeAll(" DEFAULT VALUES;\n");
         if (names.items.len < values.len) {
             try self.out.writeAll(" ");
@@ -745,7 +755,7 @@ pub const Dump = struct {
         self.object = name;
         const enumeration = try self.db.catalog.getEnumType(name);
         try self.out.writeAll("\nCREATE TYPE ");
-        try self.writeName(name);
+        try self.writeFullName(name);
         try self.out.writeAll(" AS ENUM (");
         for (enumeration.labels, 0..) |label, i| {
             if (i > 0) try self.out.writeAll(", ");
@@ -779,7 +789,7 @@ pub const Dump = struct {
     fn writeDomain(self: *Dump, domain: *const Domain) !void {
         self.object = domain.name;
         try self.out.writeAll("\nCREATE DOMAIN ");
-        try self.writeName(domain.name);
+        try self.writeFullName(domain.name);
         try self.out.writeAll(" AS ");
         try writeType(self.out, domain.base);
         if (!try self.comesLater(domain.default_sql, .default)) {
@@ -862,7 +872,7 @@ pub const Dump = struct {
 
     fn writeAlterDomain(self: *Dump, domain: *const Domain) !void {
         try self.out.writeAll("\nALTER DOMAIN ");
-        try self.writeName(domain.name);
+        try self.writeFullName(domain.name);
         try self.out.writeAll(" ");
     }
 
@@ -920,12 +930,18 @@ pub const Dump = struct {
         return (try self.db.catalog.getFunction(name)).result.kind == .row;
     }
 
+    /// An empty path is no name in a statement.
+    fn writePath(self: *Dump, text: []const u8) !void {
+        const shown = if (text.len == 0) "''" else text;
+        try self.out.print(" SET search_path TO {s}", .{shown});
+    }
+
     pub fn writeFunctionStatement(self: *Dump, name: []const u8) !void {
         self.object = name;
         const function = try self.db.catalog.getFunction(name);
         const word = if (function.is_procedure) "PROCEDURE" else "FUNCTION";
         try self.out.print("CREATE {s} ", .{word});
-        try self.writeName(name);
+        try self.writeFullName(name);
         var count = function.declared.len;
         while (count > 0 and function.declared[count - 1].mode == .table) count -= 1;
         try self.writeParameters("(", function.declared[0..count]);
@@ -938,6 +954,7 @@ pub const Dump = struct {
             .vol => " VOLATILE",
         });
         if (function.is_strict) try self.out.writeAll(" STRICT");
+        if (function.path != null) try self.writePath(function.path_text);
         try self.out.writeAll(" AS ");
         // The names in the text of another language are not those of a statement.
         const is_sql = function.language == .sql;
@@ -954,7 +971,7 @@ pub const Dump = struct {
         if (function.result.is_set) try self.out.writeAll("SETOF ");
         switch (function.result.kind) {
             .value => |target| try writeType(self.out, target),
-            .row => |table| try self.writeName(table),
+            .row => |table| try self.writeFullName(table),
             .record, .trigger => |_, tag| try self.out.writeAll(@tagName(tag)),
             .nothing => try self.out.writeAll("void"),
         }
@@ -1015,7 +1032,7 @@ pub const Dump = struct {
             try self.out.writeAll(privilege);
         }
         try self.out.writeAll(" ON TABLE ");
-        try self.writeName(table);
+        try self.writeFullName(table);
         try self.out.writeAll(" TO ");
         try self.writeName(grantee);
         try self.out.writeAll(if (entry.value[1] != 0) " WITH GRANT OPTION;\n" else ";\n");
@@ -1030,7 +1047,7 @@ pub const Dump = struct {
             try self.out.writeAll("\nCREATE POLICY ");
             try self.writeName(name);
             try self.out.writeAll(" ON ");
-            try self.writeName(table);
+            try self.writeFullName(table);
             try self.out.writeAll(" AS ");
             try writeUpper(self.out, @tagName(info.policy_type));
             try self.out.writeAll(" FOR ");
@@ -1044,7 +1061,7 @@ pub const Dump = struct {
     fn writeRowSecurity(self: *Dump, table: []const u8) !void {
         if (!try self.db.catalog.isRLSEnabled(table)) return;
         try self.out.writeAll("ALTER TABLE ");
-        try self.writeName(table);
+        try self.writeFullName(table);
         try self.out.writeAll(" ENABLE ROW LEVEL SECURITY;\n");
     }
 
@@ -1060,11 +1077,11 @@ pub const Dump = struct {
                 try self.out.writeAll("-- Left out a trigger of a table that is not there.\n");
                 continue;
             }
-            try self.writeTriggerStatement(trigger, "");
+            try self.writeTriggerStatement(trigger, .others);
             try self.out.writeAll(";\n");
             if (trigger.is_enabled) continue;
             try self.out.writeAll("ALTER TABLE ");
-            try self.writeName(trigger.table);
+            try self.writeFullName(trigger.table);
             try self.out.writeAll(" DISABLE TRIGGER ");
             try self.writeName(trigger.name);
             try self.out.writeAll(";\n");
@@ -1075,7 +1092,8 @@ pub const Dump = struct {
     pub fn writeTriggerStatement(
         self: *Dump,
         trigger: *const StoredTrigger,
-        schema: []const u8,
+        /// Whether to write also the schema `public`.
+        schemas: enum { others, all },
     ) !void {
         try self.out.writeAll("CREATE TRIGGER ");
         try self.writeName(trigger.name);
@@ -1096,8 +1114,11 @@ pub const Dump = struct {
                 try self.writeName(column);
             };
         }
-        try self.out.print(" ON {s}", .{schema});
-        try self.writeName(trigger.table);
+        try self.out.writeAll(" ON ");
+        switch (schemas) {
+            .others => try self.writeFullName(trigger.table),
+            .all => try self.out.print("{f}", .{schema_mod.split(trigger.table)}),
+        }
         try self.out.writeAll(" FOR EACH ");
         try writeUpper(self.out, @tagName(trigger.level));
         try self.writeExpression(" WHEN (", trigger.when_sql, ")");
@@ -1108,7 +1129,7 @@ pub const Dump = struct {
             },
             .function => |*call| {
                 try self.out.writeAll(" EXECUTE FUNCTION ");
-                try self.writeName(call.name);
+                try self.writeFullName(call.name);
                 try self.out.writeAll("(");
                 for (call.arguments, 0..) |argument, i| {
                     if (i > 0) try self.out.writeAll(", ");
@@ -1169,12 +1190,22 @@ pub const Dump = struct {
         try self.out.writeAll(")");
     }
 
-    /// The catalog keeps a quote in a name doubled, as the statement had it.
+    /// Every database has `public` from the start.
+    fn writeSchemaOf(self: *Dump, entry: []const u8) !void {
+        const is_public = std.mem.eql(u8, entry, schema_mod.public);
+        try self.out.writeAll(if (is_public) "DROP SCHEMA " else "CREATE SCHEMA ");
+        try self.writeName(entry);
+        try self.out.writeAll(";\n");
+    }
+
     pub fn writeName(self: *Dump, name: []const u8) !void {
-        const quote = if (tokenizer.isPlainName(name)) "" else "\"";
-        try self.out.writeAll(quote);
-        try self.out.writeAll(name);
-        try self.out.writeAll(quote);
+        return tokenizer.writeName(self.out, name);
+    }
+
+    /// The name of something that is in a schema.
+    pub fn writeFullName(self: *Dump, full: []const u8) !void {
+        const place = try schema_mod.placeOf(&self.db.catalog, full);
+        return self.out.print("{f}", .{schema_mod.Shown{ .name = place }});
     }
 
     fn writeText(self: *Dump, text: []const u8) !void {
@@ -1203,14 +1234,9 @@ pub fn typeText(gpa: Allocator, column_type: cast.Target) Allocator.Error![]cons
     return out.toOwnedSlice();
 }
 
-fn writeTypeName(out: *Writer, name: []const u8) Writer.Error!void {
-    const quote = if (tokenizer.isPlainName(name)) "" else "\"";
-    try out.print("{s}{s}{s}", .{ quote, name, quote });
-}
-
 fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
     const modifier = target.modifier;
-    if (modifier.domain) |domain| return writeTypeName(out, domain.name);
+    if (modifier.domain) |domain| return schema_mod.shown(domain.name).format(out);
     switch (target.column_type) {
         .array => {
             if (modifier.element == .untyped) return out.writeAll("ARRAY");
@@ -1243,7 +1269,7 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             try writeUpper(out, @tagName(found));
             if (modifier.precision > 0) try out.print("({d})", .{modifier.scale});
         },
-        .@"enum" => try writeTypeName(out, modifier.enumeration.?.name),
+        .@"enum" => try schema_mod.shown(modifier.enumeration.?.name).format(out),
         .integer => if (target.objectType()) |object| {
             try writeUpper(out, @tagName(object));
         } else {
@@ -1730,6 +1756,70 @@ test "a dump makes functions that give rows, and those that name tables, again" 
         \\  BEGIN SELECT max(id) INTO last FROM a; RETURN last + 1; END$$;
         \\CREATE FUNCTION any_rows() RETURNS SETOF record LANGUAGE sql AS 'SELECT 1, 2';
         \\CREATE VIEW v AS SELECT (last_a()).name;
+    );
+}
+
+test "a dump makes schemas and what is in them again" {
+    try expectRoundTrip(
+        \\CREATE SCHEMA app;
+        \\CREATE SCHEMA "My App";
+        \\COMMENT ON SCHEMA app IS 'the app';
+        \\CREATE EXTENSION pgcrypto WITH SCHEMA app;
+        \\CREATE TYPE app.mood AS ENUM ('sad', 'ok');
+        \\CREATE DOMAIN app.small AS INTEGER DEFAULT 3 CHECK (VALUE < 100);
+        \\CREATE DOMAIN app.smaller AS app.small;
+        \\CREATE SEQUENCE app.free START 5;
+        \\CREATE TABLE app.users (id SERIAL PRIMARY KEY, name TEXT UNIQUE,
+        \\  m app.mood DEFAULT 'ok', n app.small CHECK (n < 50),
+        \\  f INTEGER DEFAULT (nextval('app.free')), i INTEGER GENERATED ALWAYS AS IDENTITY);
+        \\CREATE TABLE app.posts (id INTEGER PRIMARY KEY, u INTEGER REFERENCES app.users,
+        \\  n INTEGER, moods app.mood[]);
+        \\CREATE TABLE posts (id INTEGER PRIMARY KEY, u INTEGER REFERENCES app.users);
+        \\CREATE TABLE "My App"."T b" ("a.b" INTEGER, CONSTRAINT "c.d" CHECK ("a.b" > 0));
+        \\CREATE INDEX "e.f" ON app.posts (u) WHERE n > 1;
+        \\CREATE VIEW app.names AS SELECT u.name, p.id
+        \\  FROM app.users u JOIN app.posts p ON p.u = u.id;
+        \\CREATE FUNCTION app.same(x app.mood) RETURNS app.mood LANGUAGE sql AS 'SELECT x';
+        \\CREATE FUNCTION app.everyone() RETURNS SETOF app.users LANGUAGE sql
+        \\  AS 'SELECT * FROM app.users';
+        \\CREATE FUNCTION app.note() RETURNS trigger LANGUAGE plpgsql SET search_path TO app, public
+        \\  AS $$BEGIN RETURN new; END$$;
+        \\CREATE TRIGGER note BEFORE INSERT ON app.users FOR EACH ROW EXECUTE FUNCTION app.note();
+        \\CREATE POLICY some ON app.posts USING (n > 0);
+        \\INSERT INTO app.users (name) VALUES ('kim'), ('lee');
+        \\INSERT INTO app.posts VALUES (1, 1, 2, '{sad,ok}');
+        \\INSERT INTO posts VALUES (7, 2);
+        \\INSERT INTO "My App"."T b" VALUES (4);
+        \\CREATE ROLE reader;
+        \\GRANT SELECT ON TABLE app.users TO reader;
+    );
+}
+
+test "a dump makes what found something in another schema again" {
+    try expectRoundTrip(
+        \\CREATE SCHEMA app;
+        \\SET search_path = app, public;
+        \\CREATE TYPE mood AS ENUM ('sad', 'ok');
+        \\CREATE SEQUENCE nums;
+        \\CREATE FUNCTION low(t TEXT) RETURNS TEXT LANGUAGE sql IMMUTABLE AS 'SELECT lower(t)';
+        \\CREATE TABLE users (id INTEGER DEFAULT (nextval('nums')), name TEXT,
+        \\  m mood DEFAULT 'ok',
+        \\  l TEXT GENERATED ALWAYS AS (low(name)) STORED, CHECK (low(name) <> 'root'));
+        \\CREATE INDEX ON users (low(name)) WHERE m = 'ok'::mood;
+        \\CREATE VIEW users_too AS WITH u AS (SELECT * FROM users) SELECT low(name) FROM u;
+        \\CREATE POLICY fine ON users USING (m = 'ok'::mood);
+        \\CREATE TABLE public.users (id INTEGER DEFAULT (nextval('nums')));
+        \\SET search_path = public;
+        \\INSERT INTO app.users (name) VALUES ('Kim');
+        \\INSERT INTO users DEFAULT VALUES;
+    );
+}
+
+test "a dump has no `public` if the database has none" {
+    try expectRoundTrip(
+        \\DROP SCHEMA public;
+        \\CREATE SCHEMA app;
+        \\CREATE TABLE app.users (id INTEGER);
     );
 }
 

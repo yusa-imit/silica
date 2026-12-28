@@ -148,6 +148,7 @@ pub const Finder = struct {
             .bind_param_index = 0,
             .uses_numbered_params = false,
             .catalog = &self.db.catalog,
+            .path = self.db.catalog.path,
         };
         return self.parseCode(&parser) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

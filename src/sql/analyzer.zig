@@ -19,6 +19,7 @@ const function_mod = @import("function.zig");
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
 const set_function = @import("set_function.zig");
+const schema_mod = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const with_query = @import("with_query.zig");
 
@@ -388,7 +389,9 @@ pub const Analyzer = struct {
             const text = "permission denied: \"{s}\" is a system catalog";
             return self.addErrorAt(name, .system_table, text, .{name});
         }
-        self.addErrorAt(name, .table_not_found, "relation \"{s}\" does not exist", .{name});
+        const text = "relation \"{s}\" does not exist";
+        const own = schema_mod.asked(name);
+        self.addErrorAt(own, .table_not_found, text, .{own});
     }
 
     fn noteSecondColumn(self: *Analyzer, name: []const u8) void {
@@ -398,7 +401,8 @@ pub const Analyzer = struct {
 
     fn noteMissingColumn(self: *Analyzer, table: []const u8, column: []const u8) void {
         const text = "column \"{s}\" of relation \"{s}\" does not exist";
-        self.addErrorAt(column, .column_not_found, text, .{ column, table });
+        const args = .{ column, schema_mod.ownName(table) };
+        self.addErrorAt(column, .column_not_found, text, args);
     }
 
     /// Register a table function's output columns in scope.
@@ -600,7 +604,7 @@ pub const Analyzer = struct {
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view => {},
-            .create_schema, .extension, .create_type, .alter_type => {},
+            .schema, .extension, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},
             .alter_domain, .drop_domain, .do_block => {},
@@ -1356,7 +1360,8 @@ pub const Analyzer = struct {
         const is_there = self.schema.tableExists(stmt.name) or system_catalog.has(stmt.name);
         if (is_there and !stmt.if_not_exists) {
             const text = "relation \"{s}\" already exists";
-            self.addErrorAt(stmt.name, .table_exists, text, .{stmt.name});
+            const name = schema_mod.ownName(stmt.name);
+            self.addErrorAt(name, .table_exists, text, .{name});
         }
     }
 
@@ -2160,7 +2165,8 @@ pub const Analyzer = struct {
             const text = "window function {s} needs an OVER clause";
             return self.addErrorAt(name, .window_function_alone, text, .{name});
         }
-        self.addErrorAt(name, .function_not_found, "function {s} does not exist", .{name});
+        const own = schema_mod.asked(name);
+        self.addErrorAt(own, .function_not_found, "function {s} does not exist", .{own});
     }
 
     fn noteArgumentCount(self: *Analyzer, name: []const u8, count: usize) void {

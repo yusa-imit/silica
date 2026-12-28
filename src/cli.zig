@@ -1924,6 +1924,7 @@ fn importCsvRows(
     defer arena.deinit();
     const table = try db.catalog.getTable(table_name);
     defer table.deinit(db.allocator);
+    const place = try silica.schema.placeOf(&db.catalog, table_name);
     var columns: std.ArrayList([]const u8) = .empty;
     defer columns.deinit(allocator);
     for (table.columns) |column| {
@@ -1946,7 +1947,7 @@ fn importCsvRows(
         }
         const sql = try silica.csv.insertStatement(
             arena.allocator(),
-            table_name,
+            place,
             columns.items,
             record,
         );

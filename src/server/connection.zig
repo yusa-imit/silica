@@ -1227,6 +1227,7 @@ fn writeFailure(
         place = try std.fmt.bufPrint(&buffer, "{d}", .{count + 1});
     }
     const object = &failure.object;
+    const table = silica.schema.split(object.table);
     const all = [_]wire.ErrorResponse.Field{
         .{ .code = 'S', .value = "ERROR" },
         .{ .code = 'V', .value = "ERROR" },
@@ -1236,8 +1237,8 @@ fn writeFailure(
         .{ .code = 'H', .value = failure.hint },
         .{ .code = 'P', .value = place },
         .{ .code = 'W', .value = failure.context },
-        .{ .code = 's', .value = if (object.table.len > 0) "public" else "" },
-        .{ .code = 't', .value = object.table },
+        .{ .code = 's', .value = if (object.table.len > 0) table.schema else "" },
+        .{ .code = 't', .value = table.own },
         .{ .code = 'c', .value = object.column },
         .{ .code = 'n', .value = object.constraint },
     };

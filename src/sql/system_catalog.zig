@@ -21,7 +21,9 @@ const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
 const Domain = @import("domain.zig").Domain;
 const Enumeration = enumeration.Enumeration;
+const own_function = @import("own_function.zig");
 const Pages = @import("../storage/pages.zig").Pages;
+const schema_mod = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const StoredFunction = @import("stored_function.zig").StoredFunction;
 const Sequence = sequence.Sequence;
@@ -46,7 +48,7 @@ pub fn tableInfo(name: []const u8) ?TableInfo {
     return .{ .name = table.name(), .columns = table.columns, .constraints = &.{} };
 }
 
-/// The numbers of the schemas.
+/// The numbers of the schemas that every database has.
 pub const Schema = enum(u32) {
     pg_catalog = 11,
     public = 2200,
@@ -62,8 +64,12 @@ pub const own_name = "silica";
 
 pub const Relation = struct {
     number: u32,
+    /// As the catalog has it, with its schema.
     name: []const u8,
-    schema: Schema = .public,
+    /// The name alone.
+    own: []const u8,
+    /// The number of its schema.
+    schema: u32,
     kind: Kind,
     /// The type of its rows, or 0 if it has none.
     row_type: u32 = 0,
@@ -92,7 +98,10 @@ pub const Counter = struct { name: []const u8, sequence: Sequence };
 pub const OwnType = struct {
     number: u32,
     array: u32,
+    /// These three are as those of a relation.
     name: []const u8,
+    own: []const u8,
+    schema: u32,
     kind: union(enum) {
         enumeration: *const Enumeration,
         domain: *const Domain,
@@ -101,7 +110,12 @@ pub const OwnType = struct {
     },
 };
 
-pub const Function = struct { number: u32, info: *const StoredFunction };
+pub const Function = struct {
+    number: u32,
+    own: []const u8,
+    schema: u32,
+    info: *const StoredFunction,
+};
 
 /// The objects of a database as one statement sees them. A session keeps it for the next statement,
 /// and whoever reads rows of it holds it.
@@ -111,7 +125,11 @@ pub const Snapshot = struct {
     /// Reads the same as the one of `db`, but gives what it reads to the arena.
     catalog: Catalog,
     version: Version,
+    /// That of `search_path`, because some rows have names that depend on it.
+    path_key: u64,
     user_count: u32 = 1,
+    /// The names of the schemas.
+    schemas: std.AutoArrayHashMapUnmanaged(u32, []const u8) = .empty,
     relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
     relation_numbers: std.StringHashMapUnmanaged(u32) = .empty,
     types: std.AutoArrayHashMapUnmanaged(u32, OwnType) = .empty,
@@ -158,7 +176,10 @@ pub const Snapshot = struct {
                 known.rows.get(.pg_stat_activity) != null or
                 known.rows.get(.pg_timezone_abbrevs) != null or
                 known.rows.get(.pg_timezone_names) != null;
-            if (known.version.isSame(version) and !has_more) return known.share();
+            const has_same_path = known.path_key == db.catalog.path.key;
+            if (known.version.isSame(version) and has_same_path and !has_more) {
+                return known.share();
+            }
             db.system_snapshot = null;
             known.release();
         }
@@ -168,6 +189,7 @@ pub const Snapshot = struct {
             .arena = .init(db.allocator),
             .catalog = undefined,
             .version = version,
+            .path_key = db.catalog.path.key,
         };
         errdefer self.release();
         self.catalog = .open(self.arena.allocator(), db.pages);
@@ -228,24 +250,42 @@ pub const Snapshot = struct {
     // ── Reading the catalog ──
 
     fn read(self: *Snapshot) EngineError!void {
+        self.readSchemas() catch |err| return Database.catalogError(err);
         for (&system_tables.tables) |*table| {
             try self.addRelation(.{
                 .number = table.number,
                 .name = table.name(),
-                .schema = .pg_catalog,
+                .own = table.name(),
+                .schema = @backingInt(Schema.pg_catalog),
                 .kind = .{ .system = table },
             });
         }
         for (system_views.views.values()) |*view| {
             const standard = std.mem.cutPrefix(u8, view.name, system_views.information_schema);
+            const schema: Schema = if (standard == null) .pg_catalog else .information_schema;
             try self.addRelation(.{
                 .number = try self.numberFor("system view", view.name, ""),
-                .name = standard orelse view.name,
-                .schema = if (standard == null) .pg_catalog else .information_schema,
+                .name = view.name,
+                .own = standard orelse view.name,
+                .schema = @backingInt(schema),
                 .kind = .{ .system_view = view },
             });
         }
         self.readAll() catch |err| return Database.catalogError(err);
+    }
+
+    fn readSchemas(self: *Snapshot) !void {
+        const arena = self.arena.allocator();
+        for (std.enums.values(Schema)) |schema| {
+            const name = @tagName(schema);
+            if (schema == .public and !try self.catalog.schemaExists(name)) continue;
+            try self.schemas.put(arena, @backingInt(schema), name);
+        }
+        for (try self.catalog.listEntries(arena, .schema)) |entry| {
+            if (std.mem.eql(u8, entry.name, schema_mod.public)) continue;
+            const number = try self.numberFor("schema", entry.name, "");
+            try self.schemas.put(arena, number, entry.name);
+        }
     }
 
     fn readAll(self: *Snapshot) !void {
@@ -262,7 +302,13 @@ pub const Snapshot = struct {
         for (try own_catalog.listEntries(arena, .function)) |entry| {
             const number = try self.numberFor("function", entry.name, "");
             const info = try own_catalog.getFunction(entry.name);
-            try self.functions.put(arena, number, .{ .number = number, .info = info });
+            const place = self.placeOf(entry.name);
+            try self.functions.put(arena, number, .{
+                .number = number,
+                .own = place.own,
+                .schema = place.schema,
+                .info = info,
+            });
         }
         for (try own_catalog.listEntries(arena, .role)) |entry| {
             const number = try self.numberFor("role", entry.name, "");
@@ -274,23 +320,28 @@ pub const Snapshot = struct {
     fn addRelation(self: *Snapshot, relation: Relation) Allocator.Error!void {
         const arena = self.arena.allocator();
         try self.relations.putNoClobber(arena, relation.number, relation);
-        const name = switch (relation.kind) {
-            .system_view => |view| view.name,
-            else => relation.name,
-        };
         // Of a table of the system and one of a user, a query finds the latter.
-        try self.relation_numbers.put(arena, name, relation.number);
+        try self.relation_numbers.put(arena, relation.name, relation.number);
     }
 
     fn addNamed(self: *Snapshot, name: []const u8, kind: Relation.Kind) Allocator.Error!u32 {
         const number = try self.numberFor("relation", name, "");
-        var relation: Relation = .{ .number = number, .name = name, .kind = kind };
+        const place = self.placeOf(name);
+        var relation: Relation = .{
+            .number = number,
+            .name = name,
+            .own = place.own,
+            .schema = place.schema,
+            .kind = kind,
+        };
         if (kind == .table or kind == .view) {
             relation.row_type = try self.numberFor("row type", name, "");
             try self.types.put(self.arena.allocator(), relation.row_type, .{
                 .number = relation.row_type,
                 .array = try self.numberFor("row type", name, "[]"),
                 .name = name,
+                .own = place.own,
+                .schema = place.schema,
                 .kind = .{ .row_of = number },
             });
         }
@@ -303,10 +354,13 @@ pub const Snapshot = struct {
         const number = try self.numberFor("type", name, "");
         const array = try self.numberFor("type", name, "[]");
         const labels = try self.catalog.findEnumeration(name);
+        const place = self.placeOf(name);
         try self.types.put(arena, number, .{
             .number = number,
             .array = array,
             .name = name,
+            .own = place.own,
+            .schema = place.schema,
             .kind = if (labels) |found|
                 .{ .enumeration = found }
             else
@@ -355,6 +409,68 @@ pub const Snapshot = struct {
         _ = try self.addNamed(name, .{ .view = view });
     }
 
+    // ── Schemas ──
+
+    const Place = struct { schema: u32, own: []const u8 };
+
+    /// Where something with a name in the catalog is.
+    fn placeOf(self: *const Snapshot, full: []const u8) Place {
+        const name = schema_mod.split(full);
+        // In a database of an earlier version, a name in `public` can have a point.
+        const schema = self.findSchema(name.schema) orelse
+            return .{ .schema = @backingInt(Schema.public), .own = full };
+        return .{ .schema = schema, .own = name.own };
+    }
+
+    /// The number of a schema.
+    pub fn findSchema(self: *const Snapshot, name: []const u8) ?u32 {
+        for (self.schemas.keys(), self.schemas.values()) |number, own| {
+            if (std.mem.eql(u8, own, name)) return number;
+        }
+        return null;
+    }
+
+    /// Whether a statement finds something by its name alone. `kind` tells what can hide it.
+    pub fn isVisible(self: *const Snapshot, kind: Kind, schema: u32, own: []const u8) bool {
+        const system = @backingInt(Schema.pg_catalog);
+        const path = &self.db.catalog.path;
+        // Without a word on it, the schema of the system comes first.
+        if (!path.has(schema_mod.own)) {
+            if (schema == system) return true;
+            if (self.has(kind, system, own)) return false;
+        }
+        for (path.names) |name| {
+            const number = self.findSchema(name) orelse continue;
+            if (number == schema) return true;
+            if (self.has(kind, number, own)) return false;
+        }
+        return false;
+    }
+
+    pub const Kind = enum { relation, type, function };
+
+    fn has(self: *const Snapshot, kind: Kind, schema: u32, own: []const u8) bool {
+        const is_of_system = schema == @backingInt(Schema.pg_catalog);
+        switch (kind) {
+            .relation => for (self.relations.values()) |*found| {
+                if (found.schema == schema and std.mem.eql(u8, found.own, own)) return true;
+            },
+            .type => {
+                if (is_of_system) return system_types.findNamed(own) != null;
+                for (self.types.values()) |*found| {
+                    if (found.schema == schema and std.mem.eql(u8, found.own, own)) return true;
+                }
+            },
+            .function => {
+                if (is_of_system) return own_function.isBuiltin(own);
+                for (self.functions.values()) |*found| {
+                    if (found.schema == schema and std.mem.eql(u8, found.own, own)) return true;
+                }
+            },
+        }
+        return false;
+    }
+
     // ── Finding objects ──
 
     pub fn findRelation(self: *const Snapshot, name: []const u8) ?*const Relation {
@@ -362,19 +478,24 @@ pub const Snapshot = struct {
         return self.relations.getPtr(number).?;
     }
 
-    /// The number of a type by its name in `pg_type`, as in `_text` for an array of texts.
-    pub fn findType(self: *const Snapshot, schema: ?Schema, name: []const u8) ?u32 {
+    /// The number of a type by its name in `pg_type`, as in `_text` for an array of texts. Without
+    /// a schema, it is one that a statement would find.
+    pub fn findType(self: *const Snapshot, schema: ?u32, name: []const u8) ?u32 {
         const element = std.mem.cutPrefix(u8, name, "_");
-        if (schema == null or schema == .pg_catalog) {
+        if (schema == null or schema == @backingInt(Schema.pg_catalog)) {
             if (system_types.findNamed(name)) |found| return found.number;
             if (element) |own| if (system_types.findNamed(own)) |found| {
                 if (found.array != 0) return found.array;
             };
         }
-        if (schema != null and schema != .public) return null;
-        for (self.types.values()) |*own| {
-            if (std.mem.eql(u8, own.name, name)) return own.number;
-            if (std.mem.eql(u8, own.name, element orelse continue)) return own.array;
+        for (self.types.values()) |*found| {
+            const is_meant = if (schema) |wanted|
+                found.schema == wanted
+            else
+                self.isVisible(.type, found.schema, found.own);
+            if (!is_meant) continue;
+            if (std.mem.eql(u8, found.own, name)) return found.number;
+            if (std.mem.eql(u8, found.own, element orelse continue)) return found.array;
         }
         return null;
     }

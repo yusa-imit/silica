@@ -393,7 +393,7 @@ fn parseBody(
     const text = try gpa.dupe(u8, body);
     var parser = Parser.init(gpa, text, arena) catch return EngineError.ParseError;
     defer parser.deinit();
-    try db.restoreNames(&parser);
+    try db.useSessionNames(&parser);
     var statements: std.ArrayList(ast.Stmt) = .empty;
     while (parser.parseStatement() catch return EngineError.ParseError) |statement| {
         try statements.append(gpa, statement);

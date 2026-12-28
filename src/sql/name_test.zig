@@ -94,17 +94,16 @@ test "the dump of a database of Silica 2.0 has quotes where PostgreSQL needs the
     try session.expect("SELECT name FROM \"Users\" WHERE id = 1", "a88");
 }
 
-test "there is no schema but public" {
+test "the schema public is there from the start" {
     var session = try Session.init(&.{
         "CREATE SCHEMA IF NOT EXISTS public",
         "CREATE SCHEMA IF NOT EXISTS \"public\"",
         "SET search_path TO public",
     });
     defer session.deinit();
-    try session.expectError(error.ParseError, "CREATE SCHEMA public");
-    try session.expectError(error.ParseError, "CREATE SCHEMA other");
+    try session.expectError(error.AnalysisError, "CREATE SCHEMA public");
     try session.expectError(error.ParseError, "CREATE TABLE other.t (id INTEGER)");
-    try session.expectError(error.ParseError, "SELECT * FROM other.t");
+    try session.expectError(error.AnalysisError, "SELECT * FROM other.t");
     try session.run("CREATE TABLE public.t (id INTEGER)");
     try session.run("ALTER TABLE public.t ADD COLUMN n INTEGER");
     try session.run("UPDATE public.t SET n = 1 WHERE public.t.id = 1");
@@ -228,9 +227,9 @@ test "the schema public" {
         "11;12",
     );
     try session.expect("TABLE public.users", "1|a;2|b");
-    try session.expectError(error.ParseError, "SELECT * FROM other.users");
+    try session.expectError(error.AnalysisError, "SELECT * FROM other.users");
     try session.expectError(error.ParseError, "SELECT * FROM pg_catalog.users");
-    try session.expectError(error.ParseError, "SELECT other.f(1)");
+    try session.expectError(error.AnalysisError, "SELECT other.f(1)");
     try session.expectError(error.AnalysisError, "SELECT public.users.id FROM public.users u");
     try session.expectError(error.AnalysisError, "SELECT u.nothing FROM public.users u");
 }

@@ -309,11 +309,58 @@ def check_time_zones(server):
 
 def connect_from(server, time_zone):
     """libpq passes the variable PGTZ on to the server."""
-    os.environ["PGTZ"] = time_zone
+    return connect_with(server, "PGTZ", time_zone)
+
+
+def connect_with(server, variable, value):
+    os.environ[variable] = value
     try:
         return server.connect()
     finally:
-        del os.environ["PGTZ"]
+        del os.environ[variable]
+
+
+def check_schemas(server):
+    """What Drizzle does for its migrations, and the ways to say where names are."""
+    table = '"drizzle"."__drizzle_migrations"'
+    with server.connect() as client:
+        for _ in range(2):
+            client.query('CREATE SCHEMA IF NOT EXISTS "drizzle"')
+            client.query(
+                f"CREATE TABLE IF NOT EXISTS {table} "
+                "(id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)"
+            )
+        client.query(f"INSERT INTO {table} (hash, created_at) VALUES ($1, $2)", "abc", "17")
+        found = {"schema": "drizzle", "table": "__drizzle_migrations"}
+        with expect_error("23502", **found, column="hash"):
+            client.query(f"INSERT INTO {table} (created_at) VALUES (18)")
+        again = {"constraint": "__drizzle_migrations_pkey", "detail": "Key (id)=(1) already exists."}
+        with expect_error("23505", **found, **again):
+            client.query(f"INSERT INTO {table} (id, hash) VALUES (1, 'def')")
+    rows = "SELECT id, hash, created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1"
+    options = "-c search_path=drizzle,public --statement-timeout=1min"
+    with connect_with(server, "PGOPTIONS", options) as client, server.connect() as other:
+        expect(client.query(rows), [("1", "abc", "17")])
+        expect(client.query("SHOW statement_timeout"), [("1min",)])
+        expect(client.copy_out("COPY __drizzle_migrations (hash) TO STDOUT"), b"abc\n")
+        client.query("SET search_path = public")
+        client.query("RESET ALL")
+        expect(client.query(rows), [("1", "abc", "17")])
+        with expect_error("42P01"):
+            other.query(rows)
+        other.query('SET search_path TO "drizzle"')
+        expect(other.query(rows), [("1", "abc", "17")])
+        # A prepared statement looks its names up again when the path changes.
+        client.query("CREATE TABLE public.__drizzle_migrations (LIKE __drizzle_migrations)")
+        client.query("INSERT INTO public.__drizzle_migrations VALUES (5, 'public', 50)")
+        client.prepare("newest", rows)
+        expect(client.execute("newest"), [("1", "abc", "17")])
+        client.query("SET search_path = public")
+        expect(client.execute("newest"), [("5", "public", "50")])
+        client.query("DROP TABLE public.__drizzle_migrations")
+        client.query("DROP SCHEMA drizzle CASCADE")
+        with expect_error("42P01"):
+            other.query(rows)
 
 
 def check_constraint_names(server):
@@ -883,7 +930,7 @@ def check_dump(server):
     with tempfile.TemporaryDirectory() as directory:
         shell = subprocess.run(
             [server.silica_exe, "--mode", "plain", os.path.join(directory, "dump.db")],
-            input="\\restrict x\n" + dump + "\\unrestrict x\nSELECT count(*) FROM posts;\n",
+            input="\\restrict x\n" + dump + "\\unrestrict x\nSELECT count(*) FROM public.posts;\n",
             capture_output=True,
             text=True,
             timeout=60,
@@ -1055,6 +1102,7 @@ class Server:
 CHECKS = [
     check_values,
     check_time_zones,
+    check_schemas,
     check_constraint_names,
     check_deferred_constraints,
     check_sequences,

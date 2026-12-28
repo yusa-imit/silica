@@ -12,6 +12,7 @@ const Uncancelable = silica.uncancelable.Uncancelable;
 const connection_mod = @import("connection.zig");
 const Connection = connection_mod.Connection;
 const listener_mod = @import("listener.zig");
+const options_mod = @import("options.zig");
 const wire = @import("wire.zig");
 const auth = @import("auth.zig");
 const group_mod = @import("group.zig");
@@ -397,16 +398,17 @@ pub const Server = struct {
         session: *Database,
         key: wire.BackendKeyData,
     ) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const text = startup.params.get("options") orelse "";
+        var options: options_mod.Iterator = .{ .arena = arena.allocator(), .rest = text };
+        while (try options.next()) |setting| {
+            try self.useSetting(stream, session, setting.name, setting.value);
+        }
         var wanted = startup.params.iterator();
         while (wanted.next()) |entry| {
-            session.config.setInitial(entry.key_ptr.*, entry.value_ptr.*) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "TimeZone")) {
-                    try self.refuseTimeZone(stream, entry.value_ptr.*);
-                    return error.UnknownTimeZone;
-                }
-                log.info("{s} stays as it is: {t}", .{ entry.key_ptr.*, err });
-            };
+            if (std.mem.eql(u8, entry.key_ptr.*, "options")) continue;
+            try self.useSetting(stream, session, entry.key_ptr.*, entry.value_ptr.*);
         }
         try session.noteStandby();
         session.noteRest(false);
@@ -420,6 +422,23 @@ pub const Server = struct {
         try key.write(&write_buf.writer);
         try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
         try self.flushResponse(stream, &write_buf);
+    }
+
+    fn useSetting(
+        self: *Self,
+        stream: net.Stream,
+        session: *Database,
+        name: []const u8,
+        value: []const u8,
+    ) !void {
+        session.config.setInitial(name, value) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (std.ascii.eqlIgnoreCase(name, "TimeZone")) {
+                try self.refuseTimeZone(stream, value);
+                return error.UnknownTimeZone;
+            }
+            log.info("{s} stays as it is: {t}", .{ name, err });
+        };
     }
 
     fn refuseTimeZone(self: *Self, stream: net.Stream, name: []const u8) !void {

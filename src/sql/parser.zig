@@ -20,6 +20,7 @@ const Enumeration = @import("enumeration.zig").Enumeration;
 const extension = @import("extension.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
+const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
 const calendar = @import("calendar.zig");
@@ -43,9 +44,9 @@ const no_such_schema = "3F000";
 const too_complex = "54001";
 
 /// The schema of all tables, functions and types that somebody has made. There is no other.
-const public_schema = "public";
+const public_schema = schema_mod.public;
 /// The schema of the types and functions that are there from the start.
-const own_schema = "pg_catalog";
+const own_schema = schema_mod.own;
 
 /// How many levels of expressions and queries a statement can have. Each one takes a part of the
 /// stack while the statement is read, checked and run, and a debug build takes more of it.
@@ -94,6 +95,16 @@ pub const Parser = struct {
     names_own_type: bool = false,
     /// Gets the places of what ALTER TYPE renames.
     parts: ?*Parts = null,
+    /// Where names without a schema are. A text of the catalog has all names of other schemas than
+    /// `public` with theirs.
+    path: schema_mod.Path = .{},
+    /// The WITH queries that the FROM of the part that is being read can name.
+    with_names: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The names that `path` has found somewhere else than in `public`, by the start of their
+    /// token.
+    found_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    /// The name of a sequence with its schema, in place of the text at `start`.
+    placed_text: ?struct { start: u32, text: []const u8 } = null,
 
     /// Where a text has the names of types that CREATE TYPE has made, and its string literals. The
     /// parser can read a part of the text twice.
@@ -175,6 +186,8 @@ pub const Parser = struct {
     }
 
     pub fn deinit(self: *Parser) void {
+        self.with_names.deinit(self.infra_alloc);
+        self.found_names.deinit(self.infra_alloc);
         self.infra_alloc.free(self.tokens);
         self.errors.deinit(self.infra_alloc);
     }
@@ -187,13 +200,37 @@ pub const Parser = struct {
     /// As `sourceSince`, for an expression about a row that the catalog keeps. It has the columns
     /// without the table, which can get another name.
     fn rowExpressionSince(self: *Parser, start: usize) Error![]const u8 {
-        const sql = self.sourceSince(start);
-        return withoutTable(self.alloc(), sql, self.row_table);
+        const sql = try self.sourceSince(start);
+        return withoutTable(self.alloc(), sql, schema_mod.ownName(self.row_table));
     }
 
-    /// The text of the statement from `start` up to the next token.
-    fn sourceSince(self: *const Parser, start: usize) []const u8 {
-        return std.mem.trim(u8, self.written[start..self.peek().start], " \t\n\r");
+    /// The text of the statement from `start` up to the next token, for the catalog. A name that
+    /// `path` has found gets its schema, so that the text means the same with another path.
+    fn sourceSince(self: *Parser, start: usize) Error![]const u8 {
+        const end = self.peek().start;
+        if (self.found_names.count() == 0) return trimmed(self.written[start..end]);
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        var copied = start;
+        for (self.tokens) |token| {
+            if (token.start < start) continue;
+            if (token.start >= end) break;
+            const name = self.found_names.get(token.start) orelse continue;
+            try text.appendSlice(self.alloc(), self.written[copied..token.start]);
+            try text.appendSlice(self.alloc(), name);
+            copied = token.start + token.len;
+        }
+        try text.appendSlice(self.alloc(), self.written[copied..end]);
+        return trimmed(text.items);
+    }
+
+    /// The statement, for a definition that the catalog keeps as a whole.
+    pub fn wholeText(self: *Parser) Error![]const u8 {
+        assert(self.check(.eof));
+        return self.sourceSince(0);
+    }
+
+    fn trimmed(text: []const u8) []const u8 {
+        return std.mem.trim(u8, text, " \t\n\r");
     }
 
     /// Begin a part of the statement one level below. The caller takes that back from `depth`.
@@ -405,16 +442,104 @@ pub const Parser = struct {
             token.type.isKeyword();
     }
 
-    /// The name of a table, a view or an index that the statement uses. Its schema can stand before
-    /// it.
+    /// The name of a table, a view or a sequence that the statement uses, as the catalog has it.
     fn expectRelation(self: *Parser) Error![]const u8 {
+        return self.expectRelationOf(.relation);
+    }
+
+    fn expectRelationOf(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
         const token = self.peek();
-        const schema = self.takeSchema() orelse return self.expectIdentifier();
+        const schema = self.takeSchema() orelse return self.expectFound(kind);
         const name = try self.expectIdentifier();
-        if (std.mem.eql(u8, schema, public_schema)) return name;
         try self.refuseStandard(token, schema);
+        if (!std.mem.eql(u8, schema, own_schema)) return self.join(schema, name);
         const text = "relation \"{s}.{s}\" does not exist";
         return self.refuse(token, "42P01", text, .{ schema, name });
+    }
+
+    /// A name that has no schema.
+    fn expectFound(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
+        const token = self.peek();
+        return self.find(kind, token, try self.expectIdentifier());
+    }
+
+    /// The name in the catalog of what stands without a schema at `token`.
+    fn find(self: *Parser, kind: schema_mod.Kind, token: Token, name: []const u8) Error![]const u8 {
+        const full = try schema_mod.find(self, kind, name);
+        if (full.ptr != name.ptr) try self.noteFound(token, full);
+        return full;
+    }
+
+    /// `token` has no schema, and names `full`. A text that the catalog keeps has to say so.
+    fn noteFound(self: *Parser, token: Token, full: []const u8) Error!void {
+        const place = schema_mod.split(full);
+        if (self.catalog == null or place.isIn(schema_mod.public)) return;
+        const text = try std.fmt.allocPrint(self.alloc(), "{f}", .{place});
+        try self.found_names.put(self.infra_alloc, token.start, text);
+    }
+
+    fn join(self: *Parser, schema: []const u8, name: []const u8) Error![]const u8 {
+        if (std.mem.findScalar(u8, schema, '.') != null) {
+            const text = "schema \"{s}\" does not exist";
+            return self.refuse(self.peek(), no_such_schema, text, .{schema});
+        }
+        return schema_mod.joined(self, schema, name);
+    }
+
+    /// A new name for something, which stays in its schema.
+    fn expectNameBeside(self: *Parser, full: []const u8) Error![]const u8 {
+        return schema_mod.beside(self.alloc(), full, try self.expectIdentifier());
+    }
+
+    /// The name of something new.
+    pub fn expectNewName(self: *Parser) Error![]const u8 {
+        const token = self.peek();
+        const given = self.takeSchema();
+        const name = try self.expectIdentifier();
+        const schema = given orelse try schema_mod.first(self) orelse {
+            const text = "no schema has been selected to create in";
+            return self.refuse(token, no_such_schema, text, .{});
+        };
+        const full = try self.nameIn(token, schema, name);
+        if (given == null) try self.noteFound(token, full);
+        return full;
+    }
+
+    fn hasSchema(self: *Parser, name: []const u8) Error!bool {
+        for ([_][]const u8{ own_schema, system_catalog.standard_schema }) |of_system| {
+            if (std.mem.eql(u8, name, of_system)) return true;
+        }
+        return schema_mod.isThere(self, name);
+    }
+
+    /// Behind SET SCHEMA, the new name of something. Null if the statement goes on with other
+    /// words.
+    fn matchNewSchema(self: *Parser, full: []const u8) Error!?[]const u8 {
+        const start = self.pos;
+        if (!self.match(.kw_set) or !self.matchWord("schema")) {
+            self.pos = start;
+            return null;
+        }
+        const token = self.peek();
+        return try self.nameIn(token, try self.expectIdentifier(), schema_mod.ownName(full));
+    }
+
+    /// A name in the catalog that the schema can get.
+    fn nameIn(
+        self: *Parser,
+        token: Token,
+        schema: []const u8,
+        name: []const u8,
+    ) Error![]const u8 {
+        if (std.mem.eql(u8, schema, own_schema)) {
+            const text = "permission denied: \"{s}\" is a schema of the system";
+            return self.refuse(token, "42501", text, .{schema});
+        }
+        try self.refuseStandard(token, schema);
+        if (!try schema_mod.isThere(self, schema)) {
+            return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
+        }
+        return self.join(schema, name);
     }
 
     const Readable = struct { name: []const u8, alias: ?[]const u8 = null };
@@ -426,7 +551,12 @@ pub const Parser = struct {
         const is_standard = has_schema and
             std.mem.eql(u8, self.nameOf(start), system_catalog.standard_schema);
         const is_own = has_schema and std.mem.eql(u8, self.nameOf(start), own_schema);
-        if (!is_standard and !is_own) return .{ .name = try self.expectOnly() };
+        if (!is_standard and !is_own) {
+            if (!has_schema and isName(start) and self.namesWithQuery(self.nameOf(start))) {
+                return .{ .name = try self.expectIdentifier() };
+            }
+            return self.readable(try self.expectOnly());
+        }
         self.pos += 2;
         const name = try self.expectIdentifier();
         const full = if (is_own)
@@ -440,20 +570,26 @@ pub const Parser = struct {
         return .{ .name = full, .alias = if (is_own) null else name };
     }
 
-    /// The name of something that the statement makes or drops, or that is no table. Its schema can
-    /// stand before it.
-    pub fn expectName(self: *Parser) Error![]const u8 {
-        try self.skipSchema();
-        return self.expectIdentifier();
+    /// A query calls the columns of a table in another schema by the name of the table alone.
+    fn readable(_: *Parser, full: []const u8) Readable {
+        const name = schema_mod.ownName(full);
+        return .{ .name = full, .alias = if (name.len < full.len) name else null };
     }
 
-    fn skipSchema(self: *Parser) Error!void {
+    fn namesWithQuery(self: *const Parser, name: []const u8) bool {
+        for (self.with_names.items) |own| if (std.mem.eql(u8, own, name)) return true;
+        return false;
+    }
+
+    /// The name of a type or a function that the statement uses, as the catalog has it. The system
+    /// has only their own names.
+    pub fn expectName(self: *Parser, kind: schema_mod.Kind) Error![]const u8 {
         const token = self.peek();
-        const schema = self.takeSchema() orelse return;
-        if (std.mem.eql(u8, schema, public_schema)) return;
-        if (std.mem.eql(u8, schema, own_schema)) return;
+        const schema = self.takeSchema() orelse return self.expectFound(kind);
+        const name = try self.expectIdentifier();
+        if (std.mem.eql(u8, schema, own_schema)) return name;
         try self.refuseStandard(token, schema);
-        return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{schema});
+        return self.join(schema, name);
     }
 
     fn refuseStandard(self: *Parser, token: Token, schema: []const u8) Error!void {
@@ -475,6 +611,7 @@ pub const Parser = struct {
     /// Go back to the start of the text, to parse it once more.
     pub fn rewind(self: *Parser) void {
         self.pos = 0;
+        self.with_names.clearRetainingCapacity();
         self.unnamed_count = 0;
         self.errors.clearRetainingCapacity();
     }
@@ -546,6 +683,8 @@ pub const Parser = struct {
     /// change tables.
     fn parseAfterWith(self: *Parser) Error!ast.Stmt {
         const start = self.advance();
+        const with_count = self.with_names.items.len;
+        defer self.with_names.shrinkRetainingCapacity(with_count);
         const with = try self.parseWith(true);
         if (self.check(.kw_merge)) {
             var merge = try self.parseMerge();
@@ -710,6 +849,8 @@ pub const Parser = struct {
         try self.enter();
         defer self.depth -= 1;
         const start = self.peek();
+        const with_count = self.with_names.items.len;
+        defer self.with_names.shrinkRetainingCapacity(with_count);
         const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
         return self.parseSelectAfter(start, with);
     }
@@ -748,7 +889,8 @@ pub const Parser = struct {
         var ctes: std.ArrayList(ast.CteDefinition) = .empty;
         while (true) {
             try self.checkParts(ctes.items.len, "a WITH can have {d} queries at most");
-            try ctes.append(self.alloc(), try self.parseCteDefinition(takes_changes));
+            const definition = try self.parseCteDefinition(takes_changes, is_recursive);
+            try ctes.append(self.alloc(), definition);
             if (!self.match(.comma)) break;
         }
         return .{ .queries = ctes.items, .is_recursive = is_recursive };
@@ -765,12 +907,15 @@ pub const Parser = struct {
         if (self.match(.kw_values)) return self.rowsOf(try self.arena.create(ast.TableRef, .{
             .values_table = .{ .rows = try self.parseRows(), .alias = values_name },
         }));
-        if (self.match(.kw_table)) return self.rowsOf(try self.arena.create(ast.TableRef, .{
-            .table_name = .{
-                .is_in_schema = self.checkAhead(.dot, 1),
-                .name = try self.expectRelation(),
-            },
-        }));
+        if (self.match(.kw_table)) {
+            const is_in_schema = self.checkAhead(.dot, 1);
+            const table = try self.expectReadable();
+            return self.rowsOf(try self.arena.create(ast.TableRef, .{ .table_name = .{
+                .is_in_schema = is_in_schema,
+                .name = table.name,
+                .alias = table.alias,
+            } }));
+        }
         return self.parseSelectBody(.{});
     }
 
@@ -1147,9 +1292,14 @@ pub const Parser = struct {
     }
 
     /// Parse a single CTE definition: name [(col1, col2, ...)] AS (SELECT ...)
-    fn parseCteDefinition(self: *Parser, takes_changes: bool) Error!ast.CteDefinition {
+    fn parseCteDefinition(
+        self: *Parser,
+        takes_changes: bool,
+        is_recursive: bool,
+    ) Error!ast.CteDefinition {
         const a = self.alloc();
         const name = try self.expectIdentifier();
+        if (is_recursive) try self.with_names.append(self.infra_alloc, name);
 
         // Optional column aliases come before AS: name(col1, col2) AS (SELECT ...)
         // If next token is '(' it must be column aliases (AS hasn't appeared yet)
@@ -1172,6 +1322,7 @@ pub const Parser = struct {
         _ = try self.expect(.left_paren);
         const body = try self.parseCteBody(takes_changes);
         _ = try self.expect(.right_paren);
+        if (!is_recursive) try self.with_names.append(self.infra_alloc, name);
 
         const cycle = if (self.match(.kw_cycle)) try self.parseCycleClause() else null;
 
@@ -1189,6 +1340,8 @@ pub const Parser = struct {
     fn parseCteBody(self: *Parser, takes_changes: bool) Error!ast.CteDefinition.Body {
         try self.enter();
         defer self.depth -= 1;
+        const with_count = self.with_names.items.len;
+        defer self.with_names.shrinkRetainingCapacity(with_count);
         const start = self.peek();
         const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
         const word = self.peek();
@@ -1258,7 +1411,8 @@ pub const Parser = struct {
         const is_name = self.check(.identifier) or self.check(.quoted_identifier);
         if (is_name and self.checkAhead(.dot, star_at - 1) and self.checkAhead(.star, star_at)) {
             const start = self.pos;
-            const name = if (has_schema) try self.expectRelation() else try self.expectIdentifier();
+            if (has_schema) _ = self.takeSchema();
+            const name = try self.expectIdentifier();
             self.pos += 2;
             // In `u.* IS NULL`, it is the row.
             const has_operator = self.currentPrecedence() > 0 or self.check(.type_cast);
@@ -1367,9 +1521,11 @@ pub const Parser = struct {
         start: Token,
         own: ?*const StoredFunction,
         written: set_function.Call,
-        alias: TableAlias,
+        given_alias: TableAlias,
         with_ordinality: bool,
     ) Error!*const ast.TableRef {
+        var alias = given_alias;
+        if (alias.name == null) alias.name = self.readable(written.name).alias;
         const columns = try own_function.columnsOf(self, start, own, alias.name, alias.columns);
         if (columns.len > 0) return self.arena.create(ast.TableRef, .{ .table_function = .{
             .name = written.name,
@@ -1452,7 +1608,7 @@ pub const Parser = struct {
         const is_function = !is_only and
             self.checkAhead(.left_paren, if (is_in_schema) 3 else 1);
         const table: Readable = if (is_function)
-            .{ .name = try self.expectName() }
+            .{ .name = try self.expectName(.function) }
         else
             try self.expectReadable();
 
@@ -1968,8 +2124,8 @@ pub const Parser = struct {
         _ = try self.expect(.kw_insert);
         _ = try self.expect(.kw_into);
 
-        const table = try self.expectRelation();
-        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else null;
+        const table = self.readable(try self.expectRelation());
+        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else table.alias;
 
         const has_columns = self.check(.left_paren) and !try self.peekIsQuery();
         var columns = if (has_columns) try self.parseColumnNames() else null;
@@ -2042,7 +2198,7 @@ pub const Parser = struct {
         }
 
         return .{
-            .table = table,
+            .table = table.name,
             .alias = alias,
             .columns = columns,
             .overriding = overriding,
@@ -2097,8 +2253,8 @@ pub const Parser = struct {
 
     fn parseUpdate(self: *Parser) Error!ast.UpdateStmt {
         _ = try self.expect(.kw_update);
-        const table = try self.expectOnly();
-        const alias = try self.parseTargetAlias();
+        const table = self.readable(try self.expectOnly());
+        const alias = try self.parseTargetAlias() orelse table.alias;
         _ = try self.expect(.kw_set);
 
         const assignments = try self.parseAssignments();
@@ -2115,7 +2271,7 @@ pub const Parser = struct {
         }
 
         return .{
-            .table = table,
+            .table = table.name,
             .alias = alias,
             .assignments = assignments,
             .from = from,
@@ -2213,8 +2369,8 @@ pub const Parser = struct {
     fn parseDelete(self: *Parser) Error!ast.DeleteStmt {
         _ = try self.expect(.kw_delete);
         _ = try self.expect(.kw_from);
-        const table = try self.expectOnly();
-        const alias = try self.parseTargetAlias();
+        const table = self.readable(try self.expectOnly());
+        const alias = try self.parseTargetAlias() orelse table.alias;
         const using = if (self.match(.kw_using)) try self.parseTables() else null;
 
         var where: ?*const ast.Expr = null;
@@ -2228,7 +2384,7 @@ pub const Parser = struct {
         }
 
         return .{
-            .table = table,
+            .table = table.name,
             .alias = alias,
             .using = using,
             .where = where,
@@ -2241,8 +2397,8 @@ pub const Parser = struct {
     fn parseMerge(self: *Parser) Error!ast.MergeStmt {
         _ = try self.expect(.kw_merge);
         _ = try self.expect(.kw_into);
-        const target = try self.expectRelation();
-        const target_alias = try self.parseTargetAlias();
+        const target = self.readable(try self.expectRelation());
+        const target_alias = try self.parseTargetAlias() orelse target.alias;
 
         _ = try self.expect(.kw_using);
         const source = try self.parseTableRef();
@@ -2265,7 +2421,7 @@ pub const Parser = struct {
             return error.ParseFailed;
         }
         return .{
-            .target = target,
+            .target = target.name,
             .target_alias = target_alias,
             .source = source,
             .on = on,
@@ -2335,19 +2491,6 @@ pub const Parser = struct {
 
     // ── CREATE ──────────────────────────
 
-    /// The one schema is there from the start, so there is nothing to make.
-    fn parseCreateSchema(self: *Parser) Error!ast.CreateSchemaStmt {
-        const if_not_exists = try self.matchIfNotExists();
-        const token = self.peek();
-        const name = try self.expectIdentifier();
-        if (!std.mem.eql(u8, name, public_schema)) {
-            const text = "there is only the schema \"public\"";
-            return self.refuse(token, not_supported, text, .{});
-        }
-        if (if_not_exists) return .{};
-        return self.refuse(token, "42P06", "schema \"{s}\" already exists", .{name});
-    }
-
     fn parseCreate(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_create);
 
@@ -2407,14 +2550,14 @@ pub const Parser = struct {
         if (self.check(.kw_policy)) {
             return .{ .create_policy = try self.parseCreatePolicy() };
         }
-        if (self.matchWord("SCHEMA")) return .{ .create_schema = try self.parseCreateSchema() };
+        if (self.matchWord("schema")) return .{ .schema = try schema_mod.parseCreate(self) };
         if (self.matchWord("sequence")) return self.parseCreateSequence();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseCreate(self) };
 
         try self.addError(
             self.peek(),
             "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
-                "EXTENSION or POLICY after CREATE",
+                "SCHEMA, EXTENSION or POLICY after CREATE",
         );
         return error.ParseFailed;
     }
@@ -2425,7 +2568,7 @@ pub const Parser = struct {
 
         const if_not_exists = try self.matchIfNotExists();
 
-        const name = try self.expectName();
+        const name = try self.expectNewName();
         self.row_table = name;
 
         // Check for CREATE TABLE AS SELECT
@@ -2617,13 +2760,22 @@ pub const Parser = struct {
 
     /// A type, such as `INTEGER`, `VARCHAR(20)`, `NUMERIC(10, 2)` or `TEXT[]`. Null if there is
     /// none.
+    /// Null if there is no such type, and then the parser is still before it.
     pub fn parseTypeName(self: *Parser) Error!?ast.TypeName {
-        try self.skipSchema();
+        const before = self.pos;
+        const schema = self.takeSchema();
         const start = self.peek();
         if (self.takes_regclass and self.matchWord("regclass")) return .{ .data_type = .type_text };
         var modifier: ast.TypeModifier = .{};
-        var data_type = self.matchDataType() orelse self.matchSystemType(&modifier) orelse
-            try self.matchOwnType(&modifier) orelse return null;
+        const is_own = if (schema) |own| !std.mem.eql(u8, own, own_schema) else false;
+        const of_system = if (is_own)
+            null
+        else
+            self.matchDataType() orelse self.matchSystemType(&modifier);
+        var data_type = of_system orelse try self.matchOwnType(schema, &modifier) orelse {
+            self.pos = before;
+            return null;
+        };
         const is_domain = modifier.domain != null;
         if (data_type == .type_array and !is_domain) return .{ .data_type = .type_array };
 
@@ -2778,11 +2930,17 @@ pub const Parser = struct {
             try self.addError(token, expected);
             return error.ParseFailed;
         }
-        const name = self.nameOf(token);
+        const schema = self.takeSchema();
+        const name = self.nameOf(self.peek());
         if (missing_types.has(name)) {
             return self.refuse(token, not_supported, "type {s} is not supported", .{name});
         }
-        return self.refuse(token, no_such_type, "type \"{s}\" does not exist", .{name});
+        const own = schema orelse
+            return self.refuse(token, no_such_type, "type \"{s}\" does not exist", .{name});
+        if (!try self.hasSchema(own)) {
+            return self.refuse(token, no_such_schema, "schema \"{s}\" does not exist", .{own});
+        }
+        return self.refuse(token, no_such_type, "type \"{s}.{s}\" does not exist", .{ own, name });
     }
 
     fn matchDataType(self: *Parser) ?ast.DataType {
@@ -2826,15 +2984,23 @@ pub const Parser = struct {
 
     /// Takes the name of a type that CREATE TYPE or CREATE DOMAIN has made. For a domain, the
     /// answer is the type of its values. Null if there is no name.
-    fn matchOwnType(self: *Parser, modifier: *ast.TypeModifier) Error!?ast.DataType {
+    fn matchOwnType(
+        self: *Parser,
+        schema: ?[]const u8,
+        modifier: *ast.TypeModifier,
+    ) Error!?ast.DataType {
         const token = self.peek();
         if (!isName(token) or never_types.contains(token.type)) return null;
-        const name = self.nameOf(token);
+        const own = self.nameOf(token);
         const is_quoted = token.type == .quoted_identifier;
-        if (!is_quoted and (missing_types.has(name) or std.mem.eql(u8, name, "generated"))) {
+        if (!is_quoted and (missing_types.has(own) or std.mem.eql(u8, own, "generated"))) {
             return null;
         }
         self.names_own_type = true;
+        const name = if (schema) |given|
+            try self.join(given, own)
+        else
+            try self.find(.type, token, own);
         var data_type: ast.DataType = .type_enum;
         if (self.catalog) |catalog| {
             const found = findOwnType(catalog, name) catch |err| switch (err) {
@@ -2849,10 +3015,14 @@ pub const Parser = struct {
             data_type = found.data_type;
             modifier.* = found.modifier;
         }
-        _ = self.advance();
         if (self.parts) |parts| {
-            try parts.types.append(parts.gpa, .{ .text = name, .token = token });
+            // The schema and the point are a part of the name.
+            var whole = token;
+            if (schema != null) whole.start = self.tokens[self.pos - 2].start;
+            whole.len = token.start + token.len - whole.start;
+            try parts.types.append(parts.gpa, .{ .text = name, .token = whole });
         }
+        _ = self.advance();
         return data_type;
     }
 
@@ -3115,7 +3285,7 @@ pub const Parser = struct {
             // Without AND, OR, NOT and the like, as in PostgreSQL: NOT NULL can follow.
             const start = self.peek().start;
             const expr = try self.parseExpr(precedence.comparison);
-            return .{ .default = .{ .expr = expr, .sql = self.sourceSince(start) } };
+            return .{ .default = .{ .expr = expr, .sql = try self.sourceSince(start) } };
         }
 
         if (self.match(.kw_check)) return .{ .check = try self.parseCheck() };
@@ -3306,7 +3476,7 @@ pub const Parser = struct {
             .if_not_exists = if_not_exists,
             .unique = unique,
             .concurrently = concurrently,
-            .name = name,
+            .name = if (has_name) try schema_mod.beside(self.alloc(), table, name) else "",
             .table = table,
             .columns = items,
             .included_columns = included,
@@ -3352,7 +3522,7 @@ pub const Parser = struct {
         if (self.matchWord("collate")) try self.parseCollation();
         const next = self.peek();
         if (next.type == .identifier and !std.mem.eql(u8, self.lexeme(next), "nulls")) {
-            try self.skipSchema();
+            _ = self.takeSchema();
             item.class = try self.expectIdentifier();
         }
         if (self.match(.kw_desc)) item.direction = .desc else _ = self.match(.kw_asc);
@@ -3422,13 +3592,13 @@ pub const Parser = struct {
 
     fn parseDrop(self: *Parser) Error!ast.Stmt {
         _ = try self.expect(.kw_drop);
-        if (self.match(.kw_table)) return .{ .drop_table = try self.parseDropped() };
-        if (self.match(.kw_view)) return .{ .drop_view = try self.parseDropped() };
+        if (self.match(.kw_table)) return .{ .drop_table = try self.parseDropped(.relation) };
+        if (self.match(.kw_view)) return .{ .drop_view = try self.parseDropped(.relation) };
         if (self.match(.kw_index)) {
             _ = self.matchWord("concurrently"); // Nobody else changes anything at the same time.
-            return .{ .drop_index = try self.parseDropped() };
+            return .{ .drop_index = try self.parseDropped(.index) };
         }
-        if (self.match(.kw_type)) return .{ .drop_type = try self.parseDropped() };
+        if (self.match(.kw_type)) return .{ .drop_type = try self.parseDropped(.type) };
         if (self.check(.kw_domain)) return .{ .drop_domain = try self.parseDropDomain() };
         if (self.match(.kw_function)) return self.parseDropFunction(.function);
         if (self.matchWord("procedure")) return self.parseDropFunction(.procedure);
@@ -3438,12 +3608,15 @@ pub const Parser = struct {
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
         if (self.matchWord("sequence")) return self.parseDropSequence();
         if (self.matchWord("extension")) {
-            return .{ .extension = .{ .drop = try self.parseDropped() } };
+            return .{ .extension = .{ .drop = try self.parseDropped(.other) } };
+        }
+        if (self.matchWord("schema")) {
+            return .{ .schema = .{ .drop = try self.parseDropped(.other) } };
         }
         try self.addError(
             self.peek(),
             "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
-                "EXTENSION or POLICY after DROP",
+                "SCHEMA, EXTENSION or POLICY after DROP",
         );
         return error.ParseFailed;
     }
@@ -3483,11 +3656,16 @@ pub const Parser = struct {
         return false;
     }
 
-    fn parseDropped(self: *Parser) Error!ast.DropStmt {
+    fn parseDropped(self: *Parser, kind: enum { relation, index, type, other }) Error!ast.DropStmt {
         const if_exists = try self.matchIfExists();
         var names: std.ArrayList([]const u8) = .empty;
         while (true) {
-            try names.append(self.alloc(), try self.expectName());
+            try names.append(self.alloc(), switch (kind) {
+                .relation => try self.expectRelation(),
+                .index => try self.expectRelationOf(.index),
+                .type => try self.expectName(.type),
+                .other => try self.expectIdentifier(),
+            });
             if (!self.match(.comma)) break;
         }
         return .{
@@ -3512,7 +3690,7 @@ pub const Parser = struct {
         if (self.matchWord("routine")) return self.parseNewOwner(.routine);
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
-        if (self.matchWord("schema")) return self.parseNewOwner(.schema);
+        if (self.matchWord("schema")) return self.parseAlterSchema();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
             "SCHEMA, EXTENSION or ROLE after ALTER";
@@ -3522,7 +3700,7 @@ pub const Parser = struct {
 
     fn parseAlterIndex(self: *Parser) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
-        const name = try self.expectRelation();
+        const name = try self.expectRelationOf(.index);
         if (self.matchOwner()) {
             try self.expectOwner();
             const kind: ast.AlterOwnerStmt.Kind = .index;
@@ -3530,14 +3708,31 @@ pub const Parser = struct {
         }
         _ = try self.expect(.kw_rename);
         _ = try self.expect(.kw_to);
-        const new_name = try self.expectIdentifier();
+        const new_name = try self.expectNameBeside(name);
         return .{ .alter_index = .{ .name = name, .if_exists = if_exists, .new_name = new_name } };
+    }
+
+    fn parseAlterSchema(self: *Parser) Error!ast.Stmt {
+        const start = self.pos;
+        const name = try self.expectIdentifier();
+        if (!self.match(.kw_rename)) {
+            self.pos = start;
+            return self.parseNewOwner(.schema);
+        }
+        _ = try self.expect(.kw_to);
+        const new_name = try self.expectIdentifier();
+        return .{ .schema = .{ .rename = .{ .old_name = name, .new_name = new_name } } };
     }
 
     /// The only thing that can change about most objects is their owner.
     fn parseNewOwner(self: *Parser, kind: ast.AlterOwnerStmt.Kind) Error!ast.Stmt {
         const if_exists = try self.matchIfExists();
-        const name = try self.expectName();
+        const name = switch (kind) {
+            .schema => try self.expectIdentifier(),
+            .function, .procedure, .routine => try self.expectName(.routine),
+            .type, .domain => try self.expectName(.type),
+            .table, .view, .index, .sequence => try self.expectRelation(),
+        };
         const is_routine = kind == .function or kind == .procedure or kind == .routine;
         if (is_routine and self.check(.left_paren)) try self.skipParentheses();
         if (!self.matchOwner()) {
@@ -3550,15 +3745,16 @@ pub const Parser = struct {
 
     fn parseAlterType(self: *Parser) Error!ast.Stmt {
         const start = self.pos;
-        const name = try self.expectName();
+        const name = try self.expectName(.type);
         if (self.matchOwner()) {
             self.pos = start;
             return self.parseNewOwner(.type);
         }
-        return .{ .alter_type = .{ .name = name, .action = try self.parseTypeAction() } };
+        return .{ .alter_type = .{ .name = name, .action = try self.parseTypeAction(name) } };
     }
 
-    fn parseTypeAction(self: *Parser) Error!ast.AlterTypeStmt.Action {
+    fn parseTypeAction(self: *Parser, name: []const u8) Error!ast.AlterTypeStmt.Action {
+        if (try self.matchNewSchema(name)) |new_name| return .{ .move_to = new_name };
         if (self.match(.kw_add)) {
             try self.expectWord("value");
             const if_not_exists = try self.matchIfNotExists();
@@ -3575,7 +3771,7 @@ pub const Parser = struct {
             } };
         }
         _ = try self.expect(.kw_rename);
-        if (self.match(.kw_to)) return .{ .rename = try self.expectIdentifier() };
+        if (self.match(.kw_to)) return .{ .rename = try self.expectNameBeside(name) };
         try self.expectWord("value");
         const old_label = try self.expectLabel();
         _ = try self.expect(.kw_to);
@@ -3595,7 +3791,7 @@ pub const Parser = struct {
 
     /// The name of a role, or CURRENT_USER and its like. It does not have to be there, because
     /// nothing is done with it.
-    fn expectOwner(self: *Parser) Error!void {
+    pub fn expectOwner(self: *Parser) Error!void {
         for ([_][]const u8{ "current_user", "current_role", "session_user" }) |word| {
             if (self.matchWord(word)) return;
         }
@@ -3634,20 +3830,21 @@ pub const Parser = struct {
                 comment.name = owner.table;
                 comment.column = owner.column;
             },
-            .table, .view, .index, .sequence, .schema => comment.name = try self.expectRelation(),
+            .index => comment.name = try self.expectRelationOf(.index),
+            .table, .view, .sequence => comment.name = try self.expectRelation(),
             .function, .procedure, .routine => {
-                comment.name = try self.expectName();
+                comment.name = try self.expectName(.routine);
                 comment.parameters = try self.parseNamedParameters();
             },
-            .type, .domain => comment.name = try self.expectName(),
-            .extension => comment.name = try self.expectIdentifier(),
+            .type, .domain => comment.name = try self.expectName(.type),
+            .extension, .schema => comment.name = try self.expectIdentifier(),
             .constraint, .trigger, .policy, .domain_constraint => {
                 comment.name = try self.expectIdentifier();
                 _ = try self.expect(.kw_on);
                 if (kind == .constraint and self.match(.kw_domain)) {
                     comment.kind = .domain_constraint;
-                }
-                comment.owner = try self.expectRelation();
+                    comment.owner = try self.expectName(.type);
+                } else comment.owner = try self.expectRelation();
             },
         }
         _ = try self.expect(.kw_is);
@@ -3662,7 +3859,7 @@ pub const Parser = struct {
 
     fn parseCreateSequence(self: *Parser) Error!ast.Stmt {
         const if_not_exists = try self.matchIfNotExists();
-        const name = try self.expectName();
+        const name = try self.expectNewName();
         const options = try self.parseSequenceOptions(.create);
         return .{ .create_sequence = .{
             .name = name,
@@ -3679,7 +3876,7 @@ pub const Parser = struct {
             return .{ .alter_sequence = .{
                 .name = name,
                 .if_exists = if_exists,
-                .change = .{ .rename_to = try self.expectIdentifier() },
+                .change = .{ .rename_to = try self.expectNameBeside(name) },
             } };
         }
         if (self.matchOwner()) {
@@ -3687,10 +3884,19 @@ pub const Parser = struct {
             const kind: ast.AlterOwnerStmt.Kind = .sequence;
             return .{ .alter_owner = .{ .kind = kind, .name = name, .if_exists = if_exists } };
         }
+        if (try self.matchNewSchema(name)) |new_name| {
+            const change: @FieldType(ast.AlterSequenceStmt, "change") = .{ .move_to = new_name };
+            return .{ .alter_sequence = .{
+                .name = name,
+                .if_exists = if_exists,
+                .change = change,
+            } };
+        }
         const token = self.peek();
         const options = try self.parseSequenceOptions(.alter);
         if (std.meta.eql(options, .{})) {
-            try self.addError(token, "expected RENAME TO or an option of the sequence");
+            const text = "expected RENAME TO, SET SCHEMA or an option of the sequence";
+            try self.addError(token, text);
             return error.ParseFailed;
         }
         return .{ .alter_sequence = .{
@@ -3757,7 +3963,7 @@ pub const Parser = struct {
         } else if (place != .create and self.matchWord("restart")) {
             try self.setOption(token, &options.restart, try self.parseRestart());
         } else if (place == .column and self.matchWords(&.{ "sequence", "name" })) {
-            try self.setOption(token, &options.name, try self.expectName());
+            try self.setOption(token, &options.name, try self.expectNewName());
         } else return false;
         return true;
     }
@@ -3775,7 +3981,7 @@ pub const Parser = struct {
     }
 
     fn parseSequenceType(self: *Parser) Error!ast.SequenceType {
-        try self.skipSchema();
+        _ = self.takeSchema();
         const names = std.StaticStringMapWithEql(
             ast.SequenceType,
             std.static_string_map.eqlAsciiIgnoreCase,
@@ -3827,18 +4033,15 @@ pub const Parser = struct {
         return .{ .column = try self.parseColumnPlace() };
     }
 
-    /// `table.column` or `public.table.column`.
+    /// `table.column` or `schema.table.column`.
     fn parseColumnPlace(self: *Parser) Error!ast.SequenceOwner {
-        const token = self.peek();
-        const first = try self.expectIdentifier();
+        const has_schema = self.checkAhead(.dot, 1) and self.checkAhead(.dot, 3);
+        const table = if (has_schema)
+            try self.expectRelation()
+        else
+            try self.expectFound(.relation);
         _ = try self.expect(.dot);
-        const second = try self.expectIdentifier();
-        if (!self.match(.dot)) return .{ .table = first, .column = second };
-        if (!std.mem.eql(u8, first, public_schema)) {
-            const text = "relation \"{s}.{s}\" does not exist";
-            return self.refuse(token, "42P01", text, .{ first, second });
-        }
-        return .{ .table = second, .column = try self.expectIdentifier() };
+        return .{ .table = table, .column = try self.expectIdentifier() };
     }
 
     fn parseAlterTrigger(self: *Parser) Error!ast.AlterTriggerStmt {
@@ -4252,8 +4455,7 @@ pub const Parser = struct {
             const using_start = self.peek().start;
             const expr = try self.parseExpr(0);
             using_expr = expr.*;
-            const using_end = self.peek().start; // position of closing ')'
-            using_expr_sql = std.mem.trim(u8, self.written[using_start..using_end], " \t\n\r");
+            using_expr_sql = try self.sourceSince(using_start);
             _ = try self.expect(.right_paren);
         }
 
@@ -4266,12 +4468,7 @@ pub const Parser = struct {
             const with_check_start = self.peek().start;
             const expr = try self.parseExpr(0);
             with_check_expr = expr.*;
-            const with_check_end = self.peek().start; // position of closing ')'
-            with_check_expr_sql = std.mem.trim(
-                u8,
-                self.written[with_check_start..with_check_end],
-                " \t\n\r",
-            );
+            with_check_expr_sql = try self.sourceSince(with_check_start);
             _ = try self.expect(.right_paren);
         }
 
@@ -4315,9 +4512,9 @@ pub const Parser = struct {
         self.row_table = table_name;
         var actions: std.ArrayList(ast.AlterTableAction) = .empty;
         if (self.match(.kw_rename)) {
-            try actions.append(self.alloc(), try self.parseRename());
+            try actions.append(self.alloc(), try self.parseRename(table_name));
         } else while (true) {
-            try actions.append(self.alloc(), try self.parseAlterTableAction());
+            try actions.append(self.alloc(), try self.parseAlterTableAction(table_name));
             if (!self.match(.comma)) break;
         }
         // That can be a view or a sequence.
@@ -4347,8 +4544,8 @@ pub const Parser = struct {
     }
 
     /// PostgreSQL takes no other action beside this one.
-    fn parseRename(self: *Parser) Error!ast.AlterTableAction {
-        if (self.match(.kw_to)) return .{ .rename_to = try self.expectIdentifier() };
+    fn parseRename(self: *Parser, table: []const u8) Error!ast.AlterTableAction {
+        if (self.match(.kw_to)) return .{ .rename_to = try self.expectNameBeside(table) };
         const is_constraint = self.match(.kw_constraint);
         if (!is_constraint) _ = self.match(.kw_column);
         const old_name = try self.expectIdentifier();
@@ -4360,7 +4557,7 @@ pub const Parser = struct {
         return if (is_constraint) .{ .rename_constraint = names } else .{ .rename_column = names };
     }
 
-    fn parseAlterTableAction(self: *Parser) Error!ast.AlterTableAction {
+    fn parseAlterTableAction(self: *Parser, table: []const u8) Error!ast.AlterTableAction {
         if (self.match(.kw_add)) return self.parseAddToTable();
         if (self.match(.kw_drop)) return self.parseDropFromTable();
         if (self.match(.kw_alter)) return self.parseAlterColumn();
@@ -4372,6 +4569,7 @@ pub const Parser = struct {
             try self.expectOwner();
             return .owner;
         }
+        if (try self.matchNewSchema(table)) |name| return .{ .set_schema = name };
         if (self.check(.kw_enable) or self.check(.kw_disable)) {
             if (try self.parseTriggerSwitch()) |change| return .{ .trigger = change };
         }
@@ -4467,7 +4665,7 @@ pub const Parser = struct {
             if (self.match(.kw_default)) {
                 const start = self.peek().start;
                 const expr = try self.parseExpr(0);
-                return .{ .set_default = .{ .expr = expr, .sql = self.sourceSince(start) } };
+                return .{ .set_default = .{ .expr = expr, .sql = try self.sourceSince(start) } };
             }
             if (self.match(.kw_not)) {
                 _ = try self.expect(.kw_null);
@@ -4524,7 +4722,7 @@ pub const Parser = struct {
         const expr = try self.parseExpr(0);
         return .{
             .type_name = type_name,
-            .using = .{ .expr = expr, .sql = self.sourceSince(start) },
+            .using = .{ .expr = expr, .sql = try self.sourceSince(start) },
         };
     }
 
@@ -4545,7 +4743,7 @@ pub const Parser = struct {
 
         const if_not_exists = try self.matchIfNotExists();
 
-        const name = try self.expectName();
+        const name = try self.expectNewName();
 
         // Optional column list: CREATE VIEW v (col1, col2) AS ...
         var column_names = std.ArrayListUnmanaged([]const u8).empty;
@@ -4599,7 +4797,7 @@ pub const Parser = struct {
     fn parseCreateType(self: *Parser) Error!ast.CreateTypeStmt {
         const a = self.alloc();
         _ = try self.expect(.kw_type);
-        const name = try self.expectName();
+        const name = try self.expectNewName();
         _ = try self.expect(.kw_as);
         _ = try self.expect(.kw_enum);
         _ = try self.expect(.left_paren);
@@ -4625,7 +4823,7 @@ pub const Parser = struct {
 
     fn parseCreateDomain(self: *Parser) Error!ast.CreateDomainStmt {
         _ = try self.expect(.kw_domain);
-        const name = try self.expectName();
+        const name = try self.expectNewName();
         _ = self.match(.kw_as);
         const start = self.peek();
         const base = try self.parseTypeName() orelse
@@ -4696,15 +4894,16 @@ pub const Parser = struct {
     fn parseAlterDomain(self: *Parser) Error!ast.Stmt {
         const start = self.pos;
         const if_exists = try self.matchIfExists();
-        const name = try self.expectName();
+        const name = try self.expectName(.type);
         if (if_exists or self.matchOwner()) {
             self.pos = start;
             return self.parseNewOwner(.domain);
         }
-        return .{ .alter_domain = .{ .name = name, .action = try self.parseDomainAction() } };
+        return .{ .alter_domain = .{ .name = name, .action = try self.parseDomainAction(name) } };
     }
 
-    fn parseDomainAction(self: *Parser) Error!ast.AlterDomainStmt.Action {
+    fn parseDomainAction(self: *Parser, name: []const u8) Error!ast.AlterDomainStmt.Action {
+        if (try self.matchNewSchema(name)) |new_name| return .{ .move_to = new_name };
         const start = self.peek();
         if (self.match(.kw_set)) {
             if (!self.check(.kw_default) and !self.check(.kw_not)) {
@@ -4727,10 +4926,10 @@ pub const Parser = struct {
             }
             _ = try self.expect(.kw_constraint);
             const if_exists = try self.matchIfExists();
-            const name = try self.expectIdentifier();
+            const constraint = try self.expectIdentifier();
             const cascade = self.matchCascade();
             const dropped: ast.DroppedPart = .{
-                .name = name,
+                .name = constraint,
                 .if_exists = if_exists,
                 .cascade = cascade,
             };
@@ -4743,7 +4942,7 @@ pub const Parser = struct {
         if (!self.match(.kw_rename)) {
             return self.failWith("expected SET, DROP, ADD, VALIDATE, RENAME or OWNER");
         }
-        if (self.match(.kw_to)) return .{ .rename = try self.expectIdentifier() };
+        if (self.match(.kw_to)) return .{ .rename = try self.expectNameBeside(name) };
         _ = try self.expect(.kw_constraint);
         const old_name = try self.expectIdentifier();
         _ = try self.expect(.kw_to);
@@ -4766,7 +4965,7 @@ pub const Parser = struct {
 
     fn parseDropDomain(self: *Parser) Error!ast.DropStmt {
         _ = try self.expect(.kw_domain);
-        return self.parseDropped();
+        return self.parseDropped(.type);
     }
 
     // ── CREATE FUNCTION / DROP FUNCTION ──────────────────
@@ -4778,7 +4977,7 @@ pub const Parser = struct {
         }
         const is_procedure = self.matchWord("procedure");
         if (!is_procedure) _ = try self.expect(.kw_function);
-        const name = try self.expectName();
+        const name = try self.expectNewName();
         const written = try self.parseFunctionParameters();
         const start = self.peek();
         const returns, const parameters = if (is_procedure)
@@ -4808,6 +5007,7 @@ pub const Parser = struct {
             .body = body,
             .volatility = options.volatility orelse .vol,
             .is_strict = options.is_strict orelse false,
+            .search_path = options.search_path,
             .or_replace = is_replacing,
             .is_procedure = is_procedure,
         };
@@ -4849,7 +5049,7 @@ pub const Parser = struct {
             const default_start = self.peek().start;
             if (has_default) {
                 _ = try self.parseExpr(0);
-                parameter.default_sql = self.sourceSince(default_start);
+                parameter.default_sql = try self.sourceSince(default_start);
             }
             if (parameter.mode.isInput()) {
                 try self.checkInput(start, &parameter, last_input);
@@ -4918,30 +5118,31 @@ pub const Parser = struct {
 
     /// `table.column%TYPE`, or null if something else comes.
     fn parseTypeOfColumn(self: *Parser) Error!?ast.TypeName {
-        const start = self.pos;
         const token = self.peek();
-        var names: [2][]const u8 = undefined;
-        while (isName(self.peek()) and self.checkAhead(.dot, 1)) {
-            names[0] = try self.expectIdentifier();
-            _ = self.advance();
-            names[1] = try self.expectIdentifier();
-            if (self.match(.dot)) self.pos -= 2; // It was a schema.
-        }
-        if (self.pos == start or !self.match(.percent)) {
-            self.pos = start;
-            return null;
-        }
+        // A schema can stand before them.
+        const has_schema = self.checkAhead(.dot, 1) and self.checkAhead(.dot, 3);
+        const end: u32 = if (has_schema) 5 else 3;
+        const is_meant = isName(token) and self.checkAhead(.dot, 1) and
+            self.checkAhead(.percent, end);
+        if (!is_meant) return null;
+        const table_name = if (has_schema)
+            try self.expectRelation()
+        else
+            try self.expectFound(.relation);
+        _ = try self.expect(.dot);
+        const column = try self.expectIdentifier();
+        _ = try self.expect(.percent);
         try self.expectWord("type");
         const catalog = self.catalog orelse return .{ .data_type = .type_text };
-        const table = catalog.getTable(names[0]) catch |err| {
+        const table = catalog.getTable(table_name) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             const text = "relation \"{s}\" does not exist";
-            return self.refuse(token, "42P01", text, .{names[0]});
+            return self.refuse(token, "42P01", text, .{table_name});
         };
         defer table.deinit(catalog.allocator);
-        const place = table.columnIndex(names[1]) orelse {
+        const place = table.columnIndex(column) orelse {
             const text = "column \"{s}\" of relation \"{s}\" does not exist";
-            return self.refuse(token, "42703", text, .{ names[1], names[0] });
+            return self.refuse(token, "42703", text, .{ column, schema_mod.ownName(table_name) });
         };
         // A parameter has no limits, as in PostgreSQL.
         var target: cast.Target = .ofColumn(&table.columns[place]);
@@ -5060,11 +5261,14 @@ pub const Parser = struct {
     pub fn parseRowType(self: *Parser) Error!?[]const u8 {
         const catalog = self.catalog orelse return null;
         if (!isName(self.peek())) return null;
-        const name = self.nameOf(self.peek());
-        const table = catalog.getTable(name) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        defer table.deinit(catalog.allocator);
-        return try self.expectName();
+        const start = self.pos;
+        const name = self.expectName(.type) catch |err|
+            if (err == error.OutOfMemory) return err else "";
+        const is_table = catalog.tableExists(name) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else false;
+        if (is_table) return name;
+        self.pos = start;
+        return null;
     }
 
     const FunctionOptions = struct {
@@ -5072,6 +5276,7 @@ pub const Parser = struct {
         body: ?[]const u8 = null,
         volatility: ?ast.FunctionVolatility = null,
         is_strict: ?bool = null,
+        search_path: ?[]const u8 = null,
     };
 
     /// One of what can stand behind RETURNS in any order. Returns whether there was one.
@@ -5089,7 +5294,7 @@ pub const Parser = struct {
         } else if (self.match(.kw_return)) {
             const body_start = self.peek().start;
             _ = try self.parseExpr(0);
-            const parts = [_][]const u8{ "SELECT ", self.sourceSince(body_start) };
+            const parts = [_][]const u8{ "SELECT ", try self.sourceSince(body_start) };
             const body = try std.mem.concat(self.alloc(), u8, &parts);
             try self.setOption(start, &options.body, body);
             if (options.language == null) options.language = "sql";
@@ -5108,6 +5313,15 @@ pub const Parser = struct {
             try self.setOption(start, &options.is_strict, true);
         } else if (self.matchWords(&.{ "called", "on", "null", "input" })) {
             try self.setOption(start, &options.is_strict, false);
+        } else if (self.match(.kw_set)) {
+            const name = try self.expectIdentifier();
+            if (!std.mem.eql(u8, name, "search_path")) {
+                const text = "SET {s} of a function is not supported yet";
+                return self.refuse(start, not_supported, text, .{name});
+            }
+            if (!self.match(.kw_to)) _ = try self.expect(.equals);
+            const path = try self.parseNameValues();
+            if (path) |text| try self.setOption(start, &options.search_path, text);
         } else return self.parseFunctionHint();
         return true;
     }
@@ -5118,7 +5332,9 @@ pub const Parser = struct {
         while (!self.check(.kw_end)) {
             _ = try self.parseStatement() orelse return self.failWith("expected END");
         }
-        return self.written[start..self.advance().start];
+        const text = try self.sourceSince(start);
+        _ = self.advance();
+        return text;
     }
 
     /// What a function says about how it runs, and which changes nothing here.
@@ -5139,18 +5355,6 @@ pub const Parser = struct {
                 return self.refuse(start, not_supported, "SECURITY DEFINER is not supported", .{});
             }
             if (!self.matchWord("invoker")) return self.failWith("expected INVOKER or DEFINER");
-        } else if (self.match(.kw_set)) {
-            const name = try self.expectIdentifier();
-            // There is only one schema, so every path to it is as good.
-            if (!std.mem.eql(u8, name, "search_path")) {
-                const text = "SET {s} of a function is not supported yet";
-                return self.refuse(start, not_supported, text, .{name});
-            }
-            if (!self.match(.kw_to)) _ = try self.expect(.equals);
-            while (true) {
-                if (!self.match(.string_literal)) _ = try self.expectIdentifier();
-                if (!self.match(.comma)) break;
-            }
         } else return false;
         return true;
     }
@@ -5158,7 +5362,7 @@ pub const Parser = struct {
     fn parseDropFunction(self: *Parser, kind: ast.RoutineKind) Error!ast.Stmt {
         const if_exists = self.match(.kw_if);
         if (if_exists) _ = try self.expect(.kw_exists);
-        const name = try self.expectName();
+        const name = try self.expectName(.routine);
         const parameters = try self.parseNamedParameters();
         const is_cascade = self.match(.kw_cascade);
         if (!is_cascade) _ = self.match(.kw_restrict);
@@ -5236,7 +5440,7 @@ pub const Parser = struct {
             _ = try self.expect(.left_paren);
             const start = self.peek().start;
             when_condition = try self.parseExpr(0);
-            when_condition_sql = self.sourceSince(start);
+            when_condition_sql = try self.sourceSince(start);
             _ = try self.expect(.right_paren);
         }
         return .{
@@ -5290,7 +5494,7 @@ pub const Parser = struct {
         if (!self.match(.kw_function) and !self.matchWord("procedure")) {
             return self.failWith("expected FUNCTION or PROCEDURE");
         }
-        const name = try self.expectName();
+        const name = try self.expectName(.routine);
         _ = try self.expect(.left_paren);
         var arguments: std.ArrayList([]const u8) = .empty;
         while (!self.check(.right_paren)) {
@@ -5461,7 +5665,7 @@ pub const Parser = struct {
 
         if (self.match(.kw_index)) {
             // REINDEX INDEX <index_name>
-            return .{ .index = try self.expectRelation() };
+            return .{ .index = try self.expectRelationOf(.index) };
         } else if (self.match(.kw_table)) {
             // REINDEX TABLE <table_name>
             return .{ .table = try self.expectRelation() };
@@ -5496,6 +5700,15 @@ pub const Parser = struct {
             .value = try self.parseSettingValue(),
             .is_local = is_local,
         } };
+        if (self.checkWord("schema") and self.checkAhead(.string_literal, 1)) {
+            _ = self.advance();
+            const value = try self.parseNameValues();
+            return .{ .set = .{
+                .parameter = "search_path",
+                .value = value,
+                .is_local = is_local,
+            } };
+        }
         const is_time_zone = self.checkWord("TIME") and !self.checkAhead(.kw_to, 1) and
             !self.checkAhead(.equals, 1);
         if (is_time_zone) {
@@ -5518,7 +5731,8 @@ pub const Parser = struct {
             return error.ParseFailed;
         }
         const start = self.pos;
-        const value = try self.parseSettingValue();
+        const has_names = std.ascii.eqlIgnoreCase(parameter, "search_path");
+        const value = if (has_names) try self.parseNameValues() else try self.parseSettingValue();
         if (std.mem.findScalar(u8, parameter, '.') != null) {
             for (self.tokens[start..self.pos]) |token| {
                 if (token.type != .comma) continue;
@@ -5551,7 +5765,8 @@ pub const Parser = struct {
         var names: std.ArrayList([]const u8) = .empty;
         const is_all = self.match(.kw_all);
         while (!is_all) {
-            try names.append(self.alloc(), try self.expectRelation());
+            _ = self.takeSchema();
+            try names.append(self.alloc(), try self.expectIdentifier());
             if (!self.match(.comma)) break;
         }
         const is_deferred = self.matchWord("deferred");
@@ -5560,6 +5775,22 @@ pub const Parser = struct {
             return error.ParseFailed;
         }
         return .{ .names = if (is_all) null else names.items, .is_deferred = is_deferred };
+    }
+
+    /// The value of a setting that has a list of names, with the quotes that they need. Null for
+    /// DEFAULT.
+    fn parseNameValues(self: *Parser) Error!?[]const u8 {
+        if (self.match(.kw_default)) return null;
+        var text: std.Io.Writer.Allocating = .init(self.alloc());
+        while (true) {
+            const name = if (self.check(.string_literal))
+                try self.stringText(self.advance())
+            else
+                try self.expectIdentifier();
+            tokenizer.writeName(&text.writer, name) catch return error.OutOfMemory;
+            if (!self.match(.comma)) return text.written();
+            text.writer.writeAll(", ") catch return error.OutOfMemory;
+        }
     }
 
     /// One value or a list of them, as one text. Null for DEFAULT.
@@ -5658,7 +5889,7 @@ pub const Parser = struct {
         const source: ast.CopySource = if (self.match(.left_paren)) blk: {
             const start = self.peek().start;
             const select = try self.arena.create(ast.SelectStmt, try self.parseSelect());
-            const sql = self.sourceSince(start);
+            const sql = try self.sourceSince(start);
             _ = try self.expect(.right_paren);
             break :blk .{ .query = .{ .select = select, .sql = sql, .start = start } };
         } else .{ .table = .{
@@ -5686,7 +5917,7 @@ pub const Parser = struct {
         const where_sql = if (direction == .from and self.match(.kw_where)) where: {
             const start = self.peek().start;
             _ = try self.parseExpr(0);
-            break :where self.sourceSince(start);
+            break :where try self.sourceSince(start);
         } else null;
         return .{
             .source = source,
@@ -6040,7 +6271,7 @@ pub const Parser = struct {
 
     /// The name after COLLATE. All texts have the order of their bytes, and no other.
     fn parseCollation(self: *Parser) Error!void {
-        try self.skipSchema();
+        _ = self.takeSchema();
         const token = self.peek();
         if (self.match(.kw_default)) return;
         const name = try self.expectIdentifier();
@@ -6244,6 +6475,34 @@ pub const Parser = struct {
         return if (std.math.isFinite(real)) .{ .float_literal = real } else decimal;
     }
 
+    /// A text that is the whole argument of `nextval` and the like is a name, which means the same
+    /// sequence with every path.
+    fn placeSequence(self: *Parser) Error!void {
+        const token = self.peek();
+        const is_whole = token.type == .string_literal and
+            (self.checkAhead(.comma, 1) or self.checkAhead(.right_paren, 1) or
+                self.checkAhead(.type_cast, 1));
+        if (!is_whole) return;
+        const has_other_path = if (self.catalog) |catalog| !catalog.path.isPlain() else false;
+        if (self.path.isPlain() and !has_other_path) return;
+        const text = try self.stringText(token);
+        const name = try sequence_text.parseName(self.alloc(), text) orelse return;
+        if (name.schema != null) return;
+        const full = try schema_mod.findPlace(self, name.own) orelse return;
+        const placed = try std.fmt.allocPrint(self.alloc(), "{f}", .{schema_mod.split(full)});
+        self.placed_text = .{ .start = token.start, .text = placed };
+        // A definition of the catalog finds this one without the schema.
+        if (full.len == name.own.len) return;
+        const literal = try std.mem.replaceOwned(u8, self.alloc(), placed, "'", "''");
+        const written = try std.fmt.allocPrint(self.alloc(), "'{s}'", .{literal});
+        try self.found_names.put(self.infra_alloc, token.start, written);
+    }
+
+    fn placedText(self: *Parser, token: Token) Error![]const u8 {
+        if (self.placed_text) |placed| if (placed.start == token.start) return placed.text;
+        return self.stringText(token);
+    }
+
     fn parsePrimary(self: *Parser) Error!*const ast.Expr {
         const t = self.peek();
 
@@ -6257,7 +6516,7 @@ pub const Parser = struct {
                 _ = self.advance();
                 return self.arena.create(
                     ast.Expr,
-                    .{ .string_literal = try self.stringText(t) },
+                    .{ .string_literal = try self.placedText(t) },
                 ) catch return error.OutOfMemory;
             },
             .blob_literal => {
@@ -6455,7 +6714,6 @@ pub const Parser = struct {
             .identifier, .quoted_identifier => {
                 if (self.checkAhead(.left_paren, 1)) return self.parseFunctionCall();
                 if (self.checkAhead(.dot, 1) and self.checkAhead(.left_paren, 3)) {
-                    try self.skipSchema();
                     return self.parseFunctionCall();
                 }
                 return self.parseColumnRef();
@@ -6507,14 +6765,7 @@ pub const Parser = struct {
         if (self.match(.dot)) {
             column = .{ .prefix = column.name, .name = try self.expectMember() };
             // The table can have its schema before it.
-            const has_schema = for ([_][]const u8{
-                public_schema,
-                own_schema,
-                system_catalog.standard_schema,
-            }) |schema| {
-                if (std.mem.eql(u8, column.prefix.?, schema)) break true;
-            } else false;
-            if (has_schema and self.match(.dot)) {
+            if (self.match(.dot)) {
                 column = .{ .prefix = column.name, .name = try self.expectMember() };
             }
         } else if (token.type == .identifier) {
@@ -6594,7 +6845,7 @@ pub const Parser = struct {
     fn parseFunctionCall(self: *Parser) Error!*const ast.Expr {
         const a = self.alloc();
         const start = self.peek();
-        const name = try self.expectIdentifier();
+        const name = try self.expectName(.function);
         _ = try self.expect(.left_paren);
         if (self.check(.integer_literal)) if (clockType(name)) |data_type| {
             return self.parseClockDigits(name, data_type);
@@ -6628,6 +6879,7 @@ pub const Parser = struct {
             self.takes_regclass = sequence_text.takesName(name);
             while (true) : (self.takes_regclass = false) {
                 if (self.matchWord("variadic")) is_spread = true;
+                if (self.takes_regclass) try self.placeSequence();
                 if (try self.parseNamedArgument(name, &args)) {
                     if (self.match(.comma)) continue else break;
                 }
@@ -9092,10 +9344,10 @@ test "the body of a function can stand in the statement itself" {
     var arena: ast.AstArena = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_][2][]const u8{
-        .{ "BEGIN ATOMIC SELECT 1; END", "SELECT 1; " },
+        .{ "BEGIN ATOMIC SELECT 1; END", "SELECT 1;" },
         .{
             "LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; VALUES (2); END;",
-            "SELECT CASE WHEN true THEN 1 END; VALUES (2); ",
+            "SELECT CASE WHEN true THEN 1 END; VALUES (2);",
         },
         .{ "begin atomic end", "" },
         .{ "RETURN 1 + 2", "SELECT 1 + 2" },
@@ -10310,14 +10562,14 @@ test "parse SET search_path to identifier" {
     }
 }
 
-test "parse SET search_path with quoted value" {
+test "a quoted value of SET search_path is one name" {
     var r = try testParseWithArena("SET search_path = 'public, private'");
     defer r.deinit();
 
     switch (r.stmt) {
         .set => |s| {
             try std.testing.expectEqualStrings("search_path", s.parameter);
-            try std.testing.expectEqualStrings("public, private", s.value.?);
+            try std.testing.expectEqualStrings("\"public, private\"", s.value.?);
         },
         else => return error.TestUnexpectedStmtType,
     }

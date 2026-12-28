@@ -23,6 +23,7 @@ const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
+const schema = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const TokenType = @import("tokenizer.zig").TokenType;
@@ -142,7 +143,7 @@ pub fn countOf(
     text: []const u8,
 ) Allocator.Error!?usize {
     var parser = Parser.init(arena.allocator(), text, arena) catch return null;
-    catalog.restoreNames(&parser) catch |err|
+    catalog.useSessionNames(&parser) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const statement = parser.parseOnlyStatement() catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
@@ -199,10 +200,11 @@ fn rowOf(
     const count = arguments.len;
     const names = try arena.alloc([]const u8, 2 * count);
     const values = try arena.alloc(Value, 2 * count);
+    const own_name = schema.ownName(function.name);
     for (arguments, function.parameters, 0..) |value, *parameter, i| {
         values[i] = value;
         values[count + i] = value;
-        names[i] = try executor_mod.qualifiedName(arena, function.name, parameter.name);
+        names[i] = try executor_mod.qualifiedName(arena, own_name, parameter.name);
         names[count + i] = try numberName(arena, i);
     }
     return .{ .columns = names, .values = values, .allocator = arena };
@@ -245,7 +247,7 @@ fn parse(
     const gpa = arena.allocator();
     const text = try queryText(gpa, body);
     var parser = Parser.init(gpa, text, arena) catch return error.ParseFailed;
-    catalog.restoreNames(&parser) catch |err|
+    catalog.useSessionNames(&parser) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;
     const statement = try parser.parseOnlyStatement() orelse return error.ParseFailed;
     if (statement != .select) return error.ParseFailed;

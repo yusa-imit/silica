@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
+const Path = @import("../sql/schema.zig").Path;
 const time_zone = @import("../sql/time_zone.zig");
 
 pub const Range = struct { min: i64 = std.math.minInt(i64), max: i64 = std.math.maxInt(i64) };
@@ -27,6 +28,8 @@ pub const Kind = union(enum) {
     choice: []const []const []const u8,
     /// The name of a time zone, or a number of hours to the east.
     time_zone,
+    /// A list of names, with quotes as in a statement.
+    names,
 };
 
 pub const Definition = struct {
@@ -355,6 +358,12 @@ const memory_units = [_]Unit{
 pub fn canonical(gpa: Allocator, definition: *const Definition, text: []const u8) ConfigError![]u8 {
     return switch (definition.kind) {
         .text => gpa.dupe(u8, text),
+        .names => {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const path = try Path.parse(arena.allocator(), text, "");
+            return if (path == null) error.InvalidParameterValue else gpa.dupe(u8, text);
+        },
         .boolean => gpa.dupe(u8, if (try parseBoolean(text)) "on" else "off"),
         .integer => |range| {
             const trimmed = std.mem.trim(u8, text, " ");

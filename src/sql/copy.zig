@@ -21,6 +21,8 @@ const failure = @import("failure.zig");
 const foreign_key = @import("foreign_key.zig");
 const interrupt = @import("interrupt.zig");
 const Parser = @import("parser.zig").Parser;
+const schema = @import("schema.zig");
+const system_catalog = @import("system_catalog.zig");
 const table_rules = @import("table_rules.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const trigger = @import("trigger.zig");
@@ -601,8 +603,13 @@ pub fn queryOf(db: *Database, arena: Allocator, stmt: *const CopyStmt) EngineErr
         if (list.written().len == 0) return nothingToCopy(db, table.name);
     };
     const columns = std.mem.cutPrefix(u8, list.written(), ", ") orelse "*";
-    const format = "SELECT {s} FROM \"{s}\"";
-    return .{ .sql = try std.fmt.allocPrint(arena, format, .{ columns, table.name }) };
+    if (system_catalog.has(table.name)) {
+        const sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM {s}", .{ columns, table.name });
+        return .{ .sql = sql };
+    }
+    const place = schema.placeOf(&db.catalog, table.name) catch |err|
+        return Database.catalogError(err);
+    return .{ .sql = try std.fmt.allocPrint(arena, "SELECT {s} FROM {f}", .{ columns, place }) };
 }
 
 /// The options about single columns name some that COPY copies.

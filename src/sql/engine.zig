@@ -75,6 +75,7 @@ const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
 const extension = @import("extension.zig");
+const schema_mod = @import("schema.zig");
 const UuidMaker = @import("uuid_function.zig").Maker;
 const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
@@ -1271,6 +1272,13 @@ pub const Database = struct {
     time_zone: time_zone.Zone = .utc,
     /// The settings that `time_zone` is from.
     time_zone_revision: ?u64 = null,
+    /// The settings that the path of `catalog` is from, and its names.
+    path_revision: ?u64 = null,
+    /// The hash of the setting that has been read last.
+    path_setting: ?u64 = null,
+    path_arena: std.heap.ArenaAllocator,
+    /// How many functions are running.
+    path_users: u32 = 0,
     /// Of the settings that the other sessions know.
     noted_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
@@ -1409,6 +1417,7 @@ pub const Database = struct {
             .notices = .init(allocator),
             .domain_checks = .init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
+            .path_arena = .init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .advisory_locks = advisory_locks,
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
@@ -1472,6 +1481,7 @@ pub const Database = struct {
         self.catalog.close();
         self.config.deinit();
         self.schema_arena.deinit();
+        self.path_arena.deinit();
         self.pages.deinit();
         self.allocator.destroy(self.pages);
         self.storage.close(self.io);
@@ -1612,7 +1622,7 @@ pub const Database = struct {
 
         var parser = Parser.init(allocator, sql, arena) catch return EngineError.OutOfMemory;
         defer parser.deinit();
-        try self.restoreNames(&parser);
+        try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
         const plan = try self.planOf(arena, stmt, types);
@@ -1688,7 +1698,7 @@ pub const Database = struct {
         try self.startStatement(&scope, .read);
         const gpa = arena.allocator();
         var parser = Parser.init(gpa, sql, arena) catch return EngineError.OutOfMemory;
-        try self.restoreNames(&parser);
+        try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         switch (stmt) {
             .select, .insert, .update, .delete, .merge, .explain, .call => {
@@ -2484,6 +2494,7 @@ pub const Database = struct {
             if (self.notesItself()) self.noteQuery(statement);
         }
         if (scope.outer_watched != self) self.beginWork();
+        self.notices.cascade = null;
         self.statement = statement;
         self.scope_count += 1;
         return scope;
@@ -2499,8 +2510,11 @@ pub const Database = struct {
 
     /// Tells the user something, unless client_min_messages says that they do not want it.
     pub fn addNotice(self: *Database, notice: *const notice_mod.Notice) Allocator.Error!void {
-        const wanted = self.config.get("client_min_messages").?;
-        if (Notices.isShown(notice.level, wanted)) try self.notices.add(notice);
+        if (self.showsNotice(notice.level)) try self.notices.add(notice);
+    }
+
+    pub fn showsNotice(self: *Database, level: notice_mod.Level) bool {
+        return Notices.isShown(level, self.config.get("client_min_messages").?);
     }
 
     fn leave(self: *Database, scope: *Scope) void {
@@ -2754,7 +2768,7 @@ pub const Database = struct {
         stmt: *const ast_mod.CreateTableStmt,
     ) EngineError!void {
         if (try constraint_mod.isRelation(self, stmt.name)) {
-            return if (!stmt.if_not_exists) self.tableExists(stmt.name);
+            return self.checkTaken(stmt.name, stmt.if_not_exists);
         }
         try enum_type.checkTableName(self, stmt.name);
         if (stmt.likes.len > 0) {
@@ -2786,10 +2800,8 @@ pub const Database = struct {
     ) EngineError!QueryResult {
         const message = "CREATE TABLE";
         if (try constraint_mod.isRelation(self, create.name)) {
-            return if (create.if_not_exists)
-                .{ .message = message }
-            else
-                self.tableExists(create.name);
+            try self.checkTaken(create.name, create.if_not_exists);
+            return .{ .message = message };
         }
         try enum_type.checkTableName(self, create.name);
         const query: ast_mod.Stmt = .{ .select = create.as_select.?.* };
@@ -5294,7 +5306,7 @@ pub const Database = struct {
             EngineError.ConstraintViolation,
             "",
             "null value in column \"{s}\" of relation \"{s}\" violates not-null constraint",
-            .{ column, table },
+            .{ column, schema_mod.ownName(table) },
         );
         self.detail.about(.{ .table = table, .column = column });
         return err;
@@ -5303,14 +5315,16 @@ pub const Database = struct {
     /// As `isNull`, for a row that was there before its column got NOT NULL.
     pub fn hasNull(self: *Database, table: []const u8, column: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" contains null values";
-        const err = self.fail(EngineError.ConstraintViolation, "", text, .{ column, table });
+        const args = .{ column, schema_mod.ownName(table) };
+        const err = self.fail(EngineError.ConstraintViolation, "", text, args);
         self.detail.about(.{ .table = table, .column = column });
         return err;
     }
 
     fn breaksCheck(self: *Database, table: []const u8, name: []const u8) EngineError {
         const text = "new row for relation \"{s}\" violates check constraint \"{s}\"";
-        const err = self.fail(EngineError.CheckConstraintViolation, "", text, .{ table, name });
+        const args = .{ schema_mod.ownName(table), name };
+        const err = self.fail(EngineError.CheckConstraintViolation, "", text, args);
         self.detail.about(.{ .table = table, .constraint = name });
         return err;
     }
@@ -5326,7 +5340,8 @@ pub const Database = struct {
         for (policies) |condition| {
             if (!try self.isTrue(gpa, condition, &row)) {
                 const text = "new row violates row-level security policy for table \"{s}\"";
-                return self.fail(EngineError.RlsPolicyViolation, "", text, .{target.table.name});
+                const table = schema_mod.ownName(target.table.name);
+                return self.fail(EngineError.RlsPolicyViolation, "", text, .{table});
             }
         }
     }
@@ -5627,7 +5642,7 @@ pub const Database = struct {
         if (!index.allowsOne()) return false;
         return switch (conflict_target orelse return true) {
             .index => |*wanted| index_lookup.isMeant(self, arena, table, index, wanted),
-            .constraint => |name| std.mem.eql(u8, index.index_name, name),
+            .constraint => |name| table.isNamedLike(index, name),
         };
     }
 
@@ -6265,11 +6280,14 @@ pub const Database = struct {
         defer self.leave(&scope);
         var parser = Parser.init(arena.allocator(), sql, arena) catch
             return EngineError.OutOfMemory;
-        const stmt = try arena.create(ast_mod.Stmt, try self.parseText(&parser));
-        if (stmt.* != .copy or stmt.copy.path != null) {
+        const first = try self.parseText(&parser);
+        if (first != .copy or first.copy.path != null) {
             return self.refuse("42601", "", "the statement is no COPY with STDIN or STDOUT", .{});
         }
         try self.startStatement(&scope, .read);
+        try self.useSessionNames(&parser);
+        parser.rewind();
+        const stmt = try arena.create(ast_mod.Stmt, try self.parseText(&parser));
         // The client should not send all data for nothing.
         if (stmt.copy.direction == .from) try self.checkNotReadOnly();
         const query = try copy_mod.queryOf(self, arena.allocator(), &stmt.copy);
@@ -6288,7 +6306,7 @@ pub const Database = struct {
         errdefer self.detail.moveBy(query.start);
         var parser = Parser.init(arena.allocator(), query.sql, arena) catch
             return EngineError.OutOfMemory;
-        try self.restoreNames(&parser);
+        try self.useSessionNames(&parser);
         const stmt = try self.parseText(&parser);
         defer self.statement = statement;
         try self.checkStatement(stmt);
@@ -6840,6 +6858,54 @@ pub const Database = struct {
             if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
     }
 
+    /// See `Catalog.useSessionNames`.
+    pub fn useSessionNames(self: *Database, parser: *Parser) EngineError!void {
+        try self.usePath();
+        return self.catalog.useSessionNames(parser) catch |err|
+            if (err == error.OutOfMemory) EngineError.OutOfMemory else EngineError.StorageError;
+    }
+
+    /// What a function gives back at its end. The path is only there if it had one of its own.
+    pub const OuterPath = struct { path: ?schema_mod.Path, setting: ?u64 };
+
+    /// Reads `search_path` again if it has changed.
+    pub fn usePath(self: *Database) EngineError!void {
+        if (self.path_revision == self.config.revision) return;
+        self.path_revision = self.config.revision;
+        const text = self.config.get("search_path").?;
+        const setting = std.hash.Wyhash.hash(0, text);
+        if (setting == self.path_setting) return;
+        // A function that runs gives the one before it back.
+        if (self.path_users == 0) _ = self.path_arena.reset(.retain_capacity);
+        const user = system_catalog.own_name;
+        const path = try schema_mod.Path.parse(self.path_arena.allocator(), text, user);
+        // SAFETY: the setting takes nothing else.
+        self.catalog.path = path orelse unreachable;
+        self.path_setting = setting;
+    }
+
+    /// Before a function that has `path` of its own, if it has one. Returns what `leavePath` needs.
+    pub fn enterPath(self: *Database, path: ?schema_mod.Path) EngineError!OuterPath {
+        // A setting that changed before the call must not replace the path in it.
+        try self.usePath();
+        const outer: OuterPath = .{
+            .path = if (path == null) null else self.catalog.path,
+            .setting = self.path_setting,
+        };
+        if (path) |own| self.catalog.path = own;
+        self.path_users += 1;
+        return outer;
+    }
+
+    pub fn leavePath(self: *Database, outer: OuterPath) void {
+        self.path_users -= 1;
+        self.catalog.path = outer.path orelse return;
+        if (self.path_setting == outer.setting) return;
+        // The function has changed the setting.
+        self.path_setting = null;
+        self.path_revision = null;
+    }
+
     /// Refuse a statement that names something which is not there.
     fn checkStatement(self: *Database, stmt: ast_mod.Stmt) EngineError!void {
         _ = try self.checkedStatement(stmt);
@@ -6962,25 +7028,35 @@ pub const Database = struct {
 
     pub fn noTable(self: *Database, name: []const u8) EngineError {
         if (self.catalog.viewExists(name) catch false) {
-            return self.refuse("42809", name, "\"{s}\" is a view, and not a table", .{name});
+            const own = schema_mod.ownName(name);
+            return self.refuse("42809", name, "\"{s}\" is a view, and not a table", .{own});
         }
         if (sequence.exists(self, name) catch false) {
             const text = "\"{s}\" is a sequence, and not a table";
-            return self.refuse("42809", name, text, .{name});
+            return self.refuse("42809", name, text, .{schema_mod.ownName(name)});
         }
         if (system_catalog.has(name)) return relation.isOfSystem(self, name);
         const text = "relation \"{s}\" does not exist";
-        return self.fail(EngineError.TableNotFound, name, text, .{name});
+        return self.fail(EngineError.TableNotFound, name, text, .{schema_mod.asked(name)});
+    }
+
+    /// The name of something new is taken. That is only a notice for IF NOT EXISTS.
+    pub fn checkTaken(self: *Database, name: []const u8, if_not_exists: bool) EngineError!void {
+        if (!if_not_exists) return self.tableExists(name);
+        const text = "relation \"{s}\" already exists, skipping";
+        try notice_mod.tell(self, text, .{schema_mod.ownName(name)});
     }
 
     pub fn tableExists(self: *Database, name: []const u8) EngineError {
         const err = EngineError.TableAlreadyExists;
-        return self.fail(err, name, "relation \"{s}\" already exists", .{name});
+        const own = schema_mod.ownName(name);
+        return self.fail(err, own, "relation \"{s}\" already exists", .{own});
     }
 
     pub fn noColumn(self: *Database, table: []const u8, name: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" does not exist";
-        return self.fail(EngineError.ColumnNotFound, name, text, .{ name, table });
+        const args = .{ name, schema_mod.ownName(table) };
+        return self.fail(EngineError.ColumnNotFound, name, text, args);
     }
 
     fn duplicateKey(
@@ -7000,7 +7076,7 @@ pub const Database = struct {
             .expression => |sql| sql,
         };
         const key: KeyText = try .init(arena.allocator(), names, values);
-        const name = index.index_name;
+        const name = schema_mod.ownName(index.index_name);
         const violation = EngineError.UniqueConstraintViolation;
         const err = switch (when) {
             .writing_row => self.fail(
@@ -7026,7 +7102,7 @@ pub const Database = struct {
 
     pub fn columnExists(self: *Database, table: []const u8, name: []const u8) EngineError {
         const text = "column \"{s}\" of relation \"{s}\" already exists";
-        return self.refuse("42701", name, text, .{ name, table });
+        return self.refuse("42701", name, text, .{ name, schema_mod.ownName(table) });
     }
 
     fn noIndex(self: *Database, name: []const u8) EngineError {
@@ -7058,6 +7134,8 @@ pub const Database = struct {
         var p = Parser.init(infra_alloc.allocator(), sql, arena.?) catch
             return EngineError.OutOfMemory;
         defer p.deinit();
+        try self.usePath();
+        p.path = self.catalog.path;
 
         var stmt = try self.parseText(&p);
         if (self.isTransactionFailed() and stmt != .transaction) {
@@ -7232,9 +7310,11 @@ pub const Database = struct {
                     try sequence.exists(self, cv.name);
                 if (is_taken) return self.tableExists(cv.name);
                 try enum_type.checkTableName(self, cv.name);
+                // The parser has read the statement, so only room for the text can be missing.
+                const text = p.wholeText() catch return EngineError.OutOfMemory;
                 self.catalog.createView(
                     cv.name,
-                    try stored_time.settledView(self, arena.?, sql),
+                    try stored_time.settledView(self, arena.?, text),
                     cv.or_replace,
                     cv.if_not_exists,
                     cv.column_names,
@@ -7253,7 +7333,7 @@ pub const Database = struct {
                 try relation.drop(self, arena.?, .view, &dv);
                 return .{ .message = "DROP VIEW" };
             },
-            .create_schema => return .{ .message = "CREATE SCHEMA" },
+            .schema => |*own| return .{ .message = try schema_mod.execute(self, arena.?, own) },
             .extension => |*own| return .{ .message = try extension.execute(self, arena.?, own) },
             .create_type => |*create| {
                 try enum_type.create(self, create);
@@ -7928,8 +8008,8 @@ pub const Database = struct {
             return self.executeCreateIndex(&named);
         }
         if (try constraint_mod.isRelation(self, stmt.name)) {
-            if (stmt.if_not_exists) return .{ .message = message };
-            return self.tableExists(stmt.name);
+            try self.checkTaken(stmt.name, stmt.if_not_exists);
+            return .{ .message = message };
         }
         const index_type = if (stmt.index_type) |name|
             indexTypeFromName(name) orelse {

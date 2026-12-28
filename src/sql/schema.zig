@@ -1,0 +1,684 @@
+//! Schemas: what the first name in `app.users` means, and CREATE, ALTER and DROP SCHEMA.
+//!
+//! The catalog knows something in a schema by both names with a point between them, as the table
+//! "app.users". What is in `public` has only its own name there, as in the databases of versions
+//! that knew no other schema. The name of a schema has no point, so the first point ends it. A
+//! name of its own with a point stands behind "public." in the catalog.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
+
+const ast = @import("ast.zig");
+const Catalog = @import("catalog.zig").Catalog;
+const Database = @import("engine.zig").Database;
+const domain_type = @import("domain_type.zig");
+const EngineError = @import("engine.zig").EngineError;
+const enum_type = @import("enum_type.zig");
+const extension = @import("extension.zig");
+const notice = @import("notice.zig");
+const own_function = @import("own_function.zig");
+const Parser = @import("parser.zig").Parser;
+const relation = @import("relation.zig");
+const routine = @import("routine.zig");
+const sequence = @import("sequence.zig");
+const sequence_text = @import("sequence_text.zig");
+const system_catalog = @import("system_catalog.zig");
+const Token = @import("tokenizer.zig").Token;
+const tokenizer = @import("tokenizer.zig");
+
+pub const public = "public";
+/// The schema of what comes with the program.
+pub const own = "pg_catalog";
+pub const standard = "information_schema";
+
+pub const Name = struct {
+    schema: []const u8,
+    own: []const u8,
+
+    pub fn isIn(self: *const Name, schema: []const u8) bool {
+        return std.mem.eql(u8, self.schema, schema);
+    }
+
+    /// As a statement can have it, with quotes where they are needed.
+    pub fn format(self: Name, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try tokenizer.writeName(writer, self.schema);
+        try writer.writeByte('.');
+        try tokenizer.writeName(writer, self.own);
+    }
+};
+
+/// The two parts of a name in the catalog.
+pub fn split(full: []const u8) Name {
+    const schema, const name = std.mem.cutScalar(u8, full, '.') orelse
+        return .{ .schema = public, .own = full };
+    return .{ .schema = schema, .own = name };
+}
+
+/// The name without its schema, as most messages have it.
+pub fn ownName(full: []const u8) []const u8 {
+    return split(full).own;
+}
+
+/// The name for a message that calls things as a statement does.
+pub fn shown(full: []const u8) Shown {
+    return .{ .name = split(full) };
+}
+
+pub const Shown = struct {
+    name: Name,
+
+    pub fn format(self: Shown, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (!self.name.isIn(public)) return self.name.format(writer);
+        try tokenizer.writeName(writer, self.name.own);
+    }
+};
+
+/// Where something of the catalog is, for a statement that says it whatever the path is.
+pub fn placeOf(catalog: *Catalog, full: []const u8) !Name {
+    const name = split(full);
+    if (name.isIn(public) or try catalog.schemaExists(name.schema)) return name;
+    // One of an earlier version, which had no schemas and took names with a point.
+    return .{ .schema = public, .own = full };
+}
+
+/// The name in the catalog.
+pub fn join(gpa: Allocator, schema: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    assert(std.mem.findScalar(u8, schema, '.') == null);
+    const is_short = std.mem.eql(u8, schema, public) and
+        std.mem.findScalar(u8, name, '.') == null;
+    if (is_short) return name;
+    return std.mem.concat(gpa, u8, &.{ schema, ".", name });
+}
+
+/// Another thing in the schema of `full`.
+pub fn beside(gpa: Allocator, full: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    return join(gpa, split(full).schema, name);
+}
+
+/// Whether `full` is what `beside` gives for `other` and `name`.
+pub fn isBeside(full: []const u8, other: []const u8, name: []const u8) bool {
+    // Also in a database of an earlier version, where `name` can have a point.
+    if (std.mem.eql(u8, full, name)) return split(full).isIn(split(other).schema);
+    const rest = std.mem.cutPrefix(u8, full, split(other).schema) orelse return false;
+    return rest.len == name.len + 1 and rest[0] == '.' and std.mem.eql(u8, rest[1..], name);
+}
+
+test split {
+    const testing = std.testing;
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "users", "public", "users" },
+        .{ "app.users", "app", "users" },
+        .{ "app.a.b", "app", "a.b" },
+        .{ "public.a.b", "public", "a.b" },
+    };
+    for (cases) |case| {
+        const full, const schema, const name = case;
+        const parts = split(full);
+        try testing.expectEqualStrings(schema, parts.schema);
+        try testing.expectEqualStrings(name, parts.own);
+        const again = try join(testing.allocator, schema, name);
+        defer if (again.ptr != name.ptr) testing.allocator.free(again);
+        try testing.expectEqualStrings(full, again);
+        try testing.expect(isBeside(full, again, name));
+        try testing.expect(!isBeside(full, "other.t", name));
+    }
+}
+
+// ── What the parser asks ──
+
+/// What a name in a statement is for. A call can also be one of a function of the system, but what
+/// else names a function means one of a user.
+pub const Kind = enum { relation, index, type, function, routine };
+
+/// The name in the catalog of what a statement names without a schema.
+pub fn find(parser: *Parser, kind: Kind, name: []const u8) Parser.Error![]const u8 {
+    if (parser.path.isPlain()) return joined(parser, public, name);
+    const catalog = parser.catalog orelse {
+        parser.names_own_type = true;
+        return name;
+    };
+    const is_of_system = switch (kind) {
+        .relation => system_catalog.has(name),
+        .function => own_function.isBuiltin(name),
+        .index, .type, .routine => false,
+    };
+    if (is_of_system) return name;
+    for (parser.path.names) |schema| {
+        if (!canBeName(schema)) continue;
+        const full = try joined(parser, schema, name);
+        if (try isUsed(catalog, kind, full)) return full;
+    }
+    // The name must not find what is in `public` only.
+    if (parser.path.has(public)) return name;
+    return join(parser.arena.allocator(), nowhere, name);
+}
+
+/// The schema in the names of what a statement has asked for in vain without a schema.
+const nowhere = "pg_temp";
+
+/// A name that is not in the catalog, as the statement has it.
+pub fn asked(full: []const u8) []const u8 {
+    return if (split(full).isIn(nowhere)) ownName(full) else full;
+}
+
+/// The table, view or sequence that a text in a statement names without a schema. Null if there is
+/// none.
+pub fn findPlace(parser: *Parser, name: []const u8) Parser.Error!?[]const u8 {
+    if (parser.path.isPlain()) return try joined(parser, public, name);
+    const catalog = parser.catalog orelse {
+        parser.names_own_type = true;
+        return null;
+    };
+    for (parser.path.names) |schema| {
+        if (!canBeName(schema)) continue;
+        const full = try joined(parser, schema, name);
+        if (try isUsed(catalog, .relation, full)) return full;
+    }
+    return null;
+}
+
+/// As `join`, for a name in a statement.
+pub fn joined(parser: *Parser, schema: []const u8, name: []const u8) Parser.Error![]const u8 {
+    const full = try join(parser.arena.allocator(), schema, name);
+    if (full.ptr == name.ptr or !std.mem.eql(u8, schema, public)) return full;
+    const catalog = parser.catalog orelse {
+        parser.names_own_type = true;
+        return full;
+    };
+    // A database of an earlier version has a name with a point as it is.
+    const has_old = catalog.hasName(name) catch |err| return parserError(err);
+    return if (has_old) name else full;
+}
+
+/// The schema for something new that the statement gives none. Null if there is none.
+pub fn first(parser: *Parser) Parser.Error!?[]const u8 {
+    for (parser.path.names) |schema| {
+        if (canBeName(schema) and try isThere(parser, schema)) return schema;
+    }
+    return null;
+}
+
+pub fn isThere(parser: *Parser, schema: []const u8) Parser.Error!bool {
+    const catalog = parser.catalog orelse {
+        parser.names_own_type = true;
+        return true;
+    };
+    return catalog.schemaExists(schema) catch |err| parserError(err);
+}
+
+/// Whether the names of a user can be in a schema with this name.
+fn canBeName(schema: []const u8) bool {
+    return std.mem.findScalar(u8, schema, '.') == null and
+        !std.mem.eql(u8, schema, own) and !std.mem.eql(u8, schema, standard);
+}
+
+fn isUsed(catalog: *Catalog, kind: Kind, full: []const u8) Parser.Error!bool {
+    return switch (kind) {
+        .relation => hasOne(catalog, full, &.{ .table, .view, .sequence }),
+        .index => hasIndex(catalog, full),
+        .type => hasOne(catalog, full, &.{ .type, .domain, .table, .view }),
+        .function => if (extension.findFunction(catalog, full)) |found|
+            if (found != null) true else catalog.functionExists(full)
+        else |err|
+            err,
+        .routine => catalog.functionExists(full),
+    } catch |err| parserError(err);
+}
+
+fn hasOne(catalog: *Catalog, name: []const u8, kinds: []const Catalog.EntryKind) !bool {
+    for (kinds) |kind| {
+        const entry = try catalog.getEntry(catalog.allocator, kind, name) orelse continue;
+        catalog.allocator.free(entry);
+        return true;
+    }
+    return false;
+}
+
+fn hasIndex(catalog: *Catalog, name: []const u8) !bool {
+    var arena: std.heap.ArenaAllocator = .init(catalog.allocator);
+    defer arena.deinit();
+    for (try catalog.listTables(arena.allocator())) |table_name| {
+        const table = catalog.getTable(table_name) catch |err|
+            if (err == error.InvalidSchemaData) continue else return err;
+        defer table.deinit(catalog.allocator);
+        for (table.indexes) |*index| if (std.mem.eql(u8, index.index_name, name)) return true;
+    }
+    return false;
+}
+
+/// The statement itself finds out what else is wrong with the catalog.
+fn parserError(err: anyerror) error{ OutOfMemory, ParseFailed } {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;
+}
+
+/// The schemas in which a statement looks for a name that has none, from `search_path`.
+pub const Path = struct {
+    /// Some of them may not be there.
+    names: []const []const u8 = &.{public},
+    /// Another one for each text.
+    key: u64 = 0,
+
+    /// Whether a name without a schema can only be in `public`.
+    pub fn isPlain(self: *const Path) bool {
+        var has_public = false;
+        for (self.names) |name| {
+            if (std.mem.eql(u8, name, own)) continue;
+            if (!std.mem.eql(u8, name, public)) return false;
+            has_public = true;
+        }
+        return has_public;
+    }
+
+    pub fn has(self: *const Path, schema: []const u8) bool {
+        for (self.names) |name| if (std.mem.eql(u8, name, schema)) return true;
+        return false;
+    }
+
+    /// Reads the value of the setting. Null if it is no list of names.
+    pub fn parse(arena: Allocator, text: []const u8, user: []const u8) Allocator.Error!?Path {
+        var names: std.ArrayList([]const u8) = .empty;
+        const key = std.hash.Wyhash.hash(0, text);
+        const blanks = " \t\r\n";
+        var rest = std.mem.trim(u8, text, blanks);
+        if (rest.len == 0) return .{ .names = &.{}, .key = key };
+        while (true) {
+            var name: []const u8 = undefined;
+            if (std.mem.startsWith(u8, rest, "\"")) {
+                var i: usize = 1;
+                var quoted: std.ArrayList(u8) = .empty;
+                while (i < rest.len) : (i += 1) {
+                    if (rest[i] == '"') {
+                        if (i + 1 == rest.len or rest[i + 1] != '"') break;
+                        i += 1;
+                    }
+                    try quoted.append(arena, rest[i]);
+                } else return null;
+                name = quoted.items;
+                rest = std.mem.trimStart(u8, rest[i + 1 ..], blanks);
+            } else {
+                const end = std.mem.findScalar(u8, rest, ',') orelse rest.len;
+                const word = std.mem.trimEnd(u8, rest[0..end], blanks);
+                if (std.mem.findAny(u8, word, blanks) != null) return null;
+                name = try std.ascii.allocLowerString(arena, word);
+                rest = rest[end..];
+                if (name.len == 0) return null;
+            }
+            try names.append(arena, if (std.mem.eql(u8, name, "$user")) user else name);
+            if (rest.len == 0) return .{ .names = names.items, .key = key };
+            if (rest[0] != ',') return null;
+            rest = std.mem.trimStart(u8, rest[1..], blanks);
+        }
+    }
+};
+
+test "a search path" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { []const u8, ?[]const []const u8 }{
+        .{ "public", &.{"public"} },
+        .{ "\"$user\", public", &.{ "kim", "public" } },
+        .{ " App ,\"App\"\t, \"a \"\"b\"\"\" ", &.{ "app", "App", "a \"b\"" } },
+        .{ "", &.{} },
+        .{ "\"\"", &.{""} },
+        .{ "a b", null },
+        .{ "a,", null },
+        .{ "\"a", null },
+        .{ "\"a\"b", null },
+    };
+    for (cases) |case| {
+        const text, const expected = case;
+        const path = try Path.parse(arena.allocator(), text, "kim");
+        const names = expected orelse {
+            try testing.expectEqual(null, path);
+            continue;
+        };
+        try testing.expectEqual(names.len, path.?.names.len);
+        for (names, path.?.names) |name, found| try testing.expectEqualStrings(name, found);
+    }
+}
+
+/// The name in the catalog of a table, a view, an index or a sequence that a text names while a
+/// statement runs, as in `nextval('app.numbers')`. Null if there is none.
+pub fn findRelation(
+    db: *Database,
+    arena: Allocator,
+    name: *const sequence_text.Name,
+) EngineError!?[]const u8 {
+    const given: []const []const u8 = if (name.schema) |only| &.{only} else &.{};
+    const schemas = if (name.schema == null) db.catalog.path.names else given;
+    for (schemas) |schema| {
+        if (!canBeName(schema)) continue;
+        const full = try join(arena, schema, name.own);
+        if (try relation.kindOf(db, full) != null) return full;
+    }
+    return null;
+}
+
+/// As `first`, for something that a statement makes while it runs.
+pub fn firstOf(db: *Database) EngineError!?[]const u8 {
+    for (db.catalog.path.names) |name| {
+        if (canBeName(name) and try exists(db, name)) return name;
+    }
+    return null;
+}
+
+/// The schemas of the path that are there. `arena` owns the list.
+pub fn reached(
+    db: *Database,
+    arena: Allocator,
+) error{ OutOfMemory, StorageError }![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (db.catalog.path.names) |name| {
+        const is_there = exists(db, name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+        if (is_there) try names.append(arena, name);
+    }
+    return names.items;
+}
+
+// ── Statements ───────────────────────
+
+/// Behind `CREATE SCHEMA`.
+pub fn parseCreate(parser: *Parser) Parser.Error!ast.SchemaStmt {
+    const if_not_exists = try parser.matchIfNotExists();
+    // Everybody can do everything here, so an owner would mean nothing.
+    if (parser.matchWord("authorization")) {
+        const name = try parser.expectIdentifier();
+        return .{ .create = .{ .name = name, .if_not_exists = if_not_exists } };
+    }
+    const name = try parser.expectIdentifier();
+    if (parser.matchWord("authorization")) try parser.expectOwner();
+    return .{ .create = .{ .name = name, .if_not_exists = if_not_exists } };
+}
+
+pub fn execute(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.SchemaStmt,
+) EngineError![]const u8 {
+    try db.checkWriteAllowed();
+    switch (stmt.*) {
+        .create => |own_stmt| {
+            try create(db, arena.allocator(), own_stmt.name, own_stmt.if_not_exists);
+            return "CREATE SCHEMA";
+        },
+        .rename => |*names| {
+            try rename(db, arena.allocator(), names);
+            return "ALTER SCHEMA";
+        },
+        .drop => |*own_stmt| {
+            try drop(db, arena, own_stmt);
+            return "DROP SCHEMA";
+        },
+    }
+}
+
+pub fn exists(db: *Database, name: []const u8) EngineError!bool {
+    if (std.mem.eql(u8, name, own) or std.mem.eql(u8, name, standard)) return true;
+    return db.catalog.schemaExists(name) catch |err| Database.catalogError(err);
+}
+
+/// For something that gets another schema.
+pub fn isTaken(db: *Database, full: []const u8) EngineError {
+    const name = split(full);
+    const why = "relation \"{s}\" already exists in schema \"{s}\"";
+    return db.refuse("42P07", name.own, why, .{ name.own, name.schema });
+}
+
+pub fn checkThere(db: *Database, name: []const u8) EngineError!void {
+    if (try exists(db, name)) return;
+    return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
+}
+
+/// Tells that DROP ... IF EXISTS has nothing to drop.
+pub fn tellMissing(db: *Database, kind: []const u8, full: []const u8) EngineError!void {
+    const name = split(asked(full));
+    if (!try exists(db, name.schema)) {
+        return notice.tell(db, "schema \"{s}\" does not exist, skipping", .{name.schema});
+    }
+    return notice.tell(db, "{s} \"{s}\" does not exist, skipping", .{ kind, name.own });
+}
+
+fn create(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+    if_not_exists: bool,
+) EngineError!void {
+    try checkNewName(db, arena, name);
+    if (try exists(db, name)) {
+        const why = "schema \"{s}\" already exists";
+        if (!if_not_exists) return db.refuse("42P06", name, why, .{name});
+        return notice.tell(db, why ++ ", skipping", .{name});
+    }
+    db.catalog.createSchema(name) catch |err| return Database.catalogError(err);
+}
+
+fn checkNewName(db: *Database, arena: Allocator, name: []const u8) EngineError!void {
+    if (std.mem.startsWith(u8, name, "pg_") and !std.mem.eql(u8, name, own)) {
+        const err = db.refuse("42939", name, "unacceptable schema name \"{s}\"", .{name});
+        db.detail.explain("The prefix \"pg_\" is reserved for system schemas.", .{});
+        return err;
+    }
+    if (std.mem.findScalar(u8, name, '.') != null) {
+        const why = "the name of a schema cannot have a point";
+        return db.refuse("0A000", name, why, .{});
+    }
+    if (std.mem.eql(u8, name, public)) return;
+    // Those of an earlier version have a point in their own name.
+    const members: Members = try .of(db, arena, name);
+    if (members.isEmpty() or try exists(db, name)) return;
+    const why = "\"public\" has something with a name that begins with \"{s}.\"";
+    return db.refuse("0A000", name, why, .{name});
+}
+
+/// The new names would have to come into all that names something in the schema.
+fn rename(db: *Database, arena: Allocator, names: *const ast.NewName) EngineError!void {
+    const old_name, const new_name = .{ names.old_name, names.new_name };
+    try checkThere(db, old_name);
+    if (std.mem.eql(u8, old_name, own) or std.mem.eql(u8, old_name, standard)) {
+        return isOfSystem(db, old_name);
+    }
+    try checkNewName(db, arena, new_name);
+    if (try exists(db, new_name)) {
+        return db.refuse("42P06", new_name, "schema \"{s}\" already exists", .{new_name});
+    }
+    const members: Members = try .of(db, arena, old_name);
+    if (!members.isEmpty()) {
+        const why = "only an empty schema can get another name, and \"{s}\" has {d} objects";
+        return db.refuse("0A000", old_name, why, .{ old_name, members.count() });
+    }
+    db.catalog.dropSchema(old_name) catch |err| return Database.catalogError(err);
+    db.catalog.createSchema(new_name) catch |err| return Database.catalogError(err);
+    db.catalog.moveDescription(
+        &.{ .kind = .schema, .name = old_name },
+        &.{ .kind = .schema, .name = new_name },
+    ) catch |err| return Database.catalogError(err);
+}
+
+fn isOfSystem(db: *Database, name: []const u8) EngineError {
+    const text = "permission denied: \"{s}\" is a schema of the system";
+    return db.refuse("42501", name, text, .{name});
+}
+
+/// What is in a schema.
+const Members = struct {
+    tables: []const []const u8,
+    views: []const []const u8,
+    sequences: []const []const u8,
+    functions: []const []const u8,
+    types: []const []const u8,
+    domains: []const []const u8,
+    /// Those whose functions are in the schema.
+    extensions: []const []const u8,
+
+    fn of(db: *Database, arena: Allocator, schema: []const u8) EngineError!Members {
+        return .{
+            .tables = try named(db, arena, schema, .table),
+            .views = try named(db, arena, schema, .view),
+            .sequences = try named(db, arena, schema, .sequence),
+            .functions = try named(db, arena, schema, .function),
+            .types = try named(db, arena, schema, .type),
+            .domains = try named(db, arena, schema, .domain),
+            .extensions = try extensionsIn(db, arena, schema),
+        };
+    }
+
+    fn extensionsIn(
+        db: *Database,
+        arena: Allocator,
+        schema: []const u8,
+    ) EngineError![]const []const u8 {
+        const entries = db.catalog.listEntries(arena, .extension) catch |err|
+            return Database.catalogError(err);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (entries) |entry| {
+            const is_in = std.mem.eql(u8, extension.schemaIn(entry.value), schema);
+            if (is_in) try names.append(arena, entry.name);
+        }
+        return names.items;
+    }
+
+    fn named(
+        db: *Database,
+        arena: Allocator,
+        schema: []const u8,
+        kind: Catalog.EntryKind,
+    ) EngineError![]const []const u8 {
+        const entries = db.catalog.listEntries(arena, kind) catch |err|
+            return Database.catalogError(err);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (entries) |entry| {
+            if (split(entry.name).isIn(schema)) try names.append(arena, entry.name);
+        }
+        return names.items;
+    }
+
+    fn count(self: *const Members) usize {
+        return self.tables.len + self.views.len + self.sequences.len + self.functions.len +
+            self.types.len + self.domains.len + self.extensions.len;
+    }
+
+    fn isEmpty(self: *const Members) bool {
+        return self.count() == 0;
+    }
+};
+
+fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
+    const gpa = arena.allocator();
+    for (stmt.names, 0..) |name, i| {
+        const is_again = for (stmt.names[0..i]) |before| {
+            if (std.mem.eql(u8, before, name)) break true;
+        } else false;
+        if (is_again) continue;
+        if (!try exists(db, name)) {
+            const why = "schema \"{s}\" does not exist";
+            if (!stmt.if_exists) return db.refuse("3F000", name, why, .{name});
+            try notice.tell(db, why ++ ", skipping", .{name});
+            continue;
+        }
+        if (std.mem.eql(u8, name, own) or std.mem.eql(u8, name, standard)) {
+            return isOfSystem(db, name);
+        }
+        const members: Members = try .of(db, gpa, name);
+        if (!members.isEmpty() and !stmt.cascade) return refuseToDrop(db, gpa, name, &members);
+        try dropMembers(db, arena, name);
+        db.catalog.describe(&.{ .kind = .schema, .name = name }, "") catch |err|
+            return Database.catalogError(err);
+        db.catalog.dropSchema(name) catch |err| return Database.catalogError(err);
+    }
+}
+
+fn refuseToDrop(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+    members: *const Members,
+) EngineError {
+    var reasons: std.ArrayList([]const u8) = .empty;
+    const kinds = [_]struct { []const u8, []const []const u8 }{
+        .{ "extension", members.extensions },
+        .{ "type", members.types },
+        .{ "type", members.domains },
+        .{ "table", members.tables },
+        .{ "view", members.views },
+        .{ "sequence", members.sequences },
+        .{ "function", members.functions },
+    };
+    for (kinds) |all| {
+        const kind, const names = all;
+        for (names) |member| {
+            const text = "{s} {f} depends on schema {s}";
+            const args = .{ kind, shown(member), name };
+            try reasons.append(arena, try std.fmt.allocPrint(arena, text, args));
+        }
+    }
+    const why = "cannot drop schema {s} because other objects depend on it";
+    const err = db.refuse("2BP01", name, why, .{name});
+    try relation.explain(db, arena, reasons.items);
+    return err;
+}
+
+/// Each of these can take others with it, so they are looked up again.
+fn dropMembers(db: *Database, arena: *ast.AstArena, name: []const u8) EngineError!void {
+    const gpa = arena.allocator();
+    const extensions = (try Members.of(db, gpa, name)).extensions;
+    for (extensions) |own_name| {
+        const what = try std.mem.concat(gpa, u8, &.{ "extension ", own_name });
+        try notice.tellCascade(db, what);
+    }
+    const dropped: ast.DropStmt = .{ .names = extensions, .if_exists = false, .cascade = true };
+    if (extensions.len > 0) try extension.drop(db, arena, &dropped);
+    const views = (try Members.of(db, gpa, name)).views;
+    try tellCascades(db, gpa, "view", views);
+    if (views.len > 0) {
+        try relation.drop(db, arena, .view, &.{ .names = views, .cascade = true });
+    }
+    const tables = (try Members.of(db, gpa, name)).tables;
+    try tellCascades(db, gpa, "table", tables);
+    if (tables.len > 0) {
+        try relation.drop(db, arena, .table, &.{ .names = tables, .cascade = true });
+    }
+    const sequences = (try Members.of(db, gpa, name)).sequences;
+    try tellCascades(db, gpa, "sequence", sequences);
+    try sequence.drop(db, gpa, &.{ .names = sequences, .cascade = true });
+    for ((try Members.of(db, gpa, name)).functions) |function| {
+        const is_there = db.catalog.functionExists(function) catch |err|
+            return Database.catalogError(err);
+        if (!is_there) continue;
+        try tellCascades(db, gpa, "function", &.{function});
+        const stmt: ast.DropFunctionStmt = .{
+            .kind = .routine,
+            .name = function,
+            .is_cascade = true,
+        };
+        try routine.dropFunction(db, arena, &stmt);
+    }
+    const domains = (try Members.of(db, gpa, name)).domains;
+    try tellCascades(db, gpa, "type", domains);
+    const dropped_domains: ast.DropStmt = .{
+        .names = domains,
+        .if_exists = false,
+        .cascade = true,
+    };
+    if (domains.len > 0) try domain_type.drop(db, arena, &dropped_domains);
+    const types = (try Members.of(db, gpa, name)).types;
+    try tellCascades(db, gpa, "type", types);
+    const dropped_types: ast.DropStmt = .{ .names = types, .if_exists = false, .cascade = true };
+    if (types.len > 0) try enum_type.drop(db, arena, &dropped_types, .type);
+}
+
+fn tellCascades(
+    db: *Database,
+    gpa: Allocator,
+    kind: []const u8,
+    names: []const []const u8,
+) EngineError!void {
+    const ending = if (std.mem.eql(u8, kind, "function")) "()" else "";
+    for (names) |name| {
+        const what = try std.fmt.allocPrint(gpa, "{s} {f}{s}", .{ kind, shown(name), ending });
+        try notice.tellCascade(db, what);
+    }
+}

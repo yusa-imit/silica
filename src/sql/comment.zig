@@ -15,6 +15,7 @@ const enum_type = @import("enum_type.zig");
 const extension = @import("extension.zig");
 const relation = @import("relation.zig");
 const routine = @import("routine.zig");
+const schema = @import("schema.zig");
 
 pub fn execute(
     db: *Database,
@@ -24,7 +25,7 @@ pub fn execute(
     const name = stmt.name;
     const owner = stmt.owner;
     const described: Described = switch (stmt.kind) {
-        .table, .column, .view, .index, .sequence, .schema => return relation.comment(db, stmt),
+        .table, .column, .view, .index, .sequence => return relation.comment(db, stmt),
         .function, .procedure, .routine => described: {
             try routine.checkThere(db, arena.allocator(), stmt);
             break :described .{ .kind = .function, .name = name };
@@ -32,6 +33,10 @@ pub fn execute(
         .type, .domain => described: {
             try enum_type.checkThere(db, name, if (stmt.kind == .domain) .domain else .type);
             break :described .{ .kind = .type, .name = name };
+        },
+        .schema => described: {
+            try schema.checkThere(db, name);
+            break :described .{ .kind = .schema, .name = name };
         },
         .extension => described: {
             _ = try extension.named(db, name);
@@ -42,7 +47,7 @@ pub fn execute(
             defer table.deinit(db.allocator);
             if (table.findConstraint(name) == null) {
                 const text = "constraint \"{s}\" for table \"{s}\" does not exist";
-                return db.refuse("42704", name, text, .{ name, owner });
+                return db.refuse("42704", name, text, .{ name, schema.ownName(owner) });
             }
             break :described .{ .kind = .constraint, .owner = owner, .name = name };
         },
@@ -50,7 +55,7 @@ pub fn execute(
             const domain = try domain_type.open(db, owner);
             if (domain.findCheck(name) == null) {
                 const text = "constraint \"{s}\" for domain {s} does not exist";
-                return db.refuse("42704", name, text, .{ name, owner });
+                return db.refuse("42704", name, text, .{ name, schema.ownName(owner) });
             }
             break :described .{ .kind = .domain_check, .owner = owner, .name = name };
         },

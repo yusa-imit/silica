@@ -14,7 +14,9 @@ const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
+const schema_mod = @import("schema.zig");
 const sequence = @import("sequence.zig");
+const sequence_text = @import("sequence_text.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
@@ -81,16 +83,12 @@ pub fn writeObject(
     switch (object_type) {
         .oid => {},
         .regclass => if (snapshot.relations.getPtr(number)) |relation| {
-            const is_searched = relation.schema != .information_schema;
-            if (!is_searched) try out.writeAll(system_catalog.standard_schema ++ ".");
-            return writeName(out, relation.name);
+            return writePlaced(out, snapshot, .relation, relation);
         },
-        .regnamespace => if (std.enums.fromInt(system_catalog.Schema, number)) |schema| {
-            return out.writeAll(@tagName(schema));
-        },
+        .regnamespace => if (snapshot.schemas.get(number)) |name| return writeName(out, name),
         .regproc, .regprocedure => {
             if (snapshot.functions.getPtr(number)) |function| {
-                try writeName(out, function.info.name);
+                try writePlaced(out, snapshot, .function, function);
                 if (object_type == .regproc) return;
                 try out.writeAll("(");
                 for (function.info.parameters, 0..) |*parameter, i| {
@@ -105,6 +103,32 @@ pub fn writeObject(
         .regtype => if (try writeType(out, snapshot, number, null)) return,
     }
     try out.print("{d}", .{number});
+}
+
+/// The name of a relation, a type or a function, with its schema if a statement would not find it
+/// without.
+fn writePlaced(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    kind: Snapshot.Kind,
+    object: anytype,
+) Writer.Error!void {
+    if (!snapshot.isVisible(kind, object.schema, object.own)) {
+        try writeSchema(out, snapshot, object.schema);
+    }
+    return writeName(out, object.own);
+}
+
+/// The name of a schema before something in it.
+fn writeSchema(out: *Writer, snapshot: *const Snapshot, number: u32) Writer.Error!void {
+    try writeName(out, snapshot.schemas.get(number) orelse return);
+    try out.writeAll(".");
+}
+
+/// As `writePlaced`, for a table by its name in the catalog.
+fn writeTable(out: *Writer, snapshot: *const Snapshot, name: []const u8) Writer.Error!void {
+    const relation = snapshot.findRelation(name) orelse return writeName(out, name);
+    return writePlaced(out, snapshot, .relation, relation);
 }
 
 pub fn roleName(snapshot: *const Snapshot, number: u32) ?[]const u8 {
@@ -198,7 +222,7 @@ pub fn writeType(
     if (try system_types.write(out, number, limits)) return true;
     for (snapshot.types.values()) |*own| {
         if (own.number != number and own.array != number) continue;
-        try writeName(out, own.name);
+        try writePlaced(out, snapshot, .type, own);
         if (own.array == number) try out.writeAll("[]");
         return true;
     }
@@ -231,7 +255,7 @@ pub fn defaultOf(
     if (column.isSerial()) {
         const found = try sequence.peek(snapshot.db, arena, table, column);
         var name: Writer.Allocating = .init(arena);
-        writeName(&name.writer, found.name) catch return error.OutOfMemory;
+        writeTable(&name.writer, snapshot, found.name) catch return error.OutOfMemory;
         return try std.fmt.allocPrint(arena, "nextval({s}::regclass)", .{
             try quotedText(arena, name.written()),
         });
@@ -239,9 +263,18 @@ pub fn defaultOf(
     return try defaultText(snapshot, column.default_expr, .ofColumn(column));
 }
 
+const SequenceNames = struct {
+    snapshot: *const Snapshot,
+
+    pub fn writeName(self: SequenceNames, out: *Writer, full: []const u8) Writer.Error!void {
+        return writeTable(out, self.snapshot, full);
+    }
+};
+
 /// The text of a DEFAULT for a value of a type. The snapshot owns it.
-pub fn defaultText(snapshot: *Snapshot, sql: []const u8, wanted: cast.Target) ![]const u8 {
+pub fn defaultText(snapshot: *Snapshot, stored: []const u8, wanted: cast.Target) ![]const u8 {
     const arena = snapshot.arena.allocator();
+    const sql = try sequence_text.shown(arena, stored, SequenceNames{ .snapshot = snapshot });
     var tokens: tokenizer.Tokenizer = .init(sql);
     const first = tokens.next();
     if (tokens.next().type != .eof) return sql;
@@ -277,6 +310,7 @@ pub fn columnsIn(arena: Allocator, table: *const TableInfo, sql: []const u8) ![]
 /// `is_pretty` leaves out parentheses and names of schemas that say nothing.
 pub fn writeConstraint(
     out: *Writer,
+    snapshot: *const Snapshot,
     constraint: *const Constraint,
     is_pretty: bool,
 ) Writer.Error!void {
@@ -295,7 +329,7 @@ pub fn writeConstraint(
             try out.writeAll("FOREIGN KEY (");
             try writeNames(out, key.columns);
             try out.writeAll(") REFERENCES ");
-            try writeName(out, key.parent);
+            try writeTable(out, snapshot, key.parent);
             try out.writeAll("(");
             try writeNames(out, key.parent_columns);
             try out.writeAll(")");
@@ -327,6 +361,7 @@ fn writeAction(
 /// The statement for an index, or only the name of its column `number` if that is not 0.
 pub fn writeIndex(
     out: *Writer,
+    snapshot: *const Snapshot,
     index: Relation.Index,
     number: u32,
     is_pretty: bool,
@@ -340,9 +375,15 @@ pub fn writeIndex(
         return;
     }
     try out.writeAll(if (info.is_unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
-    try writeName(out, info.index_name);
-    try out.writeAll(if (is_pretty) " ON " else " ON public.");
-    try writeName(out, index.table.name);
+    try writeName(out, schema_mod.ownName(info.index_name));
+    try out.writeAll(" ON ");
+    const table = snapshot.findRelation(index.table.name).?;
+    if (is_pretty) {
+        try writePlaced(out, snapshot, .relation, table);
+    } else {
+        try writeSchema(out, snapshot, table.schema);
+        try writeName(out, table.own);
+    }
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
     for (0..key_count) |i| {
         if (i > 0) try out.writeAll(", ");
@@ -468,7 +509,7 @@ pub fn writeResult(
     if (function.result.is_set) try out.writeAll("SETOF ");
     switch (function.result.kind) {
         .value => |target| try writeTarget(out, snapshot, target),
-        .row => |table| try writeName(out, table),
+        .row => |table| try writeTable(out, snapshot, table),
         .record, .trigger => |_, tag| try out.writeAll(@tagName(tag)),
         .nothing => try out.writeAll("void"),
     }
@@ -478,14 +519,16 @@ pub fn writeResult(
 pub fn writeFunction(
     out: *Writer,
     snapshot: *const Snapshot,
-    function: *const StoredFunction,
+    placed: *const system_catalog.Function,
 ) Writer.Error!void {
+    const function = placed.info;
     const word, const quote = if (function.is_procedure)
         .{ "PROCEDURE", "$procedure$" }
     else
         .{ "FUNCTION", "$function$" };
-    try out.print("CREATE OR REPLACE {s} public.", .{word});
-    try writeName(out, function.name);
+    try out.print("CREATE OR REPLACE {s} ", .{word});
+    try writeSchema(out, snapshot, placed.schema);
+    try writeName(out, placed.own);
     try out.writeAll("(");
     try writeParameters(out, snapshot, function.declared, kindOf(function));
     try out.writeAll(")");
@@ -501,6 +544,12 @@ pub fn writeFunction(
     };
     const strict = if (function.is_strict) " STRICT" else "";
     if (volatility.len + strict.len > 0) try out.print("{s}{s}\n", .{ volatility, strict });
+    if (function.path) |*path| {
+        for (path.names, 0..) |name, i| {
+            try out.print("{s}'{s}'", .{ if (i == 0) " SET search_path TO " else ", ", name });
+        }
+        try out.writeAll("\n");
+    }
     try out.print("AS {s}{s}{s}\n", .{ quote, function.body, quote });
 }
 
@@ -512,5 +561,5 @@ pub fn writeTrigger(
 ) !void {
     var dump: Dump = .init(snapshot.db, out);
     defer dump.deinit();
-    try dump.writeTriggerStatement(trigger, "public.");
+    try dump.writeTriggerStatement(trigger, .all);
 }

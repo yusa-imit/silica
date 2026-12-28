@@ -242,9 +242,9 @@ pub const all = [_]Definition{
     },
     .{
         .name = "search_path",
-        .kind = .text,
+        .kind = .names,
         .default = "public",
-        .description = "No effect: there are no schemas",
+        .description = "The schemas in which a name without one is looked for",
     },
     .{
         .name = "synchronous_commit",

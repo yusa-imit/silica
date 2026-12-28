@@ -2,6 +2,8 @@
 //! NULL. A field in quotes never is, and it can have delimiters, line breaks and doubled quotes.
 
 const std = @import("std");
+
+const schema = @import("schema.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -206,14 +208,14 @@ pub fn writeQuoted(out: *Writer, format: Format, text: []const u8) Writer.Error!
 /// The names stand in the catalog as in a statement, so a quote in them is doubled.
 pub fn insertStatement(
     arena: Allocator,
-    table: []const u8,
+    table: schema.Name,
     columns: []const []const u8,
     record: []const ?[]const u8,
 ) error{OutOfMemory}![]const u8 {
     assert(columns.len == record.len);
     assert(columns.len > 0);
     var sql: std.ArrayList(u8) = .empty;
-    try sql.print(arena, "INSERT INTO \"{s}\" (", .{table});
+    try sql.print(arena, "INSERT INTO {f} (", .{table});
     for (columns, 0..) |column, i| {
         try sql.print(arena, "{s}\"{s}\"", .{ if (i > 0) ", " else "", column });
     }
@@ -304,12 +306,12 @@ test "an INSERT for a record keeps every byte of its fields" {
     defer arena.deinit();
     const sql = try insertStatement(
         arena.allocator(),
-        "my t",
+        .{ .schema = "app", .own = "my t" },
         &.{ "a", "b\"\"c", "d" },
         &.{ "O'Hara; --", null, "" },
     );
     try testing.expectEqualStrings(
-        "INSERT INTO \"my t\" (\"a\", \"b\"\"c\", \"d\") OVERRIDING SYSTEM VALUE " ++
+        "INSERT INTO app.\"my t\" (\"a\", \"b\"\"c\", \"d\") OVERRIDING SYSTEM VALUE " ++
             "VALUES ('O''Hara; --', NULL, '')",
         sql,
     );

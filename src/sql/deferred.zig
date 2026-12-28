@@ -19,6 +19,7 @@ const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const Reference = foreign_key.Reference;
 const TableInfo = @import("catalog.zig").TableInfo;
+const schema = @import("schema.zig");
 const Value = executor.Value;
 
 /// Those of one transaction.
@@ -118,9 +119,9 @@ pub const Deferred = struct {
             broken.check(db) catch |err| {
                 if (err != error.ForeignKeyViolation) return err;
                 const text = "cannot ALTER TABLE \"{s}\" because it has pending trigger events";
-                const refused = db.refuse("55006", table, text, .{table});
+                const refused = db.refuse("55006", table, text, .{schema.ownName(table)});
                 const detail = "Constraint \"{s}\" of table \"{s}\" is broken until now.";
-                db.detail.explain(detail, .{ broken.constraint, broken.table });
+                db.detail.explain(detail, .{ broken.constraint, schema.ownName(broken.table) });
                 return refused;
             };
         }

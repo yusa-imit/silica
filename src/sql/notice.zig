@@ -36,6 +36,18 @@ pub const Notice = struct {
 pub const Notices = struct {
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList(Notice) = .empty,
+    /// The notice about what the CASCADE of the statement drops, if there is one.
+    cascade: ?Cascade = null,
+
+    const Cascade = struct {
+        index: usize,
+        count: usize = 1,
+        /// The first ones, a line for each.
+        list: []const u8,
+
+        /// As in PostgreSQL.
+        const listed_max = 100;
+    };
 
     /// More of them are left out, because nobody may ever read them.
     const count_max = 10_000;
@@ -60,8 +72,38 @@ pub const Notices = struct {
         });
     }
 
+    /// Says that a CASCADE drops `what`, such as `view v`. A statement has one notice for all.
+    fn addCascade(self: *Notices, what: []const u8) Allocator.Error!void {
+        const gpa = self.arena.allocator();
+        const text = try std.mem.concat(gpa, u8, &.{ "drop cascades to ", what });
+        if (self.cascade == null) {
+            const index = self.items.items.len;
+            if (index == count_max) return;
+            const only: Notice = .{ .level = .notice, .sqlstate = "00000".*, .message = text };
+            try self.items.append(gpa, only);
+            self.cascade = .{ .index = index, .list = text };
+            return;
+        }
+        const cascade = &self.cascade.?;
+        const notice = &self.items.items[cascade.index];
+        cascade.count += 1;
+        const rest_count = cascade.count -| Cascade.listed_max;
+        if (rest_count == 0) {
+            cascade.list = try std.mem.concat(gpa, u8, &.{ cascade.list, "\n", text });
+            notice.detail = cascade.list;
+        } else {
+            const more = "{s}\nand {d} other object{s}";
+            const ending = if (rest_count == 1) "" else "s";
+            const args = .{ cascade.list, rest_count, ending };
+            notice.detail = try std.fmt.allocPrint(gpa, more, args);
+        }
+        const all = "drop cascades to {d} other objects";
+        notice.message = try std.fmt.allocPrint(gpa, all, .{cascade.count});
+    }
+
     pub fn clear(self: *Notices) void {
         self.items = .empty;
+        self.cascade = null;
         _ = self.arena.reset(.retain_capacity);
     }
 
@@ -84,6 +126,31 @@ pub fn tell(db: *Database, comptime format: []const u8, args: anytype) Allocator
     const text = try std.fmt.allocPrint(db.allocator, format, args);
     defer db.allocator.free(text);
     try db.addNotice(&.{ .level = .notice, .sqlstate = "00000".*, .message = text });
+}
+
+/// Tells the user what goes with something that CASCADE drops, such as `view v`.
+pub fn tellCascade(db: *Database, what: []const u8) Allocator.Error!void {
+    if (db.showsNotice(.notice)) try db.notices.addCascade(what);
+}
+
+test "a notice about all that a CASCADE drops" {
+    const testing = std.testing;
+    var notices: Notices = .init(testing.allocator);
+    defer notices.deinit();
+    try notices.addCascade("view v");
+    const notice = &notices.items.items[0];
+    try testing.expectEqualStrings("drop cascades to view v", notice.message);
+    try testing.expectEqualStrings("", notice.detail);
+    try notices.addCascade("view w");
+    try testing.expectEqualStrings("drop cascades to 2 other objects", notice.message);
+    const both = "drop cascades to view v\ndrop cascades to view w";
+    try testing.expectEqualStrings(both, notice.detail);
+    for (2..101) |_| try notices.addCascade("view x");
+    try testing.expectEqualStrings("drop cascades to 101 other objects", notice.message);
+    try testing.expect(std.mem.endsWith(u8, notice.detail, "\nand 1 other object"));
+    try notices.addCascade("view y");
+    try testing.expect(std.mem.endsWith(u8, notice.detail, " view x\nand 2 other objects"));
+    try testing.expectEqual(1, notices.items.items.len);
 }
 
 test "client_min_messages says which notices are shown" {
