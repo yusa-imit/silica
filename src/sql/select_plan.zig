@@ -938,14 +938,7 @@ const SelectPlan = struct {
     /// A column that is no key of the groups.
     fn readColumn(self: *SelectPlan, name: ast.Name, from: *const Expr) PlanError!*const Expr {
         if (!self.is_grouped) return from;
-        const place = self.placeOf(name) orelse {
-            // `a` alone is a whole row in row_to_json(a).
-            for (self.input) |column| {
-                if (name.prefix != null) break;
-                if (std.mem.eql(u8, column.table, name.name)) return self.noKey(name);
-            }
-            return from;
-        };
+        const place = self.placeOf(name) orelse return from;
         if (!self.dependsOnKey(place)) return self.noKey(name);
         const key = self.keys.items[try self.appendKey(from, from)];
         return key.slot orelse from;

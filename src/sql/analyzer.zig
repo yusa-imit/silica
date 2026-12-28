@@ -223,6 +223,8 @@ pub const Analyzer = struct {
     /// Whether a table can have a column with values of an enum or of a CHAR, see
     /// `typing.shareTypes`.
     needs_types: bool = false,
+    /// Whether the name of a table can stand for a row of it.
+    has_rows: bool = true,
     /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
     /// The open scopes, the innermost last. There is always one.
@@ -465,7 +467,12 @@ pub const Analyzer = struct {
 
     /// Resolve a column reference to the table it belongs to.
     fn resolveColumn(self: *Analyzer, name: ast.Name) ?ResolvedColumn {
-        switch (self.findColumn(name)) {
+        const found = self.findColumn(name);
+        if (found != .column and found != .ambiguous and self.isRow(name)) {
+            self.needs_types = true; // `typing.zig` puts the columns in its place.
+            return null;
+        }
+        switch (found) {
             .column => |column| return column,
             .ambiguous => {
                 const text = "column reference \"{s}\" is ambiguous";
@@ -485,6 +492,32 @@ pub const Analyzer = struct {
             },
         }
         return null;
+    }
+
+    /// The argument of `count(*)`.
+    fn isBareStar(expr: *const ast.Expr) bool {
+        if (expr.* != .column_ref or expr.column_ref.prefix != null) return false;
+        return std.mem.eql(u8, expr.column_ref.name, "*");
+    }
+
+    /// Whether `u` or `u.*` stands for a whole row of a table that can be read here.
+    fn isRow(self: *const Analyzer, name: ast.Name) bool {
+        const is_star = std.mem.eql(u8, name.name, "*");
+        const table = if (is_star) name.prefix else if (name.prefix == null) name.name else null;
+        const wanted = table orelse return false;
+        if (!self.has_rows) return false;
+        var end = self.scope_tables.items.len;
+        var i = self.scopes_len;
+        while (i > 0) {
+            i -= 1;
+            const scope = self.scopes[i];
+            defer end = scope.start;
+            if (scope.is_hidden) continue;
+            for (self.scope_tables.items[scope.start..end]) |own| {
+                if (std.mem.eql(u8, own.alias, wanted)) return true;
+            }
+        }
+        return false;
     }
 
     /// Look for a column in the current query, and then in the queries around it.
@@ -584,6 +617,10 @@ pub const Analyzer = struct {
     /// Analyze an expression that reads a row of a table.
     pub fn analyzeRowExpr(self: *Analyzer, table: *const TableInfo, expr: *const ast.Expr) void {
         self.clearScope();
+        // An index does not know that such a row has another value with each new column, and the
+        // name would be the old one after a RENAME.
+        self.has_rows = false;
+        defer self.has_rows = true;
         if (self.addToScope(table.name, table.name, table.columns)) self.analyzeExpr(expr);
     }
 
@@ -972,7 +1009,7 @@ pub const Analyzer = struct {
         return switch (expr.*) {
             .column_ref => |name| switch (self.findColumn(name)) {
                 .column => |column| column.column_type,
-                else => .untyped,
+                else => if (self.isRow(name)) .record else .untyped,
             },
             .integer_literal => .integer,
             .float_literal => .real,
@@ -1983,28 +2020,8 @@ pub const Analyzer = struct {
                 else
                     null;
                 defer self.set_place = place;
-                for (f.args, 0..) |arg, arg_idx| {
-                    // Skip resolution for * in aggregate functions like COUNT(*)
-                    if (arg.* == .column_ref and std.mem.eql(u8, arg.column_ref.name, "*"))
-                        continue;
-                    // row_to_json/row_to_jsonb: first arg is a table alias, not a column —
-                    // skip column resolution if the name matches a known table alias.
-                    if (arg_idx == 0 and
-                        (std.ascii.eqlIgnoreCase(f.name, "row_to_json") or
-                            std.ascii.eqlIgnoreCase(f.name, "row_to_jsonb")) and
-                        arg.* == .column_ref and arg.column_ref.prefix == null)
-                    {
-                        const alias_name = arg.column_ref.name;
-                        var is_alias = false;
-                        for (self.scope_tables.items) |st| {
-                            if (std.mem.eql(u8, st.alias, alias_name)) {
-                                is_alias = true;
-                                break;
-                            }
-                        }
-                        if (is_alias) continue;
-                    }
-                    self.analyzeExpr(arg);
+                for (f.args) |arg| {
+                    if (!isBareStar(arg)) self.analyzeExpr(arg);
                 }
                 if (f.filter_clause) |condition| self.analyzeCondition(condition);
                 for (f.order_by) |item| self.analyzeExpr(item.expr);
@@ -2067,9 +2084,7 @@ pub const Analyzer = struct {
                 defer self.set_place = place;
                 // Analyze window function arguments
                 for (wf.args) |arg| {
-                    if (arg.* == .column_ref and std.mem.eql(u8, arg.column_ref.name, "*"))
-                        continue;
-                    self.analyzeExpr(arg);
+                    if (!isBareStar(arg)) self.analyzeExpr(arg);
                 }
                 // Analyze PARTITION BY expressions
                 for (wf.partition_by) |pb| self.analyzeExpr(pb);

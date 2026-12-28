@@ -208,3 +208,33 @@ test "a policy names columns of its table" {
     );
     try session.expectError(error.TableNotFound, "ALTER TABLE nothing ENABLE ROW LEVEL SECURITY");
 }
+
+test "a policy can take its row as a whole" {
+    var session = try Session.init(&.{
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, owner INTEGER, body TEXT)",
+        "CREATE TABLE m (id INTEGER, who TEXT)",
+        "INSERT INTO m VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO d VALUES (1, 1, 'x'), (2, 2, 'y'), (3, NULL, 'z')",
+        "ALTER TABLE d ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON d USING (to_jsonb(d)->>'owner' = '2')",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM d x", "2");
+    try session.run("CREATE POLICY q ON d USING ((d.*) IS NOT NULL AND id = 1)");
+    try session.expect("SELECT id FROM d ORDER BY id", "1;2");
+    try session.run("CREATE POLICY r ON d AS RESTRICTIVE USING " ++
+        "(EXISTS (SELECT 1 FROM m WHERE to_jsonb(m)->>'who' = 'a' AND m.id = d.owner))");
+    try session.expect("SELECT to_jsonb(d)->>'body' FROM d", "x");
+}
+
+test "a rule of one row does not take the row as a whole" {
+    var session = try Session.init(&.{"CREATE TABLE t (a INTEGER)"});
+    defer session.deinit();
+    for ([_][]const u8{
+        "CREATE TABLE u (a INTEGER, CHECK (u IS NOT NULL))",
+        "CREATE TABLE u (a INTEGER, b TEXT GENERATED ALWAYS AS (u::TEXT) STORED)",
+        "CREATE INDEX i ON t ((t::TEXT))",
+        "CREATE INDEX i ON t (a) WHERE t IS NOT NULL",
+        "ALTER TABLE t ADD CHECK (t IS NOT NULL)",
+    }) |sql| try session.expectError(error.AnalysisError, sql);
+}

@@ -23,7 +23,9 @@ const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
+const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
+const select_plan = @import("select_plan.zig");
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
@@ -38,6 +40,11 @@ pub const Column = struct {
     type: Target = untyped,
     /// Whether USING has made it a part of another column. Then only its table finds it.
     is_shared: bool = false,
+    /// What has the column in FROM.
+    source: ?*const ast.TableRef = null,
+    /// Whether an outer join can have a row without one of that table.
+    is_optional: bool = false,
+    is_not_null: bool = false,
 };
 
 pub const Description = struct {
@@ -47,6 +54,9 @@ pub const Description = struct {
 };
 
 const untyped: Target = .{ .column_type = .untyped };
+
+/// The column that says of a table that it has a row, where no column of its own does.
+const row_mark = [_]u8{select_plan.slot_mark} ++ "row";
 
 /// The type without limits. The INTEGER of that is a BIGINT.
 fn plain(column_type: ColumnType) Target {
@@ -185,7 +195,8 @@ pub fn shareTypesIn(
         if (column.type.modifier.enumeration != null) break true;
         if (column.type.hasCharacters()) break true;
     } else false;
-    if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr)) return expr;
+    if (!needs_types and !rewrite.any(SharedPlaces{}, *const Expr, expr) and
+        !rewrite.any(RowNames{ .columns = columns }, *const Expr, expr)) return expr;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -278,6 +289,27 @@ pub fn typeIn(
     return typing.typeOf(expr, &.{ .columns = columns });
 }
 
+/// Finds the names of tables that stand for a row, and queries, which can have some.
+const RowNames = struct {
+    columns: []const Column,
+
+    pub const enters_queries = true;
+
+    pub fn holdsForQuery(_: RowNames, _: *const ast.SelectStmt) bool {
+        return true;
+    }
+
+    pub fn holds(self: RowNames, expr: *const Expr) ?bool {
+        if (expr.* != .column_ref) return null;
+        const name = expr.column_ref;
+        if (std.mem.eql(u8, name.name, "*")) return name.prefix != null;
+        if (name.prefix != null) return false;
+        return for (self.columns) |*column| {
+            if (std.mem.eql(u8, column.table, name.name)) break true;
+        } else false;
+    }
+};
+
 /// Finds the places whose values share a type.
 const SharedPlaces = struct {
     pub const enters_queries = true;
@@ -356,6 +388,10 @@ const Shared = struct {
     subscripts: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The calls that give the places of such elements.
     places: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
+    /// The names of tables that stand for a row, and the row.
+    rows: std.AutoHashMapUnmanaged(*const Expr, *const Expr) = .empty,
+    /// The tables that need a column to tell whether they have a row, see `row_mark`.
+    marked: std.AutoHashMapUnmanaged(*const ast.TableRef, void) = .empty,
 
     pub const Error = Allocator.Error;
     pub const enters_queries = true;
@@ -510,7 +546,8 @@ const Shared = struct {
 
     /// Puts a CAST around the values that change, and a function in the place of some operators.
     pub fn expr(self: *Shared, from: *const Expr) Shared.Error!*const Expr {
-        const value = try self.changed(from, try rewrite.children(self.arena, self, from));
+        const value = self.rows.get(from) orelse try self.rowWithStars(from) orelse
+            try self.changed(from, try rewrite.children(self.arena, self, from));
         if (self.names.get(from)) |name| return self.callOf(name, value);
         const target = self.exprs.get(from) orelse return value;
         return self.castTo(value, target);
@@ -612,6 +649,74 @@ const Shared = struct {
         return result;
     }
 
+    /// `(SELECT q.*, true AS mark FROM ... AS q) AS q` in the place of a table that needs the mark.
+    pub fn tableRef(
+        self: *Shared,
+        from: *const ast.TableRef,
+        copy: *const ast.TableRef,
+    ) Shared.Error!*const ast.TableRef {
+        if (!self.marked.contains(from)) return copy;
+        const alias = switch (from.*) {
+            .table_name => |table| table.alias orelse table.name,
+            .table_function => |function| function.alias orelse function.name,
+            .match_recognize => |match| match.alias orelse return copy,
+            inline .subquery, .values_table => |query| query.alias,
+            .joined => return copy,
+        };
+        const is_there = try self.arena.create(Expr);
+        is_there.* = .{ .boolean_literal = true };
+        const items = [_]ast.ResultColumn{
+            .{ .table_all_columns = alias },
+            .{ .expr = .{ .value = is_there, .alias = row_mark } },
+        };
+        const select = try self.arena.create(ast.SelectStmt);
+        select.* = .{ .columns = try self.arena.dupe(ast.ResultColumn, &items), .from = copy };
+        const marked = try self.arena.create(ast.TableRef);
+        marked.* = .{ .subquery = .{
+            .select = select,
+            .alias = alias,
+            .is_lateral = switch (from.*) {
+                inline .subquery, .values_table => |query| query.is_lateral,
+                .table_function => true,
+                else => false,
+            },
+        } };
+        return marked;
+    }
+
+    /// The elements of a row, where `u.*` stands for each of its columns.
+    pub fn rowOfValues(
+        self: *Shared,
+        values: []const *const Expr,
+    ) Shared.Error!?[]const *const Expr {
+        const has_star = for (values) |value| {
+            if (self.starOf(value) != null) break true;
+        } else false;
+        if (!has_star) return null;
+        var list: std.ArrayList(*const Expr) = .empty;
+        for (values) |value| {
+            if (self.starOf(value)) |fields| {
+                try list.appendSlice(self.arena, fields);
+            } else try list.append(self.arena, try self.expr(value));
+        }
+        return list.items;
+    }
+
+    /// `ROW(u.*, 1)`
+    fn rowWithStars(self: *Shared, from: *const Expr) Shared.Error!?*const Expr {
+        if (from.* != .row_constructor) return null;
+        const values = try self.rowOfValues(from.row_constructor) orelse return null;
+        const row = try self.arena.create(Expr);
+        row.* = .{ .row_constructor = values };
+        return row;
+    }
+
+    fn starOf(self: *const Shared, value: *const Expr) ?[]const *const Expr {
+        if (value.* != .column_ref or !std.mem.eql(u8, value.column_ref.name, "*")) return null;
+        const row = self.rows.get(value) orelse return null;
+        return if (row.* == .record) row.record.values else row.case_expr.else_expr.?.record.values;
+    }
+
     /// A result has the name of what the statement says, and not of the functions in its place.
     pub fn resultColumn(
         self: *Shared,
@@ -641,6 +746,17 @@ const Scope = struct {
 
     fn find(self: *const Scope, name: ast.Name) Target {
         return self.lookUp(name) orelse untyped;
+    }
+
+    /// The columns of the innermost query that has the table, or none.
+    fn columnsOf(self: *const Scope, table: []const u8) []const Column {
+        var scope: ?*const Scope = self;
+        while (scope) |inner| : (scope = inner.outer) {
+            for (inner.columns) |*column| {
+                if (std.mem.eql(u8, column.table, table)) return inner.columns;
+            }
+        }
+        return &.{};
     }
 
     fn lookUp(self: *const Scope, name: ast.Name) ?Target {
@@ -1012,7 +1128,11 @@ const Typing = struct {
             .outer = outer,
         };
         for (joined.joins) |join| {
-            const columns = try self.fromColumns(join.table, &scope, query_outer);
+            const own = try self.fromColumns(join.table, &scope, query_outer);
+            const type_ = join.join_type;
+            const columns = try self.optional(own, type_ == .left or type_ == .full);
+            const is_optional = type_ == .right or type_ == .full;
+            scope.columns = try self.optional(scope.columns, is_optional);
             scope.columns = if (join.using) |using|
                 try self.shareColumns(using, scope.columns, columns)
             else
@@ -1020,6 +1140,17 @@ const Typing = struct {
             if (join.on_condition) |condition| try self.want(condition, &scope, plain(.boolean));
         }
         return scope.columns;
+    }
+
+    fn optional(
+        self: *Typing,
+        columns: []const Column,
+        is_optional: bool,
+    ) Allocator.Error![]const Column {
+        if (!is_optional) return columns;
+        const copy = try self.arena.allocator().dupe(Column, columns);
+        for (copy) |*column| column.is_optional = true;
+        return copy;
     }
 
     /// The columns of a JOIN with USING. The shared ones come first.
@@ -1067,6 +1198,23 @@ const Typing = struct {
     /// `scope` has the tables before this one, which a LATERAL query and a function can read. Other
     /// queries can read `query_outer`.
     fn fromColumns(
+        self: *Typing,
+        ref: *const ast.TableRef,
+        scope: *const Scope,
+        query_outer: *const Scope,
+    ) Error![]const Column {
+        const columns = try self.columnsIn(ref, scope, query_outer);
+        if (ref.* == .joined or self.shared == null) return columns;
+        const copy = try self.arena.allocator().dupe(Column, columns);
+        for (copy) |*column| {
+            column.source = ref;
+            column.is_optional = false;
+            if (ref.* != .table_name) column.is_not_null = false;
+        }
+        return copy;
+    }
+
+    fn columnsIn(
         self: *Typing,
         ref: *const ast.TableRef,
         scope: *const Scope,
@@ -1123,6 +1271,7 @@ const Typing = struct {
         const result = try self.arena.allocator().dupe(Column, columns);
         for (result, 0..) |*column, i| {
             column.table = table;
+            column.is_not_null = false;
             if (i < names.len) column.name = names[i];
         }
         return result;
@@ -1148,6 +1297,7 @@ const Typing = struct {
             .table = alias orelse name,
             .name = try arena.dupe(u8, column.name),
             .type = .ofColumn(column),
+            .is_not_null = column.flags.not_null,
         };
         return columns;
     }
@@ -1419,8 +1569,10 @@ const Typing = struct {
         scope: *const Scope,
     ) Error!Target {
         const column = scope.lookUp(name);
-        const variables = self.variables orelse return column orelse untyped;
-        const place = variables.find(name) orelse return column orelse untyped;
+        const variables = self.variables orelse
+            return column orelse self.rowType(expr, name, scope);
+        const place = variables.find(name) orelse
+            return column orelse self.rowType(expr, name, scope);
         if (column != null) switch (variables.conflict) {
             .variable => {},
             .column => return column.?,
@@ -1431,6 +1583,64 @@ const Typing = struct {
         };
         try variables.uses.put(variables.arena, expr, place);
         return variables.items[place].type;
+    }
+
+    /// `u` and `u.*` are a whole row of `FROM users u`, if no column has the name.
+    fn rowType(
+        self: *Typing,
+        expr: *const Expr,
+        name: ast.Name,
+        scope: *const Scope,
+    ) Error!Target {
+        const is_star = std.mem.eql(u8, name.name, "*");
+        const table = if (is_star) name.prefix else if (name.prefix == null) name.name else null;
+        const columns = scope.columnsOf(table orelse return untyped);
+        if (columns.len == 0) return untyped;
+        if (self.shared) |shared| {
+            try shared.rows.put(shared.arena, expr, try self.rowOf(table.?, columns));
+        }
+        return plain(.record);
+    }
+
+    /// The columns as a row, or NULL where an outer join has none.
+    fn rowOf(self: *Typing, table: []const u8, columns: []const Column) Error!*const Expr {
+        const arena = self.arena;
+        const gpa = arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        var values: std.ArrayList(*const Expr) = .empty;
+        var key: ?[]const u8 = null;
+        for (columns) |*column| {
+            if (!std.mem.eql(u8, column.table, table)) continue;
+            // The statement can live longer than the table that the name is from.
+            const own_name = try gpa.dupe(u8, column.name);
+            try names.append(gpa, own_name);
+            const name: ast.Name = .{ .prefix = table, .name = own_name };
+            try values.append(gpa, try arena.create(Expr, .{ .column_ref = name }));
+            if (key == null and column.is_not_null) key = own_name;
+        }
+        const row = try arena.create(Expr, .{ .record = .{
+            .names = try record_mod.joinNames(gpa, names.items),
+            .values = values.items,
+        } });
+        const first = for (columns) |*column| {
+            if (std.mem.eql(u8, column.table, table)) break column;
+        } else unreachable; // SAFETY: `columnsOf` has found one.
+        if (!first.is_optional) return row;
+        if (key == null) if (first.source) |source| {
+            try self.shared.?.marked.put(self.shared.?.arena, source, {});
+            key = row_mark;
+        };
+        const mark: ast.Name = .{ .prefix = table, .name = key orelse return row };
+        const is_missing = try arena.create(Expr, .{ .is_null = .{
+            .expr = try arena.create(Expr, .{ .column_ref = mark }),
+        } });
+        return arena.create(Expr, .{ .case_expr = .{
+            .when_clauses = try gpa.dupe(ast.WhenClause, &.{.{
+                .condition = is_missing,
+                .result = try arena.create(Expr, .null_literal),
+            }}),
+            .else_expr = row,
+        } });
     }
 
     fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
@@ -2467,6 +2677,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "array_upper", gives_integer },
     .{ "cardinality", gives_integer },
     // JSON
+    .{ "array_to_json", gives(.json) },
     .{ "json_array_length", gives_integer },
     .{ "json_build_array", gives(.json) },
     .{ "json_build_object", gives(.json) },

@@ -235,7 +235,7 @@ fn rowExpr(
     table: *const TableInfo,
     sql: []const u8,
 ) EngineError!*const Expr {
-    const expr = try db.storedExpr(arena, table, &.{}, sql);
+    const expr = try db.parseStoredExpr(arena, sql);
     for (std.enums.values(OtherRows.Reader)) |reader| {
         if (!rewrite.any(OtherRows{ .reader = reader }, *const Expr, expr)) continue;
         const text = "a CHECK, a generated column, an index, USING and the WHERE of COPY read " ++
@@ -246,7 +246,7 @@ fn rowExpr(
     defer analyzer.deinit();
     analyzer.analyzeRowExpr(table, expr);
     try db.checkAnalysis(&analyzer);
-    return expr;
+    return db.typedRowExpr(arena, table, &.{}, expr);
 }
 
 /// Finds what reads more than one row.
