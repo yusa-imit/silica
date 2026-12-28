@@ -49,7 +49,12 @@ pub const views = [_]View.Entry{
         \\FROM pg_attribute a
         \\JOIN pg_class c ON c.oid = a.attrelid
         \\JOIN pg_namespace n ON n.oid = c.relnamespace
-        \\JOIN pg_type t ON t.oid = a.atttypid
+        \\JOIN pg_type o ON o.oid = a.atttypid
+        \\JOIN pg_namespace on_ ON on_.oid = o.typnamespace
+        \\CROSS JOIN LATERAL (SELECT
+        \\    CASE WHEN o.typtype = 'd' THEN o.typbasetype ELSE a.atttypid END AS type,
+        \\    CASE WHEN o.typtype = 'd' THEN o.typtypmod ELSE a.atttypmod END AS modifier) v
+        \\JOIN pg_type t ON t.oid = v.type
         \\JOIN pg_namespace tn ON tn.oid = t.typnamespace
         \\LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
         \\LEFT JOIN pg_collation l ON l.oid = a.attcollation AND l.collname <> 'default'
@@ -333,10 +338,35 @@ pub const views = [_]View.Entry{
         \\CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('REFERENCES')) AS p (name)
         \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
     ),
-    View.standard("column_udt_usage",
-        \\udt_catalog: current_database()
-        \\udt_schema: tn.nspname
-        \\udt_name: t.typname
+    View.standard("domains", domain_name ++ data_type ++ character_limits ++ collation ++
+        number_limits ++ "domain_default: o.typdefault\n" ++ type_name ++ no_scope ++
+        "dtd_identifier: '1'", domains ++
+        \\CROSS JOIN LATERAL (SELECT o.typbasetype, o.typtypmod) AS v (type, modifier)
+        \\LEFT JOIN pg_collation l ON l.oid = o.typcollation AND l.collname <> 'default'
+        \\WHERE o.typtype = 'd'
+    ),
+    View.standard("domain_constraints",
+        \\constraint_catalog: current_database()
+        \\constraint_schema: n.nspname
+        \\constraint_name: k.conname
+        \\
+    ++ domain_name ++
+        \\is_deferrable, initially_deferred: 'NO'
+    , domains ++ "JOIN pg_constraint k ON k.contypid = o.oid"),
+    View.standard("domain_udt_usage", type_name ++ domain_name[0 .. domain_name.len - 1], domains ++
+        "WHERE o.typtype = 'd'"),
+    View.standard("column_domain_usage", domain_name ++
+        \\table_catalog: current_database()
+        \\table_schema: nc.nspname
+        \\table_name: c.relname
+        \\column_name: a.attname
+    , domains ++
+        \\JOIN pg_attribute a ON a.atttypid = o.oid
+        \\JOIN pg_class c ON c.oid = a.attrelid
+        \\JOIN pg_namespace nc ON nc.oid = c.relnamespace
+        \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
+    ),
+    View.standard("column_udt_usage", type_name ++
         \\table_catalog: current_database()
         \\table_schema: n.nspname
         \\table_name: c.relname
@@ -345,7 +375,8 @@ pub const views = [_]View.Entry{
         \\FROM pg_attribute a
         \\JOIN pg_class c ON c.oid = a.attrelid
         \\JOIN pg_namespace n ON n.oid = c.relnamespace
-        \\JOIN pg_type t ON t.oid = a.atttypid
+        \\JOIN pg_type o ON o.oid = a.atttypid
+        \\JOIN pg_type t ON t.oid = CASE o.typtype WHEN 'd' THEN o.typbasetype ELSE o.oid END
         \\JOIN pg_namespace tn ON tn.oid = t.typnamespace
         \\WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'v')
     ),
@@ -379,7 +410,60 @@ pub const views = [_]View.Entry{
     ),
 };
 
-/// Of `a` in `c` and `n`, with the type `t` in `tn`, the default `d` and the collation `l`.
+/// Of the type `t` in `tn`, or an array of one.
+const data_type =
+    \\data_type: CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
+    \\    WHEN tn.nspname = 'pg_catalog' THEN format_type(t.oid, NULL)
+    \\    ELSE 'USER-DEFINED' END
+    \\
+;
+/// `v` has the number of the type and its limits.
+const character_limits =
+    \\character_maximum_length: CASE WHEN v.type IN (1042, 1043) AND v.modifier <> -1
+    \\    THEN v.modifier - 4 END
+    \\character_octet_length: CASE WHEN v.type NOT IN (25, 1042, 1043) THEN NULL
+    \\    WHEN v.modifier = -1 THEN 1073741824 ELSE (v.modifier - 4) * 4 END
+    \\
+;
+const number_limits =
+    \\numeric_precision: CASE v.type WHEN 21 THEN 16 WHEN 23 THEN 32 WHEN 20 THEN 64
+    \\    WHEN 700 THEN 24 WHEN 701 THEN 53
+    \\    WHEN 1700 THEN CASE WHEN v.modifier <> -1 THEN (v.modifier - 4) >> 16 & 65535 END END
+    \\numeric_precision_radix: CASE WHEN v.type IN (20, 21, 23, 700, 701) THEN 2
+    \\    WHEN v.type = 1700 THEN 10 END
+    \\numeric_scale: CASE WHEN v.type IN (20, 21, 23) THEN 0
+    \\    WHEN v.type = 1700 AND v.modifier <> -1 THEN (v.modifier - 4) & 65535 END
+    \\datetime_precision: CASE WHEN v.type = 1082 THEN 0
+    \\    WHEN v.type IN (1083, 1114, 1184)
+    \\    THEN CASE WHEN v.modifier < 0 THEN 6 ELSE v.modifier END
+    \\    WHEN v.type = 1186
+    \\    THEN CASE WHEN v.modifier < 0 OR v.modifier & 65535 = 65535 THEN 6
+    \\    ELSE v.modifier & 65535 END END
+    \\interval_type: NULL
+    \\interval_precision: NULL::integer
+    \\
+;
+const collation =
+    \\character_set_catalog, character_set_schema, character_set_name: NULL
+    \\collation_catalog: CASE WHEN l.oid IS NOT NULL THEN current_database() END
+    \\collation_schema: CASE WHEN l.oid IS NOT NULL THEN 'pg_catalog' END
+    \\collation_name: l.collname
+    \\
+;
+const type_name =
+    \\udt_catalog: current_database()
+    \\udt_schema: tn.nspname
+    \\udt_name: t.typname
+    \\
+;
+const no_scope =
+    \\scope_catalog, scope_schema, scope_name: NULL
+    \\maximum_cardinality: NULL::integer
+    \\
+;
+
+/// Of `a` in `c` and `n`, with the type `o` in `on_`, the default `d` and the collation `l`. For a
+/// domain, `t` and `v` are its base.
 const columns =
     \\table_catalog: current_database()
     \\table_schema: n.nspname
@@ -387,40 +471,28 @@ const columns =
     \\column_name: a.attname
     \\ordinal_position: a.attnum
     \\column_default: CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END
-    \\is_nullable: CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END
-    \\data_type: CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
-    \\    WHEN tn.nspname = 'pg_catalog' THEN format_type(t.oid, NULL)
-    \\    ELSE 'USER-DEFINED' END
-    \\character_maximum_length: CASE WHEN a.atttypid IN (1042, 1043) AND a.atttypmod <> -1
-    \\    THEN a.atttypmod - 4 END
-    \\character_octet_length: CASE WHEN a.atttypid NOT IN (25, 1042, 1043) THEN NULL
-    \\    WHEN a.atttypmod = -1 THEN 1073741824 ELSE (a.atttypmod - 4) * 4 END
-    \\numeric_precision: CASE a.atttypid WHEN 21 THEN 16 WHEN 23 THEN 32 WHEN 20 THEN 64
-    \\    WHEN 700 THEN 24 WHEN 701 THEN 53
-    \\    WHEN 1700 THEN CASE WHEN a.atttypmod <> -1 THEN (a.atttypmod - 4) >> 16 & 65535 END END
-    \\numeric_precision_radix: CASE WHEN a.atttypid IN (20, 21, 23, 700, 701) THEN 2
-    \\    WHEN a.atttypid = 1700 THEN 10 END
-    \\numeric_scale: CASE WHEN a.atttypid IN (20, 21, 23) THEN 0
-    \\    WHEN a.atttypid = 1700 AND a.atttypmod <> -1 THEN (a.atttypmod - 4) & 65535 END
-    \\datetime_precision: CASE WHEN a.atttypid = 1082 THEN 0
-    \\    WHEN a.atttypid IN (1083, 1114, 1184)
-    \\    THEN CASE WHEN a.atttypmod < 0 THEN 6 ELSE a.atttypmod END
-    \\    WHEN a.atttypid = 1186
-    \\    THEN CASE WHEN a.atttypmod < 0 OR a.atttypmod & 65535 = 65535 THEN 6
-    \\    ELSE a.atttypmod & 65535 END END
-    \\interval_type: NULL
-    \\interval_precision: NULL::integer
-    \\character_set_catalog, character_set_schema, character_set_name: NULL
-    \\collation_catalog: CASE WHEN l.oid IS NOT NULL THEN current_database() END
-    \\collation_schema: CASE WHEN l.oid IS NOT NULL THEN 'pg_catalog' END
-    \\collation_name: l.collname
-    \\domain_catalog, domain_schema, domain_name: NULL
-    \\udt_catalog: current_database()
-    \\udt_schema: tn.nspname
-    \\udt_name: t.typname
-    \\scope_catalog, scope_schema, scope_name: NULL
-    \\maximum_cardinality: NULL::integer
-    \\dtd_identifier: a.attnum::text
+    \\is_nullable: CASE WHEN a.attnotnull OR o.typnotnull THEN 'NO' ELSE 'YES' END
+    \\
+++ data_type ++ character_limits ++ number_limits ++ collation ++
+    \\domain_catalog: CASE WHEN o.typtype = 'd' THEN current_database() END
+    \\domain_schema: CASE WHEN o.typtype = 'd' THEN on_.nspname END
+    \\domain_name: CASE WHEN o.typtype = 'd' THEN o.typname END
+    \\
+++ type_name ++ no_scope ++ "dtd_identifier: a.attnum::text";
+
+const domain_name =
+    \\domain_catalog: current_database()
+    \\domain_schema: n.nspname
+    \\domain_name: o.typname
+    \\
+;
+/// The domain `o` in `n`, and its base `t` in `tn`.
+const domains =
+    \\FROM pg_type o
+    \\JOIN pg_namespace n ON n.oid = o.typnamespace
+    \\JOIN pg_type t ON t.oid = o.typbasetype
+    \\JOIN pg_namespace tn ON tn.oid = t.typnamespace
+    \\
 ;
 
 /// NOT NULL is a CHECK here, with a name of its own.

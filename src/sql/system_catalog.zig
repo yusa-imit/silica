@@ -19,6 +19,7 @@ const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enumeration = @import("enumeration.zig");
+const Domain = @import("domain.zig").Domain;
 const Enumeration = enumeration.Enumeration;
 const Pages = @import("../storage/pages.zig").Pages;
 const sequence = @import("sequence.zig");
@@ -91,6 +92,7 @@ pub const OwnType = struct {
     name: []const u8,
     kind: union(enum) {
         enumeration: *const Enumeration,
+        domain: *const Domain,
         /// The number of the table or the view.
         row_of: u32,
     },
@@ -110,7 +112,7 @@ pub const Snapshot = struct {
     relations: std.AutoArrayHashMapUnmanaged(u32, Relation) = .empty,
     relation_numbers: std.StringHashMapUnmanaged(u32) = .empty,
     types: std.AutoArrayHashMapUnmanaged(u32, OwnType) = .empty,
-    /// The numbers of the types that CREATE TYPE has made.
+    /// The numbers of the types that CREATE TYPE and CREATE DOMAIN have made.
     type_numbers: std.StringHashMapUnmanaged(u32) = .empty,
     functions: std.AutoArrayHashMapUnmanaged(u32, Function) = .empty,
     roles: std.AutoArrayHashMapUnmanaged(u32, Catalog.RoleInfo) = .empty,
@@ -242,6 +244,7 @@ pub const Snapshot = struct {
         const own_catalog = &self.catalog;
         const arena = self.arena.allocator();
         for (try own_catalog.listEntries(arena, .type)) |entry| try self.addType(entry.name);
+        for (try own_catalog.listEntries(arena, .domain)) |entry| try self.addType(entry.name);
         for (try own_catalog.listEntries(arena, .table)) |entry| try self.addTable(entry.name);
         for (try own_catalog.listEntries(arena, .sequence)) |entry| {
             const counter = try arena.create(Counter);
@@ -291,12 +294,15 @@ pub const Snapshot = struct {
         const arena = self.arena.allocator();
         const number = try self.numberFor("type", name, "");
         const array = try self.numberFor("type", name, "[]");
-        const found = try self.catalog.getEnumType(name);
+        const labels = try self.catalog.findEnumeration(name);
         try self.types.put(arena, number, .{
             .number = number,
             .array = array,
-            .name = found.name,
-            .kind = .{ .enumeration = found },
+            .name = name,
+            .kind = if (labels) |found|
+                .{ .enumeration = found }
+            else
+                .{ .domain = (try self.catalog.findDomain(name)).? },
         });
         try self.type_numbers.put(arena, name, number);
     }
@@ -367,6 +373,7 @@ pub const Snapshot = struct {
 
     /// The number of a type, or 0 for none.
     pub fn typeNumber(self: *const Snapshot, target: cast.Target) u32 {
+        if (target.modifier.domain) |domain| return self.type_numbers.get(domain.name) orelse 0;
         if (system_types.numberOf(target)) |number| return number;
         const found = target.modifier.enumeration orelse return 0;
         const number = self.type_numbers.get(found.name) orelse return 0;

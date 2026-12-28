@@ -123,12 +123,15 @@ pub fn describe(
         return .{ .columns = columns, .parameters = parameters };
     }
     const shown = try arena.allocator().dupe(Column, columns.?);
-    for (shown) |*column| {
-        if (system_function.textFunction(column.type) == null) continue;
-        const is_list = column.type.column_type == .array and !column.type.isVector();
-        column.type = if (is_list) arrayOf(plain(.text)) else plain(.text);
-    }
+    for (shown) |*column| column.type = shownType(column.type);
     return .{ .columns = shown, .parameters = parameters };
+}
+
+/// The type that a client gets for a value.
+fn shownType(target: Target) Target {
+    if (system_function.textFunction(target) == null) return target;
+    const is_list = target.column_type == .array and !target.isVector();
+    return if (is_list) arrayOf(plain(.text)) else plain(.text);
 }
 
 /// Whether a column has a type such as `regclass`, of which a client gets a text.
@@ -746,7 +749,27 @@ const Typing = struct {
         clause: ?[]const ast.ResultColumn,
         scope: *const Scope,
     ) Error!?[]const Column {
-        return try self.outputs(clause orelse return null, scope);
+        const items = clause orelse return null;
+        const columns = try self.outputs(items, scope);
+        // There is no query around the statement, so the values themselves change to texts.
+        const shown = try self.arena.allocator().dupe(Column, columns);
+        var place: usize = 0;
+        for (items) |item| switch (item) {
+            .expr => |output| {
+                const own = &shown[place].type;
+                if (self.shared) |shared| try shared.addName(output.value, own.*);
+                own.* = shownType(own.*);
+                place += 1;
+            },
+            // A column of a table with such a type shows its numbers.
+            .all_columns => for (scope.columns) |column| {
+                place += @intFromBool(!column.is_shared);
+            },
+            .table_all_columns => |table| for (scope.columns) |column| {
+                place += @intFromBool(std.mem.eql(u8, table, column.table));
+            },
+        };
+        return shown;
     }
 
     // ── Queries ──
@@ -1250,10 +1273,11 @@ const Typing = struct {
     /// The type that all of the values get. Parameters among them get it too.
     fn oneType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
         if (exprs.len == 0 or try self.oneRowType(exprs, scope)) return untyped;
-        var target = untyped;
-        for (try self.typesOf(exprs, scope)) |own| {
-            try checkComparable(target, own);
-            target = common(target, own);
+        const own = try self.typesOf(exprs, scope);
+        var target = own[0];
+        for (own[1..]) |each| {
+            try checkComparable(target, each);
+            target = common(target, each);
         }
         for (exprs) |expr| try self.give(expr, target);
         return target;
@@ -1284,7 +1308,7 @@ const Typing = struct {
     /// As `oneType`, for values that share a place, so that they become values of this type.
     fn sharedType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
         const own = try self.typesOf(exprs, scope);
-        var target = untyped;
+        var target = if (own.len == 0) untyped else own[0];
         for (own) |each| target = common(target, each);
         if (self.shared) |shared| try shared.add(exprs, own, target);
         for (exprs) |expr| {
@@ -1298,10 +1322,16 @@ const Typing = struct {
     /// does not have to fit into it.
     fn typeOf(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
         const target = try self.typeWithLimits(expr, scope);
-        return switch (expr.*) {
-            .column_ref, .paren, .cast, .subquery => target,
-            else => withoutLimits(target),
+        const is_choice = switch (expr.*) {
+            .column_ref, .paren, .cast, .subquery => return target,
+            .case_expr => true,
+            .function_call => |call| SharedPlaces.isShared(call.name),
+            else => false,
         };
+        var result = withoutLimits(target);
+        // One of several values of a domain is one too.
+        if (is_choice) result.modifier.domain = target.modifier.domain;
+        return result;
     }
 
     fn typeWithLimits(self: *Typing, expr: *const Expr, scope: *const Scope) Error!Target {
@@ -1468,7 +1498,9 @@ const Typing = struct {
             try results.append(arena, when.result);
         }
         _ = try self.oneType(conditions.items, scope);
-        return self.sharedType(results.items, scope);
+        const target = try self.sharedType(results.items, scope);
+        // Without an ELSE, there is a NULL.
+        return if (case.else_expr == null) target.withoutDomain() else target;
     }
 
     /// The type of `left || right`.
@@ -1747,16 +1779,16 @@ const Typing = struct {
         const target = try self.typeOf(value, scope);
         const shared = self.shared orelse return result;
         var text: std.Io.Writer.Allocating = .init(shared.arena);
-        const enumeration = target.modifier.enumeration;
-        const own_number: u32 = if (enumeration == null) system_types.unknown else 0;
-        const number = system_types.numberOf(target) orelse own_number;
-        const is_known = system_types.write(&text.writer, number, null) catch
-            return error.OutOfMemory;
-        if (!is_known) if (enumeration) |own| {
-            system_text.writeName(&text.writer, own.name) catch return error.OutOfMemory;
-            const end = if (target.column_type == .array) "[]" else "";
+        const own_name = target.modifier.typeName();
+        if (own_name.len > 0) {
+            const is_domain = target.modifier.domain != null;
+            const end = if (target.column_type == .array and !is_domain) "[]" else "";
+            system_text.writeName(&text.writer, own_name) catch return error.OutOfMemory;
             text.writer.writeAll(end) catch return error.OutOfMemory;
-        };
+        } else {
+            const number = system_types.numberOf(target) orelse system_types.unknown;
+            _ = system_types.write(&text.writer, number, null) catch return error.OutOfMemory;
+        }
         try shared.type_names.put(shared.arena, call, text.written());
         return result;
     }
@@ -1933,7 +1965,11 @@ fn joinedArray(a: Target, b: Target) Target {
 }
 
 /// The type of a place where values of both types can be.
-fn common(a: Target, b: Target) Target {
+fn common(left: Target, right: Target) Target {
+    if (std.meta.eql(left, right)) return left;
+    // Only a place with nothing but values of one domain has it.
+    const a = left.withoutDomain();
+    const b = right.withoutDomain();
     if (std.meta.eql(a, b)) return a;
     if (!isTyped(a)) return if (b.hasCharacters()) withoutLength(b) else b;
     if (!isTyped(b)) return if (a.hasCharacters()) withoutLength(a) else a;

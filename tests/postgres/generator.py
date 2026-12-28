@@ -30,6 +30,15 @@ TYPES = {
 }
 # An enum. Its values have another order than their texts.
 MOODS = ["sad", "ok", "it''s", "B", "", "가나", "ab"]
+# The type and the rest of each domain. Few values break a condition.
+DOMAINS = {
+    "whole": ("integer", "CHECK (VALUE <> 7)"),
+    "word": ("text", "DEFAULT 'a' CHECK (VALUE <> 'null') CHECK (length(VALUE) < 30)"),
+    "price": ("numeric", "CHECK (VALUE < 1000) DEFAULT 2.50"),
+    "day": ("date", "CHECK (VALUE > '1600-01-01')"),
+    "wholes": ("integer[]", "CHECK (cardinality(VALUE) < 5)"),
+    "part": ("whole", "CONSTRAINT part CHECK (VALUE > -7) DEFAULT 1"),
+}
 COLUMN_TYPES = (
     ["integer"] * 4
     + ["text"] * 3
@@ -202,6 +211,8 @@ def typed(kind, fmt):
 # text for PostgreSQL.
 RULES = {
     "integer": [
+        ("CAST({0} AS whole)", ["integer"]),
+        ("CAST({0} AS part)", ["integer"]),
         ("({0} + {1})", ["small", "small"]),
         ("({0} - {1})", ["small", "small"]),
         ("({0} * {1})", ["small", "small"]),
@@ -236,6 +247,7 @@ RULES = {
         ("(({0})[{1}])", ["integer[]", "int4"]),
     ],
     "numeric": [
+        ("CAST({0} AS price)", ["numeric"]),
         ("({0} + {1})", ["numeric", "numeric"]),
         ("({0} - {1})", ["numeric", "numeric"]),
         ("({0} * {1})", ["small_numeric", "small_numeric"]),
@@ -285,6 +297,7 @@ RULES = {
         ("round({0})", ["integer"]),
     ],
     "text": [
+        ("CAST({0} AS word)", ["text"]),
         ("({0} || {1})", ["text", "text"]),
         ("({0} || {1})", ["text", "integer"]),
         ("({0} || {1})", ["date", "text"]),
@@ -410,6 +423,7 @@ RULES = {
         ("({0} > {1})", ["mood[]", "labels"]),
     ],
     "date": [
+        ("CAST({0} AS day)", ["date"]),
         ("({0} + {1})", ["date", "int4"]),
         ("({0} - {1})", ["date", "int4"]),
         ("CAST({0} AS DATE)", ["timestamp"]),
@@ -467,6 +481,7 @@ RULES = {
         ("({0} || {1})", ["integer", "integer[]"]),
         ("array_append({0}, {1})", ["integer[]", "integer"]),
         ("array_prepend({0}, {1})", ["integer", "integer[]"]),
+        ("CAST({0} AS wholes)", ["integer[]"]),
         ("array_remove({0}, {1})", ["integer[]", "integer"]),
         ("array_replace({0}, {1}, {2})", ["integer[]", "integer", "integer"]),
         (
@@ -623,17 +638,24 @@ SEARCHED_TEXTS = ["to_tsvector('english', {0})", "to_tsvector('simple', {0})"]
 LISTED = ("integer[]", "text[]", "mood[]", "jsonb", "tsvector")
 
 
+def domains_of(kind):
+    """The domains whose values are of a type."""
+    direct = [name for name, (base, _) in DOMAINS.items() if base == kind]
+    return direct + [name for base in direct for name in domains_of(base)]
+
+
 class Table:
-    def __init__(self, name, columns, sizes=None):
+    def __init__(self, name, columns, sizes=None, domains=None):
         self.name = name
         self.columns = columns  # Pairs of a name and a type.
         self.sizes = sizes or {}  # The types of the columns that have smaller integers.
+        self.domains = domains or {}  # Those of columns that have one.
         self.conditions = []  # Those of its indexes.
         self.unique = []  # What ON CONFLICT can name beside the key.
 
     def declared(self, name, kind, side):
         """The type of a column, as CREATE TABLE has it."""
-        return self.sizes.get(name, TYPES[kind][side])
+        return self.domains.get(name) or self.sizes.get(name, TYPES[kind][side])
 
 
 class Generator:
@@ -996,6 +1018,10 @@ class Generator:
     def create_tables(self):
         labels = ", ".join(f"'{label}'" for label in MOODS)
         statements = [Node("run", f"CREATE TYPE mood AS ENUM ({labels})")]
+        for domain, (kind, rest) in DOMAINS.items():
+            base = TYPES[kind] if kind in TYPES else (kind, kind)
+            texts = [f"CREATE DOMAIN {domain} AS {base[side]} {rest}" for side in (0, 1)]
+            statements.append(Node("run", texts[0], (), texts[1]))
         for name in ("t", "u"):
             columns = [("id", "integer")]
             for i in range(self.random.randint(3, 6)):
@@ -1005,7 +1031,14 @@ class Generator:
                 for column, kind in columns
                 if kind in ("integer", "integer[]") and self.random.random() < 0.5
             }
-            table = Table(name, columns, sizes)
+            domains = {
+                column: self.random.choice(fitting)
+                for column, kind in columns[1:]
+                if (fitting := domains_of(kind))
+                and column not in sizes
+                and self.random.random() < 0.3
+            }
+            table = Table(name, columns, sizes, domains)
             extra = self.constraints(columns)
             texts = []
             for side in (0, 1):

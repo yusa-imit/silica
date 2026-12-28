@@ -4,8 +4,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const Domain = @import("domain.zig").Domain;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const Expr = ast.Expr;
+
+/// Types that somebody has made have no expressions of the statement.
+fn isOwnType(comptime T: type) bool {
+    return T == *const Enumeration or T == *const Domain;
+}
 
 /// A copy of `value` in `arena` with the answer of `mapper` in the place of every expression.
 ///
@@ -22,7 +28,7 @@ pub fn map(
     if (T == *const Expr) return mapper.expr(value);
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
-            if (T == []const u8 or T == *const Enumeration) return value;
+            if (T == []const u8 or isOwnType(T)) return value;
             if (T == *const ast.SelectStmt and !@TypeOf(mapper.*).enters_queries) return value;
             if (pointer.size == .one) {
                 const copy = try arena.create(pointer.child);
@@ -92,7 +98,7 @@ pub fn any(context: anytype, comptime T: type, value: T) bool {
     }
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
-            if (T == []const u8 or T == *const Enumeration) return false;
+            if (T == []const u8 or isOwnType(T)) return false;
             if (pointer.size == .one) return any(context, pointer.child, value.*);
             for (value) |item| if (any(context, pointer.child, item)) return true;
             return false;
@@ -125,7 +131,7 @@ pub fn equal(context: anytype, comptime T: type, a: T, b: T) bool {
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             if (T == []const u8) return std.mem.eql(u8, a, b);
-            if (T == *const Enumeration) return a == b;
+            if (comptime isOwnType(T)) return a == b;
             if (pointer.size == .one) return equal(context, pointer.child, a.*, b.*);
             if (a.len != b.len) return false;
             for (a, b) |x, y| if (!equal(context, pointer.child, x, y)) return false;

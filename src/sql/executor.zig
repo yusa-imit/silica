@@ -30,6 +30,7 @@ const parser_mod = @import("parser.zig");
 const pattern_match_mod = @import("pattern_match.zig");
 const array_function = @import("array_function.zig");
 const function_mod = @import("function.zig");
+const Domain = @import("domain.zig").Domain;
 const Label = @import("enumeration.zig").Label;
 const Function = function_mod.Function;
 const joining = @import("joining.zig");
@@ -826,6 +827,9 @@ pub const EvalError = cast.Error || function_mod.Error || error{
     UnknownParameter,
     InvalidParameterValue,
     FixedParameter,
+    /// A domain has no such value, or no NULL.
+    CheckConstraintViolation,
+    ConstraintViolation,
 };
 
 /// Vtable for executing subqueries at the engine level.
@@ -858,6 +862,13 @@ pub const SubqueryEvaluator = struct {
         stmt: *const ast.SelectStmt,
         row: *const Row,
     ) EvalError!Value,
+    /// Whether a domain has a value.
+    check_domain_fn: *const fn (
+        ptr: *anyopaque,
+        allocator: Allocator,
+        domain: *const Domain,
+        value: Value,
+    ) EvalError!void,
     /// For current_setting()
     setting_fn: *const fn (ptr: *const anyopaque, name: []const u8) ?[]const u8,
     /// For set_config()
@@ -1398,7 +1409,10 @@ pub fn evalExpr(
         .cast => |c| {
             const val = try evalExpr(io, allocator, c.expr, row, catalog);
             defer val.free(allocator);
-            return cast.cast(allocator, val, .fromAst(c.target_type, c.modifier), .explicit);
+            const target: cast.Target = .fromAst(c.target_type, c.modifier);
+            const domain = c.modifier.domain orelse
+                return cast.cast(allocator, val, target, .explicit);
+            return castToDomain(allocator, val, domain, catalog);
         },
 
         .function_call => |fc| {
@@ -1495,6 +1509,19 @@ noinline fn evalInRange(
     defer high.free(gpa);
     const high_end: Operand = .{ .value = high, .expr = between.high };
     return truthAnd(is_above, try compareOperands(gpa, .less_than_or_equal, operand, high_end));
+}
+
+noinline fn castToDomain(
+    gpa: Allocator,
+    value: Value,
+    domain: *const Domain,
+    catalog: ?*Catalog,
+) EvalError!Value {
+    const result = try cast.cast(gpa, value, domain.base, .explicit);
+    errdefer result.free(gpa);
+    const evaluator: *const SubqueryEvaluator = try .of(catalog);
+    try evaluator.check_domain_fn(evaluator.ptr, gpa, domain, result);
+    return result;
 }
 
 noinline fn evalLike(

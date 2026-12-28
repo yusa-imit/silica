@@ -464,6 +464,7 @@ fn literalValue(expr: *const Expr) ?Value {
     };
     const value = literalValue(conversion.expr) orelse return null;
     const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
+    if (target.modifier.domain != null) return null; // It can refuse the value.
     if (target.column_type == .@"enum") {
         const enumeration = target.modifier.enumeration orelse return null;
         if (value != .text) return null;

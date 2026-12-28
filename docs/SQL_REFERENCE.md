@@ -265,6 +265,29 @@ Makes a type for columns whose values are one of the labels. See [Enum Types](#e
 
 A type cannot have the name of a table or a view, and the other way round.
 
+### CREATE DOMAIN
+
+```text
+CREATE DOMAIN name [AS] type
+    [DEFAULT expression] [NOT NULL] [[CONSTRAINT constraint] CHECK (condition)] ...;
+ALTER DOMAIN name {SET DEFAULT expression | DROP DEFAULT | SET NOT NULL | DROP NOT NULL};
+ALTER DOMAIN name ADD [CONSTRAINT constraint] CHECK (condition) [NOT VALID];
+ALTER DOMAIN name VALIDATE CONSTRAINT constraint;
+ALTER DOMAIN name DROP CONSTRAINT [IF EXISTS] constraint;
+ALTER DOMAIN name RENAME CONSTRAINT constraint TO new_name;
+ALTER DOMAIN name RENAME TO new_name;
+DROP DOMAIN [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
+```
+
+Makes a type that has only some of the values of another one. `VALUE` is the value in a condition. See
+[Domains](#domains).
+
+- `SET NOT NULL`, `ADD CHECK` and `VALIDATE CONSTRAINT` read all columns of the domain, and are an error if one has
+  a value that does not fit. With `NOT VALID`, only new values are checked.
+- A condition cannot have a subquery.
+- `DROP DOMAIN` is an error as long as a column or another domain has the type, or an expression, a view or a
+  function names it. `CASCADE` drops all of them, the columns with their values.
+
 ### COMMENT ON
 
 ```text
@@ -1273,6 +1296,33 @@ SELECT enum_range(NULL::status);  -- {open,running,failed,done}
 - An enum cannot be compared with a column of type TEXT or with another enum. `state::text` is the label as a text,
   and `name::status` makes a value of a text. INSERT and UPDATE do that by themselves.
 - Clients of the server get and send these values as texts.
+
+### Domains
+
+`CREATE DOMAIN` gives a type with conditions a name. All columns with this type have them.
+
+```sql
+CREATE DOMAIN email AS VARCHAR(100) CHECK (VALUE LIKE '%_@_%');
+CREATE DOMAIN quantity AS INTEGER DEFAULT 1 NOT NULL CONSTRAINT positive CHECK (VALUE > 0);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    contact email,
+    amount quantity
+);
+
+INSERT INTO orders (id, contact) VALUES (1, 'kim@example.com') RETURNING amount;  -- 1
+SELECT amount + 1, pg_typeof(amount) FROM orders;  -- 2, quantity
+SELECT 5::quantity;  -- 5, and 0::quantity is an error
+```
+
+- INSERT, UPDATE, MERGE, COPY and a CAST check the conditions. The error of PostgreSQL has the name of the domain and
+  of the condition: `value for domain quantity violates check constraint "positive"`.
+- A column with a DEFAULT of its own does not take the one of the domain.
+- In all other places, the values are those of the type behind the domain: operators, functions, and what clients of
+  the server get. A domain of a domain has the conditions of both.
+- There are no arrays of a domain (`email[]`), and no functions with a domain as a parameter or result. A domain can
+  have an array for its type: `CREATE DOMAIN tags AS TEXT[]`.
+- `WHERE id = 5::quantity` reads the whole table. `WHERE id = 5` uses the index of the column.
 
 ### Columns That Number the Rows
 

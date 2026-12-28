@@ -1,4 +1,5 @@
-//! CREATE TYPE ... AS ENUM, ALTER TYPE and DROP TYPE. `enumeration.zig` has the type itself.
+//! CREATE TYPE ... AS ENUM, ALTER TYPE and DROP TYPE. `enumeration.zig` has the type itself. A
+//! domain gets another name and goes in the same way, see `domain_type.zig`.
 //!
 //! A column has the name of its type, and so have the texts of the catalog, such as the query of a
 //! view. PostgreSQL has a number there. So a type or a label that gets another name gets it there
@@ -10,12 +11,15 @@ const Allocator = std.mem.Allocator;
 const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const catalog = @import("catalog.zig");
 const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const enumeration_mod = @import("enumeration.zig");
 const Enumeration = enumeration_mod.Enumeration;
+const Domain = @import("domain.zig").Domain;
+const domain_type = @import("domain_type.zig");
 const Expr = ast.Expr;
 const Label = enumeration_mod.Label;
 const dump = @import("dump.zig");
@@ -49,7 +53,7 @@ fn checkLabel(db: *Database, label: []const u8) EngineError!void {
 }
 
 /// A table and a view are types of their rows, so a type cannot have the name of one.
-fn checkNewName(db: *Database, name: []const u8) EngineError!void {
+pub fn checkNewName(db: *Database, name: []const u8) EngineError!void {
     const found = try relation.kindOf(db, name);
     if (found == .table or found == .view or try exists(db, name)) return nameTaken(db, name);
 }
@@ -71,7 +75,7 @@ fn nameTaken(db: *Database, name: []const u8) EngineError {
     return db.failAs("42710", EngineError.TableAlreadyExists, name, text, .{name});
 }
 
-fn notFound(db: *Database, name: []const u8) EngineError {
+pub fn notFound(db: *Database, name: []const u8) EngineError {
     const text = "type \"{s}\" does not exist";
     return db.failAs("42704", EngineError.TableNotFound, name, text, .{name});
 }
@@ -121,10 +125,7 @@ pub fn alter(
             try renameInTexts(db, arena, &relabeled, names.old_name);
             try replaceLabels(db, arena, enumeration, labels);
         },
-        .rename => |new_name| {
-            try checkNewName(db, new_name);
-            try rename(db, arena, enumeration, new_name);
-        },
+        .rename => |new_name| try rename(db, arena, enumeration.name, new_name),
     }
 }
 
@@ -167,7 +168,7 @@ fn replaceLabels(
     enumeration: *const Enumeration,
     labels: []const Label,
 ) EngineError!void {
-    const columns = try columnsOf(db, arena.allocator(), enumeration.name);
+    const columns = try columnsOf(db, arena.allocator(), enumeration.name, .values);
     db.catalog.storeEnumType(enumeration.name, labels) catch |err|
         return Database.catalogError(err);
     for (columns, 0..) |column, i| {
@@ -182,11 +183,20 @@ fn replaceLabels(
 
 const UsingColumn = struct { table: []const u8, name: []const u8, is_array: bool };
 
+/// What a column has of a type.
+const Part = enum {
+    /// It was made with the name of the type.
+    name,
+    /// Its values are labels of the enumeration, also by way of a domain.
+    values,
+};
+
 /// The columns of a type, those of one table after each other.
 fn columnsOf(
     db: *Database,
     arena: Allocator,
     name: []const u8,
+    part: Part,
 ) EngineError![]const UsingColumn {
     var columns: std.ArrayList(UsingColumn) = .empty;
     const tables = db.catalog.listTables(arena) catch |err| return Database.catalogError(err);
@@ -197,8 +207,11 @@ fn columnsOf(
         };
         defer table.deinit(db.allocator);
         for (table.columns) |*column| {
-            const own = column.modifier.enumeration orelse continue;
-            if (!std.mem.eql(u8, own.name, name)) continue;
+            const own = switch (part) {
+                .name => column.modifier.typeName(),
+                .values => if (column.modifier.enumeration) |found| found.name else "",
+            };
+            if (!std.mem.eql(u8, own, name)) continue;
             try columns.append(arena, .{
                 .table = table_name,
                 .name = try arena.dupe(u8, column.name),
@@ -209,14 +222,36 @@ fn columnsOf(
     return columns.items;
 }
 
-fn rename(
+/// The domains whose base is the type with the name.
+fn domainsOf(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+) EngineError![]const *const Domain {
+    var domains: std.ArrayList(*const Domain) = .empty;
+    const entries = db.catalog.listEntries(arena, .domain) catch |err|
+        return Database.catalogError(err);
+    for (entries) |entry| {
+        const found = db.catalog.findDomain(entry.name) catch |err| switch (err) {
+            error.InvalidSchemaData => continue,
+            else => return Database.catalogError(err),
+        };
+        const domain = found orelse continue;
+        if (!std.mem.eql(u8, domain.base.modifier.typeName(), name)) continue;
+        try domains.append(arena, domain);
+    }
+    return domains.items;
+}
+
+/// Gives a type or a domain another name, wherever it is named.
+pub fn rename(
     db: *Database,
     arena: *ast.AstArena,
-    enumeration: *const Enumeration,
+    old_name: []const u8,
     new_name: []const u8,
 ) EngineError!void {
     const gpa = arena.allocator();
-    const old_name = enumeration.name;
+    try checkNewName(db, new_name);
     const quoted = try column_names.quoted(gpa, new_name);
     for (try allTexts(db, gpa)) |*text| {
         const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
@@ -228,19 +263,50 @@ fn rename(
         try replaceParts(db, gpa, text, changes.items);
     }
 
-    const columns = try columnsOf(db, gpa, old_name);
-    db.catalog.storeEnumType(new_name, enumeration.labels) catch |err|
+    const columns = try columnsOf(db, gpa, old_name, .name);
+    const domains = try domainsOf(db, gpa, old_name);
+    renameRecords(db, old_name, new_name, columns, domains) catch |err|
         return Database.catalogError(err);
-    const renamed = try open(db, new_name);
+}
+
+fn renameRecords(
+    db: *Database,
+    old_name: []const u8,
+    new_name: []const u8,
+    columns: []const UsingColumn,
+    domains: []const *const Domain,
+) !void {
+    const own = &db.catalog;
+    const enumeration = try own.findEnumeration(old_name);
+    if (enumeration) |old| {
+        try own.storeEnumType(new_name, old.labels);
+    } else {
+        var domain = (try own.findDomain(old_name)).?.*;
+        domain.name = new_name;
+        try own.storeDomain(&domain);
+    }
+    var renamed: catalog.TypeModifier = .{};
+    try own.addOwnType(&renamed, new_name);
     for (columns) |of| {
-        const table = try db.openTable(of.table);
+        const table = try own.getTable(of.table);
         defer table.deinit(db.allocator);
         var column = table.columns[table.columnIndex(of.name).?];
-        column.modifier.enumeration = renamed;
-        db.catalog.storeColumnEntries(of.table, &column) catch |err|
-            return Database.catalogError(err);
+        column.modifier.enumeration = renamed.enumeration;
+        column.modifier.domain = renamed.domain;
+        try own.storeColumnEntries(of.table, &column);
     }
-    db.catalog.dropEnumType(old_name, false) catch |err| return Database.catalogError(err);
+    for (domains) |of| {
+        var domain = of.*;
+        domain.base.modifier.enumeration = renamed.enumeration;
+        domain.base.modifier.domain = renamed.domain;
+        try own.storeDomain(&domain);
+    }
+    try dropRecord(db, old_name);
+}
+
+fn dropRecord(db: *Database, name: []const u8) !void {
+    if (try db.catalog.enumTypeExists(name)) return db.catalog.dropEnumType(name, false);
+    try db.catalog.dropDomain(name);
 }
 
 fn allTexts(db: *Database, arena: Allocator) EngineError![]const StoredText {
@@ -326,26 +392,45 @@ fn findValues(
             };
             _ = rewrite.any(finder, ast.Stmt, typed);
         },
+        .domain_default, .domain_check => {
+            const name = text.owner.domainName().?;
+            const found = db.catalog.findDomain(name) catch |err|
+                return Database.catalogError(err);
+            const base = found.?.base;
+            const columns = [_]catalog.ColumnInfo{domain_type.valueColumn(base)};
+            const table = domain_type.tableOf(&columns);
+            var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
+            if (text.owner == .domain_default) typed = try castTo(arena, typed, base);
+            _ = rewrite.any(finder, *const Expr, typed);
+        },
         inline .default, .generated, .check, .index => |of| {
             const table = try db.openTable(of.table);
             defer table.deinit(db.allocator);
             var typed = try db.typedRowExpr(arena, &table, &.{}, parsed.root.expr);
             if (text.owner == .default or text.owner == .generated) {
                 const column = &table.columns[table.columnIndex(of.name).?];
-                const target = cast.Target.ofColumn(column).toAst();
-                if (column.modifier.enumeration != null) typed = try arena.create(Expr, .{
-                    .cast = .{
-                        .expr = typed,
-                        .target_type = target.?.data_type,
-                        .modifier = target.?.modifier,
-                    },
-                });
+                typed = try castTo(arena, typed, .ofColumn(column));
             }
             _ = rewrite.any(finder, *const Expr, typed);
         },
         .policy, .trigger, .function => unreachable,
     }
     if (finder.is_out_of_memory.*) return EngineError.OutOfMemory;
+}
+
+/// The value of a DEFAULT, if the type has an enumeration.
+fn castTo(
+    arena: *ast.AstArena,
+    expr: *const Expr,
+    target: cast.Target,
+) Allocator.Error!*const Expr {
+    if (target.modifier.enumeration == null) return expr;
+    const type_name = target.toAst().?;
+    return arena.create(Expr, .{ .cast = .{
+        .expr = expr,
+        .target_type = type_name.data_type,
+        .modifier = type_name.modifier,
+    } });
 }
 
 /// Collects the texts under a CAST to the enum or to an array of it.
@@ -385,7 +470,15 @@ const Finder = struct {
 
 // ── DROP TYPE ──
 
-pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
+pub const Kind = enum { type, domain };
+
+/// DROP TYPE, which takes domains too, or DROP DOMAIN.
+pub fn drop(
+    db: *Database,
+    arena: *ast.AstArena,
+    stmt: *const ast.DropStmt,
+    wanted: Kind,
+) EngineError!void {
     const gpa = arena.allocator();
     var names: std.ArrayList([]const u8) = .empty;
     for (stmt.names) |name| {
@@ -396,21 +489,23 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
             db.detail.suggest("You can drop {t} {s} instead.", .{ kind.?, name });
             return err;
         }
-        const is_there = db.catalog.enumTypeExists(name) catch |err|
-            return Database.catalogError(err);
-        if (is_there) {
+        if (try exists(db, name)) {
+            const is_domain = db.catalog.domainExists(name) catch |err|
+                return Database.catalogError(err);
+            if (wanted == .domain and !is_domain) return domain_type.isNoDomain(db, name);
             if (!hasName(names.items, name)) try names.append(gpa, name);
         } else if (!stmt.if_exists) return notFound(db, name);
     }
 
     var uses: Uses = .{ .db = db, .arena = arena };
+    try uses.types.appendSlice(gpa, names.items);
     for (names.items) |name| try uses.add(name);
     if (uses.reasons.items.len > 0) {
         if (!stmt.cascade) return uses.refuse(names.items);
         try uses.drop();
     }
-    for (names.items) |name| {
-        db.catalog.dropEnumType(name, false) catch |err| return Database.catalogError(err);
+    for (uses.types.items) |name| {
+        dropRecord(db, name) catch |err| return Database.catalogError(err);
     }
 }
 
@@ -418,13 +513,16 @@ pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) Engi
 const Uses = struct {
     db: *Database,
     arena: *ast.AstArena,
+    /// The types themselves, and the domains that are made of them.
+    types: std.ArrayList([]const u8) = .empty,
     columns: std.ArrayList(UsingColumn) = .empty,
     texts: std.ArrayList(stored_text.Owner) = .empty,
     reasons: std.ArrayList([]const u8) = .empty,
 
     fn add(self: *Uses, name: []const u8) EngineError!void {
         const gpa = self.arena.allocator();
-        for (try columnsOf(self.db, gpa, name)) |column| {
+        for (try domainsOf(self.db, gpa, name)) |domain| try self.addDomain(domain.name, name);
+        for (try columnsOf(self.db, gpa, name, .name)) |column| {
             try self.columns.append(gpa, column);
             const text = "column {s} of table {s} depends on type {s}{s}";
             const suffix = if (column.is_array) "[]" else "";
@@ -438,11 +536,26 @@ const Uses = struct {
                 if (std.mem.eql(u8, part.text, name)) break true;
             } else false;
             if (!names_it) continue;
+            if (text.owner == .domain_default) {
+                try self.addDomain(text.owner.domain_default, name);
+                continue;
+            }
+            if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
             try self.texts.append(gpa, text.owner);
             const reason = "{f} depends on type {s}";
             const args = .{ text.owner, name };
             try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
         }
+    }
+
+    /// A domain that needs the type with the name.
+    fn addDomain(self: *Uses, domain: []const u8, name: []const u8) EngineError!void {
+        if (hasName(self.types.items, domain)) return;
+        const gpa = self.arena.allocator();
+        try self.types.append(gpa, domain);
+        const reason = "type {s} depends on type {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ domain, name }));
+        try self.add(domain);
     }
 
     fn refuse(self: *Uses, names: []const []const u8) EngineError {
@@ -511,8 +624,11 @@ const Uses = struct {
                 const names = &[_][]const u8{of.name};
                 try relation.dropIndexes(db, gpa, &.{ .names = names, .if_exists = true });
             },
-            .default => stored_text.replace(&db.catalog, gpa, owner, "") catch |err|
-                return Database.catalogError(err),
+            .default, .domain_check => {
+                stored_text.replace(&db.catalog, gpa, owner, "") catch |err|
+                    return Database.catalogError(err);
+            },
+            .domain_default => unreachable, // `add` has the domain itself.
             .policy => |of| db.catalog.dropPolicy(of.table, of.name, true) catch |err|
                 return Database.catalogError(err),
             .trigger => |name| db.catalog.dropTrigger(name, true) catch |err|

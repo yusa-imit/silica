@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const catalog = @import("catalog.zig");
+const Domain = @import("domain.zig").Domain;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const tokenizer = @import("tokenizer.zig");
 const TokenType = tokenizer.TokenType;
@@ -70,6 +71,8 @@ pub const TypeModifier = struct {
     scale: u8 = 0,
     /// Null in a statement that the parser has read without a catalog.
     enumeration: ?*const Enumeration = null,
+    /// The domain that is named. The rest is the type of its values.
+    domain: ?*const Domain = null,
 };
 
 pub const TypeName = struct {
@@ -359,6 +362,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
 
 /// The name of PostgreSQL for the type of a CAST.
 fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
+    if (conversion.modifier.domain) |domain| return domain.name;
     var element = conversion.target_type;
     if (element == .type_array) element = conversion.modifier.element orelse .type_text;
     return switch (element) {
@@ -1234,14 +1238,26 @@ pub const AlterTypeStmt = struct {
 /// CREATE DOMAIN statement.
 pub const CreateDomainStmt = struct {
     name: []const u8,
-    base_type: DataType,
-    constraint: ?*const Expr = null,
+    base: TypeName,
+    /// NOT NULL, a CHECK and a DEFAULT.
+    constraints: []const ColumnConstraint = &.{},
 };
 
-/// DROP DOMAIN statement.
-pub const DropDomainStmt = struct {
+pub const AlterDomainStmt = struct {
     name: []const u8,
-    if_exists: bool = false,
+    action: Action,
+
+    pub const Action = union(enum) {
+        /// Null for DROP DEFAULT.
+        set_default: ?@FieldType(ColumnRule, "default"),
+        set_not_null: bool,
+        /// A CHECK, or NOT NULL.
+        add_constraint: ColumnConstraint,
+        drop_constraint: DroppedPart,
+        rename_constraint: NewName,
+        validate_constraint: []const u8,
+        rename: []const u8,
+    };
 };
 
 /// Function parameter definition.
@@ -1628,7 +1644,8 @@ pub const Stmt = union(enum) {
     alter_type: AlterTypeStmt,
     drop_type: DropStmt,
     create_domain: CreateDomainStmt,
-    drop_domain: DropDomainStmt,
+    alter_domain: AlterDomainStmt,
+    drop_domain: DropStmt,
     create_function: CreateFunctionStmt,
     drop_function: DropFunctionStmt,
     create_trigger: CreateTriggerStmt,

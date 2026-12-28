@@ -27,6 +27,8 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
 
 pub const Constraint = constraint_mod.Constraint;
+const domain_mod = @import("domain.zig");
+const Domain = domain_mod.Domain;
 pub const Enumeration = enumeration_mod.Enumeration;
 const Label = enumeration_mod.Label;
 pub const ForeignKey = constraint_mod.ForeignKey;
@@ -199,6 +201,9 @@ pub const TypeModifier = struct {
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
     /// it, and the same type has the same address there until it changes.
     enumeration: ?*const Enumeration = null,
+    /// The domain that a column has. The rest is the type of its values. The catalog owns it, as
+    /// the enumeration.
+    domain: ?*const Domain = null,
 
     pub const varchar = 1;
     pub const character = 2;
@@ -210,8 +215,8 @@ pub const TypeModifier = struct {
     /// spaces between the elements.
     pub const vector = 1;
 
-    /// The name of the enumeration stands behind them.
-    const size = 7;
+    /// The name of the enumeration or the domain stands behind them.
+    pub const size = 7;
 
     pub fn fromAst(data_type: ?ast.DataType, modifier: ast.TypeModifier) TypeModifier {
         return .{
@@ -229,17 +234,24 @@ pub const TypeModifier = struct {
             },
             .scale = modifier.scale,
             .enumeration = modifier.enumeration,
+            .domain = modifier.domain,
         };
+    }
+
+    /// The name of the type if CREATE TYPE or CREATE DOMAIN has made it, or an empty text.
+    pub fn typeName(modifier: TypeModifier) []const u8 {
+        if (modifier.domain) |domain| return domain.name;
+        return if (modifier.enumeration) |enumeration| enumeration.name else "";
     }
 
     /// Whether the catalog has to keep the modifier of a column. The record of the table has the
     /// bytes of an INTEGER.
     pub fn needsEntry(modifier: TypeModifier, column_type: ColumnType) bool {
-        if (ObjectType.of(column_type, modifier) != null) return true;
+        if (ObjectType.of(column_type, modifier) != null or modifier.domain != null) return true;
         return column_type != .integer and !std.meta.eql(modifier, .{});
     }
 
-    fn toBytes(modifier: TypeModifier) [size]u8 {
+    pub fn toBytes(modifier: TypeModifier) [size]u8 {
         var bytes: [size]u8 = undefined;
         std.mem.writeInt(u32, bytes[0..4], modifier.length, .little);
         bytes[4] = modifier.precision;
@@ -248,8 +260,8 @@ pub const TypeModifier = struct {
         return bytes;
     }
 
-    /// All but the enumeration.
-    fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
+    /// All but the enumeration and the domain.
+    pub fn fromBytes(bytes: []const u8) error{InvalidSchemaData}!TypeModifier {
         if (bytes.len < size) return error.InvalidSchemaData;
         const length = std.mem.readInt(u32, bytes[0..4], .little);
         return .{
@@ -652,8 +664,11 @@ pub const Catalog = struct {
     /// stay in the arena, for the statements that know them.
     enumerations: std.StringHashMapUnmanaged(KnownType) = .empty,
     types_arena: std.heap.ArenaAllocator,
+    /// As `enumerations`.
+    domains: std.StringHashMapUnmanaged(KnownDomain) = .empty,
 
     const KnownType = struct { record: []const u8, enumeration: *const Enumeration };
+    const KnownDomain = struct { record: []const u8, domain: *const Domain };
 
     /// The catalog of a database that has one, if only an empty one.
     pub fn open(allocator: Allocator, pages: *Pages) Catalog {
@@ -667,6 +682,7 @@ pub const Catalog = struct {
 
     pub fn close(self: *Catalog) void {
         self.enumerations.deinit(self.allocator);
+        self.domains.deinit(self.allocator);
         self.types_arena.deinit();
     }
 
@@ -895,7 +911,7 @@ pub const Catalog = struct {
     /// Store what a new column has beside its entry in the table.
     pub fn storeColumnEntries(self: *Catalog, table: []const u8, column: *const ColumnInfo) !void {
         const bytes = column.modifier.toBytes();
-        const type_name = if (column.modifier.enumeration) |found| found.name else "";
+        const type_name = column.modifier.typeName();
         const modifier = try std.mem.concat(self.allocator, u8, &.{ &bytes, type_name });
         defer self.allocator.free(modifier);
         const entries = [_]struct { kind: []const u8, value: []const u8 }{
@@ -1086,11 +1102,23 @@ pub const Catalog = struct {
         defer self.allocator.free(bytes);
         var modifier: TypeModifier = try .fromBytes(bytes);
         const type_name = bytes[TypeModifier.size..];
-        if (type_name.len > 0) {
-            modifier.enumeration = try self.findEnumeration(type_name) orelse
-                return error.InvalidSchemaData;
-        }
+        try self.addOwnType(&modifier, type_name);
         return modifier;
+    }
+
+    /// Gives a modifier the type that somebody has made. An empty name stands for none.
+    pub fn addOwnType(
+        self: *Catalog,
+        modifier: *TypeModifier,
+        name: []const u8,
+    ) anyerror!void {
+        if (name.len == 0) return;
+        if (try self.findEnumeration(name)) |enumeration| {
+            modifier.enumeration = enumeration;
+            return;
+        }
+        const domain = try self.findDomain(name) orelse return error.InvalidSchemaData;
+        modifier.* = domain.target().modifier;
     }
 
     /// Look up a table by name. Caller must call TableInfo.deinit() on the result.
@@ -1383,18 +1411,6 @@ pub const Catalog = struct {
         }
     };
 
-    pub const DomainTypeInfo = struct {
-        name: []const u8,
-        base_type: ast.DataType,
-        constraint: ?[]const u8 = null,
-        allocator: Allocator,
-
-        pub fn deinit(self: DomainTypeInfo) void {
-            self.allocator.free(self.name);
-            if (self.constraint) |c| self.allocator.free(c);
-        }
-    };
-
     /// Look up a view by name. Caller must call ViewInfo.deinit().
     pub fn getView(self: *Catalog, name: []const u8) !ViewInfo {
         const key = try self.makeViewKey(name);
@@ -1638,116 +1654,47 @@ pub const Catalog = struct {
         return names.toOwnedSlice(allocator);
     }
 
-    fn makeDomainKey(self: *Catalog, name: []const u8) ![]u8 {
-        const prefix = "domain:";
-        const key = try self.allocator.alloc(u8, prefix.len + name.len);
-        @memcpy(key[0..prefix.len], prefix);
-        @memcpy(key[prefix.len..], name);
-        return key;
+    pub fn storeDomain(self: *Catalog, domain: *const Domain) !void {
+        const record = try domain_mod.write(self.allocator, domain);
+        defer self.allocator.free(record);
+        try self.setEntry(.domain, domain.name, record);
     }
 
-    pub fn createDomain(
+    /// Null if there is no such domain. The result is valid until `close`.
+    pub fn findDomain(
         self: *Catalog,
         name: []const u8,
-        base_type: ast.DataType,
-        constraint: ?[]const u8,
-    ) !void {
-        const key = try self.makeDomainKey(name);
-        defer self.allocator.free(key);
-
-        // Check if domain already exists
-        const existing = try self.tree.get(self.allocator, key);
-        if (existing) |v| {
-            self.allocator.free(v);
-            return CatalogError.TypeAlreadyExists;
-        }
-
-        // Check if name collides with a table or enum type
-        if (try self.tableExists(name)) {
-            return CatalogError.TableAlreadyExists;
-        }
-        if (try self.enumTypeExists(name)) {
-            return CatalogError.TypeAlreadyExists;
-        }
-
-        // Serialize: [base_type: u8][has_constraint: u8][constraint_len: u16][constraint_text]
-        const has_constraint: u8 = if (constraint != null) 1 else 0;
-        const constraint_len: u16 = if (constraint) |c| try count16(c.len) else 0;
-        const total_size: usize = 1 + 1 + 2 + constraint_len;
-
-        const data = try self.allocator.alloc(u8, total_size);
-        defer self.allocator.free(data);
-
-        var offset: usize = 0;
-        data[offset] = @backingInt(base_type);
-        offset += 1;
-        data[offset] = has_constraint;
-        offset += 1;
-        std.mem.writeInt(u16, data[offset..][0..2], constraint_len, .little);
-        offset += 2;
-        if (constraint) |c| {
-            @memcpy(data[offset..][0..c.len], c);
-        }
-
-        try self.tree.insert(key, data);
-    }
-
-    pub fn getDomain(self: *Catalog, name: []const u8) !DomainTypeInfo {
-        const key = try self.makeDomainKey(name);
-        defer self.allocator.free(key);
-
-        const value = try self.tree.get(self.allocator, key) orelse
-            return CatalogError.TypeNotFound;
-        defer self.allocator.free(value);
-
-        // Deserialize: [base_type: u8][has_constraint: u8][constraint_len: u16][constraint_text]
-        if (value.len < 4) return CatalogError.InvalidSchemaData;
-
-        var offset: usize = 0;
-        const base_type_byte = value[offset];
-        offset += 1;
-        const has_constraint = value[offset];
-        offset += 1;
-        const constraint_len = std.mem.readInt(u16, value[offset..][0..2], .little);
-        offset += 2;
-
-        if (offset + constraint_len > value.len) return CatalogError.InvalidSchemaData;
-
-        const constraint_opt = if (has_constraint == 1)
-            try self.allocator.dupe(u8, value[offset..][0..constraint_len])
-        else
-            null;
-
-        return .{
-            .name = try self.allocator.dupe(u8, name),
-            .base_type = @fromBackingInt(@intCast(base_type_byte)),
-            .constraint = constraint_opt,
-            .allocator = self.allocator,
+    ) anyerror!?*const Domain {
+        const record = try self.getEntry(self.allocator, .domain, name) orelse return null;
+        defer self.allocator.free(record);
+        const known = self.domains.getPtr(name);
+        const arena = self.types_arena.allocator();
+        const own_name = if (known) |found| found.domain.name else try arena.dupe(u8, name);
+        if (known) |found| if (std.mem.eql(u8, found.record, record)) {
+            // The type that it is made of can be another one now.
+            var modifier = found.domain.base.modifier;
+            try self.addOwnType(&modifier, modifier.typeName());
+            if (std.meta.eql(modifier, found.domain.base.modifier)) return found.domain;
         };
+        const new = try arena.create(Domain);
+        const read = try domain_mod.read(arena, own_name, record);
+        new.* = read.domain;
+        try self.addOwnType(&new.base.modifier, read.type_name);
+        try self.domains.put(self.allocator, own_name, .{
+            .record = try arena.dupe(u8, record),
+            .domain = new,
+        });
+        return new;
     }
 
-    pub fn dropDomain(self: *Catalog, name: []const u8, if_exists: bool) !void {
-        const key = try self.makeDomainKey(name);
-        defer self.allocator.free(key);
-
-        const exists = try self.tree.get(self.allocator, key);
-        if (exists) |v| {
-            self.allocator.free(v);
-            try self.tree.delete(key);
-        } else {
-            if (!if_exists) return CatalogError.TypeNotFound;
-        }
+    pub fn dropDomain(self: *Catalog, name: []const u8) !void {
+        try self.removeEntry(.domain, name);
     }
 
     pub fn domainExists(self: *Catalog, name: []const u8) !bool {
-        const key = try self.makeDomainKey(name);
-        defer self.allocator.free(key);
-        const value = try self.tree.get(self.allocator, key);
-        if (value) |v| {
-            self.allocator.free(v);
-            return true;
-        }
-        return false;
+        const record = try self.getEntry(self.allocator, .domain, name) orelse return false;
+        self.allocator.free(record);
+        return true;
     }
 
     // ── Stored Functions ───────────────────────
@@ -5170,159 +5117,6 @@ test "Catalog listEnumTypes excludes tables and views" {
     const has_enum2 = std.mem.eql(u8, types[0], "enum2") or std.mem.eql(u8, types[1], "enum2");
     try std.testing.expect(has_enum1);
     try std.testing.expect(has_enum2);
-}
-
-test "Catalog createDomain basic" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try tc.catalog.createDomain("pos_int", .type_integer, "VALUE > 0");
-
-    const info = try tc.catalog.getDomain("pos_int");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("pos_int", info.name);
-    try std.testing.expectEqual(ast.DataType.type_integer, info.base_type);
-    try std.testing.expect(info.constraint != null);
-    try std.testing.expectEqualStrings("VALUE > 0", info.constraint.?);
-}
-
-test "Catalog createDomain without constraint" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try tc.catalog.createDomain("email", .type_text, null);
-
-    const info = try tc.catalog.getDomain("email");
-    defer info.deinit();
-
-    try std.testing.expectEqualStrings("email", info.name);
-    try std.testing.expectEqual(ast.DataType.type_text, info.base_type);
-    try std.testing.expect(info.constraint == null);
-}
-
-test "Catalog createDomain duplicate error" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try tc.catalog.createDomain("my_domain", .type_integer, null);
-    try std.testing.expectError(
-        CatalogError.TypeAlreadyExists,
-        tc.catalog.createDomain("my_domain", .type_text, null),
-    );
-}
-
-test "Catalog createDomain conflicts with table" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const cols = [_]ColumnInfo{.{ .name = "id", .column_type = .integer, .flags = .{} }};
-    try tc.catalog.createTable("users", &cols, &[_]Constraint{}, 0);
-
-    try std.testing.expectError(
-        CatalogError.TableAlreadyExists,
-        tc.catalog.createDomain("users", .type_integer, null),
-    );
-}
-
-test "Catalog createDomain conflicts with enum" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const values = [_][]const u8{ "a", "b" };
-    try tc.catalog.createEnumType("status", &values);
-
-    try std.testing.expectError(
-        CatalogError.TypeAlreadyExists,
-        tc.catalog.createDomain("status", .type_text, null),
-    );
-}
-
-test "Catalog dropDomain basic" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try tc.catalog.createDomain("temp_domain", .type_integer, null);
-    try std.testing.expect(try tc.catalog.domainExists("temp_domain"));
-
-    try tc.catalog.dropDomain("temp_domain", false);
-    try std.testing.expect(!try tc.catalog.domainExists("temp_domain"));
-}
-
-test "Catalog dropDomain if_exists" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Should not error when if_exists=true and domain doesn't exist
-    try tc.catalog.dropDomain("nonexistent", true);
-
-    // Should error when if_exists=false and domain doesn't exist
-    try std.testing.expectError(
-        CatalogError.TypeNotFound,
-        tc.catalog.dropDomain("nonexistent", false),
-    );
-}
-
-test "Catalog domainExists" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expect(!try tc.catalog.domainExists("my_domain"));
-
-    try tc.catalog.createDomain("my_domain", .type_integer, null);
-    try std.testing.expect(try tc.catalog.domainExists("my_domain"));
-
-    try tc.catalog.dropDomain("my_domain", false);
-    try std.testing.expect(!try tc.catalog.domainExists("my_domain"));
-}
-
-test "Catalog getDomain not found" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    try std.testing.expectError(CatalogError.TypeNotFound, tc.catalog.getDomain("nonexistent"));
-}
-
-test "Catalog getDomain with corrupted data" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    // Manually insert corrupted data with only 3 bytes (should be at least 4)
-    const key = try tc.catalog.makeDomainKey("corrupt");
-    defer allocator.free(key);
-
-    const bad_data = [_]u8{ 0x01, 0x00, 0x01 }; // base_type, has_constraint, missing constraint_len
-    try tc.catalog.tree.insert(key, &bad_data);
-
-    try std.testing.expectError(CatalogError.InvalidSchemaData, tc.catalog.getDomain("corrupt"));
-}
-
-test "Catalog getDomain with constraint length overflow" {
-    const allocator = std.testing.allocator;
-    var tc = try TestCatalog.setup(allocator);
-    defer tc.teardown(allocator);
-
-    const key = try tc.catalog.makeDomainKey("corrupt_len");
-    defer allocator.free(key);
-
-    // [base_type: 1][has_constraint: 1][constraint_len: 100 (but no data)]
-    const bad_data = [_]u8{ 0x01, 0x01, 0x64, 0x00 }; // constraint_len=100 but no data
-    try tc.catalog.tree.insert(key, &bad_data);
-
-    try std.testing.expectError(
-        CatalogError.InvalidSchemaData,
-        tc.catalog.getDomain("corrupt_len"),
-    );
 }
 
 // ── Function Catalog Tests ──────────────────────

@@ -9,6 +9,7 @@ const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
 const Constraint = catalog.Constraint;
+const Domain = @import("domain.zig").Domain;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -338,7 +339,8 @@ const Rows = struct {
         // PostgreSQL gives a view a TEXT where nothing says what a value is.
         const found = self.snapshot.typeNumber(target);
         const type_number = if (found == 0) system_types.text else found;
-        const shape: Shape = .of(type_number);
+        const shape: Shape = if (found == 0) .of(found) else .ofValues(self.snapshot, target);
+        const is_domain = target.modifier.domain != null;
         try self.add(.pg_attribute, .{
             .attrelid = relation,
             .attname = name,
@@ -346,8 +348,9 @@ const Rows = struct {
             .attlen = shape.size,
             .attnum = number,
             .attcacheoff = -1,
-            .atttypmod = system_types.limitsOf(target),
-            .attndims = @intFromBool(target.column_type == .array and !target.isVector()),
+            .atttypmod = if (is_domain) -1 else system_types.limitsOf(target),
+            .attndims = @intFromBool(target.column_type == .array and !target.isVector() and
+                !is_domain),
             .attbyval = shape.is_by_value,
             .attalign = shape.alignment,
             .attstorage = shape.storage,
@@ -463,6 +466,19 @@ const Rows = struct {
     }
 
     fn addConstraints(self: *Rows) !void {
+        for (self.snapshot.types.values()) |*own| {
+            if (own.kind != .domain) continue;
+            for (own.kind.domain.checks) |*check| try self.add(.pg_constraint, .{
+                .oid = try domainCheckNumber(self.snapshot, own.name, check.name),
+                .conname = check.name,
+                .connamespace = Schema.public,
+                .contype = "c",
+                .convalidated = !check.is_not_valid,
+                .contypid = own.number,
+                .conislocal = true,
+                .conbin = check.sql,
+            });
+        }
         for (self.snapshot.relations.values()) |*relation| {
             if (relation.kind != .table) continue;
             const table = relation.kind.table;
@@ -702,6 +718,7 @@ const Rows = struct {
     }
 
     fn addOwnType(self: *Rows, own: *const system_catalog.OwnType) !void {
+        if (own.kind == .domain) return self.addDomain(own, own.kind.domain);
         const is_row = own.kind == .row_of;
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
         try self.add(.pg_type, .{
@@ -724,6 +741,53 @@ const Rows = struct {
             .typalign = if (is_row) "d" else "i",
             .typstorage = if (is_row) "x" else "p",
             .typtypmod = -1,
+        });
+        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.name });
+        try self.addArrayType(own.array, name, .public, own.number);
+    }
+
+    fn addDomain(self: *Rows, own: *const system_catalog.OwnType, domain: *const Domain) !void {
+        const values = domain.base.withoutDomain();
+        const shape: Shape = .ofValues(self.snapshot, values);
+        const functions = system_text.ownFunctionNumber("domain");
+        const sql = domain.default_sql;
+        const default: ?[]const u8 = if (sql.len == 0)
+            null
+        else
+            try system_text.defaultText(self.snapshot, sql, values);
+        const category: []const u8 = switch (values.column_type) {
+            .@"enum" => "E",
+            .array => "A",
+            else => if (system_types.find(self.snapshot.typeNumber(values))) |found|
+                try self.arena.dupe(u8, &.{found.type.category})
+            else
+                "U",
+        };
+        try self.add(.pg_type, .{
+            .oid = own.number,
+            .typname = own.name,
+            .typnamespace = Schema.public,
+            .typowner = system_catalog.owner,
+            .typlen = shape.size,
+            .typbyval = shape.is_by_value,
+            .typtype = "d",
+            .typcategory = category,
+            .typisdefined = true,
+            .typdelim = ",",
+            .typarray = own.array,
+            .typinput = functions,
+            .typoutput = functions + 1,
+            .typreceive = functions + 2,
+            .typsend = functions + 3,
+            .typalign = shape.alignment,
+            .typstorage = shape.storage,
+            .typnotnull = domain.is_not_null,
+            .typbasetype = self.snapshot.typeNumber(domain.base),
+            .typtypmod = if (domain.parent() == null) system_types.limitsOf(values) else -1,
+            .typndims = @intFromBool(values.column_type == .array),
+            .typcollation = shape.collation,
+            .typdefaultbin = default,
+            .typdefault = default,
         });
         const name = try std.mem.concat(self.arena, u8, &.{ "_", own.name });
         try self.addArrayType(own.array, name, .public, own.number);
@@ -1068,6 +1132,14 @@ const Shape = struct {
     storage: []const u8,
     is_by_value: bool,
 
+    /// The one of the values of a type, which can be a domain.
+    fn ofValues(snapshot: *const Snapshot, target: cast.Target) Shape {
+        const number = snapshot.typeNumber(target.withoutDomain());
+        // An array of a type that somebody has made is like any other array.
+        const is_array = target.column_type == .array and system_types.find(number) == null;
+        return .of(if (is_array) system_types.text_array else number);
+    }
+
     fn of(type_number: u32) Shape {
         const found = system_types.find(type_number) orelse return .{
             .size = 4,
@@ -1126,4 +1198,12 @@ pub fn constraintNumber(
     name: []const u8,
 ) Allocator.Error!u32 {
     return snapshot.numberFor("constraint", table, name);
+}
+
+pub fn domainCheckNumber(
+    snapshot: *Snapshot,
+    domain: []const u8,
+    name: []const u8,
+) Allocator.Error!u32 {
+    return snapshot.numberFor("domain constraint", domain, name);
 }
