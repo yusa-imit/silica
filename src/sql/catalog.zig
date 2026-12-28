@@ -15,7 +15,9 @@ const table_record = @import("table_record.zig");
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
+const FileInfo = @import("../storage/file_info.zig").FileInfo;
 const Pages = pages_mod.Pages;
+const Parser = @import("parser.zig").Parser;
 const assert = std.debug.assert;
 const log = std.log.scoped(.catalog);
 
@@ -712,6 +714,32 @@ pub const Catalog = struct {
         };
         defer self.allocator.free(page_ids);
         for (page_ids) |page_id| try self.pages.free(page_id);
+    }
+
+    /// Read names without quotes as Silica 2.0 did where the database was made by it and has
+    /// something with such a name, see `FileInfo.folds_names`.
+    pub fn restoreNames(self: *Catalog, parser: *Parser) !void {
+        if (parser.folded == null or try self.foldsNames()) return;
+        try parser.restoreNames(self);
+    }
+
+    pub fn foldsNames(self: *Catalog) !bool {
+        const page = try self.pages.view(pages_mod.info_page_id);
+        defer self.pages.release(page);
+        return (try FileInfo.read(page.data)).folds_names;
+    }
+
+    /// Whether something has the name, in the same letters.
+    pub fn hasName(self: *Catalog, name: []const u8) !bool {
+        const kinds = [_]EntryKind{ .table, .view, .type, .domain, .role, .function, .trigger };
+        for (kinds) |kind| {
+            const key = try std.mem.concat(self.allocator, u8, &.{ kind.prefix(), name });
+            defer self.allocator.free(key);
+            const value = try self.tree.get(self.allocator, key) orelse continue;
+            self.allocator.free(value);
+            return true;
+        }
+        return false;
     }
 
     /// Rename a table.

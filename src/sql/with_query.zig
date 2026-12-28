@@ -125,6 +125,7 @@ fn references(name: []const u8, comptime T: type, value: T) usize {
 
         pub fn holdsForTable(context: @This(), table: *const ast.TableRef) ?bool {
             if (table.* != .table_name) return null;
+            if (table.table_name.is_in_schema) return null;
             context.count.* += @intFromBool(std.mem.eql(u8, table.table_name.name, context.name));
             return null;
         }

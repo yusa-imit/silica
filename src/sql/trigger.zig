@@ -126,7 +126,7 @@ pub const Triggers = struct {
                 .timing = info.timing,
                 .level = info.level,
                 .condition = condition,
-                .body = try parseBody(arena, info.body),
+                .body = try parseBody(db, arena, info.body),
             });
         }
         return .{ .db = db, .names = names, .items = items.items };
@@ -140,7 +140,7 @@ pub const Triggers = struct {
         sql: []const u8,
     ) EngineError!*const Expr {
         const info = db.catalog.getTable(table) catch |err| switch (err) {
-            error.TableNotFound => return Database.parseStoredExpr(arena, sql),
+            error.TableNotFound => return db.parseStoredExpr(arena, sql),
             else => return EngineError.StorageError,
         };
         defer info.deinit(db.allocator);
@@ -223,11 +223,16 @@ pub const Triggers = struct {
 };
 
 /// The statements of a body.
-fn parseBody(arena: *ast.AstArena, body: []const u8) EngineError![]const ast.Stmt {
+fn parseBody(
+    db: *Database,
+    arena: *ast.AstArena,
+    body: []const u8,
+) EngineError![]const ast.Stmt {
     const gpa = arena.allocator();
     const text = try gpa.dupe(u8, body);
     var parser = Parser.init(gpa, text, arena) catch return EngineError.ParseError;
     defer parser.deinit();
+    try db.restoreNames(&parser);
     var statements: std.ArrayList(ast.Stmt) = .empty;
     while (parser.parseStatement() catch return EngineError.ParseError) |statement| {
         try statements.append(gpa, statement);
@@ -298,10 +303,10 @@ pub fn namesColumn(
     for (stored) |info| {
         if (indexOf(info.update_columns, column) != null) return true;
         if (info.when_condition) |sql| {
-            const condition = Database.parseStoredExpr(arena, sql) catch continue;
+            const condition = db.parseStoredExpr(arena, sql) catch continue;
             if (rewrite.any(reference, *const Expr, condition)) return true;
         }
-        const body = parseBody(arena, info.body) catch continue;
+        const body = parseBody(db, arena, info.body) catch continue;
         for (body) |statement| if (rewrite.any(reference, ast.Stmt, statement)) return true;
     }
     return false;
@@ -344,7 +349,7 @@ pub fn check(
             return db.refuse("42P17", stmt.name, text, .{});
         }
     }
-    const body = parseBody(arena, stmt.body) catch |err| {
+    const body = parseBody(db, arena, stmt.body) catch |err| {
         if (err != error.ParseError) return err;
         const text = "the body of the trigger \"{s}\" has a syntax error";
         return db.fail(err, stmt.name, text, .{stmt.name});

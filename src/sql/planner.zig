@@ -925,6 +925,7 @@ pub const Planner = struct {
             .analyze => self.planTransaction(), // Milestone 20A: ANALYZE command
             .create_view => self.planTransaction(), // handled early in engine
             .drop_view => self.planTransaction(), // handled early in engine
+            .create_schema => self.planTransaction(), // handled early in engine
             .create_type => self.planTransaction(), // handled early in engine
             .drop_type => self.planTransaction(), // handled early in engine
             .create_domain => self.planTransaction(), // handled early in engine
@@ -1034,7 +1035,7 @@ pub const Planner = struct {
                 const alloc = self.arena.allocator();
 
                 // A WITH query comes before a table with the same name.
-                if (try self.findCte(tn.name)) |cte_columns| {
+                if (if (tn.is_in_schema) null else try self.findCte(tn.name)) |cte_columns| {
                     return self.createNode(.{ .scan = .{
                         .table = tn.name,
                         .alias = tn.alias,
@@ -1528,7 +1529,7 @@ fn projectColumns(arena: Allocator, project: PlanNode.Project) Allocator.Error![
         var found: ?ColumnRef = null;
         for (input) |column| {
             const table = name.prefix orelse column.table;
-            if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+            if (!std.mem.eql(u8, table, column.table)) continue;
             if (is_star) {
                 try columns.append(arena, .{
                     .table = "",

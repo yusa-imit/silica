@@ -802,6 +802,12 @@ SELECT CAST('2024-03-25' AS DATE), '2024-03-25'::DATE, DATE '2024-03-25';
 | `TRUE`, `FALSE`, `NULL` | |
 
 A name can have letters of all languages, digits, `_` and `$`. In quotes it can have anything: `"order"`.
+Without quotes, the letters A to Z are small ones: `Users` and `USERS` are `users`, and `"Users"` is another
+table. Columns are found in any letters, also with quotes.
+
+All tables, views, indexes, functions and types are in the schema `public`, which can stand before the name:
+`public.users`, `public.users.id`. The types and functions that are there from the start are in `pg_catalog`.
+There is no other schema.
 
 A result column without an alias has the name of the column or the function in it, also through a cast:
 `count(*)::INTEGER` is `count`. A cast of something without a name has the one of the type, and the rest

@@ -246,7 +246,7 @@ pub const Analyzer = struct {
         columns: []const ColumnInfo,
     ) bool {
         for (self.currentTables()) |table| {
-            if (!std.ascii.eqlIgnoreCase(table.alias, alias)) continue;
+            if (!std.mem.eql(u8, table.alias, alias)) continue;
             const text = "table name \"{s}\" specified more than once";
             self.addErrorAt(alias, .duplicate_alias, text, .{alias});
             return false;
@@ -265,11 +265,21 @@ pub const Analyzer = struct {
     /// Add a table to the current scope. Returns false if there is no such table, or the alias is
     /// taken.
     fn addTableToScope(self: *Analyzer, table_name: []const u8, alias: ?[]const u8) bool {
+        return self.addToScopeFrom(&.{}, table_name, alias);
+    }
+
+    /// Adds one of the WITH queries, or else the table with this name.
+    fn addToScopeFrom(
+        self: *Analyzer,
+        ctes: []const Cte,
+        table_name: []const u8,
+        alias: ?[]const u8,
+    ) bool {
         const visible_name = alias orelse table_name;
-        var i = self.ctes.items.len;
+        var i = ctes.len;
         while (i > 0) {
             i -= 1;
-            const cte = self.ctes.items[i];
+            const cte = ctes[i];
             if (!std.mem.eql(u8, cte.name, table_name)) continue;
             return self.addToScope(visible_name, cte.name, cte.columns);
         }
@@ -400,7 +410,7 @@ pub const Analyzer = struct {
         var result: Lookup = if (name.prefix == null) .no_column else .no_table;
         for (tables) |table| {
             if (name.prefix) |prefix| {
-                if (!std.ascii.eqlIgnoreCase(table.alias, prefix)) continue;
+                if (!std.mem.eql(u8, table.alias, prefix)) continue;
                 result = .no_column;
             }
             for (table.columns, 0..) |column, i| {
@@ -438,7 +448,7 @@ pub const Analyzer = struct {
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view => {},
-            .create_type => {},
+            .create_schema, .create_type => {},
             .drop_type => {},
             .create_domain => {},
             .drop_domain => {},
@@ -648,7 +658,7 @@ pub const Analyzer = struct {
                     // table.* — verify the table is in scope
                     var found = false;
                     for (self.currentTables()) |st| {
-                        if (std.ascii.eqlIgnoreCase(st.alias, tbl)) {
+                        if (std.mem.eql(u8, st.alias, tbl)) {
                             found = true;
                             break;
                         }
@@ -745,7 +755,7 @@ pub const Analyzer = struct {
                     columns.appendSlice(arena, table.columns) catch return &.{};
                 },
                 .table_all_columns => |name| for (self.currentTables()) |table| {
-                    if (!std.ascii.eqlIgnoreCase(table.alias, name)) continue;
+                    if (!std.mem.eql(u8, table.alias, name)) continue;
                     columns.appendSlice(arena, table.columns) catch return &.{};
                 },
                 .expr => |e| columns.append(arena, .{
@@ -922,7 +932,7 @@ pub const Analyzer = struct {
             .all_columns => {},
             .table_all_columns => |name| {
                 for (self.currentTables()) |table| {
-                    if (std.ascii.eqlIgnoreCase(table.alias, name)) break;
+                    if (std.mem.eql(u8, table.alias, name)) break;
                 } else {
                     const text = "missing FROM-clause entry for table \"{s}\"";
                     self.addErrorAt(name, .table_not_found, text, .{name});
@@ -1522,7 +1532,8 @@ pub const Analyzer = struct {
     fn resolveTableRef(self: *Analyzer, ref: *const ast.TableRef) void {
         switch (ref.*) {
             .table_name => |tn| {
-                _ = self.addTableToScope(tn.name, tn.alias);
+                const with: []const Cte = if (tn.is_in_schema) &.{} else self.ctes.items;
+                _ = self.addToScopeFrom(with, tn.name, tn.alias);
             },
             .subquery => |query| {
                 const own = self.analyzeFromQuery(query.select, query.is_lateral);
@@ -1780,7 +1791,7 @@ pub const Analyzer = struct {
                         const alias_name = arg.column_ref.name;
                         var is_alias = false;
                         for (self.scope_tables.items) |st| {
-                            if (std.ascii.eqlIgnoreCase(st.alias, alias_name)) {
+                            if (std.mem.eql(u8, st.alias, alias_name)) {
                                 is_alias = true;
                                 break;
                             }

@@ -41,7 +41,7 @@ pub fn call(
     var arena: ast.AstArena = .init(gpa);
     defer arena.deinit();
     const parameters = try bindArguments(io, arena.allocator(), catalog, function, arguments, row);
-    const query = parse(&arena, function.body, arguments.len) catch |err| switch (err) {
+    const query = parse(catalog, &arena, function.body, arguments.len) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseFailed, error.UnknownParameter => return error.UnsupportedExpression,
     };
@@ -59,12 +59,13 @@ pub fn call(
 /// the body are looked up by a call.
 pub fn check(
     gpa: Allocator,
+    catalog: *Catalog,
     function: *const ast.CreateFunctionStmt,
 ) error{ OutOfMemory, ParseFailed, UnknownParameter, NotOneColumn }!void {
     if (!isSql(function.language) or function.return_type != .scalar) return;
     var arena: ast.AstArena = .init(gpa);
     defer arena.deinit();
-    const query = try parse(&arena, function.body, function.parameters.len);
+    const query = try parse(catalog, &arena, function.body, function.parameters.len);
     if (query.columns.len != 1) return error.NotOneColumn;
 }
 
@@ -119,6 +120,7 @@ fn numberName(arena: Allocator, index: usize) Allocator.Error![]const u8 {
 
 /// The query of a body.
 fn parse(
+    catalog: *Catalog,
     arena: *ast.AstArena,
     body: []const u8,
     parameter_count: usize,
@@ -131,6 +133,8 @@ fn parse(
     };
     const text = if (is_query) body else try std.mem.concat(gpa, u8, &.{ "SELECT ", body });
     var parser = Parser.init(gpa, text, arena) catch return error.ParseFailed;
+    catalog.restoreNames(&parser) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseFailed;
     const statement = try parser.parseOnlyStatement() orelse return error.ParseFailed;
     if (statement != .select) return error.ParseFailed;
     var numbers: Numbers = .{ .arena = gpa, .count = parameter_count };

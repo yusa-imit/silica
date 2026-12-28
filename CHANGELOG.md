@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EXCEPT ALL` and `INTERSECT ALL`, which count how often a row is there.
 - `(SELECT ...) AS q (a, b)` and `users AS u (a, b)` give the columns new names. A query in FROM needs no alias.
 - An alias in double quotes without AS: `SELECT id "userId" FROM users "User"`.
+- **The schema before a name**: `public.users`, `"public"."User"."id"`, `public.users.*`, `pg_catalog.now()` and
+  `'1'::pg_catalog.int4`. There is no other schema. `CREATE SCHEMA IF NOT EXISTS public` does nothing.
 
 ### Fixed
 - **One statement could end the server for everyone.** Thousands of parentheses, calls or `+` inside each other took
@@ -53,10 +55,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FROM t FETCH FIRST 2 ROWS ONLY` took FETCH for the alias of the table, and was an error.
 - An error in the query of a view, such as a division by zero, was "the statement failed".
 - `SELECT * FROM (SELECT ... FOR UPDATE) q` had no lock.
+- **A WITH query with the name of a table gave the rows of the table** if WHERE compared a column that has an index:
+  `WITH t AS (SELECT 9 AS id) SELECT * FROM t WHERE id = 1` found the 1 of the table.
+- Two tables whose names differ only in their letters, `"Order"` and `"order"`, could not be in one FROM, and a
+  subquery that has one took columns of the other for its own.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 
 ### Changed
+- **A name without quotes is one in small letters**, as in PostgreSQL: `CREATE TABLE Users` makes `users`, which
+  `SELECT * FROM USERS` finds, and `SELECT Id AS Total` has the column `total`. Until now a table had to be written
+  in the same letters each time. `"Users"` in quotes is another table.
+  A database that Silica 2.0 has made keeps its names. There, `Users` is still the table that `CREATE TABLE Users`
+  made. `.dump` writes such names in quotes, so in a database made from the dump they need the quotes.
 - **The column of a function in FROM has the name of its alias**, as in PostgreSQL. It was `unnest` and
   `generate_series`, whatever the alias. `FROM unnest(a) AS x` has a column `x` now.
 - `unnest` gives the elements of the arrays in an array, and no rows for NULL, which was an error.

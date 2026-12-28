@@ -308,7 +308,7 @@ const Scope = struct {
         while (scope) |inner| : (scope = inner.outer) {
             for (inner.columns) |column| {
                 const table = name.prefix orelse column.table;
-                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                if (!std.mem.eql(u8, table, column.table)) continue;
                 if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
             }
         }
@@ -562,7 +562,7 @@ const Typing = struct {
                 try columns.append(arena, .{ .name = column.name, .type = column.type });
             },
             .table_all_columns => |table| for (scope.columns) |column| {
-                if (!std.ascii.eqlIgnoreCase(table, column.table)) continue;
+                if (!std.mem.eql(u8, table, column.table)) continue;
                 try columns.append(arena, .{ .name = column.name, .type = column.type });
             },
             .expr => |output| try columns.append(arena, .{
@@ -602,11 +602,11 @@ const Typing = struct {
     ) Error![]const Column {
         switch (ref.*) {
             .table_name => |table| {
-                var i = self.ctes.items.len;
+                var i = if (table.is_in_schema) 0 else self.ctes.items.len;
                 while (i > 0) {
                     i -= 1;
                     const cte = self.ctes.items[i];
-                    if (!std.ascii.eqlIgnoreCase(cte.name, table.name)) continue;
+                    if (!std.mem.eql(u8, cte.name, table.name)) continue;
                     return self.withTable(cte.columns, table.alias orelse table.name, &.{});
                 }
                 return self.tableColumns(table.name, table.alias);
@@ -683,6 +683,7 @@ const Typing = struct {
         if (self.view_depth >= planner.view_depth_max) return error.TooManyViews;
 
         var parser = Parser.init(arena, try arena.dupe(u8, view.sql), self.arena) catch return null;
+        self.catalog.restoreNames(&parser) catch return null;
         const stmt = (parser.parseStatement() catch return null) orelse return null;
         const select = switch (stmt) {
             .create_view => |create| create.select,

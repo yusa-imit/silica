@@ -90,7 +90,7 @@ test "a type that is not there is named" {
         .{
             "CREATE TABLE n (id INTERGER)",
             "42704",
-            "type \"INTERGER\" does not exist",
+            "type \"interger\" does not exist",
             "INTERGER)",
         },
         .{
@@ -101,11 +101,11 @@ test "a type that is not there is named" {
         },
         .{ "SELECT CAST(1 AS strng)", "42704", "type \"strng\" does not exist", "strng)" },
         .{ "SELECT CAST(1 AS money)", "0A000", "type money is not supported", "money)" },
-        .{ "CREATE TABLE n (c CHAR(3))", "0A000", "type CHAR is not supported", "CHAR(3))" },
+        .{ "CREATE TABLE n (c CHAR(3))", "0A000", "type char is not supported", "CHAR(3))" },
         .{
             "CREATE TABLE n (at TIMETZ)",
             "0A000",
-            "type TIMETZ is not supported",
+            "type timetz is not supported",
             "TIMETZ)",
         },
         .{

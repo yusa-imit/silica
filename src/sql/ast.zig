@@ -179,6 +179,8 @@ pub const TableRef = union(enum) {
     /// Simple table name with optional alias
     table_name: struct {
         name: []const u8,
+        /// Written with its schema, as `public.users`. That is never a WITH query.
+        is_in_schema: bool = false,
         alias: ?[]const u8 = null,
         tablesample: ?TableSample = null,
     },
@@ -980,6 +982,9 @@ pub const DropViewStmt = struct {
     if_exists: bool = false,
 };
 
+/// CREATE SCHEMA IF NOT EXISTS public, which does nothing.
+pub const CreateSchemaStmt = struct {};
+
 /// CREATE TYPE AS ENUM statement.
 pub const CreateTypeStmt = struct {
     name: []const u8,
@@ -1328,6 +1333,7 @@ pub const Stmt = union(enum) {
     reindex: ReindexStmt,
     create_view: CreateViewStmt,
     drop_view: DropViewStmt,
+    create_schema: CreateSchemaStmt,
     create_type: CreateTypeStmt,
     drop_type: DropTypeStmt,
     create_domain: CreateDomainStmt,

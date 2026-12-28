@@ -226,7 +226,10 @@ pub const Storage = struct {
         try pages.begin(.none);
         {
             errdefer pages.rollback();
-            const info: FileInfo = .{ .next_transaction = first_transaction_id };
+            const info: FileInfo = .{
+                .next_transaction = first_transaction_id,
+                .folds_names = true,
+            };
             const page = try pages.create();
             defer pages.releaseEdit(page);
             assert(page.id == pages_mod.info_page_id);

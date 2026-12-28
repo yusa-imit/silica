@@ -1722,10 +1722,11 @@ const App = struct {
             if (table) |table_name| {
                 self.input_text.clearRetainingCapacity();
                 self.input_cursor = 0;
+                const quote = if (silica.tokenizer.isPlainName(table_name)) "" else "\"";
                 const sql = std.fmt.allocPrint(
                     self.allocator,
-                    "SELECT * FROM {s} LIMIT 100;",
-                    .{table_name},
+                    "SELECT * FROM {s}{s}{s} LIMIT 100;",
+                    .{ quote, table_name, quote },
                 ) catch return;
                 defer self.allocator.free(sql);
                 self.input_text.appendSlice(self.allocator, sql) catch return;
