@@ -289,10 +289,66 @@ Makes a type that has only some of the values of another one. `VALUE` is the val
 - `DROP DOMAIN` is an error as long as a column or another domain has the type, or an expression, a view or a
   function names it. `CASCADE` drops all of them, the columns with their values.
 
+### CREATE SCHEMA
+
+```text
+CREATE SCHEMA [IF NOT EXISTS] name;
+ALTER SCHEMA name RENAME TO new_name;
+DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT];
+
+ALTER TABLE [IF EXISTS] name SET SCHEMA schema;
+ALTER { SEQUENCE | TYPE | DOMAIN } name SET SCHEMA schema;
+```
+
+A schema has tables, views, indexes, sequences, types, domains and functions of its own. Two schemas can have
+something with the same name:
+
+```sql
+CREATE SCHEMA app;
+CREATE TYPE app.mood AS ENUM ('sad', 'ok');
+CREATE TABLE app.users (id SERIAL PRIMARY KEY, name TEXT, mood app.mood DEFAULT 'ok');
+CREATE TABLE users (id INTEGER REFERENCES app.users);
+
+INSERT INTO app.users (name) VALUES ('Kim');
+SELECT users.name FROM app.users WHERE app.users.id = 1;
+```
+
+Every database begins with `public`. An index is in the schema of its table, and so is the sequence of a SERIAL
+column.
+
+**The search path** says where a name without a schema is. It is `public` at first. Something new goes into the
+first schema of the path that is there:
+
+```sql
+SET search_path = app, public;
+SELECT name FROM users;         -- app.users
+SELECT id FROM public.users;
+SELECT current_schema(), current_schemas(true);
+```
+
+- `SET SCHEMA 'app'` is the same as `SET search_path = app`. A client can give the path when it connects, with
+  `search_path` or with `options=-c search_path=app`.
+- `pg_catalog`, with the functions and types that are always there, comes first, also if the path does not have
+  it. A schema in the path that is not there is no error.
+- A view, a DEFAULT, a CHECK, an index and a policy keep what they have found when they were made. The body of a
+  function looks its names up when it runs. `CREATE FUNCTION ... SET search_path = app` gives it a path of its own.
+
+What else to know:
+
+- `DROP SCHEMA` is an error as long as something is in the schema. `CASCADE` drops all of it, with what needs it in
+  other schemas.
+- `SET SCHEMA` takes the indexes of a table and the sequences of its columns with it. A table cannot move while a
+  view reads it, or while it has a trigger or a policy.
+- Only an empty schema can get another name.
+- `FROM users, app.users` needs an alias for one of them, because both are called `users`.
+- The name of a schema cannot have a point or begin with `pg_`. `information_schema` and `pg_catalog` take nothing
+  new.
+- `CREATE SCHEMA ... AUTHORIZATION role` is taken. Nothing has an owner.
+
 ### COMMENT ON
 
 ```text
-COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE | TYPE | DOMAIN } name IS { 'text' | NULL };
+COMMENT ON { TABLE | VIEW | INDEX | SEQUENCE | TYPE | DOMAIN | SCHEMA } name IS { 'text' | NULL };
 COMMENT ON COLUMN table_name.column_name IS { 'text' | NULL };
 COMMENT ON { FUNCTION | PROCEDURE | ROUTINE } name [(type, ...)] IS { 'text' | NULL };
 COMMENT ON { CONSTRAINT | TRIGGER | POLICY } name ON table_name IS { 'text' | NULL };
@@ -307,10 +363,11 @@ The comment stays with the object when that gets another name, and goes with it.
 `pg_dump` writes some statements that mean nothing here. They are taken, and change nothing:
 
 - `ALTER TABLE users OWNER TO someone`, and the same for a view, an index, a sequence, a function, a type, a
-  domain and the schema `public`. The object has to be there, and the role does not. Nothing has an owner.
+  domain and a schema. The object has to be there, and the role does not. Nothing has an owner.
 - `ONLY` before the name of a table, as in `ALTER TABLE ONLY users` and `SELECT * FROM ONLY users`: no table
   inherits from another one.
-- `COMMENT ON SCHEMA public`, and `SET` of the settings that it begins with.
+- `SET` of the settings that it begins with. One of them leaves the search path empty until the end of the
+  connection, as in PostgreSQL, so `users` is only found as `public.users` there.
 
 ### CREATE INDEX
 
@@ -1195,9 +1252,8 @@ A name can have letters of all languages, digits, `_` and `$`. In quotes it can 
 Without quotes, the letters A to Z are small ones: `Users` and `USERS` are `users`, and `"Users"` is another
 table. Columns are found in any letters, also with quotes.
 
-All tables, views, indexes, functions and types are in the schema `public`, which can stand before the name:
-`public.users`, `public.users.id`. The types and functions that are there from the start are in `pg_catalog`.
-There is no other schema.
+The [schema](#create-schema) can stand before the name of a table, view, index, function or type: `public.users`,
+`public.users.id`. The types and functions that are there from the start are in `pg_catalog`.
 
 A result column without an alias has the name of the column or the function in it, also through a cast:
 `count(*)::INTEGER` is `count`. A cast of something without a name has the one of the type, and the rest
@@ -2568,7 +2624,9 @@ and no error if there is no such thing.
 | `format_type(type, limits)`, `pg_typeof(value)` | The name of a type |
 | `pg_get_constraintdef(oid)`, `pg_get_indexdef(oid)`, `pg_get_viewdef(oid)`, `pg_get_functiondef(oid)`, `pg_get_triggerdef(oid)`, `pg_get_expr(text, oid)` | The SQL of something |
 | `obj_description(oid, 'pg_class')`, `col_description(oid, number)` | What COMMENT has said |
-| `current_schemas(all)`, `pg_table_is_visible(oid)` | `{public}`, and TRUE |
+| `current_schema()`, `current_schemas(all)` | Where something new goes, and the schemas of the search path |
+| `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | Whether the search path finds something without its schema |
+| `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
 
 The shell has `.tables`, `.schema` and `.indexes` too.

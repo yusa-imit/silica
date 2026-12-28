@@ -23,6 +23,7 @@ const executor = @import("executor.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
+const schema_mod = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const interrupt = @import("interrupt.zig");
@@ -89,6 +90,7 @@ pub const Kind = union(enum) {
     column_description,
     /// Whether the user may do something. There is only one, who may do everything.
     allowed,
+    schema,
     schemas,
     size: enum { table, indexes, all, one },
     size_text,
@@ -207,6 +209,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "convert", fixed(encoding.convert, &.{ blob, plain_text, plain_text }, blob) },
     .{ "convert_from", fixed(encoding.from, &.{ blob, plain_text }, plain_text) },
     .{ "convert_to", fixed(encoding.to, &.{ plain_text, plain_text }, blob) },
+    .{ "current_schema", call(.schema, &.{}, 0, own_name) },
     .{ "current_schemas", call(.schemas, &.{boolean}, 1, .{
         .column_type = .array,
         .modifier = .{ .element = .text, .precision = TypeModifier.name },
@@ -669,7 +672,13 @@ const Call = struct {
             .index => {
                 const found = snapshot.relations.getPtr(self.numberAt(0)) orelse return .null_value;
                 if (found.kind != .index) return .null_value;
-                try system_text.writeIndex(out, found.kind.index, self.numberAt(1), self.flag(2));
+                try system_text.writeIndex(
+                    out,
+                    self.snapshot,
+                    found.kind.index,
+                    self.numberAt(1),
+                    self.flag(2),
+                );
                 return self.written();
             },
             .view => {
@@ -685,10 +694,21 @@ const Call = struct {
             .description => return self.comment(self.numberAt(0), ""),
             .column_description => return self.columnComment(),
             .allowed => return .{ .boolean = true },
+            .schema => {
+                const found = try schema_mod.reached(self.db, self.arena);
+                return if (found.len == 0) .null_value else .{ .text = found[0] };
+            },
             .schemas => {
-                const all = [_]Value{ .{ .text = "pg_catalog" }, .{ .text = "public" } };
-                const first: usize = if (self.flag(0)) 0 else 1;
-                return .{ .array = try self.arena.dupe(Value, all[first..]) };
+                var all: std.ArrayList(Value) = .empty;
+                const has_own = self.db.catalog.path.has(schema_mod.own);
+                // It comes first unless the path says something else.
+                if (self.flag(0) and !has_own) {
+                    try all.append(self.arena, .{ .text = schema_mod.own });
+                }
+                for (try schema_mod.reached(self.db, self.arena)) |name| {
+                    try all.append(self.arena, .{ .text = name });
+                }
+                return .{ .array = all.items };
             },
             .size => |part| return self.size(part),
             .size_text => {
@@ -758,6 +778,7 @@ const Call = struct {
         }
         if (try self.lookUp(object, trimmed)) |found| return found;
         if (!is_needed) return null;
+        if (object == .regtype) try self.checkSchema(trimmed);
         const code, const kind = switch (object) {
             .oid => return error.InvalidValue,
             .regclass => .{ "42P01", "relation" },
@@ -777,29 +798,24 @@ const Call = struct {
         else
             text;
         const schema, const name = try self.splitName(without_arguments) orelse return null;
+        const snapshot = self.snapshot;
+        // `schema.name` finds nothing if there is no such schema.
+        var number: ?u32 = null;
+        if (schema) |own| number = snapshot.findSchema(own) orelse return null;
         switch (object) {
             .oid, .regtype => return null,
             .regclass => {
-                if (schema == .information_schema) {
-                    const full = try std.mem.concat(self.arena, u8, &.{
-                        system_catalog.standard_schema,
-                        ".",
-                        name,
-                    });
-                    const found = self.snapshot.findRelation(full) orelse return null;
-                    return found.number;
+                for (snapshot.relations.values()) |*found| {
+                    if (!std.mem.eql(u8, found.own, name)) continue;
+                    if (self.isMeant(.relation, number, found)) return found.number;
                 }
-                const found = self.snapshot.findRelation(name) orelse return null;
-                if (schema) |wanted| if (wanted != found.schema) return null;
-                return found.number;
+                return null;
             },
-            .regnamespace => {
-                const found = std.meta.stringToEnum(Schema, name) orelse return null;
-                return @backingInt(found);
-            },
+            .regnamespace => return if (schema == null) snapshot.findSchema(name) else null,
             .regproc, .regprocedure => {
-                for (self.snapshot.functions.values()) |*function| {
-                    if (std.mem.eql(u8, function.info.name, name)) return function.number;
+                for (snapshot.functions.values()) |*found| {
+                    if (!std.mem.eql(u8, found.own, name)) continue;
+                    if (self.isMeant(.function, number, found)) return found.number;
                 }
                 return system_text.findOwnFunction(name);
             },
@@ -807,11 +823,24 @@ const Call = struct {
         }
     }
 
-    const SplitName = struct { ?Schema, []const u8 };
+    /// Whether a name means what `found` is. `schema` is the one that the name has.
+    fn isMeant(self: *Call, kind: Snapshot.Kind, schema: ?u32, found: anytype) bool {
+        if (schema) |wanted| return found.schema == wanted;
+        return self.snapshot.isVisible(kind, found.schema, found.own);
+    }
+
+    fn checkSchema(self: *Call, text: []const u8) EvalError!void {
+        const schema, _ = try self.splitName(text) orelse return;
+        const name = schema orelse return;
+        if (self.snapshot.findSchema(name) != null) return;
+        const message = "schema \"{s}\" does not exist";
+        return evalError(self.db, self.db.refuse("3F000", name, message, .{name}));
+    }
+
+    const SplitName = struct { ?[]const u8, []const u8 };
 
     /// `schema.name`, where both can be in quotes, and the name of the database can stand before
-    /// them. Other letters are small ones. Null if the text is no name, or if there is no such
-    /// schema.
+    /// them. Other letters are small ones. Null if the text is no name.
     fn splitName(self: *Call, text: []const u8) Allocator.Error!?SplitName {
         var parts: [3][]const u8 = undefined;
         var count: usize = 0;
@@ -837,28 +866,25 @@ const Call = struct {
         }
         if (count == 1) return .{ null, parts[0] };
         if (count == 3 and !std.mem.eql(u8, parts[0], system_catalog.own_name)) return null;
-        const schema = std.meta.stringToEnum(Schema, parts[count - 2]) orelse return null;
-        return .{ schema, parts[count - 1] };
+        return .{ parts[count - 2], parts[count - 1] };
     }
 
     /// The type that a text names, as in `'character varying(20)'::regtype`.
     fn typeNamed(self: *Call, text: []const u8) EvalError!?u32 {
-        const schema: ?Schema = if (try self.splitName(text)) |parts| parts[0] else null;
         var tree: ast.AstArena = .init(self.arena);
         defer tree.deinit();
         var parser = Parser.init(self.arena, text, &tree) catch return error.OutOfMemory;
         parser.catalog = &self.snapshot.catalog;
+        parser.path = self.db.catalog.path;
         const found = parser.parseOnlyType() catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // A type that no column can have, such as `unknown` and the one of the rows of a table.
-            _, const name = try self.splitName(text) orelse return null;
-            return self.snapshot.findType(schema, name);
+            const schema, const name = try self.splitName(text) orelse return null;
+            const number: ?u32 =
+                if (schema) |own| self.snapshot.findSchema(own) orelse return null else null;
+            return self.snapshot.findType(number, name);
         };
-        // The parser takes both schemas before any type.
         const target: cast.Target = .fromAst(found.data_type, found.modifier);
-        const is_own = target.modifier.typeName().len > 0;
-        const own_schema: Schema = if (is_own) .public else .pg_catalog;
-        if (schema) |wanted| if (wanted != own_schema) return null;
         const own = self.snapshot.typeNumber(target);
         return if (own == 0) null else own;
     }
@@ -882,7 +908,12 @@ const Call = struct {
                             .rule = .{ .check = check.sql },
                             .flags = .{ .is_not_valid = check.is_not_valid },
                         };
-                        try system_text.writeConstraint(out, &constraint, self.flag(1));
+                        try system_text.writeConstraint(
+                            out,
+                            snapshot,
+                            &constraint,
+                            self.flag(1),
+                        );
                         return self.written();
                     }
                 }
@@ -896,7 +927,12 @@ const Call = struct {
                             constraint.name,
                         );
                         if (own != wanted) continue;
-                        try system_text.writeConstraint(out, constraint, self.flag(1));
+                        try system_text.writeConstraint(
+                            out,
+                            snapshot,
+                            constraint,
+                            self.flag(1),
+                        );
                         return self.written();
                     }
                 }
@@ -916,9 +952,10 @@ const Call = struct {
             },
             else => {},
         }
-        const function = (snapshot.functions.get(wanted) orelse return .null_value).info;
+        const placed = snapshot.functions.getPtr(wanted) orelse return .null_value;
+        const function = placed.info;
         switch (kind) {
-            .function => try system_text.writeFunction(out, snapshot, function),
+            .function => try system_text.writeFunction(out, snapshot, placed),
             .function_arguments => {
                 const own_kind = system_text.kindOf(function);
                 try system_text.writeParameters(out, snapshot, function.declared, own_kind);
@@ -948,13 +985,15 @@ const Call = struct {
         const wanted = self.numberAt(0);
         const snapshot = self.snapshot;
         if (snapshot.relations.getPtr(wanted)) |found| {
-            return .{ .boolean = found.schema != .information_schema };
+            return .{ .boolean = snapshot.isVisible(.relation, found.schema, found.own) };
         }
-        const is_known = snapshot.functions.contains(wanted) or snapshot.types.contains(wanted) or
-            system_types.find(wanted) != null;
-        if (is_known) return .{ .boolean = true };
-        for (snapshot.types.values()) |*own| {
-            if (own.array == wanted) return .{ .boolean = true };
+        if (snapshot.functions.getPtr(wanted)) |found| {
+            return .{ .boolean = snapshot.isVisible(.function, found.schema, found.own) };
+        }
+        if (system_types.find(wanted) != null) return .{ .boolean = true };
+        for (snapshot.types.values()) |*found| {
+            if (found.number != wanted and found.array != wanted) continue;
+            return .{ .boolean = snapshot.isVisible(.type, found.schema, found.own) };
         }
         return .null_value;
     }

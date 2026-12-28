@@ -93,6 +93,10 @@ pub const Dependents = struct {
     texts: std.ArrayList(stored_text.Owner) = .empty,
     reasons: std.ArrayList([]const u8) = .empty,
 
+    pub fn isEmpty(self: *const Dependents) bool {
+        return self.reasons.items.len == 0;
+    }
+
     pub fn addOfType(self: *Dependents, name: []const u8) EngineError!void {
         const gpa = self.arena.allocator();
         for (try domainsOf(self.db, gpa, name)) |domain| try self.addDomain(domain.name, name);
@@ -207,7 +211,7 @@ pub const Dependents = struct {
     fn tell(self: *Dependents) EngineError!void {
         for (self.reasons.items) |reason| {
             const what = reason[0..std.mem.findLast(u8, reason, " depends on ").?];
-            try notice.tell(self.db, "drop cascades to {s}", .{what});
+            try notice.tellCascade(self.db, what);
         }
     }
 

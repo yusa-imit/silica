@@ -17,6 +17,8 @@ const assert = std.debug.assert;
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
+const own_user = @import("system_catalog.zig").own_name;
+const Path = @import("schema.zig").Path;
 const count16 = @import("table_record.zig").count16;
 const sql_function = @import("sql_function.zig");
 const TypeModifier = catalog.TypeModifier;
@@ -42,6 +44,10 @@ pub const StoredFunction = struct {
     /// Whether the body runs statement after statement. Otherwise it is a query in SQL that can run
     /// like a subquery.
     has_statements: bool = false,
+    /// The path of its own that a call has. The other settings of a function are refused.
+    path: ?Path = null,
+    /// `path` as the statement has it.
+    path_text: []const u8 = "",
 
     /// Whether it gives rows with columns of their own, and not values of one type.
     pub fn givesRows(self: *const StoredFunction) bool {
@@ -124,7 +130,8 @@ const Flags = packed struct(u8) {
     volatility: enum(u2) { immutable, stable, vol },
     is_strict: bool,
     is_procedure: bool,
-    _: u4 = 0,
+    has_path: bool = false,
+    _: u3 = 0,
 };
 
 /// The kinds of `Result`, as a record has them.
@@ -160,6 +167,7 @@ fn writeRecord(
         },
         .is_strict = stmt.is_strict,
         .is_procedure = stmt.is_procedure,
+        .has_path = stmt.search_path != null,
     };
     try out.writeAll(&.{ version_now, @bitCast(flags) });
     try writeText(out, stmt.language);
@@ -181,6 +189,7 @@ fn writeRecord(
         .row => |table| try writeText(out, table),
         .record, .nothing, .trigger => {},
     }
+    if (stmt.search_path) |text| try writeText(out, text);
 }
 
 fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
@@ -249,8 +258,15 @@ pub fn ofStatement(
         .is_strict = stmt.is_strict,
         .is_procedure = stmt.is_procedure,
     };
+    if (stmt.search_path) |text| try setPath(arena, function, text);
     try finish(arena, function);
     return function;
+}
+
+fn setPath(arena: Allocator, function: *StoredFunction, text: []const u8) Allocator.Error!void {
+    // The parser has written the text. One that is damaged finds nothing.
+    function.path = try Path.parse(arena, text, own_user) orelse .{ .names = &.{} };
+    function.path_text = text;
 }
 
 /// Sets what follows from the rest.
@@ -258,6 +274,7 @@ fn finish(arena: Allocator, function: *StoredFunction) Allocator.Error!void {
     try setParameters(arena, function);
     function.has_statements = switch (function.language) {
         .sql => function.result.is_set or function.givesRows() or
+            function.path != null or
             sql_function.hasStatements(function.body, function.volatility),
         .plpgsql => true,
         .unknown => false,
@@ -295,7 +312,7 @@ const Reader = struct {
             .default_sql = try self.text(u32),
         };
         const is_set = try self.number(u8) != 0;
-        return .{
+        var function: StoredFunction = .{
             .name = "",
             .parameters = &.{},
             .declared = declared,
@@ -317,6 +334,8 @@ const Reader = struct {
             .is_strict = flags.is_strict,
             .is_procedure = flags.is_procedure,
         };
+        if (flags.has_path) try setPath(self.arena, &function, try self.text(u32));
+        return function;
     }
 
     fn oneOf(self: *Reader, comptime Kind: type) Error!Kind {

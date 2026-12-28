@@ -2163,7 +2163,6 @@ const clock_functions = std.StaticStringMapWithEql(
 const SystemFunction = enum {
     clock_timestamp,
     current_database,
-    current_schema,
     current_setting,
     current_user,
     pg_is_in_recovery,
@@ -2197,7 +2196,6 @@ fn systemFunction(
         .current_setting, .set_config => unreachable,
         .version => .{ .text = try allocator.dupe(u8, version_text) },
         .current_user, .current_database => .{ .text = try allocator.dupe(u8, "silica") },
-        .current_schema => .{ .text = try allocator.dupe(u8, "public") },
         .clock_timestamp => .{ .timestamptz = Io.Clock.real.now(io).toMicroseconds() },
         // PostgreSQL has this for a standby. Drivers that look for the primary ask for it.
         .pg_is_in_recovery => {
@@ -14844,18 +14842,6 @@ test "current_user() returns 'silica'" {
 
     try std.testing.expect(result == .text);
     try std.testing.expectEqualStrings("silica", result.text);
-}
-
-test "current_schema() returns 'public'" {
-    const allocator = std.testing.allocator;
-    const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = allocator };
-
-    const fc = .{ .name = "current_schema", .args = &.{}, .distinct = false };
-    const result = try evalFunctionCall(std.testing.io, allocator, fc, &empty_row, null);
-    defer result.free(allocator);
-
-    try std.testing.expect(result == .text);
-    try std.testing.expectEqualStrings("public", result.text);
 }
 
 test "current_database() returns 'silica'" {

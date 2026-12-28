@@ -114,6 +114,7 @@ pub const int2vector = 22;
 pub const int4 = 23;
 pub const text = 25;
 pub const text_array = 1009;
+pub const integer_array = 1007;
 pub const oid = 26;
 pub const oidvector = 30;
 pub const json = 114;

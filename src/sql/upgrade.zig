@@ -295,7 +295,7 @@ fn addMissingIndexes(db: *Database, table: *const TableInfo) !void {
     defer arena.deinit();
     var indexes: std.ArrayList(catalog_mod.IndexInfo) = .empty;
     for (table.constraints) |*constraint| {
-        const wanted = try constraint_mod.indexOf(arena.allocator(), table.columns, constraint);
+        const wanted = try constraint_mod.indexOf(arena.allocator(), table, constraint);
         const index = wanted orelse continue;
         if (index.columnCount() > table_index.columnCountMax(db.pages)) {
             log.warn("table {s}: too many columns to keep ({f}) unique", .{
@@ -304,7 +304,7 @@ fn addMissingIndexes(db: *Database, table: *const TableInfo) !void {
             continue;
         }
         const is_there = for (table.indexes) |*old| {
-            if (std.mem.eql(u8, old.index_name, constraint.name)) break true;
+            if (table.isNamedLike(old, constraint.name)) break true;
         } else false;
         if (is_there) continue;
         const missing = try db.emptyIndex(index);

@@ -32,6 +32,7 @@ const Known = names_mod.Known;
 const Pages = @import("../storage/pages.zig").Pages;
 const parser_mod = @import("parser.zig");
 const Parser = parser_mod.Parser;
+const schema = @import("schema.zig");
 const plpgsql_parser = @import("plpgsql_parser.zig");
 const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
@@ -114,6 +115,8 @@ pub const Functions = struct {
     const Entry = struct {
         function: *const StoredFunction,
         is_trigger: bool,
+        /// See `schema.Path.key`.
+        path: u64,
         compiled: *Compiled,
     };
 
@@ -134,7 +137,8 @@ pub const Functions = struct {
         is_trigger: bool,
     ) EngineError!*Compiled {
         for (self.list.items) |entry| {
-            const is_same = entry.function == function and entry.is_trigger == is_trigger;
+            const is_same = entry.function == function and entry.is_trigger == is_trigger and
+                entry.path == db.catalog.path.key;
             if (is_same) return entry.compiled;
         }
         const gpa = db.allocator;
@@ -144,6 +148,7 @@ pub const Functions = struct {
         self.list.appendAssumeCapacity(.{
             .function = function,
             .is_trigger = is_trigger,
+            .path = db.catalog.path.key,
             .compiled = compiled,
         });
         return compiled;
@@ -293,7 +298,7 @@ fn readBody(
         .parameter_count = setting.parameters.len,
         .returns = setting.returns,
     }) catch return error.OutOfMemory;
-    try db.restoreNames(&reader.sql);
+    try db.useSessionNames(&reader.sql);
     const read = if (setting.is_sql) reader.parseSql() else reader.parse();
     return read catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -440,7 +445,7 @@ fn knownOf(
             defer table.deinit(db.allocator);
             const place = table.columnIndex(path.name) orelse {
                 const text = "column \"{s}\" of relation \"{s}\" does not exist";
-                return db.refuse("42703", "", text, .{ path.name, path.table });
+                return db.refuse("42703", "", text, .{ path.name, schema.ownName(path.table) });
             };
             return .{ .plain = .ofColumn(&table.columns[place]) };
         },
@@ -553,6 +558,8 @@ pub fn fire(
     function: *const StoredFunction,
     event: *const Event,
 ) EngineError!?[]Value {
+    const outer_path = try db.enterPath(function.path);
+    defer db.leavePath(outer_path);
     const compiled = try db.functions.get(db, function, true);
     var run: Run = undefined;
     try run.begin(db, compiled, .{ .can_write = true });
@@ -742,6 +749,7 @@ const Run = struct {
     is_placed: bool = false,
     /// What the statement reads that calls the function.
     outer: Pages.Source,
+    outer_path: ?Database.OuterPath = null,
 
     fn init(
         self: *Run,
@@ -749,9 +757,12 @@ const Run = struct {
         function: *const StoredFunction,
         rows: ?*function_rows.Rows,
     ) EngineError!void {
+        const outer_path = try db.enterPath(function.path);
+        errdefer db.leavePath(outer_path);
         const compiled = db.functions.get(db, function, false) catch |err|
             return asFailure(db, err);
         try self.begin(db, compiled, .{ .can_write = function.canWrite() });
+        self.outer_path = outer_path;
         self.function = function;
         self.rows = rows;
     }
@@ -783,6 +794,7 @@ const Run = struct {
     }
 
     fn deinit(self: *Run) void {
+        if (self.outer_path) |outer| self.db.leavePath(outer);
         self.db.catalog.stack_depth.leave();
         const pages = self.db.pages;
         // Its own COMMIT has begun another transaction.
@@ -828,8 +840,8 @@ const Run = struct {
                     .delete => "DELETE",
                     .truncate => "TRUNCATE",
                 },
-                .tg_table_name, .tg_relname => event.table,
-                .tg_table_schema => "public",
+                .tg_table_name, .tg_relname => schema.ownName(event.table),
+                .tg_table_schema => schema.split(event.table).schema,
             };
             self.slots[place] = .{ .plain = .{ .text = text } };
         }
@@ -1725,14 +1737,16 @@ const Run = struct {
     fn ready(self: *Run, sql: *const tree.Sql) EngineError!*const Found {
         const compiled = self.compiled;
         const list = &compiled.sql[sql.number];
-        const schema = self.db.pages.schema_change_count;
+        // Another path can find other tables. The function itself can have set it.
+        try self.db.usePath();
+        const version = self.db.pages.schema_change_count +% self.db.catalog.path.key;
         const scratch = self.scratch.allocator();
         const shapes = try scratch.alloc(u32, self.slots.len);
         for (shapes, self.slots) |*shape, *slot| {
             shape.* = if (slot.* == .record) slot.record.shape else 0;
         }
         for (list.items) |*entry| {
-            if (entry.schema == schema and std.mem.eql(u32, entry.shapes, shapes)) {
+            if (entry.schema == version and std.mem.eql(u32, entry.shapes, shapes)) {
                 return &entry.found;
             }
         }
@@ -1752,7 +1766,7 @@ const Run = struct {
         const found = try finder.find();
         if (found.code == .expr) try self.checkNames(&found);
         try list.append(arena, .{
-            .schema = schema,
+            .schema = version,
             .shapes = try arena.dupe(u32, shapes),
             .found = found,
         });

@@ -18,6 +18,7 @@ const dump = @import("dump.zig");
 const EngineError = @import("engine.zig").EngineError;
 const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
+const schema = @import("schema.zig");
 const system_function = @import("system_function.zig");
 const changing = system_function.changing;
 const fixed = system_function.fixed;
@@ -109,10 +110,16 @@ pub fn find(name: []const u8) ?*const Extension {
 
 pub fn isThere(catalog: *Catalog, extension: *const Extension) !bool {
     if (extension.is_given) return true;
-    const version = try catalog.getEntry(catalog.allocator, .extension, extension.name) orelse
+    const entry = try catalog.getEntry(catalog.allocator, .extension, extension.name) orelse
         return false;
-    catalog.allocator.free(version);
+    catalog.allocator.free(entry);
     return true;
+}
+
+/// The catalog has the version of an extension, and behind a blank the schema of its functions if
+/// that is not `public`.
+pub fn schemaIn(entry: []const u8) []const u8 {
+    return if (std.mem.cutScalar(u8, entry, ' ')) |parts| parts[1] else schema.public;
 }
 
 // ── Functions ────────────────────────
@@ -128,10 +135,14 @@ const places = names: {
     break :names std.StaticStringMapWithEql(Place, std.ascii.eqlIgnoreCase).initComptime(pairs);
 };
 
-/// The function with this name, if the database has its extension.
-pub fn findFunction(catalog: *Catalog, name: []const u8) !?*const Function {
-    const place = places.get(name) orelse return null;
-    return if (try isThere(catalog, place.extension)) place.function else null;
+/// The function with this name in the catalog, if the database has its extension.
+pub fn findFunction(catalog: *Catalog, full: []const u8) !?*const Function {
+    const name = schema.split(full);
+    const place = places.get(name.own) orelse return null;
+    const gpa = catalog.allocator;
+    const entry = try catalog.getEntry(gpa, .extension, place.extension.name) orelse return null;
+    defer gpa.free(entry);
+    return if (name.isIn(schemaIn(entry))) place.function else null;
 }
 
 // ── Statements ───────────────────────
@@ -183,7 +194,7 @@ pub fn execute(
     try db.checkWriteAllowed();
     switch (stmt.*) {
         .create => |*own| {
-            try create(db, own);
+            try create(db, arena.allocator(), own);
             return "CREATE EXTENSION";
         },
         .update => |own| {
@@ -200,8 +211,7 @@ pub fn execute(
             return "ALTER EXTENSION";
         },
         .move => |own| {
-            _ = try named(db, own.name);
-            try checkSchema(db, own.schema);
+            try move(db, arena, own.name, own.schema);
             return "ALTER EXTENSION";
         },
         .drop => |*own| {
@@ -221,12 +231,76 @@ pub fn named(db: *Database, name: []const u8) EngineError!*const Extension {
     return db.refuse("42704", name, "extension \"{s}\" does not exist", .{name});
 }
 
-fn checkSchema(db: *Database, name: []const u8) EngineError!void {
-    if (std.mem.eql(u8, name, "public")) return;
-    return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
+/// The functions would have to get their new names in all that calls them.
+fn move(
+    db: *Database,
+    arena: *ast.AstArena,
+    name: []const u8,
+    wanted: []const u8,
+) EngineError!void {
+    const extension = try named(db, name);
+    const gpa = arena.allocator();
+    const old = try schemaOf(db, gpa, extension);
+    try schema.checkThere(db, wanted);
+    if (std.mem.eql(u8, old, wanted)) return;
+    if (extension.is_given) {
+        const why = "extension \"{s}\" is a part of Silica and cannot get another schema";
+        return db.refuse("0A000", name, why, .{name});
+    }
+    var others: Dependents = .{ .db = db, .arena = arena };
+    try addDependents(&others, gpa, extension, old);
+    if (!others.isEmpty()) {
+        const why = "something in the database calls the functions of extension \"{s}\"";
+        return db.refuse("0A000", name, why, .{name});
+    }
+    try checkNames(db, gpa, extension, wanted);
+    try store(db, gpa, extension, wanted);
 }
 
-fn create(db: *Database, stmt: *const ast.ExtensionStmt.Create) EngineError!void {
+/// The schema of the functions of an extension that the database has.
+fn schemaOf(db: *Database, arena: Allocator, extension: *const Extension) EngineError![]const u8 {
+    if (extension.is_given) return schema.own;
+    const entry = db.catalog.getEntry(arena, .extension, extension.name) catch |err|
+        return Database.catalogError(err);
+    return schemaIn(entry.?);
+}
+
+fn store(
+    db: *Database,
+    arena: Allocator,
+    extension: *const Extension,
+    wanted: []const u8,
+) EngineError!void {
+    const entry = if (std.mem.eql(u8, wanted, schema.public))
+        extension.version
+    else
+        try std.mem.join(arena, " ", &.{ extension.version, wanted });
+    db.catalog.setEntry(.extension, extension.name, entry) catch |err|
+        return Database.catalogError(err);
+}
+
+/// A function of a user must not have one of the names.
+fn checkNames(
+    db: *Database,
+    arena: Allocator,
+    extension: *const Extension,
+    wanted: []const u8,
+) EngineError!void {
+    for (extension.functions) |entry| {
+        const name = try schema.join(arena, wanted, entry[0]);
+        const has_own = db.catalog.functionExists(name) catch |err|
+            return Database.catalogError(err);
+        if (!has_own) continue;
+        const why = "function \"{s}\" already exists with same argument types";
+        return db.refuse("42723", entry[0], why, .{entry[0]});
+    }
+}
+
+fn create(
+    db: *Database,
+    arena: Allocator,
+    stmt: *const ast.ExtensionStmt.Create,
+) EngineError!void {
     const name = stmt.name;
     const extension = find(name) orelse {
         const err = db.refuse("0A000", name, "extension \"{s}\" is not available", .{name});
@@ -240,25 +314,33 @@ fn create(db: *Database, stmt: *const ast.ExtensionStmt.Create) EngineError!void
         if (!stmt.if_not_exists) return db.refuse("42710", name, why, .{name});
         return notice.tell(db, why ++ ", skipping", .{name});
     }
-    if (stmt.schema) |schema| try checkSchema(db, schema);
+    const wanted = stmt.schema orelse try schema.firstOf(db) orelse
+        return db.refuse("3F000", "", "no schema has been selected to create in", .{});
+    try schema.checkThere(db, wanted);
     const version = stmt.version orelse extension.version;
     if (!std.mem.eql(u8, version, extension.version)) {
         const why = "extension \"{s}\" has no installation script nor update path for " ++
             "version \"{s}\"";
         return db.refuse("22023", name, why, .{ name, version });
     }
-    for (extension.functions) |entry| {
-        const has_own = db.catalog.functionExists(entry[0]) catch |err|
-            return Database.catalogError(err);
-        if (!has_own) continue;
-        const why = "function \"{s}\" already exists with same argument types";
-        return db.refuse("42723", entry[0], why, .{entry[0]});
-    }
-    db.catalog.setEntry(.extension, name, extension.version) catch |err|
-        return Database.catalogError(err);
+    try checkNames(db, arena, extension, wanted);
+    try store(db, arena, extension, wanted);
 }
 
-fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
+/// Adds what calls the functions of an extension.
+fn addDependents(
+    others: *Dependents,
+    gpa: Allocator,
+    extension: *const Extension,
+    own_schema: []const u8,
+) EngineError!void {
+    for (extension.functions) |*entry| {
+        const name = try schema.join(gpa, own_schema, entry[0]);
+        try others.addCallsOf(name, try signOf(gpa, entry));
+    }
+}
+
+pub fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineError!void {
     const gpa = arena.allocator();
     var going: std.ArrayList(*const Extension) = .empty;
     var names: std.ArrayList([]const u8) = .empty;
@@ -278,9 +360,9 @@ fn drop(db: *Database, arena: *ast.AstArena, stmt: *const ast.DropStmt) EngineEr
         try names.append(gpa, name);
     }
     var others: Dependents = .{ .db = db, .arena = arena };
-    for (going.items) |extension| for (extension.functions) |*entry| {
-        try others.addCallsOf(entry[0], try signOf(gpa, entry));
-    };
+    for (going.items) |extension| {
+        try addDependents(&others, gpa, extension, try schemaOf(db, gpa, extension));
+    }
     try others.dropOrRefuse("extension", names.items, stmt.cascade);
     for (names.items) |name| {
         db.catalog.describe(&.{ .kind = .extension, .name = name }, "") catch |err|

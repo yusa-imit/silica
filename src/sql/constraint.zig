@@ -18,6 +18,7 @@ const EngineError = engine.EngineError;
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
 const relation = @import("relation.zig");
+const schema = @import("schema.zig");
 const system_catalog = @import("system_catalog.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
@@ -189,17 +190,17 @@ pub const List = struct {
 /// The index that a PRIMARY KEY or a UNIQUE needs, without its pages. Null for the others.
 pub fn indexOf(
     arena: Allocator,
-    columns: []const ColumnInfo,
+    table: *const TableInfo,
     constraint: *const Constraint,
 ) error{ OutOfMemory, ColumnNotFound }!?IndexInfo {
     const names = constraint.keyColumns() orelse return null;
     const places = try arena.alloc(u16, names.len);
     for (places, names) |*place, name| {
-        place.* = catalog.placeOf(columns, name) orelse return error.ColumnNotFound;
+        place.* = table.columnIndex(name) orelse return error.ColumnNotFound;
     }
     return .{
-        .index_name = constraint.name,
-        .column_name = columns[places[0]].name,
+        .index_name = try schema.beside(arena, table.name, constraint.name),
+        .column_name = table.columns[places[0]].name,
         .column_index = places[0],
         .other_columns = places[1..],
         .root_page_id = 0,
@@ -211,6 +212,7 @@ pub fn indexOf(
 
 /// Names the constraints of `new` that have no name yet. `table` has the columns that they name,
 /// and the constraints that are there. `others` is null if the names of other tables do not matter.
+/// Those in other schemas never do.
 pub fn giveNames(
     arena: Allocator,
     others: ?*Catalog,
@@ -221,9 +223,13 @@ pub fn giveNames(
     for (new) |*constraint| {
         if (constraint.name.len > 0) continue;
         if (taken.size == 0) {
-            if (others) |tables| try collectNames(arena, tables, &taken);
+            if (others) |tables| {
+                try collectNames(arena, tables, schema.split(table.name).schema, &taken);
+            }
             for (table.constraints) |*old| try taken.put(arena, old.name, {});
-            for (table.indexes) |*index| try taken.put(arena, index.index_name, {});
+            for (table.indexes) |*index| {
+                try taken.put(arena, schema.ownName(index.index_name), {});
+            }
             for (new) |*other| try taken.put(arena, other.name, {});
         }
         var number: usize = 0;
@@ -235,22 +241,30 @@ pub fn giveNames(
     }
 }
 
-/// The names of all tables, views and sequences, and of their indexes and constraints.
+/// The names of all tables, views and sequences of a schema, and of their indexes and constraints.
 fn collectNames(
     arena: Allocator,
     tables: *Catalog,
+    wanted: []const u8,
     names: *std.StringHashMapUnmanaged(void),
 ) !void {
     for ([_]Catalog.EntryKind{ .view, .sequence }) |kind| {
-        for (try tables.listEntries(arena, kind)) |entry| try names.put(arena, entry.name, {});
+        for (try tables.listEntries(arena, kind)) |entry| {
+            const name = schema.split(entry.name);
+            if (name.isIn(wanted)) try names.put(arena, name.own, {});
+        }
     }
     for (try tables.listEntries(arena, .table)) |entry| {
-        try names.put(arena, entry.name, {});
+        const name = schema.split(entry.name);
+        if (!name.isIn(wanted)) continue;
+        try names.put(arena, name.own, {});
         // A damaged table has no names to keep.
         const table = table_record.read(arena, entry.name, entry.value) catch |err|
             if (err == error.OutOfMemory) return err else continue;
         for (table.constraints) |*constraint| try names.put(arena, constraint.name, {});
-        for (table.indexes) |*index| try names.put(arena, index.index_name, {});
+        for (table.indexes) |*index| {
+            try names.put(arena, schema.ownName(index.index_name), {});
+        }
     }
 }
 
@@ -275,7 +289,8 @@ pub fn madeName(
         .check => "check",
         .foreign_key => "fkey",
     };
-    return joinedName(arena, table.name, try std.mem.join(arena, "_", columns), label, number);
+    const middle = try std.mem.join(arena, "_", columns);
+    return joinedName(arena, schema.ownName(table.name), middle, label, number);
 }
 
 /// `first_middle_label`, or `first_label` if `middle` is empty.
@@ -340,18 +355,25 @@ pub fn checkName(
     name: []const u8,
     is_key: bool,
 ) EngineError!void {
-    if (is_key and try isRelation(db, name)) return db.tableExists(name);
+    if (is_key and try isRelationBeside(db, table.name, name)) return db.tableExists(name);
     if (table.findConstraint(name) != null) return exists(db, table.name, name);
 }
 
 pub fn exists(db: *Database, table: []const u8, name: []const u8) EngineError {
     const text = "constraint \"{s}\" for relation \"{s}\" already exists";
-    return db.refuse("42710", name, text, .{ name, table });
+    return db.refuse("42710", name, text, .{ name, schema.ownName(table) });
 }
 
 /// Whether a table, a view, an index or a sequence has the name, or a table of the system.
 pub fn isRelation(db: *Database, name: []const u8) EngineError!bool {
     return system_catalog.has(name) or try relation.kindOf(db, name) != null;
+}
+
+/// As `isRelation`, for a name in the schema of `other`.
+fn isRelationBeside(db: *Database, other: []const u8, name: []const u8) EngineError!bool {
+    const full = try schema.beside(db.allocator, other, name);
+    defer if (full.ptr != name.ptr) db.allocator.free(full);
+    return isRelation(db, full);
 }
 
 pub fn isTableOrIndex(db: *Database, name: []const u8) EngineError!bool {
@@ -365,7 +387,7 @@ pub fn isTableOrIndex(db: *Database, name: []const u8) EngineError!bool {
 
 pub fn notFound(db: *Database, table: []const u8, name: []const u8) EngineError {
     const text = "constraint \"{s}\" of relation \"{s}\" does not exist";
-    return db.refuse("42704", name, text, .{ name, table });
+    return db.refuse("42704", name, text, .{ name, schema.ownName(table) });
 }
 
 // ── ALTER TABLE ──
@@ -401,7 +423,7 @@ pub fn ofNewColumn(
     var indexes: std.ArrayList(IndexInfo) = .empty;
     try indexes.appendSlice(gpa, table.indexes);
     for (new) |*constraint| {
-        const index = indexOf(gpa, table.columns, constraint) catch |err|
+        const index = indexOf(gpa, table, constraint) catch |err|
             return Database.catalogError(err);
         if (index) |planned| try indexes.append(gpa, planned);
     }
@@ -450,7 +472,7 @@ pub fn add(
             try checkRows(db, arena, table, new[0].name, sql),
         .foreign_key => unreachable, // Has its own list.
     }
-    const planned = indexOf(gpa, table.columns, &new[0]) catch |err|
+    const planned = indexOf(gpa, table, &new[0]) catch |err|
         return Database.catalogError(err);
     if (planned) |without_pages| {
         const index = try db.emptyIndex(without_pages);
@@ -501,7 +523,8 @@ fn checkRows(
 /// The error for a row that was there before its table got a CHECK.
 pub fn isBroken(db: *Database, table: []const u8, name: []const u8) EngineError {
     const text = "check constraint \"{s}\" of relation \"{s}\" is violated by some row";
-    const err = db.fail(EngineError.CheckConstraintViolation, "", text, .{ name, table });
+    const args = .{ name, schema.ownName(table) };
+    const err = db.fail(EngineError.CheckConstraintViolation, "", text, args);
     db.detail.about(.{ .table = table, .constraint = name });
     return err;
 }
@@ -524,7 +547,7 @@ pub fn drop(
     if (dropped.keyColumns() != null) {
         var indexes: std.ArrayList(IndexInfo) = .empty;
         for (table.indexes) |index| {
-            if (!std.mem.eql(u8, index.index_name, dropped.name)) try indexes.append(gpa, index);
+            if (!table.isNamedLike(&index, dropped.name)) try indexes.append(gpa, index);
         }
         altered.indexes = indexes.items;
         // The foreign keys that find their rows by the index.
@@ -567,7 +590,7 @@ pub fn validate(
     if (constraint.keyColumns() != null) {
         const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key or check " ++
             "constraint";
-        return db.refuse("42809", name, text, .{ name, table.name });
+        return db.refuse("42809", name, text, .{ name, schema.ownName(table.name) });
     }
     if (!constraint.flags.is_not_valid) return;
     var changed = constraint.*;
@@ -591,7 +614,7 @@ pub fn alter(
     const constraint = table.findConstraint(name) orelse return notFound(db, table.name, name);
     if (constraint.rule != .foreign_key) {
         const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key constraint";
-        return db.refuse("42809", name, text, .{ name, table.name });
+        return db.refuse("42809", name, text, .{ name, schema.ownName(table.name) });
     }
     var changed = constraint.*;
     changed.flags.is_deferrable = flags.is_deferrable;
@@ -632,14 +655,15 @@ pub fn rename(
     }
     const indexes = try gpa.dupe(IndexInfo, table.indexes);
     for (indexes) |*index| {
-        if (std.mem.eql(u8, index.index_name, old_name)) index.index_name = new_name;
+        if (!table.isNamedLike(index, old_name)) continue;
+        const old_index_name = index.index_name;
+        index.index_name = try schema.beside(gpa, table.name, new_name);
+        db.catalog.moveComment(old_index_name, index.index_name) catch |err|
+            return Database.catalogError(err);
     }
     var altered = table.*;
     altered.constraints = constraints;
     altered.indexes = indexes;
-    if (renamed.keyColumns() != null) {
-        db.catalog.moveComment(old_name, new_name) catch |err| return Database.catalogError(err);
-    }
     db.catalog.moveDescription(
         &.{ .kind = .constraint, .owner = table.name, .name = old_name },
         &.{ .kind = .constraint, .owner = table.name, .name = new_name },

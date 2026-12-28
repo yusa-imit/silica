@@ -130,6 +130,13 @@ pub fn isPlainName(name: []const u8) bool {
     return !isKeyword(name) and !std.mem.eql(u8, name, "only");
 }
 
+/// Writes a name as a statement has it, with quotes if it needs them. Names keep a quote doubled,
+/// as the statement had it.
+pub fn writeName(out: *std.Io.Writer, name: []const u8) std.Io.Writer.Error!void {
+    const quote = if (isPlainName(name)) "" else "\"";
+    try out.print("{s}{s}{s}", .{ quote, name, quote });
+}
+
 /// Whether PostgreSQL reads a name without quotes in other letters.
 pub fn hasCapital(name: []const u8) bool {
     for (name) |byte| if (std.ascii.isUpper(byte)) return true;

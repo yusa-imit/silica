@@ -46,7 +46,7 @@ pub fn findCalled(
 /// CALL, behind that word.
 pub fn parseCall(parser: *Parser) Parser.Error!ast.CallStmt {
     const start = parser.peek();
-    const name = try parser.expectName();
+    const name = try parser.expectName(.function);
     if (isBuiltin(name)) {
         return parser.refuse(start, "42809", "{s} is not a procedure: use SELECT", .{name});
     }

@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const catalog = @import("catalog.zig");
 const Domain = @import("domain.zig").Domain;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const schema = @import("schema.zig");
 const tokenizer = @import("tokenizer.zig");
 const TokenType = tokenizer.TokenType;
 
@@ -347,7 +348,10 @@ fn ownName(expr: *const Expr) ?[]const u8 {
     return switch (expr.*) {
         .column_ref => |name| name.name,
         .field => |field| field.name,
-        .function_call => |call| if (call.is_operator) null else call.written orelse call.name,
+        .function_call => |call| if (call.is_operator)
+            null
+        else
+            call.written orelse schema.ownName(call.name),
         .window_function => |call| call.name,
         .ordered_set_agg => |call| call.name,
         .cast => |conversion| conversion.function orelse ownName(conversion.expr),
@@ -367,7 +371,7 @@ fn ownName(expr: *const Expr) ?[]const u8 {
 
 /// The name of PostgreSQL for the type of a CAST.
 fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
-    if (conversion.modifier.domain) |domain| return domain.name;
+    if (conversion.modifier.domain) |domain| return schema.ownName(domain.name);
     var element = conversion.target_type;
     if (element == .type_array) element = conversion.modifier.element orelse .type_text;
     return switch (element) {
@@ -387,7 +391,10 @@ fn typeName(conversion: @FieldType(Expr, "cast")) []const u8 {
         .type_decimal => "numeric",
         .type_varchar => "varchar",
         .type_char => "bpchar",
-        .type_enum => if (conversion.modifier.enumeration) |found| found.name else "enum",
+        .type_enum => if (conversion.modifier.enumeration) |found|
+            schema.ownName(found.name)
+        else
+            "enum",
         else => |other| @tagName(other)["type_".len..],
     };
 }
@@ -1269,8 +1276,12 @@ pub const ExtensionStmt = union(enum) {
     };
 };
 
-/// CREATE SCHEMA IF NOT EXISTS public, which does nothing.
-pub const CreateSchemaStmt = struct {};
+/// CREATE, ALTER and DROP SCHEMA.
+pub const SchemaStmt = union(enum) {
+    create: struct { name: []const u8, if_not_exists: bool },
+    rename: NewName,
+    drop: DropStmt,
+};
 
 /// CREATE TYPE AS ENUM statement.
 pub const CreateTypeStmt = struct {
@@ -1293,6 +1304,8 @@ pub const AlterTypeStmt = struct {
         },
         rename_value: NewName,
         rename: []const u8,
+        /// SET SCHEMA, with the whole new name.
+        move_to: []const u8,
     };
 };
 
@@ -1318,6 +1331,8 @@ pub const AlterDomainStmt = struct {
         rename_constraint: NewName,
         validate_constraint: []const u8,
         rename: []const u8,
+        /// SET SCHEMA, with the whole new name.
+        move_to: []const u8,
     };
 };
 
@@ -1390,6 +1405,8 @@ pub const CreateFunctionStmt = struct {
     volatility: FunctionVolatility = .vol,
     /// STRICT, or RETURNS NULL ON NULL INPUT.
     is_strict: bool = false,
+    /// `SET search_path = ...`, for the time of a call.
+    search_path: ?[]const u8 = null,
     or_replace: bool = false,
     /// CREATE PROCEDURE. `returns` is a record if it has OUT parameters, and nothing otherwise.
     is_procedure: bool = false,
@@ -1641,7 +1658,12 @@ pub const CreateSequenceStmt = struct {
 pub const AlterSequenceStmt = struct {
     name: []const u8,
     if_exists: bool = false,
-    change: union(enum) { options: SequenceOptions, rename_to: []const u8 },
+    change: union(enum) {
+        options: SequenceOptions,
+        rename_to: []const u8,
+        /// SET SCHEMA, with the whole new name.
+        move_to: []const u8,
+    },
 };
 
 pub const DropSequenceStmt = struct {
@@ -1699,6 +1721,8 @@ pub const AlterTableAction = union(enum) {
     rename_column: NewName,
     rename_constraint: NewName,
     rename_to: []const u8,
+    /// SET SCHEMA, with the whole new name.
+    set_schema: []const u8,
 };
 
 pub const AlterTableStmt = struct {
@@ -1806,7 +1830,7 @@ pub const Stmt = union(enum) {
     reindex: ReindexStmt,
     create_view: CreateViewStmt,
     drop_view: DropStmt,
-    create_schema: CreateSchemaStmt,
+    schema: SchemaStmt,
     /// CREATE, ALTER and DROP EXTENSION.
     extension: ExtensionStmt,
     create_type: CreateTypeStmt,

@@ -326,7 +326,7 @@ silica mydb.db < mydb.sql
 ```
 
 Functions, procedures and triggers in PL/pgSQL come along. What Silica does not have is an error, and the
-rest goes on: schemas other than `public`, for example. Look at the errors before you trust the copy.
+rest goes on: materialized views, for example. Look at the errors before you trust the copy.
 
 ## Copies of a Database
 

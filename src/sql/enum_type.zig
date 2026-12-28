@@ -12,7 +12,6 @@ const alter_table = @import("alter_table.zig");
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
-const column_names = @import("column_names.zig");
 const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const dependents = @import("dependents.zig");
@@ -28,6 +27,7 @@ const hasName = @import("foreign_key.zig").hasTable;
 const relation = @import("relation.zig");
 const Relabeled = alter_table.Relabeled;
 const rewrite = @import("rewrite.zig");
+const schema = @import("schema.zig");
 const stored_text = @import("stored_text.zig");
 const Change = stored_text.Change;
 const StoredText = stored_text.StoredText;
@@ -134,6 +134,9 @@ pub fn alter(
             try replaceLabels(db, arena, enumeration, labels);
         },
         .rename => |new_name| try rename(db, arena, enumeration.name, new_name),
+        .move_to => |new_name| if (!std.mem.eql(u8, enumeration.name, new_name)) {
+            try rename(db, arena, enumeration.name, new_name);
+        },
     }
 }
 
@@ -198,13 +201,13 @@ pub fn rename(
 ) EngineError!void {
     const gpa = arena.allocator();
     try checkNewName(db, new_name);
-    const quoted = try column_names.quoted(gpa, new_name);
+    const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(new_name)});
     for (try dependents.allTexts(db, gpa)) |*text| {
         const parsed = try stored_text.parse(&db.catalog, arena, text) orelse continue;
         var changes: std.ArrayList(Change) = .empty;
         for (parsed.parts.types.items) |part| {
             if (!std.mem.eql(u8, part.text, old_name)) continue;
-            try changes.append(gpa, .{ .token = part.token, .text = quoted });
+            try changes.append(gpa, .{ .token = part.token, .text = shown });
         }
         try replaceParts(db, gpa, text, changes.items);
     }
@@ -444,7 +447,9 @@ pub fn drop(
                 return Database.catalogError(err);
             if (wanted == .domain and !is_domain) return domain_type.isNoDomain(db, name);
             if (!hasName(names.items, name)) try names.append(gpa, name);
-        } else if (!stmt.if_exists) return notFound(db, name);
+        } else if (stmt.if_exists) {
+            try schema.tellMissing(db, "type", name);
+        } else return notFound(db, name);
     }
 
     var others: dependents.Dependents = .{ .db = db, .arena = arena };

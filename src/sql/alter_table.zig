@@ -27,6 +27,7 @@ const index_rule = @import("index_rule.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
+const schema = @import("schema.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
 const stored_time = @import("stored_time.zig");
@@ -44,7 +45,7 @@ pub fn execute(
     if (stmt.if_exists) {
         const is_there = db.catalog.tableExists(stmt.table_name) catch |err|
             return Database.catalogError(err);
-        if (!is_there) return;
+        if (!is_there) return schema.tellMissing(db, "relation", stmt.table_name);
     }
     try db.current_txn.?.deferred.checkTable(db, stmt.table_name);
     const actions = try arena.allocator().dupe(ast.AlterTableAction, stmt.actions);
@@ -101,7 +102,8 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_identity => .others,
         },
         .validate_constraint, .alter_constraint, .row_security, .trigger, .owner => .others,
-        .rename_column, .rename_constraint, .rename_to => .others, // Alone in their statement.
+        // Alone in their statement.
+        .rename_column, .rename_constraint, .rename_to, .set_schema => .others,
     };
 }
 
@@ -152,6 +154,7 @@ fn alterTable(
         .drop_column => |*dropped| dropColumn(db, arena, table, dropped),
         .rename_column => |*names| renameColumn(db, arena, table, names),
         .rename_to => |name| renameTable(db, gpa, table, name),
+        .set_schema => |name| moveTable(db, arena, table, name),
         .alter_column => |*alter| alterColumn(db, arena, table, alter.col_name, alter.action),
         .row_security => |change| setRowSecurity(db, table.name, change),
         .trigger => |own| {
@@ -852,7 +855,8 @@ fn checkNoIdentity(
 ) EngineError!void {
     if (column.numbering.identity == null) return;
     const text = "column \"{s}\" of relation \"{s}\" is an identity column";
-    const err = db.refuse("42601", column.name, text, .{ column.name, table.name });
+    const args = .{ column.name, schema.ownName(table.name) };
+    const err = db.refuse("42601", column.name, text, args);
     if (action != .drop_default) return err;
     const hint = "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.";
     db.detail.suggest(hint, .{});
@@ -946,6 +950,44 @@ fn storeRenamedColumn(
     try db.catalog.replaceTable(table);
     try db.catalog.moveColumnEntries(table.name, old_name, table.name, new_name);
     for (table.columns) |*column| try db.catalog.storeColumnEntries(table.name, column);
+}
+
+/// SET SCHEMA. The indexes and the sequences of the columns go with the table.
+fn moveTable(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    new_name: []const u8,
+) EngineError!void {
+    if (std.mem.eql(u8, table.name, new_name)) return;
+    const gpa = arena.allocator();
+    if (try constraint_mod.isRelation(db, new_name)) return schema.isTaken(db, new_name);
+    if (try relation.readerOf(db, arena, table.name)) |view| {
+        const text = "the view \"{s}\" reads \"{s}\", drop it first";
+        return db.refuse("0A000", "", text, .{ view, table.name });
+    }
+    const indexes = try gpa.dupe(catalog.IndexInfo, table.indexes);
+    for (indexes) |*index| {
+        const own = schema.ownName(index.index_name);
+        const name = try schema.beside(gpa, new_name, own);
+        if (try constraint_mod.isRelation(db, name)) return schema.isTaken(db, name);
+        index.index_name = name;
+    }
+    // Two of them can be columns with old counters, which get a name first.
+    for (table.columns) |*column| {
+        if (column.flags.autoincrement) _ = try sequence.nameOf(db, gpa, table, column);
+    }
+    try renameTable(db, gpa, table, new_name);
+    var moved = try db.openTable(new_name);
+    defer moved.deinit(db.allocator);
+    for (table.indexes, indexes) |*old, *new| {
+        db.catalog.moveComment(old.index_name, new.index_name) catch |err|
+            return Database.catalogError(err);
+    }
+    var altered = moved;
+    altered.indexes = indexes;
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
+    try sequence.moveOf(db, gpa, new_name);
 }
 
 fn renameTable(

@@ -17,6 +17,7 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const planner = @import("planner.zig");
 const rewrite = @import("rewrite.zig");
+const schema = @import("schema.zig");
 const stability = @import("stability.zig");
 const stored_time = @import("stored_time.zig");
 const typing = @import("typing.zig");
@@ -87,7 +88,7 @@ fn checkNames(
 
 pub fn hasPrimaryKey(db: *Database, table: []const u8) EngineError {
     const text = "multiple primary keys for table \"{s}\" are not allowed";
-    return db.refuse("42P16", table, text, .{table});
+    return db.refuse("42P16", table, text, .{schema.ownName(table)});
 }
 
 pub fn checkKey(

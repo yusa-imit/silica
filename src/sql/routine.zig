@@ -14,6 +14,7 @@ const extension = @import("extension.zig");
 const Value = executor.Value;
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
+const schema = @import("schema.zig");
 const sql_function = @import("sql_function.zig");
 const stored_function = @import("stored_function.zig");
 const StoredFunction = stored_function.StoredFunction;
@@ -270,7 +271,7 @@ const Wanted = struct {
 
     fn sign(self: *const Wanted, arena: Allocator) Allocator.Error![]const u8 {
         const types = try self.typesOf(arena, self.kind == .procedure);
-        return plpgsql.signOf(arena, self.name, types);
+        return plpgsql.signOf(arena, schema.asked(self.name), types);
     }
 
     fn refuse(self: *const Wanted, db: *Database, arena: Allocator) EngineError {
@@ -280,7 +281,7 @@ const Wanted = struct {
             return db.refuse("42883", self.name, text, .{ kind, try self.sign(arena) });
         }
         const text = "could not find a {t} named \"{s}\"";
-        return db.refuse("42883", self.name, text, .{ kind, self.name });
+        return db.refuse("42883", self.name, text, .{ kind, schema.asked(self.name) });
     }
 };
 
@@ -318,7 +319,7 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
     if (is_there or stmt.if_exists) return;
     const err = EngineError.TableNotFound;
     const text = "{t} \"{s}\" does not exist";
-    return db.failAs("42883", err, stmt.name, text, .{ kind, stmt.name });
+    return db.failAs("42883", err, stmt.name, text, .{ kind, schema.asked(stmt.name) });
 }
 
 /// CALL. The result has a row if the procedure has parameters with OUT.
@@ -347,7 +348,8 @@ pub fn call(
 pub fn procedureCalled(db: *Database, name: []const u8) EngineError!*const StoredFunction {
     const function = db.catalog.getFunction(name) catch |err| switch (err) {
         error.TypeNotFound => {
-            return db.refuse("42883", name, "procedure {s} does not exist", .{name});
+            const own = schema.asked(name);
+            return db.refuse("42883", name, "procedure {s} does not exist", .{own});
         },
         else => return Database.catalogError(err),
     };
@@ -396,7 +398,8 @@ fn createTrigger(
     db.catalog.createTrigger(&settled) catch |err| switch (err) {
         error.TableAlreadyExists => {
             const text = "trigger \"{s}\" for relation \"{s}\" already exists";
-            return db.refuse("42710", stmt.name, text, .{ stmt.name, stmt.table_name });
+            const table = schema.ownName(stmt.table_name);
+            return db.refuse("42710", stmt.name, text, .{ stmt.name, table });
         },
         else => return Database.catalogError(err),
     };
@@ -429,7 +432,7 @@ fn find(
 fn noTrigger(db: *Database, name: []const u8, table: ?[]const u8) EngineError {
     const own = table orelse return db.noObject("42704", "trigger", name);
     const text = "trigger \"{s}\" for table \"{s}\" does not exist";
-    return db.refuse("42704", name, text, .{ name, own });
+    return db.refuse("42704", name, text, .{ name, schema.ownName(own) });
 }
 
 fn dropTrigger(
@@ -444,7 +447,8 @@ fn dropTrigger(
     const found = try find(db, arena, stmt.name, stmt.table_name) orelse {
         if (!stmt.if_exists) return noTrigger(db, stmt.name, stmt.table_name);
         const text = "trigger \"{s}\" for relation \"{s}\" does not exist, skipping";
-        return notice.tell(db, text, .{ stmt.name, stmt.table_name orelse "" });
+        const table = schema.ownName(stmt.table_name orelse "");
+        return notice.tell(db, text, .{ stmt.name, table });
     };
     db.catalog.dropTrigger(found) catch |err| return Database.catalogError(err);
 }

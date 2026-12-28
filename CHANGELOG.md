@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `idle_in_transaction_session_timeout` ends a connection that leaves its transaction open. `pg_sleep`.
 - **`pg_stat_activity`** has the sessions: who is connected, which query runs since when, and what it waits for.
   It was always empty.
+- **`CREATE SCHEMA`**, with `search_path`, `DROP SCHEMA ... CASCADE`, `ALTER TABLE ... SET SCHEMA` and what the system
+  tables say of schemas. There was only `public`, so the migrations of Drizzle, which begin with
+  `CREATE SCHEMA IF NOT EXISTS "drizzle"`, could not start. A view, a DEFAULT or a CHECK keeps the tables, types and
+  functions that it has found when it was made, whatever the path is later.
+- A client can give settings in `options`, such as `options=-c search_path=app`.
 - **`CREATE EXTENSION "uuid-ossp"` and `pgcrypto`**, with `uuid_generate_v4()`, `crypt`, `gen_salt`, `digest`, `hmac`,
   `encrypt` and the others. Passwords with DES and the PGP functions are missing. `pg_available_extensions`.
 - `convert_to`, `convert_from` and `convert`, for UTF-8 and Latin-1.
@@ -333,6 +338,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SMALLSERIAL` has 2 bytes.
 - In a group of servers, a SELECT asks the others once whether there is something newer. It asked two or three
   times, so one client gets 1.6 times as many answers now, and more where the servers are further apart.
+- **`SET search_path` has an effect.** It was taken for nothing. The files of `pg_dump` leave the path empty until
+  the end of the connection, so what comes after such a file has to write `public.users`.
+- `IF EXISTS` and `IF NOT EXISTS` tell with a notice that there was nothing to do, and CASCADE tells what it has
+  dropped, as in PostgreSQL.
 - **`DROP TABLE` of a table that a view reads is an error**, as in PostgreSQL, and so is DROP VIEW of a view that
   another one reads. The view was left behind, and failed when somebody read it. CASCADE drops it too.
 - **The number that an INSERT takes for a SERIAL column stays taken** if the statement fails or its transaction is

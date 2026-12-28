@@ -298,10 +298,10 @@ const Record = struct {
         named.indexes = self.indexes.items;
         try constraint_mod.giveNames(arena, null, &named, list.items.items);
         for (list.items.items) |*constraint| {
-            const key = try constraint_mod.indexOf(arena, columns, constraint) orelse continue;
+            const key = try constraint_mod.indexOf(arena, &named, constraint) orelse continue;
             for (self.indexes.items) |*index| {
                 if (index.index_name.len > 0 or !index.hasSameColumns(&key)) continue;
-                index.index_name = try self.gpa.dupe(u8, constraint.name);
+                index.index_name = try self.gpa.dupe(u8, key.index_name);
                 index.is_unique = true; // v1.0.x did not say so for a PRIMARY KEY.
                 break;
             }

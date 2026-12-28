@@ -12,7 +12,9 @@ const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const foreign_key = @import("foreign_key.zig");
 const index_rule = @import("index_rule.zig");
+const notice = @import("notice.zig");
 const routine = @import("routine.zig");
+const schema = @import("schema.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -34,7 +36,8 @@ pub fn kindOf(db: *Database, name: []const u8) EngineError!?Kind {
 fn checkKind(db: *Database, name: []const u8, wanted: Kind, found: Kind) EngineError!void {
     if (found == wanted) return;
     const article = if (wanted == .index) "an" else "a";
-    return db.refuse("42809", name, "\"{s}\" is not {s} {t}", .{ name, article, wanted });
+    const args = .{ schema.ownName(name), article, wanted };
+    return db.refuse("42809", name, "\"{s}\" is not {s} {t}", args);
 }
 
 /// The object that a statement other than DROP names.
@@ -49,7 +52,8 @@ pub fn checkRelation(db: *Database, name: []const u8) EngineError!void {
 
 fn notFound(db: *Database, name: []const u8) EngineError {
     if (system_catalog.has(name)) return isOfSystem(db, name);
-    return db.fail(EngineError.TableNotFound, name, "relation \"{s}\" does not exist", .{name});
+    const text = "relation \"{s}\" does not exist";
+    return db.fail(EngineError.TableNotFound, name, text, .{schema.asked(name)});
 }
 
 /// For a statement that would change a table of the system.
@@ -67,9 +71,13 @@ fn dropped(
 ) EngineError!?Kind {
     const found = try kindOf(db, name) orelse {
         if (system_catalog.has(name)) return isOfSystem(db, name);
-        if (if_exists) return null;
+        if (if_exists) {
+            try schema.tellMissing(db, @tagName(wanted), name);
+            return null;
+        }
+        try schema.checkThere(db, schema.split(name).schema);
         const text = "{t} \"{s}\" does not exist";
-        const args = .{ wanted, name };
+        const args = .{ wanted, schema.ownName(name) };
         return if (wanted == .index)
             db.fail(EngineError.IndexNotFound, name, text, args)
         else
@@ -108,6 +116,10 @@ pub fn drop(
     try going.addDependents();
     const reasons = going.reasons.items;
     if (reasons.len > 0 and !stmt.cascade) return going.refuse(kind, stmt);
+    for (reasons) |reason| {
+        const what = reason[0..std.mem.findLast(u8, reason, " depends on ").?];
+        try notice.tellCascade(db, what);
+    }
     try going.drop(stmt.cascade);
 }
 
@@ -177,7 +189,8 @@ const Going = struct {
         for (self.tables.items) |name| {
             for (try functionsOf(self.db, self.arena.allocator(), name)) |function| {
                 _ = try self.add(&self.functions, function);
-                try self.addReason("function {s}() depends on type {s}", .{ function, name });
+                const args = .{ schema.shown(function), schema.shown(name) };
+                try self.addReason("function {f}() depends on type {f}", args);
             }
         }
         for (self.tables.items) |name| try self.addReaders(all_views, .table, name);
@@ -196,8 +209,9 @@ const Going = struct {
         for (try foreign_key.namingOf(self.db, gpa, &table, null)) |other| {
             if (hasName(self.tables.items, other.table)) continue;
             try self.foreign_keys.append(gpa, other);
-            const text = "constraint {s} on table {s} depends on table {s}";
-            try self.addReason(text, .{ other.constraint, other.table, name });
+            const text = "constraint {s} on table {f} depends on table {f}";
+            const args = .{ other.constraint, schema.shown(other.table), schema.shown(name) };
+            try self.addReason(text, args);
         }
     }
 
@@ -211,7 +225,8 @@ const Going = struct {
         for (all_views) |*view| {
             if (!with_query.readsTable(view.query, name)) continue;
             if (!try self.add(&self.views, view.name)) continue;
-            try self.addReason("view {s} depends on {t} {s}", .{ view.name, kind, name });
+            const args = .{ schema.shown(view.name), kind, schema.shown(name) };
+            try self.addReason("view {f} depends on {t} {f}", args);
             try self.addReaders(all_views, .view, view.name);
         }
     }
@@ -221,7 +236,10 @@ const Going = struct {
         const name = stmt.names[0];
         const err = EngineError.DependentObjects;
         const refused = if (stmt.names.len == 1)
-            db.fail(err, name, "cannot drop {t} {s}" ++ others_depend ++ "it", .{ kind, name })
+            db.fail(err, name, "cannot drop {t} {f}" ++ others_depend ++ "it", .{
+                kind,
+                schema.shown(name),
+            })
         else
             db.fail(err, "", "cannot drop desired object(s)" ++ others_depend ++ "them", .{});
         try explain(db, self.arena.allocator(), self.reasons.items);
@@ -270,6 +288,18 @@ fn viewsOf(db: *Database, arena: *ast.AstArena) EngineError![]const View {
         try views.append(gpa, .{ .name = name, .query = query.? });
     }
     return views.items;
+}
+
+/// A view that reads the table or the view, or null if there is none.
+pub fn readerOf(
+    db: *Database,
+    arena: *ast.AstArena,
+    name: []const u8,
+) EngineError!?[]const u8 {
+    for (try viewsOf(db, arena)) |*view| {
+        if (with_query.readsTable(view.query, name)) return view.name;
+    }
+    return null;
 }
 
 pub const others_depend = " because other objects depend on ";
@@ -330,11 +360,11 @@ fn dropIndex(db: *Database, arena: Allocator, name: []const u8, cascade: bool) E
     const table = &found.table;
     defer table.deinit(db.allocator);
     const index = &table.indexes[found.place];
-    if (table.isOfConstraint(index)) {
+    if (table.constraintOf(index)) |constraint| {
         const text = "cannot drop index {s} because constraint {s} on table {s} requires it";
-        const err = db.refuse("2BP01", name, text, .{ name, name, table.name });
+        const err = db.refuse("2BP01", name, text, .{ name, constraint.name, table.name });
         const hint = "You can drop constraint {s} on table {s} instead.";
-        db.detail.suggest(hint, .{ name, table.name });
+        db.detail.suggest(hint, .{ constraint.name, table.name });
         return err;
     }
     var altered = table.*;
@@ -368,7 +398,8 @@ pub fn nameForIndex(
     return madeIndexName(db, arena, stmt.table, names.items);
 }
 
-/// The name that PostgreSQL makes for an index of these columns, such as `orders_day_idx`.
+/// The name that PostgreSQL makes for an index of these columns, such as `orders_day_idx`, with the
+/// schema of the table.
 pub fn madeIndexName(
     db: *Database,
     arena: Allocator,
@@ -378,7 +409,9 @@ pub fn madeIndexName(
     const middle = try std.mem.join(arena, "_", columns);
     var number: usize = 0;
     while (true) : (number += 1) {
-        const name = try constraint_mod.joinedName(arena, table, middle, "idx", number);
+        const own_table = schema.ownName(table);
+        const own = try constraint_mod.joinedName(arena, own_table, middle, "idx", number);
+        const name = try schema.beside(arena, table, own);
         if (try kindOf(db, name) == null) return name;
     }
 }
@@ -424,8 +457,11 @@ pub fn renameIndex(
     // The one in the statement can have other letters.
     const old_name = table.indexes[found.place].index_name;
     // A constraint has the name of its index.
-    if (table.isOfConstraint(&table.indexes[found.place])) {
-        const names: ast.NewName = .{ .old_name = old_name, .new_name = stmt.new_name };
+    if (table.constraintOf(&table.indexes[found.place])) |constraint| {
+        const names: ast.NewName = .{
+            .old_name = constraint.name,
+            .new_name = schema.ownName(stmt.new_name),
+        };
         return constraint_mod.rename(db, arena, table, &names);
     }
     if (try kindOf(db, stmt.new_name) != null) return db.tableExists(stmt.new_name);
@@ -447,9 +483,7 @@ pub fn checkOwned(db: *Database, stmt: *const ast.AlterOwnerStmt) EngineError!vo
         .view => .view,
         .index => .index,
         .sequence => .sequence,
-        .schema => return if (!std.mem.eql(u8, name, "public")) {
-            return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
-        },
+        .schema => return schema.checkThere(db, name),
         .function, .procedure, .routine => return routine.checkOwned(db, stmt),
         .type, .domain => {
             const is_there = switch (stmt.kind) {
@@ -473,9 +507,6 @@ pub fn comment(db: *Database, stmt: *const ast.CommentStmt) EngineError!void {
     const name = stmt.name;
     const text = stmt.text orelse "";
     const wanted: Kind = switch (stmt.kind) {
-        .schema => return if (!std.mem.eql(u8, name, "public")) {
-            return db.refuse("3F000", name, "schema \"{s}\" does not exist", .{name});
-        },
         .column => return commentOnColumn(db, name, stmt.column, text),
         .table => .table,
         .view => .view,

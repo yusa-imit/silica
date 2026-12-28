@@ -20,6 +20,7 @@ const EngineError = engine.EngineError;
 const ForeignKey = catalog.ForeignKey;
 const IndexInfo = catalog.IndexInfo;
 const StoredEntry = Database.RowScan.StoredEntry;
+const schema = @import("schema.zig");
 const table_index = @import("table_index.zig");
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
@@ -397,11 +398,12 @@ pub const Reference = struct {
         row: []const Value,
     ) EngineError {
         const text = "insert or update on table \"{s}\" violates foreign key constraint \"{s}\"";
-        const args = .{ self.child.name, self.name };
+        const args = .{ schema.ownName(self.child.name), self.name };
         const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
         const key = try keyText(gpa, self.child, self.key.columns, row);
         db.detail.about(.{ .table = self.child.name, .constraint = self.name });
-        db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, self.parent.name });
+        const parent = schema.ownName(self.parent.name);
+        db.detail.explain("Key {f} is not present in table \"{s}\".", .{ key, parent });
         return err;
     }
 
@@ -414,11 +416,11 @@ pub const Reference = struct {
     ) EngineError {
         const text = "update or delete on table \"{s}\" violates foreign key constraint \"{s}\" " ++
             "on table \"{s}\"";
-        const args = .{ self.parent.name, self.name, self.child.name };
+        const child = schema.ownName(self.child.name);
+        const args = .{ schema.ownName(self.parent.name), self.name, child };
         const err = db.fail(EngineError.ForeignKeyViolation, "", text, args);
         const key = try keyText(gpa, self.parent, self.key.parent_columns, row);
-        const child = self.child.name;
-        db.detail.about(.{ .table = child, .constraint = self.name });
+        db.detail.about(.{ .table = self.child.name, .constraint = self.name });
         db.detail.explain("Key {f} is still referenced from table \"{s}\".", .{ key, child });
         return err;
     }
@@ -865,9 +867,11 @@ pub fn checkTruncate(db: *Database, names: []const []const u8) EngineError!void 
             if (hasTable(names, child)) continue;
             const text = "cannot truncate a table referenced in a foreign key constraint";
             const err = db.failAs("0A000", EngineError.DependentObjects, name, text, .{});
-            db.detail.explain("Table \"{s}\" references \"{s}\".", .{ child, name });
+            const own_child = schema.ownName(child);
+            const explanation = "Table \"{s}\" references \"{s}\".";
+            db.detail.explain(explanation, .{ own_child, schema.ownName(name) });
             const hint = "Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.";
-            db.detail.suggest(hint, .{child});
+            db.detail.suggest(hint, .{own_child});
             return err;
         }
     }

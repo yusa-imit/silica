@@ -25,10 +25,12 @@ const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const inside = @import("inside.zig");
+const notice = @import("notice.zig");
 const EvalError = executor.EvalError;
 const Value = executor.Value;
 const Options = ast.SequenceOptions;
 const Owner = ast.SequenceOwner;
+const schema = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const Session = @import("sequence_session.zig").Session;
 const TableInfo = catalog_mod.TableInfo;
@@ -296,14 +298,16 @@ fn namedOf(
         Database.catalogError(error.InvalidSchemaData);
 }
 
-/// The name that PostgreSQL makes for the sequence of a column.
+/// The name that PostgreSQL makes for the sequence of a column, with the schema of the table.
 pub fn madeName(
     arena: Allocator,
     table: []const u8,
     column: []const u8,
     number: usize,
 ) Allocator.Error![]const u8 {
-    return constraint_mod.joinedName(arena, table, column, "seq", number);
+    const own_table = schema.ownName(table);
+    const name = try constraint_mod.joinedName(arena, own_table, column, "seq", number);
+    return schema.beside(arena, table, name);
 }
 
 fn freeName(
@@ -334,7 +338,8 @@ fn newId(db: *Database) u64 {
 /// There is none with the name.
 fn noSequence(db: *Database, name: []const u8) EngineError {
     if (try constraint_mod.isRelation(db, name)) {
-        return db.refuse("42809", name, "\"{s}\" is not a sequence", .{name});
+        const own = schema.ownName(name);
+        return db.refuse("42809", name, "\"{s}\" is not a sequence", .{own});
     }
     return db.noTable(name);
 }
@@ -478,7 +483,7 @@ pub fn create(
 ) EngineError!void {
     _ = arena;
     if (try constraint_mod.isRelation(db, stmt.name)) {
-        return if (!stmt.if_not_exists) db.tableExists(stmt.name);
+        return db.checkTaken(stmt.name, stmt.if_not_exists);
     }
     var sequence: Sequence = .{ .id = newId(db) };
     try apply(db, &sequence, &stmt.options, true);
@@ -509,6 +514,17 @@ pub fn alter(
     };
     switch (stmt.change) {
         .rename_to => |name| try rename(db, arena, &found, name),
+        .move_to => |name| {
+            if (found.sequence.owner) |owner| {
+                const why = "cannot move an owned sequence into another schema";
+                const err = db.refuse("0A000", "", why, .{});
+                const detail = "Sequence \"{s}\" is linked to table \"{s}\".";
+                const names = .{ schema.ownName(found.name), schema.ownName(owner.table) };
+                db.detail.explain(detail, names);
+                return err;
+            }
+            if (!std.mem.eql(u8, found.name, name)) try changeSchema(db, arena, &found, name);
+        },
         .options => |*options| {
             if (options.owner) |owner| {
                 try checkOwnerCanChange(db, arena, &found);
@@ -526,8 +542,28 @@ fn checkOwnerCanChange(db: *Database, arena: Allocator, found: *const Found) Eng
         if (user.kind != .identity) continue;
         const err = db.refuse("0A000", "", "cannot change ownership of identity sequence", .{});
         const detail = "Sequence \"{s}\" is linked to table \"{s}\".";
-        db.detail.explain(detail, .{ found.name, user.table });
+        db.detail.explain(detail, .{ schema.ownName(found.name), schema.ownName(user.table) });
         return err;
+    }
+}
+
+fn changeSchema(
+    db: *Database,
+    arena: Allocator,
+    found: *const Found,
+    new_name: []const u8,
+) EngineError!void {
+    if (try constraint_mod.isRelation(db, new_name)) return schema.isTaken(db, new_name);
+    try rename(db, arena, found, new_name);
+}
+
+/// The sequences that belong to a table get its schema.
+pub fn moveOf(db: *Database, arena: Allocator, table: []const u8) EngineError!void {
+    for (try list(db, arena)) |*found| {
+        const owner = found.sequence.owner orelse continue;
+        if (!std.mem.eql(u8, owner.table, table)) continue;
+        const name = try schema.beside(arena, table, schema.ownName(found.name));
+        if (!std.mem.eql(u8, name, found.name)) try changeSchema(db, arena, found, name);
     }
 }
 
@@ -565,9 +601,12 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropSequenceStmt) 
             try all.append(arena, found);
         } else if (try constraint_mod.isRelation(db, name)) {
             return noSequence(db, name);
-        } else if (!stmt.if_exists) {
+        } else if (stmt.if_exists) {
+            try schema.tellMissing(db, "sequence", name);
+        } else {
+            try schema.checkThere(db, schema.split(name).schema);
             const text = "sequence \"{s}\" does not exist";
-            return db.fail(EngineError.TableNotFound, name, text, .{name});
+            return db.fail(EngineError.TableNotFound, name, text, .{schema.ownName(name)});
         }
     }
     for (all.items) |*found| {
@@ -578,7 +617,7 @@ pub fn drop(db: *Database, arena: Allocator, stmt: *const ast.DropSequenceStmt) 
         if (users.len > 0) {
             const name = found.name;
             if (!stmt.cascade) return neededByDefault(db, "sequence", name, name, users);
-            for (users) |user| try dropDefault(db, user);
+            for (users) |user| try dropDefault(db, arena, user);
         }
         try remove(db, found.name, &found.sequence);
     }
@@ -646,7 +685,10 @@ fn neededByDefault(
 }
 
 /// The column goes on without the numbers.
-fn dropDefault(db: *Database, user: User) EngineError!void {
+fn dropDefault(db: *Database, arena: Allocator, user: User) EngineError!void {
+    const what = "default value for column {s} of table {f}";
+    const args = .{ user.column, schema.shown(user.table) };
+    try notice.tellCascade(db, try std.fmt.allocPrint(arena, what, args));
     const table = try db.openTable(user.table);
     defer table.deinit(db.allocator);
     const columns = try db.allocator.dupe(ColumnInfo, table.columns);
@@ -685,7 +727,7 @@ pub fn checkColumn(
     } else false;
     if (is_serial or has_default) {
         const text = "both default and identity specified for column \"{s}\" of table \"{s}\"";
-        return db.refuse("42601", name, text, .{ name, table });
+        return db.refuse("42601", name, text, .{ name, schema.ownName(table) });
     }
     const column: ColumnInfo = .fromAst(definition);
     if (!canCount(.ofColumn(&column))) return wrongType(db, name);
@@ -776,7 +818,7 @@ pub fn dropOf(
                     owner.table;
                 return neededByDefault(db, kind, what, found.name, others.items);
             }
-            for (others.items) |user| try dropDefault(db, user);
+            for (others.items) |user| try dropDefault(db, arena, user);
         }
         try remove(db, found.name, &found.sequence);
     }
@@ -824,7 +866,7 @@ pub fn addIdentity(
     identity: *const ast.IdentityColumn,
 ) EngineError!catalog_mod.Numbering {
     if (!canCount(.ofColumn(column))) return wrongType(db, column.name);
-    const names = .{ column.name, table.name };
+    const names = .{ column.name, schema.ownName(table.name) };
     if (!column.flags.not_null) {
         const text = "column \"{s}\" of relation \"{s}\" must be declared NOT NULL before " ++
             "identity can be added";
@@ -847,7 +889,7 @@ pub fn addIdentity(
 
 pub fn notIdentity(db: *Database, table: []const u8, column: []const u8) EngineError {
     const text = "column \"{s}\" of relation \"{s}\" is not an identity column";
-    return db.refuse("55000", column, text, .{ column, table });
+    return db.refuse("55000", column, text, .{ column, schema.ownName(table) });
 }
 
 /// `SET GENERATED`, `SET` with options and `RESTART`. These two also work for a SERIAL column.
@@ -1117,13 +1159,10 @@ fn set(db: *Database, found: *Found, number: i64, is_called: bool) EngineError!i
 fn findNamed(db: *Database, arena: Allocator, text: []const u8) EngineError!Found {
     const name = try sequence_text.parseName(arena, text) orelse
         return db.refuse("42602", "", "invalid name syntax", .{});
-    if (name.isInPublic()) {
-        if (try find(db, arena, name.own)) |found| return found;
-        if (try constraint_mod.isRelation(db, name.own)) {
-            return db.refuse("42809", "", "\"{s}\" is not a sequence", .{name.own});
-        }
-    }
-    return db.refuse("42P01", "", "relation \"{f}\" does not exist", .{name});
+    const full = try schema.findRelation(db, arena, &name) orelse
+        return db.refuse("42P01", "", "relation \"{f}\" does not exist", .{name});
+    if (try find(db, arena, full)) |found| return found;
+    return db.refuse("42809", "", "\"{s}\" is not a sequence", .{name.own});
 }
 
 /// The sequence that goes with a column, as a text for `nextval`, or NULL.
@@ -1136,12 +1175,9 @@ fn serialSequence(
 ) EngineError!Value {
     const name = try sequence_text.parseName(arena, table_text) orelse
         return db.refuse("42602", "", "invalid name syntax", .{});
-    const found = if (name.isInPublic()) db.catalog.getTable(name.own) catch |err| switch (err) {
-        error.TableNotFound => null,
-        else => return Database.catalogError(err),
-    } else null;
-    const table = found orelse
+    const table_name = try schema.findRelation(db, arena, &name) orelse
         return db.refuse("42P01", "", "relation \"{f}\" does not exist", .{name});
+    const table = try db.openTable(table_name);
     defer table.deinit(db.allocator);
     const column = for (table.columns) |*column| {
         if (std.mem.eql(u8, column.name, column_name)) break column;
@@ -1154,7 +1190,5 @@ fn serialSequence(
             std.ascii.eqlIgnoreCase(owner.column, column.name);
         if (is_owner) break other.name;
     } else return .null_value;
-    return .{ .text = try std.fmt.allocPrint(gpa, "public.{s}", .{
-        try sequence_text.quoted(arena, sequence),
-    }) };
+    return .{ .text = try std.fmt.allocPrint(gpa, "{f}", .{schema.split(sequence)}) };
 }

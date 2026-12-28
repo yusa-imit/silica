@@ -20,6 +20,7 @@ const Check = domain_mod.Check;
 const Domain = domain_mod.Domain;
 const enum_type = @import("enum_type.zig");
 const Expr = ast.Expr;
+const schema = @import("schema.zig");
 const stored_row = @import("stored_row.zig");
 const stored_time = @import("stored_time.zig");
 const table_rules = @import("table_rules.zig");
@@ -242,7 +243,7 @@ fn newCheck(
     const name = constraint.name orelse while (true) : (number += 1) {
         const name = try constraint_mod.joinedName(
             arena.allocator(),
-            domain.name,
+            schema.ownName(domain.name),
             "",
             "check",
             number,
@@ -254,12 +255,12 @@ fn newCheck(
 
 fn nameTaken(db: *Database, domain: *const Domain, name: []const u8) EngineError {
     const text = "constraint \"{s}\" for domain \"{s}\" already exists";
-    return db.refuse("42710", name, text, .{ name, domain.name });
+    return db.refuse("42710", name, text, .{ name, schema.ownName(domain.name) });
 }
 
 fn noCheck(db: *Database, domain: *const Domain, name: []const u8) EngineError {
     const text = "constraint \"{s}\" of domain \"{s}\" does not exist";
-    return db.refuse("42704", name, text, .{ name, domain.name });
+    return db.refuse("42704", name, text, .{ name, schema.ownName(domain.name) });
 }
 
 // ── ALTER DOMAIN ──
@@ -274,6 +275,10 @@ pub fn alter(
     var new = domain.*;
     switch (stmt.action) {
         .rename => |name| return enum_type.rename(db, arena, domain.name, name),
+        .move_to => |name| {
+            if (std.mem.eql(u8, domain.name, name)) return;
+            return enum_type.rename(db, arena, domain.name, name);
+        },
         .set_default => |given| {
             if (given) |default| try checkDefault(db, arena, domain, default.expr);
             new.default_sql = if (given) |default| default.sql else "";
@@ -390,7 +395,7 @@ fn checkColumn(
         if (!try isBroken(db, arena.allocator(), expr, value)) continue;
         const text = "column \"{s}\" of table \"{s}\" contains values that violate the new " ++
             "constraint";
-        const args = .{ name, table.name };
+        const args = .{ name, schema.ownName(table.name) };
         const err = db.fail(EngineError.CheckConstraintViolation, "", text, args);
         db.detail.about(.{ .table = table.name, .column = name });
         return err;

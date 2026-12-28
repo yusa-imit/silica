@@ -14,6 +14,7 @@ const constraint_mod = @import("constraint.zig");
 const enumeration_mod = @import("enumeration.zig");
 const StackDepth = @import("stack_depth.zig").StackDepth;
 const stats_mod = @import("stats.zig");
+const schema_mod = @import("schema.zig");
 const sequence_text = @import("sequence_text.zig");
 const system_views = @import("system_views.zig");
 const table_record = @import("table_record.zig");
@@ -527,7 +528,7 @@ pub fn tableFromAst(
     try constraint_mod.giveNames(arena, others, &table, constraints);
     var indexes: std.ArrayList(IndexInfo) = .empty;
     for (constraints) |*constraint| {
-        const index = try constraint_mod.indexOf(arena, columns, constraint) orelse continue;
+        const index = try constraint_mod.indexOf(arena, &table, constraint) orelse continue;
         try indexes.append(arena, index);
         if (constraint.rule != .primary_key) continue;
         for (0..index.columnCount()) |i| columns[index.columnAt(i)].flags.not_null = true;
@@ -578,8 +579,26 @@ pub const TableInfo = struct {
 
     /// Whether the index belongs to a PRIMARY KEY or a UNIQUE, and not to a CREATE INDEX.
     pub fn isOfConstraint(self: *const TableInfo, index: *const IndexInfo) bool {
-        const constraint = self.findConstraint(index.index_name) orelse return false;
-        return constraint.keyColumns() != null;
+        return self.constraintOf(index) != null;
+    }
+
+    /// The PRIMARY KEY or the UNIQUE that an index belongs to.
+    pub fn constraintOf(self: *const TableInfo, index: *const IndexInfo) ?*const Constraint {
+        for (self.constraints) |*constraint| {
+            if (constraint.keyColumns() == null) continue;
+            if (self.isNamedLike(index, constraint.name)) return constraint;
+        }
+        return null;
+    }
+
+    /// The index of a constraint has the same name. In the catalog, that of the index has the
+    /// schema too.
+    pub fn isNamedLike(
+        self: *const TableInfo,
+        index: *const IndexInfo,
+        constraint: []const u8,
+    ) bool {
+        return schema_mod.isBeside(index.index_name, self.name, constraint);
     }
 
     /// Free all heap-allocated memory owned by this TableInfo.
@@ -655,6 +674,8 @@ pub const Catalog = struct {
     pages: *Pages,
     /// Opaque pointer to SubqueryEvaluator vtable (set by Database after construction).
     subquery_evaluator: ?*anyopaque = null,
+    /// Where names without a schema are. Set by `Database`.
+    path: schema_mod.Path = .{},
     /// What the functions and triggers that are running have taken of the stack.
     stack_depth: StackDepth = .{},
     /// The ID of the current transaction, or 0 if there is none or it has changed nothing. Set by
@@ -876,6 +897,13 @@ pub const Catalog = struct {
         try parser.restoreNames(self);
     }
 
+    /// As `restoreNames`, for a text that is no definition in the catalog, whose names without a
+    /// schema are in `search_path`.
+    pub fn useSessionNames(self: *Catalog, parser: *Parser) !void {
+        parser.path = self.path;
+        return self.restoreNames(parser);
+    }
+
     pub fn foldsNames(self: *Catalog) !bool {
         const page = try self.pages.view(pages_mod.info_page_id);
         defer self.pages.release(page);
@@ -1051,6 +1079,7 @@ pub const Catalog = struct {
             trigger = 'r',
             policy = 'p',
             extension = 'e',
+            schema = 's',
         };
 
         /// Where the text stands among the comments. No name has a zero byte.
@@ -1095,6 +1124,26 @@ pub const Catalog = struct {
         const text = try self.descriptionOf(self.allocator, from) orelse return;
         defer self.allocator.free(text);
         try self.describe(to, text);
+    }
+
+    // ── Schemas ──
+
+    /// `public` is there from the start, so it has an entry only after DROP SCHEMA.
+    pub fn schemaExists(self: *Catalog, name: []const u8) !bool {
+        const is_public = std.mem.eql(u8, name, schema_mod.public);
+        const entry = try self.getEntry(self.allocator, .schema, name) orelse return is_public;
+        self.allocator.free(entry);
+        return !is_public;
+    }
+
+    pub fn createSchema(self: *Catalog, name: []const u8) !void {
+        if (std.mem.eql(u8, name, schema_mod.public)) return self.removeEntry(.schema, name);
+        return self.setEntry(.schema, name, "made");
+    }
+
+    pub fn dropSchema(self: *Catalog, name: []const u8) !void {
+        if (!std.mem.eql(u8, name, schema_mod.public)) return self.removeEntry(.schema, name);
+        return self.setEntry(.schema, name, "dropped");
     }
 
     // ── Entries of any kind ──
@@ -1265,6 +1314,7 @@ pub const Catalog = struct {
 
     /// What the catalog has entries for, in the order in which a dump has to write them.
     pub const EntryKind = enum {
+        schema,
         extension,
         type,
         domain,
@@ -1290,6 +1340,7 @@ pub const Catalog = struct {
         /// What the key has before the name. The names of tables stand alone.
         fn prefix(kind: EntryKind) []const u8 {
             return switch (kind) {
+                .schema => "schema:",
                 .extension => "extension:",
                 .type => "type:",
                 .domain => "domain:",
@@ -1332,9 +1383,11 @@ pub const Catalog = struct {
     pub fn listEntries(self: *Catalog, arena: Allocator, kind: EntryKind) ![]const Entry {
         var cursor = Cursor.init(arena, &self.tree);
         defer cursor.deinit();
-        try cursor.seekFirst();
+        try cursor.seek(kind.prefix());
         var entries: std.ArrayList(Entry) = .empty;
         while (try cursor.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key, kind.prefix())) break;
+            // The names of tables have no prefix.
             if (EntryKind.ofKey(entry.key) != kind) continue;
             const name = entry.key[kind.prefix().len..];
             try entries.append(arena, .{ .name = name, .value = entry.value });
@@ -1911,11 +1964,12 @@ pub const Catalog = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         var functions: std.StringArrayHashMapUnmanaged(void) = .empty;
+        const schemas = try self.listEntries(arena.allocator(), .schema);
         var next: usize = 0;
         var text = sql;
         while (true) : (next += 1) {
             if (sequence_text.mayChangeSequences(text)) effects.changes_sequences = true;
-            try sequence_text.addCalls(arena.allocator(), text, &functions);
+            try sequence_text.addCalls(arena.allocator(), text, schemas, &functions);
             while (next < functions.count()) : (next += 1) {
                 const function = self.getFunction(functions.keys()[next]) catch |err| switch (err) {
                     CatalogError.TypeNotFound => continue,

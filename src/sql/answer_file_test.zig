@@ -171,3 +171,23 @@ test "times without a zone beside those with one" {
 test "settings in functions" {
     try expectAnswers("plpgsql_setting");
 }
+
+test "things in schemas" {
+    try expectAnswers("schema_object");
+}
+
+test "the search path" {
+    try expectAnswers("schema_path");
+}
+
+test "definitions that were made with another search path" {
+    try expectAnswers("schema_body");
+}
+
+test "things that move into another schema" {
+    try expectAnswers("schema_move");
+}
+
+test "functions and the search path" {
+    try expectAnswers("schema_function");
+}

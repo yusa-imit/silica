@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 
 const rewrite = @import("rewrite.zig");
 const ast = @import("ast.zig");
+const Catalog = @import("catalog.zig").Catalog;
+const schema_mod = @import("schema.zig");
 const tokenizer_mod = @import("tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const Token = tokenizer_mod.Token;
@@ -14,10 +16,6 @@ pub const Name = struct {
     /// Null if the text has none.
     schema: ?[]const u8,
     own: []const u8,
-
-    pub fn isInPublic(self: *const Name) bool {
-        return std.mem.eql(u8, self.schema orelse return true, "public");
-    }
 
     /// As it is in a message.
     pub fn format(self: Name, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -60,11 +58,14 @@ fn parsePart(arena: Allocator, rest: *[]const u8) Allocator.Error!?[]const u8 {
     return if (end > 0) try std.ascii.allocLowerString(arena, text[0..end]) else null;
 }
 
-/// A name for the text of a function, with quotes if it needs some.
-pub fn quoted(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
-    if (tokenizer_mod.isPlainName(name)) return name;
+/// The name of a sequence for the text of a function, with quotes if it needs some. `full` is the
+/// name in the catalog.
+pub fn quoted(arena: Allocator, full: []const u8) Allocator.Error![]const u8 {
+    if (tokenizer_mod.isPlainName(full)) return full;
+    const name = schema_mod.split(full);
+    if (!name.isIn(schema_mod.public)) return std.fmt.allocPrint(arena, "{f}", .{name});
     return std.fmt.allocPrint(arena, "\"{s}\"", .{
-        try std.mem.replaceOwned(u8, arena, name, "\"", "\"\""),
+        try std.mem.replaceOwned(u8, arena, name.own, "\"", "\"\""),
     });
 }
 
@@ -125,10 +126,13 @@ pub fn takesName(function: []const u8) bool {
     return false;
 }
 
-/// Adds the functions that a text calls. Some of them can be other words before a parenthesis.
+/// Adds the functions that a text can call. Some of them can be other words before a parenthesis.
+/// Which schema a function is in depends on the path of the call, so there is one for each.
 pub fn addCalls(
     arena: Allocator,
     sql: []const u8,
+    /// Those besides `public`.
+    schemas: []const Catalog.Entry,
     functions: *std.StringArrayHashMapUnmanaged(void),
 ) Allocator.Error!void {
     var tokenizer: Tokenizer = .init(sql);
@@ -143,6 +147,10 @@ pub fn addCalls(
         else
             try std.ascii.allocLowerString(arena, word);
         try functions.put(arena, name, {});
+        for (schemas) |schema| {
+            const full = try std.mem.concat(arena, u8, &.{ schema.name, ".", name });
+            try functions.put(arena, full, {});
+        }
     }
 }
 
@@ -171,11 +179,19 @@ const Places = struct {
     fn isName(self: *const Places, token: Token, sequence: []const u8) bool {
         var buffer: [512]u8 = undefined;
         var room: std.heap.FixedBufferAllocator = .init(&buffer);
-        const literal = token.lexeme(self.tokenizer.source);
         // A name that is too long for the room is none.
-        const text = tokenizer_mod.unquoteString(room.allocator(), literal) catch return false;
-        const name = (parseName(room.allocator(), text) catch return false) orelse return false;
-        return name.isInPublic() and std.mem.eql(u8, name.own, sequence);
+        const name = self.nameAt(room.allocator(), token) catch return false;
+        return std.mem.eql(u8, name orelse return false, sequence);
+    }
+
+    /// The name in the catalog of what a text names. Null if the text is no name.
+    fn nameAt(self: *const Places, arena: Allocator, token: Token) !?[]const u8 {
+        const literal = token.lexeme(self.tokenizer.source);
+        const text = try tokenizer_mod.unquoteString(arena, literal);
+        const name = try parseName(arena, text) orelse return null;
+        const schema = name.schema orelse schema_mod.public;
+        if (std.mem.findScalar(u8, schema, '.') != null) return null;
+        return try schema_mod.join(arena, schema, name.own);
     }
 };
 
@@ -206,4 +222,27 @@ pub fn renamed(
     }
     try text.appendSlice(arena, sql[end..]);
     return text.items;
+}
+
+/// The expression as PostgreSQL shows it, with `::regclass` behind the names. `context` writes a
+/// name of the catalog.
+pub fn shown(arena: Allocator, sql: []const u8, context: anytype) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var places: Places = .{ .tokenizer = .init(sql) };
+    var end: usize = 0;
+    while (places.next()) |token| {
+        const full = try places.nameAt(arena, token) orelse continue;
+        var name: std.Io.Writer.Allocating = .init(arena);
+        context.writeName(&name.writer, full) catch return error.OutOfMemory;
+        const literal = try std.mem.replaceOwned(u8, arena, name.written(), "'", "''");
+        text.writer.print("{s}'{s}'", .{ sql[end..token.start], literal }) catch
+            return error.OutOfMemory;
+        end = token.start + token.len;
+        var ahead = places.tokenizer;
+        if (ahead.next().type == .type_cast) continue;
+        text.writer.writeAll("::regclass") catch return error.OutOfMemory;
+    }
+    if (end == 0) return sql;
+    text.writer.writeAll(sql[end..]) catch return error.OutOfMemory;
+    return text.written();
 }

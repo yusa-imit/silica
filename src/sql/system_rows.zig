@@ -172,7 +172,7 @@ const Rows = struct {
             .table => try self.addTableClass(relation),
             .index => |index| try self.add(.pg_class, .{
                 .oid = relation.number,
-                .relname = relation.name,
+                .relname = relation.own,
                 .relnamespace = relation.schema,
                 .relowner = system_catalog.owner,
                 .relam = methodNumber(index.info),
@@ -185,7 +185,7 @@ const Rows = struct {
             }),
             .view => |view| try self.add(.pg_class, .{
                 .oid = relation.number,
-                .relname = relation.name,
+                .relname = relation.own,
                 .relnamespace = relation.schema,
                 .reltype = relation.row_type,
                 .relowner = system_catalog.owner,
@@ -205,7 +205,7 @@ const Rows = struct {
             }),
             .sequence => try self.add(.pg_class, .{
                 .oid = relation.number,
-                .relname = relation.name,
+                .relname = relation.own,
                 .relnamespace = relation.schema,
                 .relowner = system_catalog.owner,
                 .relkind = "S",
@@ -217,7 +217,7 @@ const Rows = struct {
             }),
             .system_view => |view| try self.add(.pg_class, .{
                 .oid = relation.number,
-                .relname = relation.name,
+                .relname = relation.own,
                 .relnamespace = relation.schema,
                 .relowner = system_catalog.owner,
                 .relkind = "v",
@@ -228,7 +228,7 @@ const Rows = struct {
             }),
             .system => |table| try self.add(.pg_class, .{
                 .oid = relation.number,
-                .relname = relation.name,
+                .relname = relation.own,
                 .relnamespace = relation.schema,
                 .relowner = system_catalog.owner,
                 .relam = heap,
@@ -254,7 +254,7 @@ const Rows = struct {
         } else table.children.len > 0;
         try self.add(.pg_class, .{
             .oid = relation.number,
-            .relname = relation.name,
+            .relname = relation.own,
             .relnamespace = relation.schema,
             .reltype = relation.row_type,
             .relowner = system_catalog.owner,
@@ -424,7 +424,7 @@ const Rows = struct {
                 option.* = @as(u32, @intFromBool(order.is_descending)) |
                     @as(u32, @intFromBool(order.has_nulls_first)) << 1;
             }
-            const constraint = table.findConstraint(index.index_name);
+            const constraint = table.constraintOf(index);
             const is_deferrable = if (constraint) |found| found.flags.is_deferrable else false;
             try self.add(.pg_index, .{
                 .indexrelid = relation.number,
@@ -481,7 +481,7 @@ const Rows = struct {
             for (own.kind.domain.checks) |*check| try self.add(.pg_constraint, .{
                 .oid = try domainCheckNumber(self.snapshot, own.name, check.name),
                 .conname = check.name,
-                .connamespace = Schema.public,
+                .connamespace = own.schema,
                 .contype = "c",
                 .convalidated = !check.is_not_valid,
                 .contypid = own.number,
@@ -509,11 +509,14 @@ const Rows = struct {
         const flags = constraint.flags;
         switch (constraint.rule) {
             .primary_key, .unique => |names| {
-                const index = snapshot.findRelation(constraint.name);
+                const index = for (table.indexes) |*index| {
+                    if (!table.isNamedLike(index, constraint.name)) continue;
+                    break snapshot.findRelation(index.index_name);
+                } else null;
                 try self.add(.pg_constraint, .{
                     .oid = number,
                     .conname = constraint.name,
-                    .connamespace = Schema.public,
+                    .connamespace = relation.schema,
                     .contype = if (constraint.rule == .primary_key) "p" else "u",
                     .condeferrable = flags.is_deferrable,
                     .condeferred = flags.is_deferred,
@@ -528,7 +531,7 @@ const Rows = struct {
             .check => |sql| try self.add(.pg_constraint, .{
                 .oid = number,
                 .conname = constraint.name,
-                .connamespace = Schema.public,
+                .connamespace = relation.schema,
                 .contype = "c",
                 .convalidated = !flags.is_not_valid,
                 .conrelid = relation.number,
@@ -543,7 +546,7 @@ const Rows = struct {
                 try self.add(.pg_constraint, .{
                     .oid = number,
                     .conname = constraint.name,
-                    .connamespace = Schema.public,
+                    .connamespace = relation.schema,
                     .contype = "f",
                     .condeferrable = flags.is_deferrable,
                     .condeferred = flags.is_deferred,
@@ -644,7 +647,7 @@ const Rows = struct {
                 });
             },
             .index => |index| {
-                if (!index.table.isOfConstraint(index.info)) continue;
+                const constraint = index.table.constraintOf(index.info) orelse continue;
                 try self.add(.pg_depend, .{
                     .classid = class_table,
                     .objid = relation.number,
@@ -652,7 +655,7 @@ const Rows = struct {
                     .refobjid = try constraintNumber(
                         self.snapshot,
                         index.table.name,
-                        index.info.index_name,
+                        constraint.name,
                     ),
                     .deptype = "i",
                 });
@@ -695,11 +698,17 @@ const Rows = struct {
         for (&extension_mod.all) |*extension| {
             if (!try extension_mod.isThere(&self.snapshot.catalog, extension)) continue;
             const schema: Schema = if (extension.is_given) .pg_catalog else .public;
+            const name = extension.name;
+            const entry = try self.snapshot.catalog.getEntry(self.arena, .extension, name);
+            const own = if (entry) |found|
+                self.snapshot.findSchema(extension_mod.schemaIn(found))
+            else
+                null;
             try self.add(.pg_extension, .{
                 .oid = try self.numberOfExtension(extension),
                 .extname = extension.name,
                 .extowner = system_catalog.owner,
-                .extnamespace = schema,
+                .extnamespace = own orelse @backingInt(schema),
                 .extrelocatable = !extension.is_given,
                 .extversion = extension.version,
             });
@@ -724,6 +733,7 @@ const Rows = struct {
             .domain_check => .{ .pg_constraint, try domainCheckNumber(snapshot, owner, name) },
             .trigger => .{ .pg_trigger, try snapshot.numberFor("trigger", owner, name) },
             .policy => .{ .pg_policy, try snapshot.numberFor("policy", owner, name) },
+            .schema => .{ .pg_namespace, snapshot.findSchema(name) orelse return null },
             .extension => .{
                 .pg_extension,
                 try self.numberOfExtension(extension_mod.find(name) orelse return null),
@@ -778,7 +788,8 @@ const Rows = struct {
         for (&system_types.types) |*each| {
             if (each.array == 0) continue;
             const name = try std.mem.concat(self.arena, u8, &.{ "_", each.name });
-            try self.addArrayType(each.array, name, .pg_catalog, each.number);
+            const schema = @backingInt(Schema.pg_catalog);
+            try self.addArrayType(each.array, name, schema, each.number);
         }
         for (self.snapshot.types.values()) |*own| try self.addOwnType(own);
     }
@@ -789,8 +800,8 @@ const Rows = struct {
         const functions = system_text.ownFunctionNumber(if (is_row) "record" else "enum");
         try self.add(.pg_type, .{
             .oid = own.number,
-            .typname = own.name,
-            .typnamespace = Schema.public,
+            .typname = own.own,
+            .typnamespace = own.schema,
             .typowner = system_catalog.owner,
             .typlen = @as(i32, if (is_row) -1 else 4),
             .typbyval = !is_row,
@@ -808,8 +819,8 @@ const Rows = struct {
             .typstorage = if (is_row) "x" else "p",
             .typtypmod = -1,
         });
-        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.name });
-        try self.addArrayType(own.array, name, .public, own.number);
+        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
+        try self.addArrayType(own.array, name, own.schema, own.number);
     }
 
     fn addDomain(self: *Rows, own: *const system_catalog.OwnType, domain: *const Domain) !void {
@@ -831,8 +842,8 @@ const Rows = struct {
         };
         try self.add(.pg_type, .{
             .oid = own.number,
-            .typname = own.name,
-            .typnamespace = Schema.public,
+            .typname = own.own,
+            .typnamespace = own.schema,
             .typowner = system_catalog.owner,
             .typlen = shape.size,
             .typbyval = shape.is_by_value,
@@ -855,15 +866,15 @@ const Rows = struct {
             .typdefaultbin = default,
             .typdefault = default,
         });
-        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.name });
-        try self.addArrayType(own.array, name, .public, own.number);
+        const name = try std.mem.concat(self.arena, u8, &.{ "_", own.own });
+        try self.addArrayType(own.array, name, own.schema, own.number);
     }
 
     fn addArrayType(
         self: *Rows,
         number: u32,
         name: []const u8,
-        schema: Schema,
+        schema: u32,
         element: u32,
     ) !void {
         const functions = system_text.ownFunctionNumber("array");
@@ -955,8 +966,8 @@ const Rows = struct {
         const has_rows = info.result.is_set;
         try self.add(.pg_proc, .{
             .oid = function.number,
-            .proname = info.name,
-            .pronamespace = Schema.public,
+            .proname = function.own,
+            .pronamespace = function.schema,
             .proowner = system_catalog.owner,
             .prolang = @as(u32, if (info.language == .plpgsql) plpgsql_language else sql_language),
             .procost = 100.0,
@@ -1116,9 +1127,10 @@ const Rows = struct {
     // ── What is the same in every database ──
 
     fn addSchemas(self: *Rows) !void {
-        for (std.enums.values(Schema)) |schema| try self.add(.pg_namespace, .{
-            .oid = schema,
-            .nspname = @tagName(schema),
+        const schemas = &self.snapshot.schemas;
+        for (schemas.keys(), schemas.values()) |number, name| try self.add(.pg_namespace, .{
+            .oid = number,
+            .nspname = name,
             .nspowner = system_catalog.owner,
         });
     }
@@ -1373,9 +1385,9 @@ const Shape = struct {
     /// The one of the values of a type, which can be a domain.
     fn ofValues(snapshot: *const Snapshot, target: cast.Target) Shape {
         const number = snapshot.typeNumber(target.withoutDomain());
-        // An array of a type that somebody has made is like any other array.
+        // An array of a type that somebody has made is like an array of numbers.
         const is_array = target.column_type == .array and system_types.find(number) == null;
-        return .of(if (is_array) system_types.text_array else number);
+        return .of(if (is_array) system_types.integer_array else number);
     }
 
     fn of(type_number: u32) Shape {
