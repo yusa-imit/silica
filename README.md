@@ -46,8 +46,7 @@ runs random statements in Silica and in PostgreSQL 16, and one different answer 
 - **One writer at a time.** Reading never waits. But while a transaction that has changed something is
   open, the changes of all others wait up to five seconds and then fail.
 - **No recovery to a point in time**, and no way to send the changes of one database to another one.
-- **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table. A
-  GIN index has room for a few dozen different elements, and an INSERT after that fails.
+- **Indexes do not help `<`, `>`, BETWEEN, ORDER BY or joins.** They read the whole table.
 - **SQL that is an error**: `AT TIME ZONE` and sessions in another time zone than UTC, temporary
   tables, schemas, materialized views, columns with the type of a domain, a `DEFERRABLE`
   UNIQUE, PREPARE and LISTEN.

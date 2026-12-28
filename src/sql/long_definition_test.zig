@@ -1,5 +1,5 @@
-//! What is too long for 16 bits: names and expressions for the catalog, and the elements of a GIN
-//! index, are errors, and ANALYZE cuts values. All of them ended the server.
+//! What is too long for 16 bits: names and expressions for the catalog are errors, a GIN index has
+//! a hash of the element, and ANALYZE cuts values. All of them ended the server.
 
 const std = @import("std");
 const allocator = std.testing.allocator;
@@ -66,7 +66,7 @@ test "ANALYZE of texts that are longer than an article" {
     for (stats.histogram_buckets) |bucket| try std.testing.expect(bucket.upper.len <= 1024);
 }
 
-test "elements that are too long for a GIN index" {
+test "elements of a GIN index that are longer than a page" {
     var session: Session = try .init(&.{
         "CREATE TABLE t (a TEXT[], j JSONB)",
         "CREATE INDEX by_a ON t USING gin (a)",
@@ -74,10 +74,11 @@ test "elements that are too long for a GIN index" {
         "INSERT INTO t VALUES (ARRAY['x'], '{\"x\": 1}')",
     });
     defer session.deinit();
-    for ([_][]const u8{
-        "INSERT INTO t SELECT ARRAY[repeat('x', 70000)]",
-        "INSERT INTO t (j) SELECT to_jsonb(repeat('x', 70000))",
-    }) |sql| try session.expectError(error.StorageError, sql);
+    try session.run("INSERT INTO t SELECT ARRAY[repeat('x', 70000)]");
+    try session.run("INSERT INTO t (j) SELECT to_jsonb(repeat('x', 70000))");
+    try session.expect("SELECT count(*) FROM t WHERE a @> ARRAY[repeat('x', 70000)]", "1");
+    try session.expect("SELECT count(*) FROM t WHERE a @> ARRAY[repeat('x', 69999)]", "0");
+    try session.expect("SELECT count(*) FROM t WHERE j @> to_jsonb(repeat('x', 70000))", "1");
     try session.expect("SELECT * FROM t WHERE a @> ARRAY['x']", "{x}|{\"x\": 1}");
     try session.expect("SELECT a FROM t WHERE j @> '{\"x\": 1}'", "{x}");
 }

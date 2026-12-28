@@ -6,7 +6,9 @@ const allocator = std.testing.allocator;
 
 const answer_test = @import("answer_test.zig");
 const Session = answer_test.Session;
+const btree = @import("../storage/btree.zig");
 const index_check = @import("index_check.zig");
+const page_header_size = @import("../storage/page.zig").PAGE_HEADER_SIZE;
 
 test "a unique index has only the rows that meet its condition" {
     var session = try Session.init(&.{
@@ -433,4 +435,114 @@ test "the rules of a table that names itself in them follow its new name" {
     try session.expect("SELECT c FROM u UNION ALL SELECT c FROM v", "4;8");
     try session.expectError(error.CheckConstraintViolation, "INSERT INTO u VALUES (0, 2)");
     try session.expectError(error.CheckConstraintViolation, "INSERT INTO v VALUES (3, 2)");
+}
+
+test "a GIN index finds elements that are equal but look different" {
+    var session: Session = try .init(&.{
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n NUMERIC[], d DOUBLE PRECISION[], m mood[], " ++
+            "i INTERVAL[])",
+        "CREATE INDEX by_n ON t USING gin (n)",
+        "CREATE INDEX by_d ON t USING gin (d)",
+        "CREATE INDEX by_m ON t USING gin (m)",
+        "CREATE INDEX by_i ON t USING gin (i)",
+        "INSERT INTO t VALUES (1, '{1.0,2.50}', '{0}', '{ok,NULL}', '{24:00:00}'), " ++
+            "(2, '{1,2.5}', '{-0}', '{ok,sad}', '{1 day}')",
+    });
+    defer session.deinit();
+    for ([_][3][]const u8{
+        .{ "n @> '{1.00}'", "2", "by_n" },
+        .{ "d @> '{0}'", "2", "by_d" },
+        .{ "m @> '{ok}'", "2", "by_m" },
+        .{ "m @> '{ok,sad}'", "1", "by_m" },
+        .{ "m @> '{NULL}'", "0", "by_m" },
+        .{ "i @> '{1 day}'", "2", "by_i" },
+    }) |case| {
+        errdefer std.log.err("{s}", .{case[0]});
+        var buffer: [100]u8 = undefined;
+        const count = "SELECT count(*) FROM t WHERE {s}";
+        try session.expect(try std.fmt.bufPrint(&buffer, count, .{case[0]}), case[1]);
+        const rows = "SELECT id FROM t WHERE {s}";
+        const used = try usedIndex(&session, try std.fmt.bufPrint(&buffer, rows, .{case[0]}));
+        defer allocator.free(used.?);
+        try std.testing.expectEqualStrings(case[2], used.?);
+    }
+    _ = try index_check.expectIndexesMatchTable(&session.db, "t");
+}
+
+test "a GIN index has room for all elements" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER[], j JSONB, w TEXT)",
+        "CREATE INDEX by_a ON t USING gin (a)",
+        "CREATE INDEX by_j ON t USING gin (j)",
+        "CREATE INDEX by_w ON t USING gin (to_tsvector('english', w))",
+        "INSERT INTO t SELECT i, ARRAY[i, i % 7, i % 100], " ++
+            "jsonb_build_object('id', i, 'k' || i % 50, i % 3), 'word' || i || ' and' || i % 9 " ++
+            "FROM generate_series(1, 2000) i",
+    });
+    defer session.deinit();
+    for ([_][3][]const u8{
+        .{ "a @> ARRAY[1500]", "1", "by_a" },
+        .{ "a @> ARRAY[99, 5]", "3", "by_a" },
+        .{ "j @> '{\"k7\": 1}'", "14", "by_j" },
+        .{ "j @> '{\"id\": 77}' AND id > 5", "1", "by_j" },
+        .{ "to_tsvector('english', w) @@ to_tsquery('english', 'word77')", "1", "by_w" },
+        .{ "to_tsvector('english', w) @@ to_tsquery('english', 'and3 & word30')", "1", "by_w" },
+    }) |case| {
+        errdefer std.log.err("{s}", .{case[0]});
+        var buffer: [200]u8 = undefined;
+        const query = "SELECT count(*) FROM t WHERE {s}";
+        try session.expect(try std.fmt.bufPrint(&buffer, query, .{case[0]}), case[1]);
+        const rows = "SELECT id FROM t WHERE {s}";
+        const used = try usedIndex(&session, try std.fmt.bufPrint(&buffer, rows, .{case[0]}));
+        defer allocator.free(used.?);
+        try std.testing.expectEqualStrings(case[2], used.?);
+    }
+    try session.run("UPDATE t SET a = a || 5000 WHERE id % 2 = 0");
+    try session.run("DELETE FROM t WHERE id % 3 = 0");
+    try session.expect("SELECT count(*) FROM t WHERE a @> ARRAY[5000]", "667");
+    _ = try index_check.expectIndexesMatchTable(&session.db, "t");
+}
+
+test "a GIN index of Silica 2.0 is built again with the first change of its table" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER[])",
+        "CREATE INDEX i ON t USING gin (a)",
+        "INSERT INTO t VALUES (1, '{1,2}'), (2, '{2,3}'), (3, NULL)",
+    });
+    defer session.deinit();
+    const root = root: {
+        const table = try session.db.catalog.getTable("t");
+        defer table.deinit(allocator);
+        break :root table.findIndex("a").?.root_page_id;
+    };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "INSERT INTO t VALUES (4, '{3}')", "2;4" },
+        .{ "UPDATE t SET a = '{1,3}' WHERE id = 1", "1;2;4" },
+        .{ "DELETE FROM t WHERE id = 2", "1;4" },
+        .{ "REINDEX INDEX i", "1;4" },
+    }) |change| {
+        try makeOld(&session, root);
+        const query = "SELECT * FROM t WHERE a @> ARRAY[3]";
+        try std.testing.expectEqual(null, try usedIndex(&session, query));
+        try session.run(change[0]);
+        try session.expect("SELECT id FROM t WHERE a @> ARRAY[3] ORDER BY id", change[1]);
+        allocator.free((try usedIndex(&session, query)).?);
+        _ = try index_check.expectIndexesMatchTable(&session.db, "t");
+    }
+}
+
+/// Give an index the form of Silica 2.0, with one element.
+fn makeOld(session: *Session, root_page_id: u32) !void {
+    const pages = session.db.pages;
+    try session.db.beginWriting();
+    {
+        const root = try pages.edit(root_page_id);
+        defer pages.releaseEdit(root);
+        btree.initLeafPage(root.data, pages.page_size, root_page_id);
+        const list = root.data[page_header_size..];
+        std.mem.writeInt(u16, list[0..2], 1, .little);
+        std.mem.writeInt(u32, list[6..10], 1, .little);
+    }
+    try session.db.commitTransaction();
 }

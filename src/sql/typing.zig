@@ -1563,13 +1563,21 @@ const Typing = struct {
             },
             .json_extract_text, .json_path_extract_text => return plain(.text),
             .json_delete_path => return plain(.jsonb),
-            .json_contains,
-            .json_contained_by,
-            .json_key_exists,
-            .json_any_key_exists,
-            .json_all_keys_exist,
-            .ts_match,
-            => return plain(.boolean),
+            .json_contains, .json_contained_by => {
+                try checkComparable(a, b);
+                try self.give(left, b);
+                try self.give(right, a);
+                return plain(.boolean);
+            },
+            .json_key_exists => {
+                self.giveParameter(right, plain(.text));
+                return plain(.boolean);
+            },
+            .json_any_key_exists, .json_all_keys_exist => {
+                self.giveParameter(right, arrayOf(plain(.text)));
+                return plain(.boolean);
+            },
+            .ts_match => return plain(.boolean),
         }
     }
 
