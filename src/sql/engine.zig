@@ -41,7 +41,7 @@ const cascade = @import("cascade.zig");
 const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
-const csv = @import("csv.zig");
+const copy_mod = @import("copy.zig");
 const deferred_mod = @import("deferred.zig");
 const Domain = @import("domain.zig").Domain;
 const domain_type = @import("domain_type.zig");
@@ -1195,6 +1195,8 @@ pub const Database = struct {
     system_snapshot: ?*Snapshot = null,
     index_rules: index_rule.Rules,
     domain_checks: domain_type.Checks,
+    /// The rows for the COPY FROM STDIN that is about to run.
+    copied: ?*const copy_mod.Piece = null,
     /// See `typing.Source`. The statement owns the text.
     wrong_label: ?typing.WrongLabel = null,
     /// Currently active transaction (null = auto-commit mode).
@@ -2227,18 +2229,18 @@ pub const Database = struct {
         scope.lease = null;
     }
 
+    fn checkNotReadOnly(self: *Database) EngineError!void {
+        const txn = self.current_txn;
+        const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
+        if (is_read_only or !self.takesChanges()) return EngineError.ReadOnlyTransaction;
+    }
+
     /// Gives a statement its pages, before it looks at the schema.
     fn startStatement(self: *Database, scope: *Scope, access: Access) EngineError!void {
         self.applySettings();
         // Outside of a transaction, the locks would be gone with the statement.
         scope.access = if (access.onlyLocks() and self.current_txn == null) .read else access;
-        if (scope.access != .none) {
-            const txn = self.current_txn;
-            const is_read_only = if (txn) |current| current.is_read_only else self.is_read_only;
-            if (scope.access != .read and (is_read_only or !self.takesChanges())) {
-                return EngineError.ReadOnlyTransaction;
-            }
-        }
+        if (scope.access != .none and scope.access != .read) try self.checkNotReadOnly();
         switch (scope.access) {
             .none => return,
             .read => if (!self.pages.is_writing) return self.startReading(scope),
@@ -5605,152 +5607,106 @@ pub const Database = struct {
         return rows;
     }
 
-    // ── COPY statement execution ────────────────────
+    // ── COPY ──
 
     fn executeCopy(
         self: *Database,
         stmt: *const ast_mod.CopyStmt,
-        arena: Allocator,
+        arena: *AstArena,
     ) EngineError!QueryResult {
         const guard: Uncancelable = .begin(self.io);
         defer guard.end();
-        const count = switch (stmt.direction) {
-            .from => try self.copyFrom(arena, stmt),
-            .to => try self.copyTo(arena, stmt),
+        const needs_client = "COPY with STDIN or STDOUT needs a client that has the data";
+        const count = if (stmt.path) |path| switch (stmt.direction) {
+            .from => try copy_mod.readFile(self, arena, stmt, path),
+            .to => try copy_mod.writeFile(self, arena, stmt, path),
+        } else count: {
+            if (stmt.direction == .to) return self.refuse("0A000", "", needs_client, .{});
+            const piece = self.copied orelse return self.refuse("0A000", "", needs_client, .{});
+            self.copied = null; // It is not for the statements of a trigger.
+            try copy_mod.write(self, arena, stmt, piece.*);
+            break :count piece.load.count;
         };
         return .{ .rows_affected = count, .message = "COPY" };
     }
 
-    fn copyFrom(self: *Database, arena: Allocator, stmt: *const ast_mod.CopyStmt) EngineError!u64 {
-        const limit: std.Io.Limit = .limited(100 * 1024 * 1024);
-        const cwd = std.Io.Dir.cwd();
-        const text = cwd.readFileAlloc(self.io, stmt.path, self.allocator, limit) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else EngineError.ExecutionError;
-        defer self.allocator.free(text);
-        const table = stmt.source.table;
-        const columns = if (table.columns.len > 0)
-            table.columns
-        else
-            try self.copiedColumns(arena, table.name);
-
-        return self.copyRecords(stmt, columns, text);
-    }
-
-    fn copyRecords(
+    /// Finds out what `sql` moves, a COPY with STDIN or STDOUT, without running it. `arena` owns
+    /// the result.
+    pub fn prepareCopy(
         self: *Database,
-        stmt: *const ast_mod.CopyStmt,
-        columns: []const []const u8,
-        text: []const u8,
-    ) EngineError!u64 {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        arena: *AstArena,
+        sql: []const u8,
+    ) EngineError!copy_mod.Prepared {
+        self.exec_mutex.lockUncancelable(self.io);
+        defer self.exec_mutex.unlock(self.io);
+        var scope = self.enter(sql);
+        defer self.leave(&scope);
+        var parser = Parser.init(arena.allocator(), sql, arena) catch
+            return EngineError.OutOfMemory;
+        const stmt = try arena.create(ast_mod.Stmt, try self.parseText(&parser));
+        if (stmt.* != .copy or stmt.copy.path != null) {
+            return self.refuse("42601", "", "the statement is no COPY with STDIN or STDOUT", .{});
+        }
+        try self.startStatement(&scope, .read);
+        // The client should not send all data for nothing.
+        if (stmt.copy.direction == .from) try self.checkNotReadOnly();
+        const query = try copy_mod.queryOf(self, arena.allocator(), &stmt.copy);
+        const columns = try self.checkCopyQuery(arena, query);
+        try copy_mod.checkForced(self, &stmt.copy, columns);
+        return .{ .stmt = &stmt.copy, .query = query, .columns = columns };
+    }
+
+    /// Returns the columns of the query of a COPY.
+    pub fn checkCopyQuery(
+        self: *Database,
+        arena: *AstArena,
+        query: copy_mod.Query,
+    ) EngineError![]const typing.Column {
+        const statement = self.statement;
+        errdefer self.detail.moveBy(query.start);
+        var parser = Parser.init(arena.allocator(), query.sql, arena) catch
+            return EngineError.OutOfMemory;
+        try self.restoreNames(&parser);
+        const stmt = try self.parseText(&parser);
+        defer self.statement = statement;
+        try self.checkStatement(stmt);
+        const description = try self.describeStatement(arena, stmt, &.{});
+        return description.columns orelse
+            self.refuse("0A000", "", "the query of COPY has to give rows", .{});
+    }
+
+    /// Runs a COPY ... FROM STDIN with the data that `reader` gives. Returns how many rows are new.
+    pub fn copyFrom(self: *Database, sql: []const u8, reader: *Io.Reader) EngineError!u64 {
+        var upload: copy_mod.Upload = undefined;
+        try upload.open(self, sql);
+        defer upload.close();
+        try upload.prepared.checkText(self);
+        var buffer: [16 * 1024]u8 = undefined;
+        while (true) {
+            const count = reader.readSliceShort(&buffer) catch return EngineError.ExecutionError;
+            try upload.give(buffer[0..count]);
+            if (count < buffer.len) return upload.finish(&.{});
+        }
+    }
+
+    /// Runs a COPY ... TO STDOUT and writes its lines to `out`. Returns how many rows there are.
+    pub fn copyTo(self: *Database, sql: []const u8, out: *Io.Writer) EngineError!u64 {
+        var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const gpa = arena.allocator();
-        var reader: csv.Reader = .init(text, csvFormat(&stmt.options));
-        if (stmt.options.header) _ = try reader.next(gpa);
-        var count: u64 = 0;
-        while (try reader.next(gpa)) |record| : (count += 1) {
-            if (record.len != columns.len) return EngineError.InvalidCsv;
-            const sql = try csv.insertStatement(gpa, stmt.source.table.name, columns, record);
-            var result = try self.execSQLUnlocked(sql);
-            result.close(self.allocator);
-            _ = arena.reset(.retain_capacity);
+        const prepared = try self.prepareCopy(&arena, sql);
+        try prepared.checkText(self);
+        if (prepared.stmt.direction == .from) {
+            return self.refuse("42601", "", "the statement is no COPY ... TO STDOUT", .{});
         }
-        return count;
-    }
-
-    fn csvFormat(options: *const ast_mod.CopyOptions) csv.Format {
-        assert(options.delimiter.len == 1);
-        return .{ .delimiter = options.delimiter, .null_text = options.null_text };
-    }
-
-    /// The columns of a table that COPY reads and writes. Generated columns have no value to read.
-    fn copiedColumns(self: *Database, arena: Allocator, name: []const u8) EngineError![][]const u8 {
-        const table = try self.openTable(name);
-        defer table.deinit(self.allocator);
-        var names: std.ArrayList([]const u8) = .empty;
-        for (table.columns) |column| {
-            if (column.flags.is_generated) continue;
-            try names.append(arena, try arena.dupe(u8, column.name));
-        }
-        if (names.items.len == 0) {
-            const text = "COPY has nothing to do for \"{s}\", which has only generated columns";
-            return self.refuse("0A000", name, text, .{name});
-        }
-        return names.items;
-    }
-
-    fn copyTo(self: *Database, arena: Allocator, stmt: *const ast_mod.CopyStmt) EngineError!u64 {
-        const sql = switch (stmt.source) {
-            .query => |query| query.sql,
-            .table => |table| try self.copiedTableSql(arena, table.name, table.columns),
-        };
-        var result = try self.execSQLUnlocked(sql);
+        errdefer self.detail.moveBy(prepared.query.start);
+        var result = try self.execSQL(prepared.query.sql);
         defer result.close(self.allocator);
-        const rows = &(result.rows orelse return EngineError.ExecutionError);
-
-        const file = std.Io.Dir.cwd().createFile(self.io, stmt.path, .{}) catch
-            return EngineError.ExecutionError;
-        defer file.close(self.io);
-        var buffer: [4096]u8 = undefined;
-        var file_writer = file.writer(self.io, &buffer);
-        const count = try self.writeRecords(&file_writer.interface, &stmt.options, rows);
-        file_writer.interface.flush() catch return EngineError.ExecutionError;
-        return count;
+        return copy_mod.writeRows(self, arena.allocator(), prepared.stmt, &result, out);
     }
 
-    fn copiedTableSql(
-        self: *Database,
-        arena: Allocator,
-        name: []const u8,
-        listed: []const []const u8,
-    ) EngineError![]const u8 {
-        const is_view = system_catalog.has(name) or
-            self.catalog.viewExists(name) catch |err| return catalogError(err);
-        if (is_view and listed.len == 0) {
-            return std.fmt.allocPrint(arena, "SELECT * FROM \"{s}\"", .{name});
-        }
-        const columns = if (listed.len > 0) listed else try self.copiedColumns(arena, name);
-        const names = try std.mem.join(arena, "\", \"", columns);
-        return std.fmt.allocPrint(arena, "SELECT \"{s}\" FROM \"{s}\"", .{ names, name });
-    }
-
-    fn writeRecords(
-        self: *Database,
-        out: *std.Io.Writer,
-        options: *const ast_mod.CopyOptions,
-        rows: *executor_mod.RowIterator,
-    ) EngineError!u64 {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        const gpa = arena.allocator();
-        const names = try rows.columns(self.allocator);
-        defer self.allocator.free(names);
-        var format = csvFormat(options);
-        format.has_one_column = names.len == 1;
-        if (options.header) {
-            for (names, 0..) |name, i| {
-                if (i > 0) out.writeAll(format.delimiter) catch return EngineError.ExecutionError;
-                csv.writeField(out, format, name) catch return EngineError.ExecutionError;
-            }
-            out.writeByte('\n') catch return EngineError.ExecutionError;
-        }
-        var count: u64 = 0;
-        while (rows.next() catch |err| return rowError(err)) |next_row| : (count += 1) {
-            var row = next_row;
-            defer row.deinit();
-            _ = arena.reset(.retain_capacity);
-            for (row.values, 0..) |value, i| {
-                if (i > 0) out.writeAll(format.delimiter) catch return EngineError.ExecutionError;
-                const text: ?[]const u8 = switch (value) {
-                    .null_value => null,
-                    .boolean => |boolean| if (boolean) "t" else "f",
-                    else => try cast.format(gpa, value),
-                };
-                csv.writeField(out, format, text) catch return EngineError.ExecutionError;
-            }
-            out.writeByte('\n') catch return EngineError.ExecutionError;
-        }
-        return count;
+    pub fn isView(self: *Database, name: []const u8) EngineError!bool {
+        if (system_catalog.has(name)) return true;
+        return self.catalog.viewExists(name) catch |err| return catalogError(err);
     }
 
     // ── DDL execution ────────────────────────
@@ -6072,7 +6028,7 @@ pub const Database = struct {
     /// Unlocked implementation of execSQL. Callers already holding exec_mutex
     /// (trigger firing, COPY FROM/TO row re-insertion) must call this directly —
     /// exec_mutex is not reentrant.
-    fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
+    pub fn execSQLUnlocked(self: *Database, sql: []const u8) EngineError!QueryResult {
         // A query can turn out to take numbers from a sequence only when its views are read.
         {
             var scope = self.enter(sql);
@@ -6869,7 +6825,7 @@ pub const Database = struct {
                 return .{ .message = plan_str, ._arena = arena };
             },
             .copy => |c| {
-                return self.executeCopy(&c, infra_alloc.allocator());
+                return self.executeCopy(&c, arena.?);
             },
             .create_sequence, .alter_sequence, .drop_sequence => {
                 try self.checkWriteAllowed();

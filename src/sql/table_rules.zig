@@ -192,13 +192,24 @@ pub fn checkCondition(
     table: *const TableInfo,
     sql: []const u8,
 ) EngineError!void {
+    return checkRowCondition(db, arena, table, sql, "a CHECK");
+}
+
+/// `what` it is, for the message of an error.
+pub fn checkRowCondition(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    sql: []const u8,
+    comptime what: []const u8,
+) EngineError!void {
     const expr = try rowExpr(db, arena, table, sql);
     const found = typing.typeIn(arena, db.typeSource(), expr, table) catch |err|
         return db.typingError(err);
     const column_type = found.column_type;
     // Only its value tells the type of `NULL`, and of some functions.
     if (column_type == .boolean or column_type == .untyped) return;
-    const text = "a CHECK must be type boolean, not type {t}";
+    const text = what ++ " must be type boolean, not type {t}";
     return db.fail(EngineError.TypeMismatch, "", text, .{column_type});
 }
 
@@ -227,8 +238,8 @@ fn rowExpr(
     const expr = try db.storedExpr(arena, table, &.{}, sql);
     for (std.enums.values(OtherRows.Reader)) |reader| {
         if (!rewrite.any(OtherRows{ .reader = reader }, *const Expr, expr)) continue;
-        const text = "a CHECK, a generated column, an index and USING read one row, so they " ++
-            "have no {s}";
+        const text = "a CHECK, a generated column, an index, USING and the WHERE of COPY read " ++
+            "one row, so they have no {s}";
         return db.refuse(reader.sqlstate(), "", text, .{reader.name()});
     }
     var analyzer: Analyzer = .init(db.allocator, db.schemaProvider());

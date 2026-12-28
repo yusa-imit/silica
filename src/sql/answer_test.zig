@@ -1406,19 +1406,6 @@ test "COPY reads a CSV of PostgreSQL and writes the same" {
     try session.expect("SELECT count(*) FROM some", "2");
 }
 
-test "COPY refuses options that it does not have" {
-    var session = try Session.init(&.{"CREATE TABLE t (a INTEGER)"});
-    defer session.deinit();
-    const options = [_][]const u8{
-        "FORMAT text", "FORMAT binary", "DELIMITER 'ab'", "DELIMITER ''", "DELIMITER '\"'",
-        "NULL 'a,b'",  "HEADER match",  "FORCE_QUOTE *",  "QUOTE '#'",    "",
-    };
-    inline for (options) |option| {
-        try session.expectError(error.ParseError, "COPY t TO '/nowhere/t.csv' (" ++ option ++ ")");
-    }
-    try session.expectError(error.ParseError, "COPY (SELECT 1) FROM '/nowhere/t.csv'");
-}
-
 test "each aggregate of a query has a value of its own" {
     var session = try Session.init(&.{
         "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, n NUMERIC, t " ++

@@ -15,6 +15,8 @@ pub const Failure = struct {
     detail: []const u8 = "",
     /// What the user can do about it. Empty if nothing comes to mind.
     hint: []const u8 = "",
+    /// Where it happened, if that is not a place in the statement. Empty otherwise.
+    context: []const u8 = "",
     /// What of the database the statement would have broken, for programs.
     object: Object = .{},
 };
@@ -38,6 +40,7 @@ pub const Detail = struct {
     /// The other texts of the failure. They are in `room`, because a `Detail` can be copied.
     explanation: Part = .{},
     hint: Part = .{},
+    context: Part = .{},
     table: Part = .{},
     column: Part = .{},
     constraint: Part = .{},
@@ -65,6 +68,7 @@ pub const Detail = struct {
         self.position = position;
         self.explanation = .{};
         self.hint = .{};
+        self.context = .{};
         self.table = .{};
         self.column = .{};
         self.constraint = .{};
@@ -91,6 +95,18 @@ pub const Detail = struct {
         self.hint = self.keep(format, args);
     }
 
+    /// The place of the mistake is one in a part of the statement, which begins at `start`. Make it
+    /// one in the statement. If `start` is null, the part does not come from there.
+    pub fn moveBy(self: *Detail, start: ?usize) void {
+        const position = self.position orelse return;
+        self.position = if (start) |first| first + position else null;
+    }
+
+    /// Say where it happened.
+    pub fn place(self: *Detail, comptime format: []const u8, args: anytype) void {
+        self.context = self.keep(format, args);
+    }
+
     /// Empty if there is no room for all of it.
     fn keep(self: *Detail, comptime format: []const u8, args: anytype) Part {
         const start = self.room_len;
@@ -112,6 +128,7 @@ pub const Detail = struct {
             .position = self.position,
             .detail = self.textOf(self.explanation),
             .hint = self.textOf(self.hint),
+            .context = self.textOf(self.context),
             .object = .{
                 .table = self.textOf(self.table),
                 .column = self.textOf(self.column),

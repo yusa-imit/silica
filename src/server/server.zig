@@ -337,6 +337,7 @@ pub const Server = struct {
 
     /// Send all buffered response bytes and empty the buffer.
     fn flushResponse(self: *Self, stream: net.Stream, response: *Io.Writer.Allocating) !void {
+        if (response.written().len == 0) return;
         var writer = stream.writer(self.io, &.{});
         writer.interface.writeAll(response.written()) catch return writer.err.?;
         response.clearRetainingCapacity();
@@ -525,9 +526,9 @@ pub const Server = struct {
                 try conn.handleMessage(msg.msg_type, msg.payload, &write_buf.writer);
             if (!goes_on) return;
             // The client waits for an answer only after these. Many small packets would make it
-            // wait for the network after each one.
+            // wait for the network after each one. The data of a COPY has an answer if it is wrong.
             const is_waited_for = switch (msg.msg_type) {
-                'Q', 'S', 'H' => true,
+                'Q', 'S', 'H', 'c', 'd', 'f' => true,
                 else => write_buf.written().len >= response_size_max,
             };
             if (is_waited_for) try self.flushResponse(stream, &write_buf);

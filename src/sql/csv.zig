@@ -8,13 +8,18 @@ const Writer = std.Io.Writer;
 
 pub const Error = error{
     OutOfMemory,
-    /// A quote has no end, or the ends of the lines are not all the same.
+    /// A quote has no end, or the ends of the lines are not all the same. `Reader.why` tells.
     InvalidCsv,
+    /// The text ends inside a record, and it is not the last one.
+    NeedsMore,
 };
 
 pub const Format = struct {
     delimiter: []const u8 = ",",
     null_text: []const u8 = "",
+    quote: u8 = '"',
+    /// Stands before a quote in quotes, and before itself.
+    escape: u8 = '"',
     /// In a file with one column, PostgreSQL takes a line `\.` for the end.
     has_one_column: bool = false,
 };
@@ -22,13 +27,31 @@ pub const Format = struct {
 pub const Reader = struct {
     text: []const u8,
     format: Format,
+    /// Whether nothing comes behind `text`.
+    is_last: bool = true,
+    /// For each field: whether the text for NULL is NULL in quotes too.
+    force_null: []const bool = &.{},
+    /// For each field: whether it is never NULL without them.
+    force_not_null: []const bool = &.{},
     position: usize = 0,
     line_end: ?LineEnd = null,
     /// The line where the last record began. The first line is 1.
     line: u32 = 0,
     lines_ended: u32 = 0,
+    why: []const u8 = "",
 
-    const LineEnd = enum { lf, crlf, cr };
+    pub const LineEnd = enum {
+        lf,
+        crlf,
+        cr,
+
+        /// Whether the first byte that is wrong is a newline, if lines have ended with `self`
+        /// before, and now comes `other`.
+        pub fn isNewline(self: LineEnd, other: LineEnd) bool {
+            assert(self != other);
+            return other == .lf or self == .cr;
+        }
+    };
 
     pub fn init(text: []const u8, format: Format) Reader {
         assert(format.delimiter.len > 0);
@@ -36,12 +59,34 @@ pub const Reader = struct {
     }
 
     /// The fields of the next record, or null at the end. A field that is null is NULL.
+    ///
+    /// After `NeedsMore`, the record can be read again with the rest behind it: `text` from
+    /// `position` on has its beginning.
     pub fn next(self: *Reader, arena: Allocator) Error!?[]const ?[]const u8 {
         if (self.position == self.text.len) return null;
+        const before = self.*;
+        const record = self.readRecord(arena) catch |err| {
+            if (err == error.InvalidCsv and self.position == self.text.len and !self.is_last) {
+                self.* = before;
+                return error.NeedsMore;
+            }
+            return err;
+        };
+        // More of the record, or the other half of the line's end, can come.
+        if (!self.is_last and self.position == self.text.len and
+            self.text[self.position - 1] != '\n')
+        {
+            self.* = before;
+            return error.NeedsMore;
+        }
+        return record;
+    }
+
+    fn readRecord(self: *Reader, arena: Allocator) Error![]const ?[]const u8 {
         self.line = self.lines_ended + 1;
         var fields: std.ArrayList(?[]const u8) = .empty;
         while (true) {
-            const field = try self.readField(arena);
+            const field = try self.readField(arena, fields.items.len);
             try fields.append(arena, field.text);
             if (field.is_last) return fields.items;
         }
@@ -49,17 +94,17 @@ pub const Reader = struct {
 
     const Field = struct { text: ?[]const u8, is_last: bool };
 
-    fn readField(self: *Reader, arena: Allocator) Error!Field {
+    fn readField(self: *Reader, arena: Allocator, place: usize) Error!Field {
         var field: std.ArrayList(u8) = .empty;
         var has_quotes = false;
-        const stops = [_]u8{ self.format.delimiter[0], '"', '\n', '\r' };
+        const stops = [_]u8{ self.format.delimiter[0], self.format.quote, '\n', '\r' };
         const is_last = while (self.position < self.text.len) {
             const rest = self.text[self.position..];
             if (std.mem.startsWith(u8, rest, self.format.delimiter)) {
                 self.position += self.format.delimiter.len;
                 break false;
             }
-            if (rest[0] == '"') {
+            if (rest[0] == self.format.quote) {
                 has_quotes = true;
                 try self.readQuoted(arena, &field);
                 continue;
@@ -72,23 +117,38 @@ pub const Reader = struct {
             try field.appendSlice(arena, rest[0..length]);
             self.position += length;
         } else true;
-        const is_null = !has_quotes and std.mem.eql(u8, field.items, self.format.null_text);
+        const can_be_null = if (has_quotes)
+            place < self.force_null.len and self.force_null[place]
+        else
+            place >= self.force_not_null.len or !self.force_not_null[place];
+        const is_null = can_be_null and std.mem.eql(u8, field.items, self.format.null_text);
         return .{ .text = if (is_null) null else field.items, .is_last = is_last };
     }
 
     fn readQuoted(self: *Reader, arena: Allocator, field: *std.ArrayList(u8)) Error!void {
-        assert(self.text[self.position] == '"');
+        const quote = self.format.quote;
+        const escape = self.format.escape;
+        assert(self.text[self.position] == quote);
         self.position += 1;
-        while (std.mem.findScalarPos(u8, self.text, self.position, '"')) |quote| {
-            const part = self.text[self.position..quote];
+        const stops = [_]u8{ quote, escape };
+        while (std.mem.findAnyPos(u8, self.text, self.position, &stops)) |stop| {
+            const part = self.text[self.position..stop];
             try field.appendSlice(arena, part);
             self.lines_ended += @intCast(std.mem.countScalar(u8, part, '\n'));
-            self.position = quote + 1;
-            const is_doubled = std.mem.startsWith(u8, self.text[self.position..], "\"");
-            if (!is_doubled) return;
-            try field.append(arena, '"');
-            self.position += 1;
+            self.position = stop + 1;
+            const next_byte = if (stop + 1 < self.text.len) self.text[stop + 1] else null;
+            const is_escaped = self.text[stop] == escape and
+                (next_byte == quote or next_byte == escape);
+            if (is_escaped) {
+                try field.append(arena, next_byte.?);
+                self.position += 1;
+                continue;
+            }
+            if (self.text[stop] == quote) return;
+            try field.append(arena, self.text[stop]); // An escape that stands before nothing.
         }
+        self.position = self.text.len;
+        self.why = "unterminated CSV quoted field";
         return error.InvalidCsv;
     }
 
@@ -101,7 +161,14 @@ pub const Reader = struct {
         else
             .cr;
         // One that is different is a character of a value that has lost its quotes.
-        if (line_end != self.line_end orelse line_end) return error.InvalidCsv;
+        if (self.line_end) |known| if (known != line_end) {
+            const is_newline = known.isNewline(line_end);
+            self.why = if (is_newline)
+                "unquoted newline found in data"
+            else
+                "unquoted carriage return found in data";
+            return error.InvalidCsv;
+        };
         self.line_end = line_end;
         self.position += if (line_end == .crlf) 2 else 1;
         self.lines_ended += 1;
@@ -111,19 +178,28 @@ pub const Reader = struct {
 /// Write a field, in quotes if it needs them. Null stands for NULL.
 pub fn writeField(out: *Writer, format: Format, field: ?[]const u8) Writer.Error!void {
     const text = field orelse return out.writeAll(format.null_text);
+    const marks = [_]u8{ format.quote, '\n', '\r' };
     const needs_quotes = std.mem.eql(u8, text, format.null_text) or
-        std.mem.findAny(u8, text, "\"\n\r") != null or
+        std.mem.findAny(u8, text, &marks) != null or
         std.mem.find(u8, text, format.delimiter) != null or
         (format.has_one_column and std.mem.eql(u8, text, "\\."));
     if (!needs_quotes) return out.writeAll(text);
-    try out.writeByte('"');
-    var parts = std.mem.splitScalar(u8, text, '"');
-    try out.writeAll(parts.first());
-    while (parts.next()) |part| {
-        try out.writeAll("\"\"");
-        try out.writeAll(part);
+    try writeQuoted(out, format, text);
+}
+
+/// Write a field in quotes.
+pub fn writeQuoted(out: *Writer, format: Format, text: []const u8) Writer.Error!void {
+    const marks = [_]u8{ format.quote, format.escape };
+    try out.writeByte(format.quote);
+    var rest = text;
+    while (std.mem.findAny(u8, rest, &marks)) |place| {
+        try out.writeAll(rest[0..place]);
+        try out.writeByte(format.escape);
+        try out.writeByte(rest[place]);
+        rest = rest[place + 1 ..];
     }
-    try out.writeByte('"');
+    try out.writeAll(rest);
+    try out.writeByte(format.quote);
 }
 
 /// The statement that inserts a record, also into a column that is GENERATED ALWAYS AS IDENTITY.

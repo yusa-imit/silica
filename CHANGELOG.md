@@ -76,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ALTER INDEX ... RENAME TO`**, which Rails writes, `DROP INDEX CONCURRENTLY`, and `CREATE INDEX ON t (a)`, which
   makes a name for the index.
 - **`CREATE TABLE b (LIKE a INCLUDING ALL)`**, with all choices of INCLUDING and EXCLUDING, also between other columns.
+- **`COPY ... FROM STDIN` and `COPY ... TO STDOUT`**, in the server, the shell and the library, so
+  `silica mydb.db < dump.sql` reads the files of `pg_dump`, and `\copy` in psql, `copy` in the drivers and
+  `pg_restore` work. Before, COPY could only read and write files of the server.
+  - The formats `text` and `binary` besides CSV, and the options `QUOTE`, `ESCAPE`, `HEADER MATCH`, `FORCE_QUOTE`,
+    `FORCE_NULL`, `FORCE_NOT_NULL` and `ENCODING`, also the way that PostgreSQL wrote them before version 9.
+  - `COPY ... FROM ... WHERE condition` takes some of the rows.
+  - An error tells its line and column: `CONTEXT:  COPY users, line 3, column age: "twelve"`.
 - **Columns with the type of a domain**: `CREATE DOMAIN email AS TEXT NOT NULL CHECK (VALUE LIKE '%@%')`. INSERT,
   UPDATE, MERGE, COPY and a CAST check the conditions, and `ALTER DOMAIN` changes them. A domain could be made
   before, but nothing could have it, and its CHECK was forgotten. `DROP DOMAIN a, b CASCADE` drops the columns too.
@@ -125,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   take the configurations `english` and `simple`. GIN indexes answer queries with `|` and `:*`.
 
 ### Fixed
+- **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row
+  that names a later one of the file in a foreign key, and took no file of more than 100 MB, nor did `.read`. Now it
+  is one statement, and much faster.
+- A file for COPY that is not there or cannot be read said only "the statement failed".
 - **Full-text search answered another question than the query asked.** It took each query for a list of words that all
   have to be there: `cat | dog` found only rows with both, `!cat` those with a cat, and `<->`, `:*` and weights were not
   looked at. A word with a letter beyond A to Z was thrown away, so no text in Korean, French or German was
