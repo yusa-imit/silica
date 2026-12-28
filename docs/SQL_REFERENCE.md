@@ -413,6 +413,20 @@ FROM users u
 LEFT JOIN (posts p INNER JOIN comments c ON p.id = c.post_id) ON u.id = p.user_id;
 ```
 
+`USING` joins the rows that have the same value in columns of the same name, and makes one column of the
+two. `NATURAL` does it for all names that both sides have:
+
+```sql
+SELECT id, username, bio FROM users JOIN profiles USING (id);
+SELECT id, u.username, p.bio FROM users u FULL JOIN profiles p USING (id);
+SELECT * FROM users NATURAL LEFT JOIN profiles;
+```
+
+`*` has the shared columns first, and `id` alone is the shared column: the value of the side that has
+one. `u.id` and `p.id` are still there. `USING (id) AS k` gives the shared columns a table name, so
+that `k.id` works beside other tables with an `id`. `NATURAL` changes with every new column of a table,
+so `USING` is the better choice for statements that stay.
+
 A comma is a `CROSS JOIN` that comes after all others: `FROM a, b RIGHT JOIN c ON ...` joins `b` and
 `c`, and then `a`. The condition of that JOIN cannot read `a`.
 

@@ -28,6 +28,8 @@ pub const Column = struct {
     table: []const u8 = "",
     name: []const u8,
     type: Target = untyped,
+    /// Whether USING has made it a part of another column. Then only its table finds it.
+    is_shared: bool = false,
 };
 
 pub const Description = struct {
@@ -311,6 +313,7 @@ const Scope = struct {
         var scope: ?*const Scope = self;
         while (scope) |inner| : (scope = inner.outer) {
             for (inner.columns) |column| {
+                if (name.prefix == null and column.is_shared) continue;
                 const table = name.prefix orelse column.table;
                 if (!std.mem.eql(u8, table, column.table)) continue;
                 if (std.ascii.eqlIgnoreCase(name.name, column.name)) return column.type;
@@ -599,6 +602,7 @@ const Typing = struct {
         var columns: std.ArrayList(Column) = .empty;
         for (items) |item| switch (item) {
             .all_columns => for (scope.columns) |column| {
+                if (column.is_shared) continue;
                 try columns.append(arena, .{ .name = column.name, .type = column.type });
             },
             .table_all_columns => |table| for (scope.columns) |column| {
@@ -630,10 +634,55 @@ const Typing = struct {
         };
         for (joined.joins) |join| {
             const columns = try self.fromColumns(join.table, &scope, query_outer);
-            scope.columns = try std.mem.concat(arena, Column, &.{ scope.columns, columns });
+            scope.columns = if (join.using) |using|
+                try self.shareColumns(using, scope.columns, columns)
+            else
+                try std.mem.concat(arena, Column, &.{ scope.columns, columns });
             if (join.on_condition) |condition| try self.want(condition, &scope, .boolean);
         }
         return scope.columns;
+    }
+
+    /// The columns of a JOIN with USING. The shared ones come first.
+    fn shareColumns(
+        self: *Typing,
+        using: ast.Using,
+        left: []const Column,
+        right: []const Column,
+    ) Error![]const Column {
+        const arena = self.arena.allocator();
+        const own_left = try arena.dupe(Column, left);
+        const own_right = try arena.dupe(Column, right);
+        var shared: std.ArrayList(Column) = .empty;
+        if (using.columns) |names| {
+            for (names) |name| {
+                // The analyzer refuses a name that a side does not have.
+                const a = findShown(own_left, name) orelse continue;
+                const b = findShown(own_right, name) orelse continue;
+                try shared.append(arena, share(using, a, b));
+            }
+        } else for (own_left) |*a| {
+            if (a.is_shared) continue;
+            const b = findShown(own_right, a.name) orelse continue;
+            try shared.append(arena, share(using, a, b));
+        }
+        return std.mem.concat(arena, Column, &.{ shared.items, own_left, own_right });
+    }
+
+    fn findShown(columns: []Column, name: []const u8) ?*Column {
+        return for (columns) |*column| {
+            if (!column.is_shared and std.ascii.eqlIgnoreCase(column.name, name)) break column;
+        } else null;
+    }
+
+    fn share(using: ast.Using, left: *Column, right: *Column) Column {
+        left.is_shared = true;
+        right.is_shared = true;
+        return .{
+            .table = using.alias orelse "",
+            .name = left.name,
+            .type = common(left.type, right.type),
+        };
     }
 
     /// `scope` has the tables before this one, which a LATERAL query and a function can read. Other
