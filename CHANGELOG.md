@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'1'::pg_catalog.int4`. There is no other schema. `CREATE SCHEMA IF NOT EXISTS public` does nothing.
 
 ### Fixed
+- **`FROM a, b WHERE a.id = b.a_id` compared every pair of rows.** So did each JOIN whose WHERE read more than one
+  table. A join of 50,000 rows with 1,000 took 21 seconds, and takes 0.02 now, as with JOIN ... ON. Each part of
+  WHERE goes to the first table or join that has what it reads, and tables that equal columns tie together are
+  joined first, whatever their order in FROM.
 - `RAFT STATUS` says `voter` for a new server only when the group can go on with it in the place of an old one.
   It said so a moment too early: whoever stopped one of two old servers then had two servers that could not elect
   a leader until the other one came back.
