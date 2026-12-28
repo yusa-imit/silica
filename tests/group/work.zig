@@ -18,14 +18,15 @@ const patience_ms = cluster_mod.patience_ms;
 const accounts_count = 20;
 const balance_first = 100;
 
+/// It can run more than once, as everything that goes through `Worker.insist`.
 const schema =
-    \\CREATE TABLE counter (id INTEGER PRIMARY KEY, n BIGINT);
-    \\INSERT INTO counter VALUES (1, 0), (2, 0);
-    \\CREATE TABLE list (id BIGINT PRIMARY KEY, filler TEXT);
-    \\CREATE TABLE queue (id BIGINT PRIMARY KEY, filler TEXT);
-    \\CREATE TABLE account (id INTEGER PRIMARY KEY, balance BIGINT);
-    \\CREATE INDEX account_balance ON account (balance);
-    \\CREATE TABLE big (id INTEGER PRIMARY KEY, filler TEXT);
+    \\CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n BIGINT);
+    \\INSERT INTO counter VALUES (1, 0), (2, 0) ON CONFLICT DO NOTHING;
+    \\CREATE TABLE IF NOT EXISTS list (id BIGINT PRIMARY KEY, filler TEXT);
+    \\CREATE TABLE IF NOT EXISTS queue (id BIGINT PRIMARY KEY, filler TEXT);
+    \\CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, balance BIGINT);
+    \\CREATE INDEX IF NOT EXISTS account_balance ON account (balance);
+    \\CREATE TABLE IF NOT EXISTS big (id INTEGER PRIMARY KEY, filler TEXT);
 ;
 
 /// What came of a query.
@@ -125,7 +126,8 @@ pub const Worker = struct {
         return !self.cluster.stopping.load(.monotonic);
     }
 
-    /// Run a query until it is done, though that may do it more than once.
+    /// Run a query until it is done, though that may do it more than once: the reply to the first
+    /// time can come too late.
     pub fn insist(self: *Worker, sql: []const u8) !Reply {
         const start_ms = nowMs(self.cluster.io);
         while (nowMs(self.cluster.io) - start_ms < patience_ms) {
@@ -203,7 +205,7 @@ pub const Work = struct {
             var buffer: [128]u8 = undefined;
             _ = try worker.insist(try std.fmt.bufPrint(
                 &buffer,
-                "INSERT INTO account VALUES ({d}, {d})",
+                "INSERT INTO account VALUES ({d}, {d}) ON CONFLICT DO NOTHING",
                 .{ id, balance_first },
             ));
         }
