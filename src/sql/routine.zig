@@ -5,10 +5,12 @@ const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const Dependents = @import("dependents.zig").Dependents;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
 const executor = @import("executor.zig");
+const extension = @import("extension.zig");
 const Value = executor.Value;
 const notice = @import("notice.zig");
 const plpgsql = @import("plpgsql.zig");
@@ -32,7 +34,7 @@ pub fn execute(
             return .{ .message = if (is_procedure) "CREATE PROCEDURE" else "CREATE FUNCTION" };
         },
         .drop_function => |*drop| {
-            try dropFunction(db, arena.allocator(), drop);
+            try dropFunction(db, arena, drop);
             return .{ .message = switch (drop.kind) {
                 .function => "DROP FUNCTION",
                 .procedure => "DROP PROCEDURE",
@@ -94,6 +96,9 @@ fn createFunction(
             }
         },
     }
+    const of_extension = extension.findFunction(&db.catalog, stmt.name) catch |err|
+        return Database.catalogError(err);
+    if (of_extension != null) return nameIsTaken(db, stmt.name);
     db.catalog.createFunction(stmt) catch |err| return switch (err) {
         error.TableAlreadyExists => exists: {
             const old = db.catalog.getFunction(stmt.name) catch |failed| {
@@ -101,11 +106,15 @@ fn createFunction(
             };
             const has_same_types = hasTypes(old.arguments(), function.arguments());
             if (!has_same_types) break :exists refuseSecond(db, function);
-            const text = "function \"{s}\" already exists with same argument types";
-            break :exists db.refuse("42723", stmt.name, text, .{stmt.name});
+            break :exists nameIsTaken(db, stmt.name);
         },
         else => Database.catalogError(err),
     };
+}
+
+fn nameIsTaken(db: *Database, name: []const u8) EngineError {
+    const text = "function \"{s}\" already exists with same argument types";
+    return db.refuse("42723", name, text, .{name});
 }
 
 /// Two parameters have the same name. An input and an output can, as in PostgreSQL.
@@ -189,32 +198,30 @@ fn hasTypes(
 
 pub fn dropFunction(
     db: *Database,
-    arena: Allocator,
+    arena: *ast.AstArena,
     stmt: *const ast.DropFunctionStmt,
 ) EngineError!void {
+    const gpa = arena.allocator();
     const wanted: Wanted = .{ .kind = stmt.kind, .name = stmt.name, .parameters = stmt.parameters };
-    if (!try wanted.isThere(db, arena)) {
-        const sign, const kind = .{ try wanted.sign(arena), wanted.shownKind() };
-        if (!stmt.if_exists) return wanted.refuse(db, arena);
+    if (!try wanted.isThere(db, gpa)) {
+        const sign, const kind = .{ try wanted.sign(gpa), wanted.shownKind() };
+        if (!stmt.if_exists) return wanted.refuse(db, gpa);
         return notice.tell(db, "{t} {s} does not exist, skipping", .{ kind, sign });
     }
-    const triggers = db.catalog.listTriggers(arena) catch |err| return Database.catalogError(err);
+    const function = db.catalog.getFunction(stmt.name) catch |err|
+        return Database.catalogError(err);
+    const sign = try plpgsql.signOf(gpa, function.name, function.arguments());
+    var others: Dependents = .{ .db = db, .arena = arena };
+    const triggers = db.catalog.listTriggers(gpa) catch |err| return Database.catalogError(err);
     for (triggers) |own| {
         if (own.action != .function) continue;
         if (!std.mem.eql(u8, own.action.function.name, stmt.name)) continue;
-        if (!stmt.is_cascade) {
-            const text = "cannot drop function {s}() because other objects depend on it";
-            const failed = db.refuse("2BP01", stmt.name, text, .{stmt.name});
-            db.detail.explain("trigger {s} on table {s} depends on function {s}()", .{
-                own.name, own.table, stmt.name,
-            });
-            db.detail.suggest("Use DROP ... CASCADE to drop the dependent objects too.", .{});
-            return failed;
-        }
-        db.catalog.dropTrigger(own) catch |err| return Database.catalogError(err);
-        const text = "drop cascades to trigger {s} on table {s}";
-        try notice.tell(db, text, .{ own.name, own.table });
+        try others.addText(.{ .trigger = own }, sign);
     }
+    // Nothing calls it if there is a function of Silica with its name.
+    if (!executor.isBuiltin(stmt.name)) try others.addCallsOf(stmt.name, sign);
+    const kind = if (function.is_procedure) "procedure" else "function";
+    try others.dropOrRefuse(kind, &.{sign}, stmt.is_cascade);
     db.catalog.dropFunction(stmt.name, false) catch |err| return Database.catalogError(err);
 }
 

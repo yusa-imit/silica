@@ -1,0 +1,282 @@
+//! What needs a type or a function: columns, domains, and the texts that the catalog keeps, such as
+//! the query of a view, the DEFAULT of a column or the condition of an index. DROP has to ask.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const alter_table = @import("alter_table.zig");
+const ast = @import("ast.zig");
+const constraint_mod = @import("constraint.zig");
+const Database = @import("engine.zig").Database;
+const EngineError = @import("engine.zig").EngineError;
+const Domain = @import("domain.zig").Domain;
+const hasName = @import("foreign_key.zig").hasTable;
+const notice = @import("notice.zig");
+const relation = @import("relation.zig");
+const rewrite = @import("rewrite.zig");
+const stored_text = @import("stored_text.zig");
+const StoredText = stored_text.StoredText;
+
+pub const UsingColumn = struct { table: []const u8, name: []const u8, is_array: bool };
+
+/// What a column has of a type.
+const Part = enum {
+    /// It was made with the name of the type.
+    name,
+    /// Its values are labels of the enumeration, also by way of a domain.
+    values,
+};
+
+/// The columns of a type, those of one table after each other.
+pub fn columnsOf(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+    part: Part,
+) EngineError![]const UsingColumn {
+    var columns: std.ArrayList(UsingColumn) = .empty;
+    const tables = db.catalog.listTables(arena) catch |err| return Database.catalogError(err);
+    for (tables) |table_name| {
+        const table = db.catalog.getTable(table_name) catch |err| switch (err) {
+            error.InvalidSchemaData => continue, // Nobody can read a damaged table.
+            else => return Database.catalogError(err),
+        };
+        defer table.deinit(db.allocator);
+        for (table.columns) |*column| {
+            const own = switch (part) {
+                .name => column.modifier.typeName(),
+                .values => if (column.modifier.enumeration) |found| found.name else "",
+            };
+            if (!std.mem.eql(u8, own, name)) continue;
+            try columns.append(arena, .{
+                .table = table_name,
+                .name = try arena.dupe(u8, column.name),
+                .is_array = column.column_type == .array,
+            });
+        }
+    }
+    return columns.items;
+}
+
+/// The domains whose base is the type with the name.
+pub fn domainsOf(
+    db: *Database,
+    arena: Allocator,
+    name: []const u8,
+) EngineError![]const *const Domain {
+    var domains: std.ArrayList(*const Domain) = .empty;
+    const entries = db.catalog.listEntries(arena, .domain) catch |err|
+        return Database.catalogError(err);
+    for (entries) |entry| {
+        const found = db.catalog.findDomain(entry.name) catch |err| switch (err) {
+            error.InvalidSchemaData => continue,
+            else => return Database.catalogError(err),
+        };
+        const domain = found orelse continue;
+        if (!std.mem.eql(u8, domain.base.modifier.typeName(), name)) continue;
+        try domains.append(arena, domain);
+    }
+    return domains.items;
+}
+
+pub fn allTexts(db: *Database, arena: Allocator) EngineError![]const StoredText {
+    return stored_text.all(&db.catalog, arena) catch |err| Database.catalogError(err);
+}
+
+/// What needs the objects that a DROP removes. It goes with them, or the DROP is refused.
+pub const Dependents = struct {
+    db: *Database,
+    arena: *ast.AstArena,
+    /// The types themselves, and the domains that are made of them.
+    types: std.ArrayList([]const u8) = .empty,
+    columns: std.ArrayList(UsingColumn) = .empty,
+    texts: std.ArrayList(stored_text.Owner) = .empty,
+    reasons: std.ArrayList([]const u8) = .empty,
+
+    pub fn addOfType(self: *Dependents, name: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try domainsOf(self.db, gpa, name)) |domain| try self.addDomain(domain.name, name);
+        for (try columnsOf(self.db, gpa, name, .name)) |column| {
+            try self.columns.append(gpa, column);
+            const text = "column {s} of table {s} depends on type {s}{s}";
+            const suffix = if (column.is_array) "[]" else "";
+            const args = .{ column.name, column.table, name, suffix };
+            try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, text, args));
+        }
+        for (try allTexts(self.db, gpa)) |*text| {
+            const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
+                continue;
+            const names_it = for (parsed.parts.types.items) |part| {
+                if (std.mem.eql(u8, part.text, name)) break true;
+            } else false;
+            if (!names_it) continue;
+            if (text.owner == .domain_default) {
+                try self.addDomain(text.owner.domain_default, name);
+                continue;
+            }
+            if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
+            try self.texts.append(gpa, text.owner);
+            const reason = "{f} depends on type {s}";
+            const args = .{ text.owner, name };
+            try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
+        }
+    }
+
+    /// A domain that needs the type with the name.
+    fn addDomain(self: *Dependents, domain: []const u8, name: []const u8) EngineError!void {
+        if (hasName(self.types.items, domain)) return;
+        const gpa = self.arena.allocator();
+        try self.types.append(gpa, domain);
+        const reason = "type {s} depends on type {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ domain, name }));
+        try self.addOfType(domain);
+    }
+
+    /// The texts that call a function. `sign` is the function as PostgreSQL shows it.
+    ///
+    /// What the statements of another function call counts for nothing, as in PostgreSQL, which
+    /// does not read them either.
+    pub fn addCallsOf(self: *Dependents, name: []const u8, sign: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try allTexts(self.db, gpa)) |*text| {
+            if (text.owner == .function and !text.is_expression) continue;
+            const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
+                continue;
+            const calls = switch (parsed.root) {
+                .expr => |expr| rewrite.any(Calls{ .name = name }, *const ast.Expr, expr),
+                .stmts => |stmts| rewrite.any(Calls{ .name = name }, []const ast.Stmt, stmts),
+            };
+            if (calls) try self.addText(text.owner, sign);
+        }
+    }
+
+    const Calls = struct {
+        name: []const u8,
+
+        pub const enters_queries = true;
+
+        pub fn holds(self: Calls, expr: *const ast.Expr) ?bool {
+            const called = switch (expr.*) {
+                .function_call => |*call| call.name,
+                else => return null,
+            };
+            return if (std.ascii.eqlIgnoreCase(called, self.name)) true else null;
+        }
+
+        pub fn holdsForTable(self: Calls, table: *const ast.TableRef) ?bool {
+            if (table.* != .table_function) return null;
+            const is_it = std.ascii.eqlIgnoreCase(table.table_function.name, self.name);
+            return if (is_it) true else null;
+        }
+    };
+
+    pub fn addText(self: *Dependents, owner: stored_text.Owner, sign: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (self.texts.items) |known| if (std.meta.eql(known, owner)) return;
+        try self.texts.append(gpa, owner);
+        const reason = "{f} depends on function {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ owner, sign }));
+    }
+
+    /// `kind` and `names` are what the statement names.
+    pub fn dropOrRefuse(
+        self: *Dependents,
+        kind: []const u8,
+        names: []const []const u8,
+        is_cascade: bool,
+    ) EngineError!void {
+        if (self.reasons.items.len == 0) return;
+        if (!is_cascade) return self.refuse(kind, names);
+        try self.tell();
+        try self.drop();
+    }
+
+    fn refuse(self: *Dependents, kind: []const u8, names: []const []const u8) EngineError {
+        const db = self.db;
+        const code = EngineError.DependentObjects;
+        const one = "cannot drop {s} {s}" ++ relation.others_depend ++ "it";
+        const several = "cannot drop desired object(s)" ++ relation.others_depend ++ "them";
+        const err = if (names.len == 1)
+            db.fail(code, names[0], one, .{ kind, names[0] })
+        else
+            db.fail(code, "", several, .{});
+        try relation.explain(db, self.arena.allocator(), self.reasons.items);
+        return err;
+    }
+
+    fn tell(self: *Dependents) EngineError!void {
+        for (self.reasons.items) |reason| {
+            const what = reason[0..std.mem.findLast(u8, reason, " depends on ").?];
+            try notice.tell(self.db, "drop cascades to {s}", .{what});
+        }
+    }
+
+    fn drop(self: *Dependents) EngineError!void {
+        const db = self.db;
+        const gpa = self.arena.allocator();
+        const views = db.catalog.listViews(gpa) catch |err| return Database.catalogError(err);
+        var working: std.ArrayList([]const u8) = .empty;
+        for (views) |view| if (try self.canRead(view)) try working.append(gpa, view);
+
+        var gone: std.ArrayList([]const u8) = .empty;
+        for (self.texts.items) |owner| switch (owner) {
+            .view => |name| if (!hasName(gone.items, name)) try gone.append(gpa, name),
+            else => try self.dropOwner(owner),
+        };
+        try relation.dropViews(db, self.arena, gone.items);
+        for (self.columns.items) |column| try self.dropColumn(column.table, column.name);
+
+        // The views that read one of the columns.
+        gone.clearRetainingCapacity();
+        for (working.items) |view| {
+            const is_there = db.catalog.viewExists(view) catch |err|
+                return Database.catalogError(err);
+            if (is_there and !try self.canRead(view)) try gone.append(gpa, view);
+        }
+        try relation.dropViews(db, self.arena, gone.items);
+    }
+
+    fn canRead(self: *Dependents, view: []const u8) EngineError!bool {
+        const query = self.db.catalog.viewQuery(self.arena, view) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        const stmt: ast.Stmt = .{ .select = (query orelse return false).* };
+        _ = self.db.typedStatement(self.arena, stmt) catch |err|
+            return if (err == error.OutOfMemory) err else false;
+        return true;
+    }
+
+    fn dropColumn(self: *Dependents, table_name: []const u8, name: []const u8) EngineError!void {
+        const table = try self.db.openTable(table_name);
+        defer table.deinit(self.db.allocator);
+        const part: ast.DroppedPart = .{ .name = name, .if_exists = true, .cascade = true };
+        try alter_table.dropColumn(self.db, self.arena, &table, &part);
+    }
+
+    fn dropOwner(self: *Dependents, owner: stored_text.Owner) EngineError!void {
+        const db = self.db;
+        const gpa = self.arena.allocator();
+        switch (owner) {
+            .generated => |of| try self.dropColumn(of.table, of.name),
+            .check => |of| {
+                const table = try db.openTable(of.table);
+                defer table.deinit(db.allocator);
+                try constraint_mod.drop(db, gpa, &table, &.{ .name = of.name, .if_exists = true });
+            },
+            .index => |of| {
+                const names = &[_][]const u8{of.name};
+                try relation.dropIndexes(db, gpa, &.{ .names = names, .if_exists = true });
+            },
+            .default, .domain_check, .domain_default => {
+                stored_text.replace(&db.catalog, gpa, owner, "") catch |err|
+                    return Database.catalogError(err);
+            },
+            .policy => |of| db.catalog.dropPolicy(of.table, of.name, true) catch |err|
+                return Database.catalogError(err),
+            .trigger => |trigger| db.catalog.dropTrigger(trigger) catch |err|
+                return Database.catalogError(err),
+            .function => |name| db.catalog.dropFunction(name, true) catch |err|
+                return Database.catalogError(err),
+            .view => unreachable, // `drop` has the views together.
+        }
+    }
+};

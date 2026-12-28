@@ -16,6 +16,7 @@ const Domain = @import("domain.zig").Domain;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
+const extension_mod = @import("extension.zig");
 const index_rule = @import("index_rule.zig");
 const settings = @import("../config/parameters.zig");
 const StoredTrigger = @import("stored_trigger.zig").StoredTrigger;
@@ -61,6 +62,7 @@ const Rows = struct {
             .pg_depend => try self.addDependencies(),
             .pg_description => try self.addDescriptions(),
             .pg_enum => try self.addLabels(),
+            .pg_extension => try self.addExtensions(),
             .pg_index => try self.addIndexes(),
             .pg_language => try self.addLanguages(),
             .pg_locks => try self.addLocks(),
@@ -87,7 +89,6 @@ const Rows = struct {
             .pg_cast,
             .pg_conversion,
             .pg_event_trigger,
-            .pg_extension,
             .pg_foreign_data_wrapper,
             .pg_foreign_server,
             .pg_foreign_table,
@@ -681,6 +682,34 @@ const Rows = struct {
             const text = try own_catalog.descriptionOf(self.arena, &described) orelse continue;
             try self.addDescription(table, number, 0, text);
         }
+        for (&extension_mod.all) |*extension| {
+            if (!try extension_mod.isThere(own_catalog, extension)) continue;
+            const described: Catalog.Described = .{ .kind = .extension, .name = extension.name };
+            if (try own_catalog.descriptionOf(self.arena, &described) != null) continue;
+            const number = try self.numberOfExtension(extension);
+            try self.addDescription(.pg_extension, number, 0, extension.description);
+        }
+    }
+
+    fn addExtensions(self: *Rows) !void {
+        for (&extension_mod.all) |*extension| {
+            if (!try extension_mod.isThere(&self.snapshot.catalog, extension)) continue;
+            const schema: Schema = if (extension.is_given) .pg_catalog else .public;
+            try self.add(.pg_extension, .{
+                .oid = try self.numberOfExtension(extension),
+                .extname = extension.name,
+                .extowner = system_catalog.owner,
+                .extnamespace = schema,
+                .extrelocatable = !extension.is_given,
+                .extversion = extension.version,
+            });
+        }
+    }
+
+    fn numberOfExtension(self: *Rows, extension: *const extension_mod.Extension) !u32 {
+        // The numbers from 16384 on are for what a user has made.
+        if (extension.is_given) return 13_601;
+        return self.snapshot.numberFor("extension", extension.name, "");
     }
 
     /// The table of the system that has an object, and its number there.
@@ -695,6 +724,10 @@ const Rows = struct {
             .domain_check => .{ .pg_constraint, try domainCheckNumber(snapshot, owner, name) },
             .trigger => .{ .pg_trigger, try snapshot.numberFor("trigger", owner, name) },
             .policy => .{ .pg_policy, try snapshot.numberFor("policy", owner, name) },
+            .extension => .{
+                .pg_extension,
+                try self.numberOfExtension(extension_mod.find(name) orelse return null),
+            },
         };
     }
 

@@ -27,6 +27,7 @@ const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
+const extension = @import("extension.zig");
 const system_function = @import("system_function.zig");
 const system_tables = @import("system_tables.zig");
 const system_text = @import("system_text.zig");
@@ -2342,6 +2343,9 @@ const Typing = struct {
             return rowFunctionType(lower, 0, try self.typesOf(args, scope));
         }
         if (system_function.find(lower)) |function| return self.catalogType(function, args, scope);
+        const of_extension = extension.findFunction(self.source.catalog, name) catch |err|
+            if (err == error.OutOfMemory) return error.OutOfMemory else null; // A call says it.
+        if (of_extension) |function| return self.catalogType(function, args, scope);
         const result = function_results.get(lower) orelse {
             return self.ownFunctionType(name, args, scope);
         };

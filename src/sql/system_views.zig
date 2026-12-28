@@ -3,6 +3,8 @@
 
 const std = @import("std");
 
+const extension = @import("extension.zig");
+
 pub const View = struct {
     name: []const u8,
     columns: []const []const u8,
@@ -65,7 +67,24 @@ pub const information_schema = "information_schema.";
 pub const views = std.StaticStringMap(View).initComptime(own ++
     @import("information_schema.zig").views);
 
+/// What CREATE EXTENSION takes.
+const extensions = rows: {
+    var rows: []const u8 = "";
+    for (&extension.all) |*each| {
+        const start = if (rows.len > 0) ", ('" else "('";
+        rows = rows ++ start ++ each.name ++ "', '" ++ each.version ++ "', '" ++
+            each.description ++ "')";
+    }
+    break :rows rows;
+};
+
 const own = [_]View.Entry{
+    View.of(
+        "pg_available_extensions",
+        "name, default_version, installed_version, comment",
+        "SELECT a.name::NAME, a.version, e.extversion, a.comment\nFROM (VALUES " ++ extensions ++
+            ") AS a (name, version, comment)\nLEFT JOIN pg_extension e ON e.extname = a.name",
+    ),
     View.of("pg_indexes", "schemaname, tablename, indexname, tablespace, indexdef",
         \\SELECT n.nspname, c.relname, i.relname, t.spcname, pg_get_indexdef(i.oid)
         \\FROM pg_index x

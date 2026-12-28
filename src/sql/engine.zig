@@ -71,8 +71,11 @@ const typing = @import("typing.zig");
 const Triggers = trigger_mod.Triggers;
 const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
+const own_function = @import("own_function.zig");
 const planner_mod = @import("planner.zig");
 const optimizer_mod = @import("optimizer.zig");
+const extension = @import("extension.zig");
+const UuidMaker = @import("uuid_function.zig").Maker;
 const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
@@ -1257,6 +1260,7 @@ pub const Database = struct {
     /// How many times the session has looked for rows in an index, for the tests.
     index_scan_count: u64 = 0,
     advisory_locks: *AdvisorySession,
+    uuid_maker: UuidMaker = .{},
     /// See `OpenOptions.lock_timeout_ms`.
     lock_timeout_ms: u32 = 0,
     /// What a transaction is that does not say it.
@@ -6417,6 +6421,7 @@ pub const Database = struct {
             .sequence_fn = &Database.sqSequence,
             .catalog_fn = &Database.sqCatalog,
             .call_function_fn = &Database.sqCallFunction,
+            .unknown_function_fn = &Database.sqUnknownFunction,
             .parameter_default_fn = &Database.sqParameterDefault,
         };
         self.catalog.subquery_evaluator = &self.subquery_evaluator_vtable;
@@ -6556,6 +6561,15 @@ pub const Database = struct {
     ) executor_mod.EvalError!Value {
         const db: *Database = @ptrCast(@alignCast(ptr));
         return plpgsql.call(db, gpa, function, null, arguments) catch |err| subqueryError(err);
+    }
+
+    fn sqUnknownFunction(ptr: *anyopaque, name: []const u8) executor_mod.EvalError {
+        const db: *Database = @ptrCast(@alignCast(ptr));
+        // The others give no single value for a row.
+        const is_known = own_function.isBuiltin(name) or
+            planner_mod.WindowFunc.fromName(name) != null;
+        if (is_known) return error.UnsupportedExpression;
+        return system_function.refuse(db, "42883", "function {s} does not exist", .{name});
     }
 
     fn sqParameterDefault(
@@ -7240,6 +7254,7 @@ pub const Database = struct {
                 return .{ .message = "DROP VIEW" };
             },
             .create_schema => return .{ .message = "CREATE SCHEMA" },
+            .extension => |*own| return .{ .message = try extension.execute(self, arena.?, own) },
             .create_type => |*create| {
                 try enum_type.create(self, create);
                 return .{ .message = "CREATE TYPE" };
@@ -8558,6 +8573,7 @@ pub const Database = struct {
 
     /// An error of the disk is not one of the name. It comes back when the function is called.
     fn catalogFunctionExists(self: *Database, name: []const u8) bool {
+        if (extension.findFunction(&self.catalog, name) catch return true) |_| return true;
         return self.catalog.callsFunction(name) catch true;
     }
 

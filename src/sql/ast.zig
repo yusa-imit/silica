@@ -1250,6 +1250,22 @@ pub const CommentStmt = struct {
         domain_constraint,
         trigger,
         policy,
+        extension,
+    };
+};
+
+pub const ExtensionStmt = union(enum) {
+    create: Create,
+    /// Null for the newest version.
+    update: struct { name: []const u8, version: ?[]const u8 },
+    move: struct { name: []const u8, schema: []const u8 },
+    drop: DropStmt,
+
+    pub const Create = struct {
+        name: []const u8,
+        if_not_exists: bool,
+        schema: ?[]const u8 = null,
+        version: ?[]const u8 = null,
     };
 };
 
@@ -1791,6 +1807,8 @@ pub const Stmt = union(enum) {
     create_view: CreateViewStmt,
     drop_view: DropStmt,
     create_schema: CreateSchemaStmt,
+    /// CREATE, ALTER and DROP EXTENSION.
+    extension: ExtensionStmt,
     create_type: CreateTypeStmt,
     alter_type: AlterTypeStmt,
     drop_type: DropStmt,

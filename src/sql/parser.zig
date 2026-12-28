@@ -17,6 +17,7 @@ const CopyFormat = ast.CopyFormat;
 const ObjectType = @import("catalog.zig").ObjectType;
 const withoutTable = @import("column_names.zig").withoutTable;
 const Enumeration = @import("enumeration.zig").Enumeration;
+const extension = @import("extension.zig");
 const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
 const sequence_text = @import("sequence_text.zig");
@@ -2408,11 +2409,12 @@ pub const Parser = struct {
         }
         if (self.matchWord("SCHEMA")) return .{ .create_schema = try self.parseCreateSchema() };
         if (self.matchWord("sequence")) return self.parseCreateSequence();
+        if (self.matchWord("extension")) return .{ .extension = try extension.parseCreate(self) };
 
         try self.addError(
             self.peek(),
-            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or " ++
-                "POLICY after CREATE",
+            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
+                "EXTENSION or POLICY after CREATE",
         );
         return error.ParseFailed;
     }
@@ -3435,10 +3437,13 @@ pub const Parser = struct {
         if (self.check(.kw_role)) return .{ .drop_role = try self.parseDropRole() };
         if (self.check(.kw_policy)) return .{ .drop_policy = try self.parseDropPolicy() };
         if (self.matchWord("sequence")) return self.parseDropSequence();
+        if (self.matchWord("extension")) {
+            return .{ .extension = .{ .drop = try self.parseDropped() } };
+        }
         try self.addError(
             self.peek(),
-            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, or " ++
-                "POLICY after DROP",
+            "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
+                "EXTENSION or POLICY after DROP",
         );
         return error.ParseFailed;
     }
@@ -3508,8 +3513,9 @@ pub const Parser = struct {
         if (self.match(.kw_type)) return self.parseAlterType();
         if (self.match(.kw_domain)) return self.parseAlterDomain();
         if (self.matchWord("schema")) return self.parseNewOwner(.schema);
+        if (self.matchWord("extension")) return .{ .extension = try extension.parseAlter(self) };
         const text = "expected TABLE, INDEX, SEQUENCE, VIEW, TRIGGER, FUNCTION, TYPE, DOMAIN, " ++
-            "SCHEMA or ROLE after ALTER";
+            "SCHEMA, EXTENSION or ROLE after ALTER";
         try self.addError(self.peek(), text);
         return error.ParseFailed;
     }
@@ -3634,6 +3640,7 @@ pub const Parser = struct {
                 comment.parameters = try self.parseNamedParameters();
             },
             .type, .domain => comment.name = try self.expectName(),
+            .extension => comment.name = try self.expectIdentifier(),
             .constraint, .trigger, .policy, .domain_constraint => {
                 comment.name = try self.expectIdentifier();
                 _ = try self.expect(.kw_on);
@@ -4326,7 +4333,7 @@ pub const Parser = struct {
         } };
     }
 
-    fn matchIfNotExists(self: *Parser) Error!bool {
+    pub fn matchIfNotExists(self: *Parser) Error!bool {
         if (!self.match(.kw_if)) return false;
         _ = try self.expect(.kw_not);
         _ = try self.expect(.kw_exists);

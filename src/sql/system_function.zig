@@ -15,6 +15,7 @@ const ColumnType = cast.ColumnType;
 const catalog = @import("catalog.zig");
 const ObjectType = catalog.ObjectType;
 const TypeModifier = catalog.TypeModifier;
+const encoding = @import("encoding_function.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -47,6 +48,7 @@ const bigint: Target = .{ .column_type = .integer };
 const boolean: Target = .{ .column_type = .boolean };
 const double: Target = .{ .column_type = .real };
 const interval: Target = .{ .column_type = .interval };
+const blob: Target = .{ .column_type = .blob };
 const moment: Target = .{ .column_type = .timestamptz };
 /// Whatever comes.
 const anything: Target = .{ .column_type = .untyped };
@@ -108,9 +110,18 @@ pub const Kind = union(enum) {
     sleep,
     /// How many triggers run inside each other.
     trigger_depth,
+    /// One that needs nothing of the catalog. The extensions have only such ones.
+    plain: struct {
+        run: Run,
+        /// Whether the same arguments always give the same result.
+        is_fixed: bool,
+    },
     /// For what no database here has.
     nothing,
 };
+
+/// Gets the arguments with the types that the function wants, and an arena for the result.
+pub const Run = *const fn (*Database, Allocator, []const Value) EvalError!Value;
 
 /// What to do with an advisory lock.
 const Advisory = union(enum) {
@@ -172,8 +183,30 @@ fn sizeOf(comptime kind: Kind) Function {
     return call(kind, &.{ relation, plain_text }, 1, bigint);
 }
 
+/// Always the same for the same arguments, so an index can have it.
+pub fn fixed(
+    comptime run_it: Run,
+    comptime arguments: []const Target,
+    comptime result: Target,
+) Function {
+    const kind: Kind = .{ .plain = .{ .run = run_it, .is_fixed = true } };
+    return call(kind, arguments, arguments.len, result);
+}
+
+pub fn changing(
+    comptime run_it: Run,
+    comptime arguments: []const Target,
+    comptime required: u8,
+    comptime result: Target,
+) Function {
+    return call(.{ .plain = .{ .run = run_it, .is_fixed = false } }, arguments, required, result);
+}
+
 const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).initComptime(.{
     .{ "col_description", call(.column_description, &.{ number_oid, integer }, 2, plain_text) },
+    .{ "convert", fixed(encoding.convert, &.{ blob, plain_text, plain_text }, blob) },
+    .{ "convert_from", fixed(encoding.from, &.{ blob, plain_text }, plain_text) },
+    .{ "convert_to", fixed(encoding.to, &.{ plain_text, plain_text }, blob) },
     .{ "current_schemas", call(.schemas, &.{boolean}, 1, .{
         .column_type = .array,
         .modifier = .{ .element = .text, .precision = TypeModifier.name },
@@ -334,6 +367,7 @@ pub fn run(
         .advisory => |kind| return useAdvisoryLock(db, gpa, kind, values),
         .session_number => return .{ .integer = db.advisory_locks.number },
         .trigger_depth => return .{ .integer = db.trigger_depth },
+        .plain => |own| return runPlain(db, gpa, own.run, function, values),
         .ask => |wish| return ask(db, gpa, wish, values),
         .sleep => {
             try sleep(db, gpa, values[0], function.arguments[0]);
@@ -365,6 +399,35 @@ pub fn run(
 }
 
 pub const arguments_max = 4;
+
+fn runPlain(
+    db: *Database,
+    gpa: Allocator,
+    own: Run,
+    function: *const Function,
+    values: []const Value,
+) EvalError!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var arguments: [arguments_max]Value = undefined;
+    for (arguments[0..values.len], values, function.arguments[0..values.len]) |*to, value, wanted| {
+        const stays = wanted.column_type == .untyped;
+        to.* = if (stays) value else try cast.cast(arena, value, wanted, .assignment);
+    }
+    const result = try own(db, arena, arguments[0..values.len]);
+    return result.dupe(gpa);
+}
+
+/// For a function that cannot take its arguments.
+pub fn refuse(
+    db: *Database,
+    sqlstate: *const [5:0]u8,
+    comptime text: []const u8,
+    args: anytype,
+) EvalError {
+    return evalError(db, db.refuse(sqlstate, "", text, args));
+}
 
 // ── Other sessions ───────────────────
 
@@ -665,6 +728,7 @@ const Call = struct {
                 const own = &found.kind.sequence.sequence;
                 return if (own.is_called) .{ .integer = own.last } else .null_value;
             },
+            .plain => unreachable, // SAFETY: `run` has done it.
             .nothing => return .null_value,
         }
     }
