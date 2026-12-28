@@ -3503,6 +3503,42 @@ pub const LimitOp = struct {
 // ── Sort Operator ─────────────────────────
 
 /// In-memory sort. Reads all rows, sorts them, and then gives them.
+/// The first row of each input, which are the rows that `min` and `max` need.
+pub const FirstRowsOp = struct {
+    allocator: Allocator,
+    /// What an operator below this one sorts its rows by.
+    items: []const ast.OrderByItem,
+    inputs: std.ArrayList(RowIterator) = .empty,
+    read_count: usize = 0,
+
+    pub fn next(self: *FirstRowsOp) ExecError!?Row {
+        while (self.read_count < self.inputs.items.len) {
+            self.read_count += 1;
+            if (try self.inputs.items[self.read_count - 1].next()) |row| return row;
+        }
+        return null;
+    }
+
+    pub fn close(self: *FirstRowsOp) void {
+        for (self.inputs.items) |input| input.close();
+        self.inputs.clearRetainingCapacity();
+    }
+
+    pub fn destroy(self: *FirstRowsOp) void {
+        self.inputs.deinit(self.allocator);
+        self.allocator.free(self.items);
+        self.allocator.destroy(self);
+    }
+
+    pub fn columns(self: *FirstRowsOp, gpa: Allocator) Allocator.Error![]const []const u8 {
+        return self.inputs.items[0].columns(gpa);
+    }
+
+    pub fn iterator(self: *FirstRowsOp) RowIterator {
+        return RowIterator.from(self);
+    }
+};
+
 pub const SortOp = struct {
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -3512,9 +3548,23 @@ pub const SortOp = struct {
     /// The names of the columns that keep the values of `order_by`. See `PlanNode.Sort`.
     kept_as: []const ?[]const u8 = &.{},
     catalog: ?*Catalog = null,
+    /// How many rows are wanted at most. The others are not kept.
+    row_goal: ?u64 = null,
+    /// What the input has the order of already.
+    sorted_by: ?SortedBy = null,
+    /// The rows that are sorted, those of one group if the input has an order.
     entries: std.ArrayList(Entry) = .empty,
     index: usize = 0,
-    is_materialized: bool = false,
+    /// The first row of the next group.
+    next_entry: ?Entry = null,
+    is_input_read: bool = false,
+
+    /// The input has the order of the first items of `order_by`.
+    pub const SortedBy = struct {
+        item_count: usize,
+        /// It has it only for so many bytes of a value, as an index does. See `table_index.keyOf`.
+        whole_max: usize,
+    };
 
     /// A row and its values for `order_by`.
     const Entry = struct {
@@ -3523,6 +3573,11 @@ pub const SortOp = struct {
 
         fn lessThan(items: []const ast.OrderByItem, a: Entry, b: Entry) bool {
             return sort_key.compareAll(items, a.keys, b.keys) == .lt;
+        }
+
+        fn deinit(self: *Entry, gpa: Allocator) void {
+            self.row.deinit();
+            sort_key.freeValues(gpa, self.keys);
         }
     };
 
@@ -3540,27 +3595,91 @@ pub const SortOp = struct {
         };
     }
 
-    fn materialize(self: *SortOp) ExecError!void {
-        const gpa = self.allocator;
+    fn readEntry(self: *SortOp) ExecError!?Entry {
         const evaluator: sort_key.Evaluator = .{
             .io = self.io,
-            .gpa = gpa,
+            .gpa = self.allocator,
             .catalog = self.catalog,
         };
-        while (try self.input.next()) |next_row| {
-            var row = next_row;
-            errdefer row.deinit();
-            const keys = try evaluator.evalKeys(self.order_by, &row);
-            errdefer sort_key.freeValues(gpa, keys);
-            try self.entries.append(gpa, .{ .row = row, .keys = keys });
+        var row = try self.input.next() orelse {
+            self.is_input_read = true;
+            return null;
+        };
+        errdefer row.deinit();
+        return .{ .row = row, .keys = try evaluator.evalKeys(self.order_by, &row) };
+    }
+
+    /// Reads the rows that come before all others that are left, and sorts them.
+    fn readGroup(self: *SortOp) ExecError!void {
+        std.debug.assert(self.index == self.entries.items.len);
+        const gpa = self.allocator;
+        self.entries.clearRetainingCapacity();
+        self.index = 0;
+        while (self.next_entry orelse try self.readEntry()) |next_entry| {
+            var entry = next_entry;
+            self.next_entry = null;
+            errdefer entry.deinit(gpa);
+            if (self.sorted_by) |sorted_by| {
+                if (self.entries.items.len > 0) {
+                    const first = &self.entries.items[0];
+                    if (!try isOneGroup(gpa, sorted_by, first.keys, entry.keys)) {
+                        self.next_entry = entry;
+                        break;
+                    }
+                } else if (try self.isInPlace(sorted_by, entry.keys)) {
+                    return self.entries.append(gpa, entry);
+                }
+            }
+            try self.entries.append(gpa, entry);
+            const goal = self.row_goal orelse continue;
+            if (self.entries.items.len / 2 > goal +| 50) self.keepFirst(goal);
         }
+        self.sortEntries();
+    }
+
+    fn sortEntries(self: *SortOp) void {
         std.sort.block(Entry, self.entries.items, self.order_by, Entry.lessThan);
-        self.is_materialized = true;
+    }
+
+    fn keepFirst(self: *SortOp, count: u64) void {
+        self.sortEntries();
+        const kept: usize = @intCast(count);
+        for (self.entries.items[kept..]) |*entry| entry.deinit(self.allocator);
+        self.entries.shrinkRetainingCapacity(kept);
+    }
+
+    /// Whether the order of the input says nothing about which of two rows is first.
+    fn isOneGroup(gpa: Allocator, sorted_by: SortedBy, a: []Value, b: []Value) !bool {
+        for (a[0..sorted_by.item_count], b[0..sorted_by.item_count]) |x, y| {
+            if (x.compare(y) == .eq) continue;
+            const x_key = try value_key.ofRow(gpa, &.{x});
+            defer gpa.free(x_key);
+            const y_key = try value_key.ofRow(gpa, &.{y});
+            defer gpa.free(y_key);
+            const length = sorted_by.whole_max;
+            if (x_key.len <= length or y_key.len <= length) return false;
+            if (!std.mem.eql(u8, x_key[0..length], y_key[0..length])) return false;
+        }
+        return true;
+    }
+
+    /// Whether no row behind this one can come before it.
+    fn isInPlace(self: *const SortOp, sorted_by: SortedBy, keys: []const Value) !bool {
+        if (sorted_by.item_count < self.order_by.len) return false;
+        for (keys) |value| {
+            const key = try value_key.ofRow(self.allocator, &.{value});
+            defer self.allocator.free(key);
+            if (key.len > sorted_by.whole_max) return false;
+        }
+        return true;
     }
 
     pub fn next(self: *SortOp) ExecError!?Row {
-        if (!self.is_materialized) try self.materialize();
-        if (self.index >= self.entries.items.len) return null;
+        if (self.index >= self.entries.items.len) {
+            if (self.is_input_read and self.next_entry == null) return null;
+            try self.readGroup();
+            if (self.entries.items.len == 0) return null;
+        }
         const entry = &self.entries.items[self.index];
         if (self.keptLen() > 0) try self.keepKeys(entry);
         self.index += 1;
@@ -3601,10 +3720,8 @@ pub const SortOp = struct {
     }
 
     pub fn close(self: *SortOp) void {
-        for (self.entries.items[self.index..]) |*entry| {
-            entry.row.deinit();
-            sort_key.freeValues(self.allocator, entry.keys);
-        }
+        for (self.entries.items[self.index..]) |*entry| entry.deinit(self.allocator);
+        if (self.next_entry) |*entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         self.input.close();
     }

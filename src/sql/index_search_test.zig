@@ -201,3 +201,120 @@ test "an index does not show rows that a policy hides" {
     try session.expect("SELECT id FROM t WHERE id = 5", "");
     try std.testing.expectEqual(before + 3, session.db.index_scan_count);
 }
+
+/// The rest of a query of `t (id, n, name, at)` behind the condition.
+const orders = [_]struct { []const u8, enum { index, sort } }{
+    .{ "ORDER BY id LIMIT 5", .index },
+    .{ "ORDER BY id DESC LIMIT 5 OFFSET 2", .index }, // Two are NULL.
+    .{ "ORDER BY id DESC NULLS LAST LIMIT 5", .sort },
+    .{ "ORDER BY id NULLS FIRST LIMIT 5", .sort },
+    .{ "ORDER BY id LIMIT 5 OFFSET 40", .index },
+    .{ "ORDER BY at DESC, id DESC, name LIMIT 7", .index },
+    // Rows with the same time have an order of their own.
+    .{ "ORDER BY at DESC, name LIMIT 7", .index },
+    .{ "ORDER BY at, id DESC LIMIT 7", .index },
+    .{ "ORDER BY n, name, id LIMIT 7", .index },
+    .{ "ORDER BY n DESC, name DESC, id LIMIT 7", .index },
+    .{ "ORDER BY n DESC, name, id LIMIT 7", .index },
+    .{ "ORDER BY name || 'x' LIMIT 7", .sort },
+    .{ "ORDER BY lower(name) DESC, id LIMIT 7", .index },
+    .{ "WHERE n = 3 ORDER BY name LIMIT 5", .index },
+    .{ "WHERE n = 3 ORDER BY n DESC, name DESC LIMIT 5", .index },
+    .{ "WHERE n = 3 AND name < 'name 5' ORDER BY name DESC LIMIT 5", .index },
+    .{ "WHERE n IS NULL ORDER BY name LIMIT 5", .index },
+    .{ "WHERE at < TIMESTAMP '2024-01-01 20:00' ORDER BY at DESC, id DESC LIMIT 5", .index },
+    .{ "WHERE (at, id) < ('2024-01-01 20:00', 1000) ORDER BY at DESC, id DESC LIMIT 5", .index },
+    .{ "WHERE at IS NOT NULL ORDER BY at DESC NULLS LAST, id LIMIT 5", .index },
+    .{ "WHERE id % 2 = 0 ORDER BY id LIMIT 5", .index },
+    .{ "WHERE id % 1000 = 7 ORDER BY at DESC, id LIMIT 5", .index }, // It reads all rows.
+    .{ "WHERE id IN (5, 7, 9) ORDER BY id DESC LIMIT 2", .index },
+    .{ "WHERE id IN (5, 7, 9) ORDER BY at DESC LIMIT 2", .sort },
+    .{ "ORDER BY id FETCH FIRST 5 ROWS ONLY", .index },
+    .{ "ORDER BY id % 5 LIMIT 300", .sort },
+};
+
+test "LIMIT reads the first rows of an index" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER, n INTEGER, name TEXT, at TIMESTAMP)",
+        "INSERT INTO t SELECT g, CASE WHEN g % 100 <> 50 THEN g % 100 END, 'name ' || g, " ++
+            "TIMESTAMP '2024-01-01' + g / 3 * INTERVAL '1 minute' FROM generate_series(1, 5000) g",
+        "INSERT INTO t VALUES (NULL, NULL, NULL, NULL), (NULL, 3, 'name', NULL), " ++
+            "(0, 0, 'name_', '1969-01-01'), (-5, 0, '', NULL)",
+        "CREATE TABLE plain AS SELECT * FROM t",
+        "CREATE INDEX ON t (id)",
+        "CREATE INDEX ON t (n, name)",
+        "CREATE INDEX ON t (at)",
+        "CREATE INDEX ON t (lower(name))",
+    });
+    defer session.deinit();
+    for (orders) |case| {
+        const rest, const way = case;
+        errdefer std.log.err("{s}", .{rest});
+        const query = "SELECT id, n, name FROM {s} AS t {s}";
+        const plain = try std.fmt.allocPrint(gpa, query, .{ "plain", rest });
+        defer gpa.free(plain);
+        const indexed = try std.fmt.allocPrint(gpa, query, .{ "t", rest });
+        defer gpa.free(indexed);
+        const wanted = try session.answerOf(plain);
+        defer gpa.free(wanted);
+        var result = try session.db.exec(indexed);
+        const sort = result._ops.?.sort.?;
+        const is_ordered = sort.sorted_by != null;
+        result.close(gpa);
+        try std.testing.expectEqual(way == .index, is_ordered);
+        try session.expect(indexed, wanted);
+    }
+}
+
+test "the order of texts that are too long for a key" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER, name TEXT)",
+        "INSERT INTO t SELECT g, repeat('x', 3000) || (1000 - g) FROM generate_series(1, 400) AS g",
+        "INSERT INTO t SELECT g, 'y' || g FROM generate_series(401, 1000) AS g",
+        "INSERT INTO t VALUES (0, repeat('x', 100))",
+        "CREATE INDEX ON t (name)",
+    });
+    defer session.deinit();
+    try session.expect("SELECT id FROM t ORDER BY name LIMIT 4", "0;400;399;398");
+    try session.expect("SELECT id FROM t ORDER BY name DESC LIMIT 3 OFFSET 598", "401;1000;1");
+    const query = "SELECT id FROM t WHERE name < 'y' ORDER BY name DESC LIMIT 3";
+    try session.expect(query, "1;2;3");
+}
+
+test "min and max read one row of an index" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER, n INTEGER, name TEXT)",
+        "INSERT INTO t SELECT g, CASE WHEN g > 100 THEN g % 100 END, 'name ' || g " ++
+            "FROM generate_series(1, 2000) AS g",
+        "INSERT INTO t VALUES (NULL, NULL, NULL), (NULL, 3, repeat('x', 3000) || 1), " ++
+            "(0, 3, repeat('x', 3000) || 2)",
+        "CREATE INDEX ON t (id)",
+        "CREATE INDEX ON t (n, id)",
+        "CREATE INDEX ON t (name)",
+        "CREATE TABLE empty (id INTEGER PRIMARY KEY)",
+    });
+    defer session.deinit();
+    for ([_][2][]const u8{
+        .{ "SELECT min(id) FROM t", "0" },
+        .{ "SELECT max(id), min(id) + 1 FROM t", "2000|1" },
+        .{ "SELECT max(id) FROM t WHERE n = 3", "1903" },
+        .{ "SELECT max(id) FROM t WHERE n IS NULL", "100" },
+        .{ "SELECT max(id) FROM t WHERE id < 1000", "999" },
+        .{ "SELECT max(id) FROM t WHERE id > 5000", "NULL" },
+        .{ "SELECT max(id) FROM t WHERE false", "NULL" },
+        .{ "SELECT max(id) FROM t WHERE id % 7 = 0", "1995" },
+        .{ "SELECT max(name) = repeat('x', 3000) || 2 FROM t", "t" },
+    }) |case| {
+        const query, const answer = case;
+        errdefer std.log.err("{s}", .{query});
+        const before = session.db.index_scan_count;
+        try session.expect(query, answer);
+        try std.testing.expect(session.db.index_scan_count > before);
+    }
+    try session.expect("SELECT max(id), min(id) FROM empty", "NULL|NULL");
+    const before = session.db.index_scan_count;
+    try session.expect("SELECT max(id), count(*) FROM t", "2000|2003");
+    try session.expect("SELECT max(id + n) FROM t", "2098");
+    try session.expect("SELECT max(id) FILTER (WHERE id < 9) FROM t", "8");
+    try std.testing.expectEqual(before, session.db.index_scan_count);
+}

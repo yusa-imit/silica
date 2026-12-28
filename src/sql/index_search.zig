@@ -16,6 +16,7 @@ const EngineError = @import("engine.zig").EngineError;
 const Condition = @import("index_lookup.zig").Condition;
 const valueToFind = @import("index_lookup.zig").valueToFind;
 const Rule = @import("index_rule.zig").Rule;
+const Pages = @import("../storage/pages.zig").Pages;
 const rewrite = @import("rewrite.zig");
 const table_index = @import("table_index.zig");
 const Bound = table_index.Bound;
@@ -60,10 +61,7 @@ pub fn find(condition: *const Condition) EngineError!?Search {
 }
 
 fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?Search {
-    const rule: ?*Rule = if (index.isPlain())
-        null
-    else
-        try condition.db.index_rules.of(condition.db, condition.table, index);
+    const rule = try ruleOf(condition, index);
     defer if (rule) |opened| opened.release();
     if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
 
@@ -110,8 +108,151 @@ fn searchIn(condition: *const Condition, index: *const IndexInfo) EngineError!?S
     };
 }
 
-/// Whether the condition is one `column = value` and the index has the column first.
+/// The caller has to release it. Null if the index has all rows and columns alone.
+fn ruleOf(condition: *const Condition, index: *const IndexInfo) EngineError!?*Rule {
+    if (index.isPlain()) return null;
+    return try condition.db.index_rules.of(condition.db, condition.table, index);
+}
+
+/// Rows in the order that ORDER BY asks for.
+pub const Ordered = struct {
+    search: Search,
+    direction: table_index.Direction,
+    /// The rows have the order of so many of the first items. Rows that are equal in them come one
+    /// after another, and have no order.
+    item_count: usize,
+    /// The bytes of a value that the index has the order of. See `table_index.keyOf`.
+    whole_max: usize,
+    /// About how many rows of the search have to be read for one that the condition is true for.
+    read_count: f64,
+};
+
+/// Whether the rows with a NULL in the first item of ORDER BY are wanted too.
+pub const Wanted = enum { all, values };
+
+/// The search that has to read the fewest rows to find `row_goal` of them in the order of `items`,
+/// or null if no index has the order. `best` is what `find` gives, and the table has about
+/// `table_count` rows.
+pub fn findOrdered(
+    condition: *const Condition,
+    items: []const ast.OrderByItem,
+    row_goal: u64,
+    wanted: Wanted,
+    best: ?*const Search,
+    table_count: f64,
+) EngineError!?Ordered {
+    // What the condition leaves out. Nobody knows it for one that has no index.
+    const share_unknown = 0.1;
+    const share = if (best) |search| search.row_count / @max(table_count, 1) else share_unknown;
+    var result: ?Ordered = null;
+    var result_count: f64 = std.math.inf(f64);
+    for (condition.table.indexes) |*index| {
+        if (index.state != .valid or !index.hasRowEntries()) continue;
+        var ordered = try orderedIn(condition, items, wanted, index) orelse continue;
+        const pages = condition.db.pages;
+        const spans = ordered.search.spans;
+        ordered.search.row_count = table_index.guessCount(pages, index.root_page_id, spans) catch
+            return EngineError.StorageError;
+        // The spans of the index leave out some of the rows already.
+        const own_share = ordered.search.row_count / @max(table_count, 1);
+        const rest = if (ordered.search.is_exact) 1 else @min(1, share / @max(own_share, 1e-9));
+        ordered.read_count = 1 / @max(rest, 1e-9);
+        const goal: f64 = @floatFromInt(row_goal);
+        const count = @min(ordered.search.row_count, goal * ordered.read_count);
+        if (count >= result_count) continue;
+        result = ordered;
+        result_count = count;
+    }
+    if (result) |*ordered| ordered.search.row_count = result_count;
+    return result;
+}
+
+fn orderedIn(
+    condition: *const Condition,
+    items: []const ast.OrderByItem,
+    wanted: Wanted,
+    index: *const IndexInfo,
+) EngineError!?Ordered {
+    const rule = try ruleOf(condition, index);
+    defer if (rule) |opened| opened.release();
+    if (rule) |opened| if (!try condition.impliesAll(opened.condition)) return null;
+
+    const arena = condition.arena.allocator();
+    const pages = condition.db.pages;
+    const column_count = index.columnCount();
+    // The entries that are equal to one value in each of the first columns have the order of the
+    // column behind them.
+    var group: []const u8 = "";
+    var place: usize = 0;
+    var limits: Limits = .{};
+    while (place < column_count) : (place += 1) {
+        limits = try Indexed.of(condition, index, rule, place).limits(condition);
+        const values = limits.values orelse break;
+        if (values.len != 1) break;
+        const key = table_index.keyOf(arena, pages, values, column_count) catch
+            return EngineError.OutOfMemory;
+        group = try std.mem.concat(arena, u8, &.{ group, key });
+        limits = .{};
+    }
+    const fixed_count = place;
+    var direction: ?table_index.Direction = null;
+    var item_count: usize = 0;
+    for (items) |*item| {
+        if (try isFixed(condition, item.expr, index, rule, fixed_count)) {
+            item_count += 1;
+            continue;
+        }
+        if (place == column_count) break;
+        const indexed: Indexed = .of(condition, index, rule, place);
+        if (!indexed.is(condition, item.expr)) break;
+        const own: table_index.Direction = if (item.direction == .asc) .forward else .backward;
+        if (direction) |other| if (other != own) break;
+        // NULLs come last in the index.
+        const nulls: ast.NullsOrder = if (own == .forward) .last else .first;
+        const has_nulls = !indexed.isNotNull(condition) and
+            !(place == fixed_count and limits.hasNoNull());
+        if (has_nulls and (item.nulls orelse nulls) != nulls) break;
+        direction = own;
+        item_count += 1;
+        place += 1;
+    }
+    if (item_count == 0) return null;
+    if (wanted == .values and place > fixed_count) limits.is_not_null = true;
+
+    return .{
+        .search = .{
+            .index = index,
+            .spans = try limits.allSpans(arena, pages, group, column_count),
+            .listed_count = fixed_count,
+            .finds_one = false,
+            .is_exact = isExact(condition, index),
+        },
+        .direction = direction orelse .forward,
+        .item_count = item_count,
+        .whole_max = table_index.wholeMax(pages, column_count),
+        .read_count = 1,
+    };
+}
+
+/// Whether an expression is one of the first columns of an index, which have one value each.
+fn isFixed(
+    condition: *const Condition,
+    expr: *const Expr,
+    index: *const IndexInfo,
+    rule: ?*Rule,
+    fixed_count: usize,
+) EngineError!bool {
+    if (condition.placeOf(expr)) |place| if (condition.known[place] != null) return true;
+    for (0..fixed_count) |i| {
+        if (Indexed.of(condition, index, rule, i).is(condition, expr)) return true;
+    }
+    return false;
+}
+
+/// Whether the condition is one `column = value` and the index has the column first, or there is
+/// none.
 fn isExact(condition: *const Condition, index: *const IndexInfo) bool {
+    if (condition.parts.len == 0) return true;
     if (!index.isPlain() or condition.parts.len != 1) return false;
     const part = condition.parts[0];
     return part.* == .binary_op and part.binary_op.op == .equal and
@@ -136,6 +277,11 @@ const Indexed = struct {
     fn is(self: *const Indexed, condition: *const Condition, expr: *const Expr) bool {
         if (self.expr) |own| return condition.same(own, expr);
         return condition.placeOf(expr) == self.place.?;
+    }
+
+    fn isNotNull(self: *const Indexed, condition: *const Condition) bool {
+        const place = self.place orelse return false;
+        return condition.table.columns[place].flags.not_null;
     }
 
     /// What the condition says about its values.
@@ -173,6 +319,9 @@ const Indexed = struct {
                     const value = try self.valueOf(condition, left) orelse return;
                     result.keepBound(op.mirrored().withEnd(is_row), value);
                 }
+            },
+            .is_null => |test_of| {
+                if (test_of.negated and self.is(condition, test_of.expr)) result.is_not_null = true;
             },
             .between => |range| {
                 if (range.negated or !self.is(condition, range.expr)) return;
@@ -316,10 +465,14 @@ const Limits = struct {
     high: ?Bound = null,
     /// What a text begins with.
     beginning: ?[]const u8 = null,
+    is_not_null: bool = false,
 
     fn isNone(self: *const Limits) bool {
-        return self.values == null and self.low == null and self.high == null and
-            self.beginning == null;
+        return self.values == null and !self.hasNoNull();
+    }
+
+    fn hasNoNull(self: *const Limits) bool {
+        return self.low != null or self.high != null or self.beginning != null or self.is_not_null;
     }
 
     fn keepValues(self: *Limits, values: []const Value) void {
@@ -338,18 +491,41 @@ const Limits = struct {
         place.* = bound;
     }
 
+    /// All entries behind `group` that have such a value next.
+    fn allSpans(
+        self: *const Limits,
+        arena: Allocator,
+        pages: *const Pages,
+        group: []const u8,
+        column_count: usize,
+    ) EngineError![]const Span {
+        const values = self.values orelse {
+            const own: Span = if (self.isNone())
+                try .ofPrefix(arena, group)
+            else
+                try self.span(arena, pages, group, column_count);
+            return arena.dupe(Span, &.{own});
+        };
+        const spans = try arena.alloc(Span, values.len);
+        for (spans, values) |*own, value| {
+            const key = table_index.keyOf(arena, pages, &.{value}, column_count) catch
+                return EngineError.OutOfMemory;
+            own.* = try .ofPrefix(arena, try std.mem.concat(arena, u8, &.{ group, key }));
+        }
+        return table_index.joinSpans(spans);
+    }
+
     fn span(
         self: *const Limits,
         arena: Allocator,
-        pages: *const @import("../storage/pages.zig").Pages,
+        pages: *const Pages,
         group: []const u8,
         column_count: usize,
     ) Allocator.Error!Span {
         assert(self.values == null);
-        if (self.low == null and self.high == null) {
-            const beginning = self.beginning.?;
+        if (self.low == null and self.high == null) if (self.beginning) |beginning| {
             return table_index.spanOfBeginning(arena, pages, group, beginning, column_count);
-        }
+        };
         return table_index.spanBetween(arena, pages, group, self.low, self.high, column_count);
     }
 };

@@ -46,7 +46,7 @@ pub fn keyOf(
 
 /// The length that a value can have without being shortened. It is less than that of a shortened
 /// one, so that no value can be the beginning of it.
-fn wholeMax(pages: *const Pages, column_count: usize) usize {
+pub fn wholeMax(pages: *const Pages, column_count: usize) usize {
     return keyMax(pages) / column_count - Sha256.digest_length;
 }
 
@@ -293,11 +293,15 @@ pub fn guessCount(pages: *Pages, root_page_id: u32, spans: []const Span) !f64 {
     return sum * share;
 }
 
+pub const Direction = enum { forward, backward };
+
 /// Reads the entries of spans, which have the order of their keys and nothing in common.
 pub const SpanReader = struct {
     gpa: Allocator,
     tree: btree.BTree,
     spans: []const Span,
+    direction: Direction = .forward,
+    /// How many of the spans have been read.
     span_index: usize = 0,
     /// Points to `tree`, so there is none until the reader has its place.
     cursor: ?btree.Cursor = null,
@@ -319,12 +323,19 @@ pub const SpanReader = struct {
     /// The key of the next row.
     pub fn next(self: *SpanReader) !?RowKey {
         while (self.span_index < self.spans.len) {
-            const span = self.spans[self.span_index];
+            const span = switch (self.direction) {
+                .forward => self.spans[self.span_index],
+                .backward => self.spans[self.spans.len - 1 - self.span_index],
+            };
             if (self.cursor == null) {
                 self.cursor = .init(self.gpa, &self.tree);
-                try self.cursor.?.seek(span.low);
+                try self.start(span);
             }
-            if (try self.cursor.?.next()) |entry| {
+            const entry_or_end = switch (self.direction) {
+                .forward => try self.cursor.?.next(),
+                .backward => try self.cursor.?.prev(),
+            };
+            if (entry_or_end) |entry| {
                 defer self.cursor.?.freeEntry(entry);
                 if (span.has(entry.key)) {
                     if (entry.key.len < row_key_length) return error.InvalidIndexEntry;
@@ -335,6 +346,17 @@ pub const SpanReader = struct {
             self.span_index += 1;
         }
         return null;
+    }
+
+    fn start(self: *SpanReader, span: Span) !void {
+        const cursor = &self.cursor.?;
+        switch (self.direction) {
+            .forward => try cursor.seek(span.low),
+            .backward => if (span.high) |high|
+                try cursor.seekBefore(high)
+            else
+                try cursor.seekLast(),
+        }
     }
 };
 
