@@ -96,6 +96,7 @@ VALUES = {
         "2024-01-01 09:00:00+09",
         "1969-07-20 20:17:40",
         "2023-12-31 07:00:00.123456-05:30",
+        "2024-11-03 01:30:00-04",
         "2000-01-01 00:00:00Z",
     ],
     "time": ["00:00:00", "12:30:00", "23:59:59.999999", "06:07:08.5"],
@@ -167,6 +168,18 @@ QUERY_TEXTS = [
     "",
     "(ab | a) & 가나",
     "foo-bar",
+]
+
+# PostgreSQL itself can miss rows with a TIMESTAMP that the clocks of a zone never show, so no value
+# is one of those.
+ZONES = [
+    "UTC",
+    "Asia/Seoul",
+    "America/New_York",
+    "Europe/London",
+    "Asia/Kathmandu",
+    "Pacific/Apia",
+    "<-03:30>+03:30",
 ]
 
 ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
@@ -443,6 +456,7 @@ RULES = {
         ("date_trunc('hour', {0})", ["timestamp"]),
         ("CAST({0} AS TIMESTAMP)", ["timestamptz"]),
         ("CAST({0} AS TIMESTAMP(2))", ["timestamp"]),
+        ("({0} AT TIME ZONE 'America/New_York')", ["timestamptz"]),
     ],
     "timestamptz": [
         ("({0} + {1})", ["timestamptz", "interval"]),
@@ -455,6 +469,8 @@ RULES = {
         ("date_trunc('month', {0})", ["date"]),
         ("coalesce({0}, {1})", ["timestamp", "timestamptz"]),
         ("greatest({0}, {1})", ["timestamptz", "date"]),
+        ("({0} AT TIME ZONE 'Asia/Seoul')", ["timestamp"]),
+        ("date_trunc('day', {0}, 'Europe/London')", ["timestamptz"]),
     ],
     "time": [
         ("CAST({0} AS TIME)", ["timestamp"]),
@@ -629,6 +645,8 @@ INDEXED = {
     "numeric": [("round({0})", "numeric"), ("({0} * 2)", "numeric")],
     "boolean": [("(NOT {0})", "boolean"), ("coalesce({0}, false)", "boolean")],
     "date": [("({0} + 1)", "date")],
+    "timestamp": [("CAST({0} AS DATE)", "date")],
+    "timestamptz": [("({0} AT TIME ZONE 'Asia/Seoul')", "timestamp")],
 }
 
 # Those that a GIN index can have.
@@ -1782,7 +1800,16 @@ class Generator:
                 statements.append(Node("select", f"SELECT * FROM {table.name}"))
             else:
                 statements.append(self.query())
-        return statements
+        return self.with_zones(statements)
+
+    def with_zones(self, statements):
+        """The statements in the time zones that a session goes through."""
+        result = []
+        for i, statement in enumerate(statements):
+            if self.random.random() < (0.5 if i == 0 else 0.02):
+                result.append(Node("run", f"SET TIME ZONE '{self.random.choice(ZONES)}'"))
+            result.append(statement)
+        return result
 
 
 def moved(node, columns):

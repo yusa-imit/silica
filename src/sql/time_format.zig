@@ -7,6 +7,7 @@ const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const time_function = @import("time_function.zig");
 const time_template = @import("time_template.zig");
+const time_zone = @import("time_zone.zig");
 const Error = @import("function.zig").Error;
 const Field = time_template.Field;
 const Parts = calendar.Parts;
@@ -37,7 +38,11 @@ pub fn format(gpa: Allocator, value: Value, template_text: []const u8) Error!Val
         .gpa = gpa,
         .parts = if (interval) |span| .ofInterval(span) else .ofTimestamp(timestamp),
         .days = if (interval == null) cast.daysOf(timestamp) else null,
-        .zone_name = if (value == .timestamp) "" else "UTC",
+        // As in PostgreSQL, a TIMESTAMP has no zone, and a DATE is a TIMESTAMPTZ here.
+        .clock = switch (value) {
+            .date, .timestamptz => try time_function.clockOf(value),
+            else => null,
+        },
     };
     errdefer writer.text.deinit(gpa);
     var template: Template = .{ .text = template_text };
@@ -53,8 +58,7 @@ const Writer = struct {
     parts: Parts,
     /// The day of a time. An interval has none, and patterns that ask for it are errors.
     days: ?i32,
-    /// As in PostgreSQL, a TIMESTAMP has no zone, and a DATE is a TIMESTAMPTZ here.
-    zone_name: []const u8,
+    clock: ?time_zone.Clock,
     text: std.ArrayList(u8) = .empty,
 
     fn append(self: *Writer, field: Field) Error!void {
@@ -76,14 +80,32 @@ const Writer = struct {
             .roman_month => {
                 try self.appendName(roman_months[@intCast(parts.month - 1)], 4, field);
             },
-            .zone_name => try self.appendStyled(self.zone_name, style),
-            .zone_offset => {
-                try self.text.appendSlice(self.gpa, if (field.has_fill) "+00" else "+0");
+            .zone_name => if (self.clock) |*clock| {
+                try self.appendStyled(clock.abbreviation.text(), style);
             },
-            .zone_hours => try self.text.appendSlice(self.gpa, "+00"),
-            .zone_minutes => try self.text.appendSlice(self.gpa, "00"),
+            .zone_offset => {
+                try self.appendZoneHours(field.has_fill);
+                if (self.zoneMinutes() != 0) {
+                    try self.text.print(self.gpa, ":{d:0>2}", .{self.zoneMinutes()});
+                }
+            },
+            .zone_hours => try self.appendZoneHours(true),
+            .zone_minutes => try self.text.print(self.gpa, "{d:0>2}", .{self.zoneMinutes()}),
             else => try self.appendNumber(field),
         }
+    }
+
+    fn appendZoneHours(self: *Writer, has_fill: bool) Error!void {
+        const offset_s = if (self.clock) |clock| clock.offset_s else 0;
+        const sign: u8 = if (offset_s < 0) '-' else '+';
+        const width: usize = if (has_fill) 2 else 0;
+        const hours = @abs(offset_s) / (60 * 60);
+        try self.text.print(self.gpa, "{[0]c}{[1]d:0>[2]}", .{ sign, hours, width });
+    }
+
+    fn zoneMinutes(self: *const Writer) u32 {
+        const clock = self.clock orelse return 0;
+        return @abs(clock.offset_s) / 60 % 60;
     }
 
     fn isAfternoon(self: *const Writer) bool {

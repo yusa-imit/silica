@@ -109,6 +109,16 @@ pub const Source = struct {
     schema: analyzer.SchemaProvider,
     /// Gets what `InvalidLabel` is about.
     wrong_label: *?WrongLabel,
+    /// Gets what the time zone of the session does, if somebody wants to know it.
+    zone_use: ?*ZoneUse = null,
+};
+
+/// What an expression has to do with the time zone of the session.
+pub const ZoneUse = struct {
+    /// The texts of the statement that become a TIMESTAMPTZ.
+    moments: std.ArrayList([]const u8) = .empty,
+    /// Whether the same row has another value in another zone.
+    changes_value: bool = false,
 };
 
 pub const WrongLabel = struct { text: []const u8, type_name: []const u8 };
@@ -197,6 +207,7 @@ pub fn shareTypesIn(
     columns: []const Column,
 ) Error!*const Expr {
     const needs_types = for (columns) |*column| {
+        if (column.type.column_type == .timestamptz) break true;
         if (column.type.modifier.enumeration != null) break true;
         if (column.type.hasCharacters()) break true;
     } else false;
@@ -294,6 +305,26 @@ pub fn typeIn(
     return typing.typeOf(expr, &.{ .columns = columns });
 }
 
+/// Looks through an expression that something with the type `target` gets, for `source.zone_use`.
+pub fn noteZones(
+    arena: *ast.AstArena,
+    source: Source,
+    expr: *const Expr,
+    columns: []const Column,
+    target: Target,
+) Error!void {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    const own = try typing.typeOf(expr, &.{ .columns = columns });
+    try typing.noteMoment(expr, target);
+    typing.noteMix(&.{ own, target });
+}
+
+/// As `noteZones`, for a statement.
+pub fn noteZonesOf(arena: *ast.AstArena, source: Source, stmt: ast.Stmt) Error!void {
+    var typing: Typing = .{ .arena = arena, .source = source, .parameters = &.{} };
+    _ = try typing.statement(stmt);
+}
+
 /// Finds the names of tables that stand for a row, and queries, which can have some.
 const RowNames = struct {
     columns: []const Column,
@@ -327,6 +358,8 @@ const SharedPlaces = struct {
                 if (conversion.target_type == .type_char) return true;
                 if (conversion.modifier.element == .type_char) return true;
                 if (conversion.target_type == .type_object) return true;
+                // See `noteMoment`.
+                if (conversion.target_type == .type_timestamptz) return true;
             },
             .binary_op => |binary| switch (binary.op) {
                 .concat, .left_shift, .right_shift => return true,
@@ -395,6 +428,8 @@ const Shared = struct {
     places: std.AutoHashMapUnmanaged(*const Expr, void) = .empty,
     /// The names of tables that stand for a row, and the row.
     rows: std.AutoHashMapUnmanaged(*const Expr, *const Expr) = .empty,
+    /// The texts that are a TIMESTAMPTZ, with the moment in UTC.
+    moments: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The tables that need a column to tell whether they have a row, see `row_mark`.
     marked: std.AutoHashMapUnmanaged(*const ast.TableRef, void) = .empty,
 
@@ -473,6 +508,14 @@ const Shared = struct {
             else => return,
         }
         try self.exprs.put(self.arena, value, withoutLength(target).toAst().?);
+    }
+
+    fn addMoment(self: *Shared, literal: *const Expr) Allocator.Error!void {
+        const text = cast.momentText(self.arena, literal.string_literal) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return, // The statement fails if a row needs it.
+        };
+        try self.moments.put(self.arena, literal, text);
     }
 
     fn changes(
@@ -574,6 +617,11 @@ const Shared = struct {
                 .is_operator = true,
             } };
             return call;
+        }
+        if (self.moments.get(from)) |text| {
+            const literal = try self.arena.create(Expr);
+            literal.* = .{ .string_literal = text };
+            return self.castTo(literal, .{ .data_type = .type_timestamptz });
         }
         if (self.type_names.get(from)) |name| {
             const literal = try self.arena.create(Expr);
@@ -1488,6 +1536,7 @@ const Typing = struct {
     fn put(self: *Typing, expr: *const Expr, own: Target, column: Target) Error!void {
         if (own.isOtherEnum(column)) return error.EnumsDiffer;
         try self.checkLabel(expr, column);
+        try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
     }
 
@@ -1495,7 +1544,34 @@ const Typing = struct {
     fn give(self: *Typing, expr: *const Expr, target: Target) Error!void {
         self.giveParameter(expr, target);
         try self.checkLabel(expr, target);
+        try self.noteMoment(expr, target);
         if (self.shared) |shared| try shared.addText(expr, target);
+    }
+
+    /// As in PostgreSQL, a text of the statement is a moment as soon as something says that it is a
+    /// TIMESTAMPTZ. The time zone that the session has later does not move it.
+    fn noteMoment(self: *Typing, expr: *const Expr, target: Target) Allocator.Error!void {
+        if (target.column_type != .timestamptz) return;
+        const literal = rewrite.bare(expr);
+        if (literal.* != .string_literal) return;
+        if (self.source.zone_use) |use| {
+            try use.moments.append(self.arena.allocator(), literal.string_literal);
+        }
+        if (self.shared) |shared| try shared.addMoment(literal);
+    }
+
+    /// Notes that a value depends on the time zone of the session if one of the types is a
+    /// TIMESTAMPTZ and another one is a time without a zone or a text.
+    fn noteMix(self: *Typing, types: []const Target) void {
+        const use = self.source.zone_use orelse return;
+        var has_zone = false;
+        var has_none = false;
+        for (types) |own| switch (own.column_type) {
+            .timestamptz => has_zone = true,
+            .date, .time, .timestamp, .text => has_none = true,
+            else => {},
+        };
+        if (has_zone and has_none) use.changes_value = true;
     }
 
     /// A text of the statement has to be a value of the enum, also if no row needs it.
@@ -1547,6 +1623,7 @@ const Typing = struct {
     fn oneType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
         if (exprs.len == 0 or try self.oneRowType(exprs, scope)) return untyped;
         const own = try self.typesOf(exprs, scope);
+        self.noteMix(own);
         var target = own[0];
         for (own[1..]) |each| {
             try checkComparable(target, each);
@@ -1584,8 +1661,10 @@ const Typing = struct {
         var target = if (own.len == 0) untyped else own[0];
         for (own) |each| target = common(target, each);
         if (self.shared) |shared| try shared.add(exprs, own, target);
+        self.noteMix(own);
         for (exprs) |expr| {
             try self.checkLabel(expr, target);
+            try self.noteMoment(expr, target);
             self.giveParameter(expr, target);
         }
         return target;
@@ -1790,6 +1869,8 @@ const Typing = struct {
                 const own = try self.typeOf(conversion.expr, scope);
                 if (own.isOtherEnum(target)) return error.EnumsDiffer;
                 try self.checkLabel(conversion.expr, target);
+                try self.noteMoment(conversion.expr, target);
+                self.noteMix(&.{ own, target });
                 if (inputFunction(target)) |name| {
                     self.giveParameter(conversion.expr, plain(.text));
                     const is_text = !isTyped(own) or own.column_type == .text;
@@ -1942,6 +2023,7 @@ const Typing = struct {
             if (self.shared) |shared| try shared.addJoin(join, a, b);
             return joinedArray(a, b);
         }
+        self.noteMix(&.{ a, b, plain(.text) });
         if (self.shared) |shared| {
             try shared.addName(left, a);
             try shared.addName(right, b);
@@ -1991,6 +2073,7 @@ const Typing = struct {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
                 if (besideParameter(op, b)) |target| self.giveParameter(left, target);
                 if (besideParameter(op, a)) |target| self.giveParameter(right, target);
+                self.noteMoved(op, a, b);
                 return arithmeticType(op, a, b);
             },
             .equal,
@@ -2001,6 +2084,7 @@ const Typing = struct {
             .greater_than_or_equal,
             => {
                 try checkComparable(a, b);
+                self.noteMix(&.{ a, b });
                 if (try self.oneRowType(&.{ left, right }, scope)) return plain(.boolean);
                 try self.give(left, b);
                 try self.give(right, a);
@@ -2042,6 +2126,17 @@ const Typing = struct {
                 return plain(.boolean);
             },
         }
+    }
+
+    /// A day of a time zone does not always have 24 hours, so the sum with an interval depends on
+    /// the zone.
+    fn noteMoved(self: *Typing, op: ast.BinaryOp, a: Target, b: Target) void {
+        const use = self.source.zone_use orelse return;
+        const has_zone = a.column_type == .timestamptz or b.column_type == .timestamptz;
+        const other = if (a.column_type == .timestamptz) b else a;
+        const is_difference = op == .subtract and
+            (other.column_type == .timestamptz or !isTyped(other));
+        if (has_zone and !is_difference) use.changes_value = true;
     }
 
     /// `document @@ query`, or the other way round if the document is a `tsvector`. PostgreSQL
@@ -2110,8 +2205,12 @@ const Typing = struct {
         const array: Target = for (types) |each| {
             if (each.column_type == .array and each.modifier.enumeration != null) break each;
         } else untyped;
+        const has_moment = std.mem.findScalar(ColumnType, own_types, .timestamptz) != null;
         for (args, types, 0..) |arg, arg_type, i| {
             const argument = function.argument(i) orelse return;
+            if (argument == .moment_in_zone or (argument == .moment and has_moment)) {
+                try self.noteMoment(arg, plain(.timestamptz));
+            }
             if (isTyped(array) and (argument == .array or argument == .element)) {
                 const wanted = if (argument == .array) array else elementOf(array);
                 try checkComparable(arg_type, wanted);
@@ -2255,6 +2354,12 @@ const Typing = struct {
         }
         const types = try self.typesOf(args, scope);
         try self.giveArguments(lower, args, types);
+        if (self.source.zone_use) |use| {
+            const has_zone = for (types) |own| {
+                if (own.column_type == .timestamptz) break true;
+            } else result == .plain and result.plain.column_type == .timestamptz;
+            if (has_zone and !keepsMoments(lower, types)) use.changes_value = true;
+        }
         if (self.shared) |shared| if (functions_of_texts.has(lower)) {
             for (args, types) |arg, own| try shared.addName(arg, own);
         };
@@ -2281,7 +2386,15 @@ const Typing = struct {
             .text_or_bytes => plain(if (first.column_type == .blob) .blob else .text),
             .truncated => {
                 const time = if (types.len > 1) types[1].column_type else .untyped;
-                return plain(if (isDuration(time)) .interval else instantOf(time));
+                if (isDuration(time)) return plain(.interval);
+                const has_zone = for (types) |own| {
+                    if (own.column_type == .timestamptz) break true;
+                } else false;
+                return plain(if (has_zone) .timestamptz else instantOf(time));
+            },
+            .in_zone => {
+                const has_none = types.len > 1 and types[1].column_type == .timestamp;
+                return plain(if (has_none) .timestamptz else .timestamp);
             },
             .array_of_first => arrayOf(first),
             .text_array => arrayOf(plain(.text)),
@@ -2293,6 +2406,22 @@ const Typing = struct {
         };
     }
 };
+
+/// Whether a function with a TIMESTAMPTZ has the same value in all time zones.
+fn keepsMoments(name: []const u8, types: []const Target) bool {
+    const always = [_][]const u8{
+        "clock_timestamp", "current_timestamp", "isfinite", "now",
+        "num_nonnulls",    "num_nulls",         "timezone",
+    };
+    for (always) |known| if (std.mem.eql(u8, name, known)) return true;
+    if (std.mem.eql(u8, name, "to_timestamp")) return types.len == 1;
+    if (types.len != 3) return false;
+    if (std.mem.eql(u8, name, "date_trunc")) return true; // The third one is a time zone.
+    if (!std.mem.eql(u8, name, "date_bin")) return false;
+    return for (types[1..]) |own| { // The width comes first.
+        if (own.column_type != .timestamptz and isTyped(own)) break false;
+    } else true;
+}
 
 // ── Types ──
 
@@ -2548,6 +2677,8 @@ const Result = union(enum) {
     text_or_bytes,
     /// A TIMESTAMP, or an INTERVAL if the second argument is a TIME or an INTERVAL.
     truncated,
+    /// A time without a zone if the second argument has one, and the other way round.
+    in_zone,
     array_of_first,
     text_array,
     integer_array,
@@ -2758,6 +2889,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "make_time", gives(.time) },
     .{ "make_timestamp", gives(.timestamp) },
     .{ "now", gives(.timestamptz) },
+    .{ "timezone", .in_zone },
     .{ "to_date", gives(.date) },
     .{ "to_timestamp", gives(.timestamptz) },
     // Arrays

@@ -249,6 +249,50 @@ def check_values(server):
         expect(client.query("SELECT 1; SELECT 2"), [("2",)])
 
 
+def check_time_zones(server):
+    """A program can say in which zone it is when it connects. The driver for Java always does."""
+    with server.connect() as client, connect_from(server, "Asia/Seoul") as other:
+        client.query("CREATE TABLE seen (id INTEGER, at TIMESTAMPTZ DEFAULT '2024-01-01')")
+        client.query("INSERT INTO seen VALUES (1, '2024-07-01 12:00')")
+        other.query("INSERT INTO seen VALUES (2, $1)", "2024-07-01 12:00")
+        other.query("INSERT INTO seen (id) VALUES (3)")
+        rows = "SELECT id, at FROM seen ORDER BY id"
+        expect(
+            client.query(rows),
+            [
+                ("1", "2024-07-01 12:00:00+00"),
+                ("2", "2024-07-01 03:00:00+00"),
+                ("3", "2024-01-01 00:00:00+00"),
+            ],
+        )
+        expect(
+            other.query(rows),
+            [
+                ("1", "2024-07-01 21:00:00+09"),
+                ("2", "2024-07-01 12:00:00+09"),
+                ("3", "2024-01-01 09:00:00+09"),
+            ],
+        )
+        other.query("SET TIME ZONE INTERVAL '-03:30' HOUR TO MINUTE")
+        expect(other.query("SELECT at FROM seen WHERE id = 1"), [("2024-07-01 08:30:00-03:30",)])
+    try:
+        connect_from(server, "Asia/Nowhere").close()
+        message = ""
+    except ConnectionError as error:
+        message = str(error)
+    wanted = 'FATAL:  invalid value for parameter "TimeZone": "Asia/Nowhere"\n'
+    expect(message[message.find("FATAL") :], wanted)
+
+
+def connect_from(server, time_zone):
+    """libpq passes the variable PGTZ on to the server."""
+    os.environ["PGTZ"] = time_zone
+    try:
+        return server.connect()
+    finally:
+        del os.environ["PGTZ"]
+
+
 def check_constraint_names(server):
     with server.connect() as client:
         client.query("CREATE TABLE people (id INTEGER PRIMARY KEY, mail TEXT NOT NULL UNIQUE)")
@@ -783,6 +827,7 @@ class Server:
 
 CHECKS = [
     check_values,
+    check_time_zones,
     check_constraint_names,
     check_deferred_constraints,
     check_sequences,

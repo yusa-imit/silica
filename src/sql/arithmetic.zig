@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 
 const cast = @import("cast.zig");
 const numeric = @import("numeric.zig");
+const time_zone = @import("time_zone.zig");
 const Value = @import("executor.zig").Value;
 const Interval = Value.Interval;
 const ColumnType = @FieldType(cast.Target, "column_type");
@@ -132,9 +133,12 @@ fn sum(a: Value, b: Value) Error!?Value {
             },
             else => return null,
         },
-        .timestamp, .timestamptz => |micros| {
-            const result = try moved(micros, asInterval(b) orelse return null);
-            return if (a == .timestamp) .{ .timestamp = result } else .{ .timestamptz = result };
+        .timestamp => |micros| return .{
+            .timestamp = try moved(micros, asInterval(b) orelse return null),
+        },
+        .timestamptz => |instant| {
+            const by = asInterval(b) orelse return null;
+            return .{ .timestamptz = try movedIn(&time_zone.session, instant, by) };
         },
         .time => |micros| return if (b == .interval) timeOf(micros, b.interval.micros) else null,
         .interval => |interval| {
@@ -153,12 +157,12 @@ fn difference(a: Value, b: Value) Error!Value {
     };
     switch (b) {
         .date => |days| return difference(a, .{ .timestamp = try cast.midnight(days) }),
-        .timestamp, .timestamptz => |micros| {
-            const later = switch (a) {
-                .timestamp, .timestamptz => |later| later,
-                else => return error.TypeError,
-            };
-            return .{ .interval = try between(later, micros) };
+        .timestamp, .timestamptz => {
+            if (a != .timestamp and a != .timestamptz) return error.TypeError;
+            if (a == .timestamp and b == .timestamp) {
+                return .{ .interval = try between(a.timestamp, b.timestamp) };
+            }
+            return .{ .interval = try between(try cast.toInstant(a), try cast.toInstant(b)) };
         },
         .time => |micros| if (a == .time) {
             return .{ .interval = .{ .months = 0, .days = 0, .micros = a.time - micros } };
@@ -198,6 +202,21 @@ fn moved(micros: i64, by: Interval) Error!i64 {
     const result = @as(i128, days) * micros_per_day + time + by.micros;
     if (result < cast.day_first * micros_per_day) return error.ValueOutOfRange;
     return std.math.cast(i64, result) orelse error.ValueOutOfRange;
+}
+
+/// The months and the days are those of clocks in the zone: a day that has 23 hours there still
+/// ends at midnight.
+pub fn movedIn(zone: *const time_zone.Zone, instant: i64, by: Interval) Error!i64 {
+    var result = instant;
+    const steps = [_]Interval{
+        .{ .months = by.months, .days = 0, .micros = 0 },
+        .{ .months = 0, .days = by.days, .micros = 0 },
+    };
+    for (steps) |step| {
+        if (step.months == 0 and step.days == 0) continue;
+        result = try zone.instantOf(try moved(try zone.localOf(result), step));
+    }
+    return moved(result, .{ .months = 0, .days = 0, .micros = by.micros });
 }
 
 /// The same day of another month, or the last day of a month that is shorter.

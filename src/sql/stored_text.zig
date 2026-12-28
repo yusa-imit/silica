@@ -133,6 +133,13 @@ pub fn all(catalog: *Catalog, arena: Allocator) ![]const StoredText {
     return texts.items;
 }
 
+/// As `all`, for one table.
+pub fn ofTable(catalog: *Catalog, arena: Allocator, name: []const u8) ![]const StoredText {
+    var texts: std.ArrayList(StoredText) = .empty;
+    try addOfTable(catalog, arena, &texts, name);
+    return texts.items;
+}
+
 /// An expression that names a type, if somebody has made it.
 fn addType(
     arena: Allocator,

@@ -815,6 +815,7 @@ pub const Connection = struct {
         errdefer portal.deinit();
         const arena = portal.arena.allocator();
         portal.query = try arena.dupe(u8, statement.query);
+        self.db.useTimeZone();
         portal.parameters = try readParameters(arena, statement.parameter_oids, message);
         const types = try arena.alloc(Target, statement.parameter_oids.len);
         for (types, statement.parameter_oids) |*to, type_oid| to.* = value_format.typeOf(type_oid);

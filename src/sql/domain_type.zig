@@ -21,6 +21,7 @@ const Domain = domain_mod.Domain;
 const enum_type = @import("enum_type.zig");
 const Expr = ast.Expr;
 const stored_row = @import("stored_row.zig");
+const stored_time = @import("stored_time.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
@@ -196,7 +197,20 @@ pub fn create(
 }
 
 fn store(db: *Database, domain: *const Domain) EngineError!void {
-    db.catalog.storeDomain(domain) catch |err| return Database.catalogError(err);
+    var arena: ast.AstArena = .init(db.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const columns = try db.rowColumns(gpa, &tableOf(&.{valueColumn(domain.base)}), &.{});
+    var settled = domain.*;
+    settled.default_sql =
+        try stored_time.settledExpr(db, &arena, columns, domain.default_sql, domain.base);
+    const checks = try gpa.dupe(Check, domain.checks);
+    for (checks) |*own| {
+        const target: cast.Target = .{ .column_type = .boolean };
+        own.sql = try stored_time.settledExpr(db, &arena, columns, own.sql, target);
+    }
+    settled.checks = checks;
+    db.catalog.storeDomain(&settled) catch |err| return Database.catalogError(err);
 }
 
 /// The DEFAULT has to give a value of the base. Whether it is one of the domain shows when a

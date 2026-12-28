@@ -9,6 +9,7 @@ const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const time_format = @import("time_format.zig");
 const time_template = @import("time_template.zig");
+const time_zone = @import("time_zone.zig");
 const Error = @import("function.zig").Error;
 const Field = time_template.Field;
 const Parts = calendar.Parts;
@@ -19,8 +20,10 @@ const Token = time_template.Token;
 pub fn timestampOf(text: []const u8, template: []const u8) Error!i64 {
     const found = try scan(text, template);
     const parts = try found.toParts();
-    return std.math.sub(i64, try parts.toTimestamp(), found.zoneMicros()) catch
-        error.ValueOutOfRange;
+    const local = try parts.toTimestamp();
+    if (found.zone_sign == 0) return time_zone.instantOf(local);
+    return cast.inRange(std.math.sub(i64, local, found.zoneMicros()) catch
+        return error.ValueOutOfRange);
 }
 
 pub fn dateOf(text: []const u8, template: []const u8) Error!i32 {

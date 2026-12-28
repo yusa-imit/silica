@@ -26,7 +26,12 @@ pub const Table = struct {
     /// Whether PostgreSQL has a view with this name.
     pub fn isView(self: *const Table) bool {
         return switch (self.id) {
-            .pg_locks, .pg_roles, .pg_settings => true,
+            .pg_locks,
+            .pg_roles,
+            .pg_settings,
+            .pg_timezone_abbrevs,
+            .pg_timezone_names,
+            => true,
             else => false,
         };
     }
@@ -81,13 +86,26 @@ fn typeNamed(comptime name: []const u8) Target {
         .int2 => .{ .column_type = .integer, .modifier = .{ .precision = 2 } },
         .int4 => .{ .column_type = .integer, .modifier = .{ .precision = 4 } },
         .int8 => .{ .column_type = .integer },
+        .interval => .{ .column_type = .interval },
         .name => .{ .column_type = .text, .modifier = .{ .precision = TypeModifier.name } },
         .text => .{ .column_type = .text },
         .timestamptz => .{ .column_type = .timestamptz },
     };
 }
 
-const PlainType = enum { bool, bytea, char, float4, int2, int4, int8, name, text, timestamptz };
+const PlainType = enum {
+    bool,
+    bytea,
+    char,
+    float4,
+    int2,
+    int4,
+    int8,
+    interval,
+    name,
+    text,
+    timestamptz,
+};
 
 /// The table with a name, or null.
 pub fn find(name: []const u8) ?*const Table {
@@ -144,6 +162,8 @@ pub const Id = enum {
     pg_locks,
     pg_roles,
     pg_settings,
+    pg_timezone_abbrevs,
+    pg_timezone_names,
 };
 
 /// In the order of `Id`. A tree of an expression is a TEXT here, a list of privileges is a TEXT[],
@@ -356,5 +376,11 @@ pub const tables = [_]Table{
         \\extra_desc text?, context text?, vartype text?, source text?, min_val text?,
         \\max_val text?, enumvals text[]?, boot_val text?, reset_val text?, sourcefile text?,
         \\sourceline int4?, pending_restart bool?
+    ),
+    .of(.pg_timezone_abbrevs, 12122,
+        \\abbrev text?, utc_offset interval?, is_dst bool?
+    ),
+    .of(.pg_timezone_names, 12126,
+        \\name text?, abbrev text?, utc_offset interval?, is_dst bool?
     ),
 };

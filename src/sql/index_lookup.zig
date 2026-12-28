@@ -16,6 +16,7 @@ const executor = @import("executor.zig");
 const Row = executor.Row;
 const Value = executor.Value;
 const rewrite = @import("rewrite.zig");
+const time_zone = @import("time_zone.zig");
 const stability = @import("stability.zig");
 
 /// `column <op> wanted` for an index that lists what is in the values.
@@ -486,6 +487,9 @@ pub fn valueToFind(target: cast.Target, constant: Value) ?Value {
         .integer => if (constant == .integer) return constant,
         // These need memory for their value.
         .json, .jsonb, .blob, .array, .record, .tsvector, .tsquery => return null,
+        .date, .timestamp => if (constant == .timestamptz) {
+            if (!time_zone.session.keepsOrderAt(constant.timestamptz)) return null;
+        },
         else => {},
     }
     // No type that is left allocates memory.

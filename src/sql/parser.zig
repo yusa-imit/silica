@@ -21,8 +21,10 @@ const own_function = @import("own_function.zig");
 const plpgsql = @import("plpgsql.zig");
 const sequence_text = @import("sequence_text.zig");
 const set_function = @import("set_function.zig");
+const calendar = @import("calendar.zig");
 const cast = @import("cast.zig");
 const system_catalog = @import("system_catalog.zig");
+const time_zone = @import("time_zone.zig");
 const failure_mod = @import("failure.zig");
 const Failure = failure_mod.Failure;
 
@@ -5492,10 +5494,14 @@ pub const Parser = struct {
         if (is_time_zone) {
             _ = self.advance();
             try self.expectWord("ZONE");
-            const is_default = self.match(.kw_local);
             return .{ .set = .{
                 .parameter = "TimeZone",
-                .value = if (is_default) null else try self.parseSettingValue(),
+                .value = if (self.match(.kw_local))
+                    null
+                else if (self.matchWord("INTERVAL"))
+                    try self.parseZoneOffset()
+                else
+                    try self.parseSettingValue(),
                 .is_local = is_local,
             } };
         }
@@ -5514,6 +5520,24 @@ pub const Parser = struct {
             }
         }
         return .{ .set = .{ .parameter = parameter, .value = value, .is_local = is_local } };
+    }
+
+    /// The name of a zone that is given as `INTERVAL '-08:00' HOUR TO MINUTE`.
+    fn parseZoneOffset(self: *Parser) Error![]const u8 {
+        const token = try self.expect(.string_literal);
+        const text = try self.stringText(token);
+        if (self.matchWord("HOUR") and self.match(.kw_to)) try self.expectWord("MINUTE");
+        const interval = (cast.cast(
+            self.alloc(),
+            .{ .text = text },
+            .{ .column_type = .interval },
+            .explicit,
+        ) catch return self.refuse(token, "22007", "invalid text for an interval", .{})).interval;
+        const seconds = @divTrunc(interval.micros, calendar.micros_per_second);
+        const is_offset = interval.months == 0 and interval.days == 0 and
+            @abs(seconds) <= time_zone.offset_s_max;
+        if (!is_offset) return self.refuse(token, "22023", "this is no time zone", .{});
+        return time_zone.nameOfOffset(self.alloc(), @intCast(seconds));
     }
 
     fn parseSetConstraints(self: *Parser) Error!ast.SetConstraints {
@@ -6076,6 +6100,15 @@ pub const Parser = struct {
                     .name = name,
                     .args = try self.arena.dupeSlice(*const ast.Expr, &args),
                     .is_operator = true,
+                } });
+                continue;
+            }
+
+            if (self.matchWords(&at_time_zone)) {
+                const args = [_]*const ast.Expr{ try self.parseExpr(prec + 1), left };
+                left = try self.arena.create(ast.Expr, .{ .function_call = .{
+                    .name = "timezone",
+                    .args = try self.arena.dupeSlice(*const ast.Expr, &args),
                 } });
                 continue;
             }
@@ -7285,8 +7318,10 @@ pub const Parser = struct {
         const sum = 8;
         const product = 9;
         const power = 10;
+        /// `AT TIME ZONE`
+        const zone = 11;
         /// `-` in front of its operand.
-        const sign = 11;
+        const sign = 12;
     };
 
     fn currentPrecedence(self: *const Parser) u8 {
@@ -7327,9 +7362,11 @@ pub const Parser = struct {
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
             .power => precedence.power,
-            else => 0,
+            else => if (self.wordsAhead(&at_time_zone, 0)) precedence.zone else 0,
         };
     }
+
+    const at_time_zone = [_][]const u8{ "at", "time", "zone" };
 
     fn currentBinaryOp(self: *const Parser) ?ast.BinaryOp {
         return switch (self.peek().type) {

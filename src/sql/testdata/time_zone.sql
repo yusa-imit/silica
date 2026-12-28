@@ -1,0 +1,291 @@
+-- Sessions in other time zones than UTC, AT TIME ZONE, and the names of time zones.
+SET timezone = 'Asia/Seoul';
+SHOW timezone;
+--> Asia/Seoul
+SET timezone = 'asia/seoul';
+SHOW timezone;
+--> Asia/Seoul
+SET TIME ZONE -8;
+SHOW timezone;
+--> <-08>+08
+SET TIME ZONE 5.5;
+SHOW timezone;
+--> <+05:30>-05:30
+SELECT '2024-01-01 00:00'::timestamptz;
+--> 2024-01-01 00:00:00+05:30
+SET TIME ZONE INTERVAL '-08:00' hour TO minute;
+SHOW timezone;
+--> <-08>+08
+SET TIME ZONE INTERVAL '+00:00' HOUR TO MINUTE;
+SHOW timezone;
+--> <+00>-00
+SET TIME ZONE 'EST5EDT,M3.2.0,M11.1.0';
+SHOW timezone;
+--> EST5EDT,M3.2.0,M11.1.0
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00-04
+SET TIME ZONE '+09';
+SHOW timezone;
+--> <+09>-09
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00+09
+SET TIME ZONE 'UTC+9';
+SHOW timezone;
+--> UTC+9
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00-09
+SET timezone = 9;
+SHOW timezone;
+--> <+09>-09
+SET timezone = 'EST';
+SHOW timezone;
+--> EST
+SET timezone = 'zulu';
+SHOW timezone;
+--> Zulu
+SHOW timezone;
+--> Zulu
+SET timezone = '<+03>-3';
+SHOW timezone;
+--> <+03>-3
+SET timezone = '0';
+SHOW timezone;
+--> <+00>-00
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00+00
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00+00
+SET timezone TO '9';
+SHOW timezone;
+--> <+09>-09
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00+09
+SET timezone TO 'abc3';
+SHOW timezone;
+--> ABC3
+SET timezone TO '-3';
+SHOW timezone;
+--> <-03>+03
+SELECT '2024-07-01 00:00'::timestamptz;
+--> 2024-07-01 00:00:00-03
+SET timezone = 'Asia/Seoul';
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'UTC';
+--> 2024-07-01 12:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'America/New_York';
+--> 2024-07-01 08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'EST';
+--> 2024-07-01 07:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'EDT';
+--> 2024-07-01 08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE '+09';
+--> 2024-07-01 03:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE '-09:00';
+--> 2024-07-01 21:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE 'UTC+9';
+--> 2024-07-01 03:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE '+9';
+--> 2024-07-01 03:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE '9';
+--> 2024-07-01 03:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE INTERVAL '9 hours';
+--> 2024-07-01 21:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE INTERVAL '-1:30';
+--> 2024-07-01 10:30:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AT TIME ZONE NULL;
+--> NULL
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'utc';
+--> 2024-07-01 21:00:00+09
+SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE 'america/new_york';
+--> 2024-07-02 01:00:00+09
+SELECT DATE '2024-07-01' AT TIME ZONE 'utc';
+--> 2024-06-30 15:00:00
+SELECT '2024-07-01 12:00' AT TIME ZONE 'utc';
+--> 2024-07-01 03:00:00
+SELECT pg_typeof('2024-07-01 12:00' AT TIME ZONE 'utc');
+--> timestamp without time zone
+SELECT pg_typeof(DATE '2024-07-01' AT TIME ZONE 'UTC'),pg_typeof(now() AT TIME ZONE 'UTC');
+--> timestamp without time zone|timestamp without time zone
+SELECT pg_typeof(localtimestamp AT TIME ZONE 'UTC');
+--> timestamp with time zone
+SELECT timezone('UTC', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 2024-07-01 12:00:00
+SELECT timezone(INTERVAL '3 hours', TIMESTAMP '2024-01-01');
+--> 2024-01-01 06:00:00+09
+SELECT '2024-07-01 12:00 America/New_York'::timestamptz, '2024-07-01 12:00 EST'::timestamptz;
+--> 2024-07-02 01:00:00+09|2024-07-02 02:00:00+09
+SELECT '2024-07-01 12:00 msk'::timestamptz, '2024-07-01 12:00Z'::timestamptz;
+--> 2024-07-01 18:00:00+09|2024-07-01 21:00:00+09
+SELECT '2024-07-01 12:00 UTC'::timestamptz,'2024-07-01 12:00 zulu'::timestamptz;
+--> 2024-07-01 21:00:00+09|2024-07-01 21:00:00+09
+SELECT '2024-07-01 12:00 UTC+9'::timestamptz;
+--> 2024-07-02 06:00:00+09
+SELECT '2024-07-01 12:00 PST8PDT'::timestamptz;
+--> 2024-07-02 04:00:00+09
+SELECT '2024-07-01 12:00 America/New_York'::timestamp;
+--> 2024-07-01 12:00:00
+SELECT '2024-07-01 America/New_York'::timestamptz;
+--> 2024-07-01 13:00:00+09
+SELECT '2024-07-01 12:00:00 +0900'::timestamptz, '2024-07-01T12:00:00+09'::timestamptz;
+--> 2024-07-01 12:00:00+09|2024-07-01 12:00:00+09
+SELECT '2024-07-01 12:00:00 -3:30'::timestamptz, '2024-07-01 12:00:00 -00:30:15'::timestamptz;
+--> 2024-07-02 00:30:00+09|2024-07-01 21:30:15+09
+SELECT '1890-01-01 00:00'::timestamptz, '1908-04-01'::timestamptz, '0001-01-01'::timestamptz;
+--> 1890-01-01 00:00:00+08:27:52|1908-04-01 00:02:08+08:30|0001-01-01 00:00:00+08:27:52
+SELECT '1988-06-01'::timestamptz, '2500-06-01'::timestamptz;
+--> 1988-06-01 00:00:00+10|2500-06-01 00:00:00+09
+SET timezone = 'America/New_York';
+SELECT '2024-03-10 02:30'::timestamptz, '2024-11-03 01:30'::timestamptz;
+--> 2024-03-10 03:30:00-04|2024-11-03 01:30:00-05
+SELECT '2024-11-03 01:30 EDT'::timestamptz, '2500-07-01'::timestamptz;
+--> 2024-11-03 01:30:00-04|2500-07-01 00:00:00-04
+SELECT '2024-03-09 02:30'::timestamptz + INTERVAL '1 day';
+--> 2024-03-10 03:30:00-04
+SELECT '2024-03-09 12:30'::timestamptz + INTERVAL '1 day';
+--> 2024-03-10 12:30:00-04
+SELECT '2024-03-09 12:30'::timestamptz + INTERVAL '24 hours';
+--> 2024-03-10 13:30:00-04
+SELECT '2024-03-31 02:30'::timestamptz - INTERVAL '1 month';
+--> 2024-02-29 02:30:00-05
+SELECT '2024-03-31 02:30'::timestamptz - INTERVAL '1 month 21 days 3 hours';
+--> 2024-02-07 23:30:00-05
+SELECT date_trunc('day', '2024-07-01 02:00+00'::timestamptz);
+--> 2024-06-30 00:00:00-04
+SELECT date_trunc('day', '2024-07-01 02:00+00'::timestamptz, 'Asia/Seoul');
+--> 2024-06-30 11:00:00-04
+SELECT date_trunc('hour','2024-07-01 02:30+00'::timestamptz);
+--> 2024-06-30 22:00:00-04
+SELECT date_trunc('hour','2024-11-03 01:30 EDT'::timestamptz);
+--> 2024-11-03 01:00:00-04
+SELECT date_trunc('hour','2024-11-03 01:30 EST'::timestamptz);
+--> 2024-11-03 01:00:00-05
+SELECT date_trunc('day','2024-11-03 01:30 EST'::timestamptz);
+--> 2024-11-03 00:00:00-04
+SELECT date_trunc('month', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 2024-07-01 00:00:00-04
+SELECT date_trunc('week', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 2024-07-01 00:00:00-04
+SELECT date_trunc('year', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 2024-01-01 00:00:00-05
+SELECT extract(timezone FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> -14400
+SELECT extract(timezone_hour FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> -4
+SELECT extract(timezone_minute FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 0
+SELECT extract(epoch FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 1719835200.000000
+SELECT extract(hour FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 8
+SELECT extract(day FROM TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 1
+SELECT date_part('hour', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 8
+SELECT date_part('epoch', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 1719835200
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00'::date, TIMESTAMPTZ '2024-07-01 12:00:00+00'::time;
+--> 2024-07-01|08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00'::timestamp;
+--> 2024-07-01 08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00'::text, (DATE '2024-07-01')::timestamptz;
+--> 2024-07-01 08:00:00-04|2024-07-01 00:00:00-04
+SELECT (TIMESTAMP '2024-07-01')::timestamptz;
+--> 2024-07-01 00:00:00-04
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' = TIMESTAMP '2024-07-01 08:00';
+--> t
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' > DATE '2024-07-01';
+--> t
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' = '2024-07-01 08:00';
+--> t
+SELECT DATE '2024-07-01' < TIMESTAMPTZ '2024-07-01 12:00:00+00';
+--> t
+SELECT to_json(TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> "2024-07-01T08:00:00-04:00"
+SELECT jsonb_build_object('a', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> {"a": "2024-07-01T08:00:00-04:00"}
+SELECT row(TIMESTAMPTZ '2024-07-01 12:00:00+00'), array[TIMESTAMPTZ '2024-07-01 12:00:00+00'];
+--> ("2024-07-01 08:00:00-04")|{"2024-07-01 08:00:00-04"}
+SELECT format('%s', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> 2024-07-01 08:00:00-04
+SELECT 'x' || TIMESTAMPTZ '2024-07-01 12:00:00+00';
+--> x2024-07-01 08:00:00-04
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' - TIMESTAMP '2024-07-01 00:00';
+--> 08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' - '2024-07-01 00:00';
+--> 08:00:00
+SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' - DATE '2024-07-01';
+--> 08:00:00
+SELECT age(TIMESTAMPTZ '2024-07-01 12:00:00+00', '2024-01-01'::timestamptz);
+--> 6 mons 08:00:00
+SELECT age(TIMESTAMP '2024-07-01', TIMESTAMPTZ '2024-07-01 12:00:00+00');
+--> -08:00:00
+SELECT to_char(TIMESTAMPTZ '2024-07-01 12:00:00+00', 'YYYY-MM-DD HH24:MI:SS TZ tz OF TZH:TZM');
+--> 2024-07-01 08:00:00 EDT edt -04 -04:00
+SELECT generate_series('2024-03-09 00:00'::timestamptz, '2024-03-12', '1 day');
+--> 2024-03-09 00:00:00-05
+--> 2024-03-10 00:00:00-05
+--> 2024-03-11 00:00:00-04
+--> 2024-03-12 00:00:00-04
+SELECT make_timestamptz(2024,1,1,0,0,0), make_timestamptz(2024,1,1,0,0,0,'Asia/Seoul');
+--> 2024-01-01 00:00:00-05|2023-12-31 10:00:00-05
+SELECT to_timestamp('2024-07-01','YYYY-MM-DD'), to_timestamp(0);
+--> 2024-07-01 00:00:00-04|1969-12-31 19:00:00-05
+SELECT to_timestamp('2024-07-01 +09','YYYY-MM-DD TZH');
+--> 2024-06-30 11:00:00-04
+SELECT date_add('2024-03-09 02:30'::timestamptz, INTERVAL '1 day', 'Asia/Seoul');
+--> 2024-03-10 03:30:00-04
+SELECT date_subtract('2024-03-11 02:30'::timestamptz, INTERVAL '1 day');
+--> 2024-03-10 03:30:00-04
+SELECT date_bin('1 day', TIMESTAMPTZ '2024-07-01 12:00:00+00', '2024-01-01'::timestamptz);
+--> 2024-07-01 01:00:00-04
+SELECT date_bin('15 min', TIMESTAMP '2024-01-01 12:34', '2024-01-01');
+--> 2024-01-01 12:30:00
+CREATE TABLE t (id int, at TIMESTAMPTZ DEFAULT '2024-07-01', d date, ts TIMESTAMP);
+INSERT INTO t (id, at) VALUES (3, '2024-07-02 09:00+09');
+update t SET d = at, ts = AT WHERE id = 3;
+SELECT * FROM t WHERE id <> 2 ORDER BY id;
+--> 3|2024-07-01 20:00:00-04|2024-07-01|2024-07-01 20:00:00
+SELECT id FROM t WHERE at = '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE at = DATE '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE at = TIMESTAMP '2024-07-01' ORDER BY id;
+SELECT a.id, b.id FROM t a JOIN t b ON a.at = b.ts ORDER BY 1, 2;
+--> 3|3
+SELECT a.id, b.id FROM t a JOIN t b ON a.at = b.d ORDER BY 1, 2;
+CREATE INDEX ON t (at);
+CREATE INDEX ON t (ts);
+CREATE INDEX ON t (d);
+SELECT id FROM t WHERE at = '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE at = DATE '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE at = TIMESTAMP '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE ts = TIMESTAMPTZ '2024-07-01' ORDER BY id;
+SELECT id FROM t WHERE d <= TIMESTAMPTZ '2024-07-01' ORDER BY id;
+--> 3
+SELECT id FROM t WHERE at >= '2024-07-01' AND at < '2024-07-02' ORDER BY id;
+--> 3
+SET timezone = 'UTC';
+SELECT * FROM t WHERE id <> 2 ORDER BY id;
+--> 3|2024-07-02 00:00:00+00|2024-07-01|2024-07-01 20:00:00
+BEGIN;
+SET LOCAL TIME ZONE 'Asia/Seoul';
+SELECT '2024-07-01'::timestamptz;
+--> 2024-07-01 00:00:00+09
+COMMIT;
+SELECT '2024-07-01'::timestamptz;
+--> 2024-07-01 00:00:00+00
+BEGIN;
+SET TIME ZONE 'Asia/Seoul';
+SELECT '2024-07-01'::timestamptz;
+--> 2024-07-01 00:00:00+09
+ROLLBACK;
+SELECT '2024-07-01'::timestamptz;
+--> 2024-07-01 00:00:00+00
+BEGIN;
+SAVEPOINT a;
+SET TIME ZONE 'Asia/Seoul';
+ROLLBACK TO a;
+SELECT '2024-07-01'::timestamptz;
+--> 2024-07-01 00:00:00+00
+ROLLBACK;
+SELECT now() AT TIME ZONE 'utc' = now()::timestamp;
+--> t
+SELECT '12:00 EST'::time, '12:00+09'::time;
+--> 12:00:00|12:00:00

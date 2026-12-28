@@ -15,6 +15,7 @@ const json = @import("json.zig");
 const record_mod = @import("record.zig");
 const search_query = @import("search_query.zig");
 const search_vector = @import("search_vector.zig");
+const time_zone = @import("time_zone.zig");
 const Value = @import("executor.zig").Value;
 
 pub const ColumnType = catalog.ColumnType;
@@ -298,8 +299,14 @@ fn startsWithZeros(text: []const u8) bool {
 /// Whether there is a time zone other than UTC in the text of a DATE, a TIME or a TIMESTAMP.
 fn hasTimeZone(text: []const u8) bool {
     const colon = std.mem.findScalar(u8, text, ':') orelse return false;
-    const sign = std.mem.findAnyPos(u8, text, colon, "+-") orelse return false;
-    return std.mem.findAny(u8, text[sign..], "123456789") != null;
+    const time_end = std.mem.findNonePos(u8, text, colon, ":.0123456789") orelse return false;
+    var words = std.mem.tokenizeScalar(u8, text[time_end..], ' ');
+    return while (words.next()) |word| {
+        const is_utc = for ([_][]const u8{ "Z", "UTC", "GMT", "Zulu", "AD", "BC" }) |name| {
+            if (std.ascii.eqlIgnoreCase(name, word)) break true;
+        } else false;
+        if (!is_utc and std.mem.findNone(u8, word, "+-:0") != null) break true;
+    } else false;
 }
 
 /// The type of a value. NULL has none.
@@ -701,7 +708,8 @@ const micros_per_day: i64 = 24 * micros_per_hour;
 pub fn toDate(value: Value) Error!i32 {
     return switch (value) {
         .date => |days| days,
-        .timestamp, .timestamptz => |micros| daysOf(micros),
+        .timestamp => |micros| daysOf(micros),
+        .timestamptz => |instant| daysOf(try time_zone.localOf(instant)),
         .text => |text| (try parseDateTime(text)).days,
         else => Error.TypeError,
     };
@@ -710,32 +718,56 @@ pub fn toDate(value: Value) Error!i32 {
 fn toTime(value: Value) Error!i64 {
     return switch (value) {
         .time => |micros| micros,
-        .timestamp, .timestamptz => |micros| @mod(micros, micros_per_day),
+        .timestamp => |micros| @mod(micros, micros_per_day),
+        .timestamptz => |instant| @mod(try time_zone.localOf(instant), micros_per_day),
         .interval => |interval| @mod(interval.micros, micros_per_day),
         .text => |text| try parseTime(text),
         else => Error.TypeError,
     };
 }
 
-/// A TIMESTAMP has no time zone. As in PostgreSQL, one in a text does not change it.
+/// What clocks show, in the zone of the session for a TIMESTAMPTZ. A TIMESTAMP has no time zone. As
+/// in PostgreSQL, one in a text does not change it.
 pub fn toTimestamp(value: Value) Error!i64 {
     return switch (value) {
-        .timestamp, .timestamptz => |micros| micros,
+        .timestamp => |micros| micros,
+        .timestamptz => |instant| try time_zone.localOf(instant),
         .date => |days| try midnight(days),
         .text => |text| (try parseDateTime(text)).timestamp(),
         else => Error.TypeError,
     };
 }
 
-/// The time in UTC of a TIMESTAMPTZ. UTC is also the zone of each value that names none, because
-/// it is the only one that a session can have.
-fn toInstant(value: Value) Error!i64 {
-    if (value != .text) return toTimestamp(value);
-    const parsed = try parseDateTime(value.text);
-    const offset = parsed.offset_s * micros_per_second;
-    const micros = std.math.sub(i64, try parsed.timestamp(), offset) catch
-        return Error.ValueOutOfRange;
-    return if (micros < day_first * micros_per_day) Error.ValueOutOfRange else micros;
+/// The time in UTC of a TIMESTAMPTZ. A value that names no zone has the one of the session.
+pub fn toInstant(value: Value) Error!i64 {
+    switch (value) {
+        .timestamptz => |instant| return instant,
+        .text => |text| {
+            const parsed = try parseDateTime(text);
+            const offset_s = parsed.offset_s orelse
+                return time_zone.instantOf(try parsed.timestamp());
+            const offset = @as(i64, offset_s) * micros_per_second;
+            return inRange(std.math.sub(i64, try parsed.timestamp(), offset) catch
+                return Error.ValueOutOfRange);
+        },
+        else => return time_zone.instantOf(try toTimestamp(value)),
+    }
+}
+
+/// The moment that a text names, in UTC.
+pub fn momentText(gpa: Allocator, text: []const u8) Error![]u8 {
+    return formatTimestamp(gpa, try toInstant(.{ .text = text }), "+00");
+}
+
+/// Whether a text says in which time zone it is. No if it is no time.
+pub fn namesZone(text: []const u8) bool {
+    const parsed = parseDateTime(text) catch return false;
+    return parsed.offset_s != null;
+}
+
+/// A TIMESTAMP cannot be before the first DATE.
+pub fn inRange(micros: i64) error{ValueOutOfRange}!i64 {
+    return if (micros < day_first * micros_per_day) error.ValueOutOfRange else micros;
 }
 
 fn toInterval(value: Value, modifier: TypeModifier) Error!Value.Interval {
@@ -788,8 +820,8 @@ pub fn daysOf(micros: i64) i32 {
 const DateTime = struct {
     days: i32,
     micros: i64,
-    /// How far the zone is ahead of UTC, in seconds. 0 without a zone.
-    offset_s: i64,
+    /// How far the zone is ahead of UTC, in seconds, if the text has one.
+    offset_s: ?i32,
 
     fn timestamp(self: DateTime) Error!i64 {
         return std.math.add(i64, try midnight(self.days), self.micros) catch
@@ -804,7 +836,7 @@ fn parseDateTime(text: []const u8) Error!DateTime {
     if (date.year == 0) return Error.ValueOutOfRange;
     var era = scanner.era();
     var micros: i64 = 0;
-    var offset_s: i64 = 0;
+    var zone: ZoneText = .none;
     if (!scanner.isAtEnd()) {
         const has_t = scanner.take('T');
         const is_apart = has_t or scanner.skipBlanks();
@@ -813,19 +845,28 @@ fn parseDateTime(text: []const u8) Error!DateTime {
             micros = try scanner.timeOfDay();
             era = era orelse scanner.era();
         } else if (has_t or (next == '-' and !is_apart)) return Error.InvalidValue;
-        offset_s = try scanner.timeZone();
+        zone = try scanner.timeZone();
         era = era orelse scanner.era();
         if (!scanner.isAtEnd()) return Error.InvalidValue;
     }
     if (era == .bc) date.year = 1 - date.year;
     const days = try dayOf(date.year, date.month, date.day);
-    return .{ .days = days, .micros = micros, .offset_s = offset_s };
+    const local_s = @as(i64, days) * (24 * 60 * 60) + @divFloor(micros, micros_per_second);
+    return .{ .days = days, .micros = micros, .offset_s = switch (zone) {
+        .none => null,
+        .offset_s => |offset_s| offset_s,
+        .name => |name| time_zone.offsetOf(name, local_s) orelse return Error.InvalidValue,
+    } };
 }
+
+/// The time zone in a text: hours to the east, or the name of a place or of a clock.
+const ZoneText = union(enum) { none, offset_s: i32, name: []const u8 };
 
 fn parseTime(text: []const u8) Error!i64 {
     var scanner: Scanner = .{ .text = trimmed(text) };
     const micros = try scanner.timeOfDay();
-    _ = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
+    const zone = try scanner.timeZone(); // As in PostgreSQL, it does not change a TIME.
+    if (zone == .name and time_zone.offsetOf(zone.name, 0) == null) return Error.InvalidValue;
     if (!scanner.isAtEnd()) return Error.InvalidValue;
     return micros;
 }
@@ -1111,34 +1152,32 @@ const Scanner = struct {
         return minutes * micros_per_minute + seconds * micros_per_second + millionths;
     }
 
-    /// How many seconds the zone is ahead of UTC. It is a sign with `HH`, `HHMM`, `HH:MM` or
-    /// `HH:MM:SS`, or a name of UTC. 0 if there is none.
-    fn timeZone(scanner: *Scanner) Error!i64 {
-        var ahead = scanner.*;
-        _ = ahead.skipBlanks();
-        if (ahead.peek() != '+' and ahead.peek() != '-') {
-            const name = ahead.word();
-            for ([_][]const u8{ "Z", "UTC", "GMT", "Zulu" }) |utc| {
-                if (std.ascii.eqlIgnoreCase(name, utc)) scanner.* = ahead;
-            }
-            return 0;
+    /// A sign with `HH`, `HHMM`, `HH:MM` or `HH:MM:SS`, or a name, such as `EST`, `Asia/Seoul` or
+    /// `UTC+9`.
+    fn timeZone(scanner: *Scanner) Error!ZoneText {
+        _ = scanner.skipBlanks();
+        const first = scanner.peek() orelse return .none;
+        if (first != '+' and first != '-') {
+            const start = scanner.at;
+            if (!std.ascii.isAlphabetic(first)) return .none;
+            while (scanner.peek()) |character| : (scanner.at += 1) if (character == ' ') break;
+            return .{ .name = scanner.text[start..scanner.at] };
         }
-        const is_behind = ahead.takeSign();
-        const start = ahead.at;
-        var hours = ahead.digits(1, 4) orelse return Error.InvalidValue;
+        const is_behind = scanner.takeSign();
+        const start = scanner.at;
+        var hours = scanner.digits(1, 4) orelse return Error.InvalidValue;
         var minutes: i64 = 0;
         var seconds: i64 = 0;
-        if (ahead.at - start > 2) {
+        if (scanner.at - start > 2) {
             minutes = @rem(hours, 100);
             hours = @divTrunc(hours, 100);
-        } else if (ahead.take(':')) {
-            minutes = ahead.digits(2, 2) orelse return Error.InvalidValue;
-            if (ahead.take(':')) seconds = ahead.digits(2, 2) orelse return Error.InvalidValue;
+        } else if (scanner.take(':')) {
+            minutes = scanner.digits(2, 2) orelse return Error.InvalidValue;
+            if (scanner.take(':')) seconds = scanner.digits(2, 2) orelse return Error.InvalidValue;
         }
         if (hours > 15 or minutes > 59 or seconds > 59) return Error.ValueOutOfRange;
-        scanner.* = ahead;
-        const offset_s = (hours * 60 + minutes) * 60 + seconds;
-        return if (is_behind) -offset_s else offset_s;
+        const offset_s: i32 = @intCast((hours * 60 + minutes) * 60 + seconds);
+        return .{ .offset_s = if (is_behind) -offset_s else offset_s };
     }
 };
 
@@ -1302,7 +1341,7 @@ pub fn format(gpa: Allocator, value: Value) error{OutOfMemory}![]u8 {
         .date => |v| formatDate(gpa, v),
         .time => |v| formatTime(gpa, v),
         .timestamp => |v| formatTimestamp(gpa, v, ""),
-        .timestamptz => |v| formatTimestamp(gpa, v, "+00"),
+        .timestamptz => |v| formatInstant(gpa, v, .shortest),
         .interval => |v| formatInterval(gpa, v),
         .numeric => |v| formatNumeric(gpa, v),
         .uuid => |v| formatUuid(gpa, v),
@@ -1376,6 +1415,19 @@ fn formatTimestamp(gpa: Allocator, micros: i64, zone: []const u8) error{OutOfMem
     const with_zone = try std.mem.concat(gpa, u8, &.{ time, zone });
     defer gpa.free(with_zone);
     return formatDay(gpa, daysOf(micros), " ", with_zone);
+}
+
+/// What clocks in the zone of the session show, and how far they are ahead of UTC.
+pub fn formatInstant(
+    gpa: Allocator,
+    instant: i64,
+    form: time_zone.OffsetForm,
+) error{OutOfMemory}![]u8 {
+    const clock = time_zone.session.clockAt(@divFloor(instant, micros_per_second));
+    var buffer: [time_zone.offset_text_max]u8 = undefined;
+    const local = std.math.add(i64, instant, clock.offset()) catch
+        return formatTimestamp(gpa, instant, "+00"); // At the end of all times.
+    return formatTimestamp(gpa, local, time_zone.writeOffset(&buffer, clock.offset_s, form));
 }
 
 /// Such as `1 year 2 mons 3 days 04:05:06`.

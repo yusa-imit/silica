@@ -204,6 +204,7 @@ pub const Guard = struct {
             try db.takeBackTo(number);
         }
         db.config.rollbackTo(self.settings);
+        db.useTimeZone();
         db.advisory_locks.giveBackTo(db.io, self.advisory_locks);
         if (self.waiting) |place| db.current_txn.?.deferred.rollbackTo(place);
     }

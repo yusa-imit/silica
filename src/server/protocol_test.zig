@@ -1019,6 +1019,17 @@ test "the values of settings" {
         \\=> C SET ; T client_encoding:25 ; D UTF8 ; C SHOW ; Z I
         \\Q SET TIME ZONE 'gmt'; SHOW TIME ZONE
         \\=> C SET ; T TimeZone:25 ; D GMT ; C SHOW ; S TimeZone=GMT ; Z I
+        \\Q SET TIME ZONE INTERVAL '+00:00' HOUR TO MINUTE
+        \\=> C SET ; S TimeZone=<+00>-00 ; Z I
+        \\Q SET timezone = 'asia/seoul'
+        \\=> C SET ; S TimeZone=Asia/Seoul ; Z I
+        \\P ~SELECT $1::timestamptz AS at, '2024-01-01'::timestamptz AS day~
+        \\B ~~~2024-07-01 12:00:00~
+        \\E
+        \\S
+        \\=> 1 ; 2 ; D 2024-07-01 12:00:00+09|2024-01-01 00:00:00+09 ; C SELECT 1 ; Z I
+        \\Q SET timezone = 'Asia/Nowhere'
+        \\=> E 22023 ; Z I
         \\Q SET SESSION extra_float_digits = -3; SHOW extra_float_digits
         \\=> C SET ; T extra_float_digits:25 ; D -3 ; C SHOW ; Z I
         \\Q SET lock_timeout = 120000; SHOW lock_timeout

@@ -29,6 +29,7 @@ const rewrite = @import("rewrite.zig");
 const routine = @import("routine.zig");
 const sequence = @import("sequence.zig");
 const stored_row = @import("stored_row.zig");
+const stored_time = @import("stored_time.zig");
 const table_rules = @import("table_rules.zig");
 const TableInfo = catalog.TableInfo;
 const trigger = @import("trigger.zig");
@@ -62,6 +63,12 @@ pub fn execute(
         }
         rest = rest[@max(count, 1)..];
     }
+    for (stmt.actions) |*action| switch (action.*) {
+        .add_column, .add_constraint, .alter_column => {
+            return stored_time.settleTable(db, arena, stmt.table_name);
+        },
+        else => {},
+    };
 }
 
 /// The order in which PostgreSQL does the actions of one statement. So a constraint can be about a

@@ -347,8 +347,9 @@ pub const Server = struct {
     /// some of them to read and write values. Without `standard_conforming_strings`, libpq doubles
     /// each backslash in a text that it puts into a statement.
     ///
-    /// PostgreSQL ends the connection if there is no such setting or value. Here it stays as it is:
-    /// some drivers always ask for the time zone of their machine.
+    /// PostgreSQL ends the connection if there is no such setting or value. Here only an unknown
+    /// time zone does that, because all times would be wrong in another one. Other settings stay as
+    /// they are.
     fn greet(
         self: *Self,
         stream: net.Stream,
@@ -359,6 +360,10 @@ pub const Server = struct {
         while (wanted.next()) |entry| {
             session.config.setInitial(entry.key_ptr.*, entry.value_ptr.*) catch |err| {
                 if (err == error.OutOfMemory) return err;
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "TimeZone")) {
+                    try self.refuseTimeZone(stream, entry.value_ptr.*);
+                    return error.UnknownTimeZone;
+                }
                 log.info("{s} stays as it is: {t}", .{ entry.key_ptr.*, err });
             };
         }
@@ -371,6 +376,21 @@ pub const Server = struct {
             try connection_mod.writeSetting(&write_buf.writer, setting);
         }
         try (wire.ReadyForQuery{ .status = .idle }).write(&write_buf.writer);
+        try self.flushResponse(stream, &write_buf);
+    }
+
+    fn refuseTimeZone(self: *Self, stream: net.Stream, name: []const u8) !void {
+        const text = "invalid value for parameter \"TimeZone\": \"{s}\"";
+        const message = try std.fmt.allocPrint(self.allocator, text, .{name});
+        defer self.allocator.free(message);
+        var write_buf: Io.Writer.Allocating = .init(self.allocator);
+        defer write_buf.deinit();
+        try (wire.ErrorResponse{ .fields = &.{
+            .{ .code = 'S', .value = "FATAL" },
+            .{ .code = 'V', .value = "FATAL" },
+            .{ .code = 'C', .value = "22023" },
+            .{ .code = 'M', .value = message },
+        } }).write(&write_buf.writer);
         try self.flushResponse(stream, &write_buf);
     }
 

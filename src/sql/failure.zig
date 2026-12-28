@@ -322,6 +322,10 @@ fn describeStatement(err: anyerror) ?Failure {
             .sqlstate = "42704",
             .message = "text search configuration does not exist: there are simple and english",
         },
+        error.UnknownTimeZone => .{
+            .sqlstate = "22023",
+            .message = "time zone not recognized: pg_timezone_names has all of them",
+        },
         error.UnsupportedPattern => .{
             .sqlstate = "0A000",
             .message = "the regular expression has a part that is not supported, or is too large",

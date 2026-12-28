@@ -116,6 +116,7 @@ const Lease = pages_mod.Lease;
 const Storage = @import("../storage/storage.zig").Storage;
 const mvcc_mod = @import("../tx/mvcc.zig");
 const stored_row = @import("stored_row.zig");
+const stored_time = @import("stored_time.zig");
 const RowHeader = stored_row.RowHeader;
 const IsolationLevel = mvcc_mod.IsolationLevel;
 const lock_mod = @import("../tx/lock.zig");
@@ -160,6 +161,7 @@ const constraint_mod = @import("constraint.zig");
 const relation = @import("relation.zig");
 const table_like = @import("table_like.zig");
 const table_rules = @import("table_rules.zig");
+const time_zone = @import("time_zone.zig");
 const using_mod = @import("using.zig");
 const UnfoldOp = @import("set_function.zig").UnfoldOp;
 const upgrade = @import("upgrade.zig");
@@ -390,6 +392,7 @@ pub const EngineError = error{
     InvalidSearchText,
     /// A name that no text search configuration has.
     UnknownSearchConfig,
+    UnknownTimeZone,
     /// A trigger has changed a row that the statement was about to change.
     TriggeredDataChange,
     /// Functions or triggers that call each other would take the whole stack.
@@ -454,6 +457,7 @@ pub fn evalError(err: executor_mod.EvalError) EngineError {
         error.UnsupportedPattern => EngineError.UnsupportedPattern,
         error.InvalidSearchText => EngineError.InvalidSearchText,
         error.UnknownSearchConfig => EngineError.UnknownSearchConfig,
+        error.UnknownTimeZone => EngineError.UnknownTimeZone,
         error.CardinalityViolation => EngineError.CardinalityViolation,
         error.StorageError => EngineError.StorageError,
         error.LockConflict => EngineError.LockConflict,
@@ -937,6 +941,7 @@ const OpenRows = struct {
     pub fn next(self: *OpenRows) ExecError!?Row {
         if (self.pages.hasEnded(self.source)) return ExecError.TransactionEnded;
         if (self.skips_all) return null;
+        self.db.useTimeZone();
         if (self.kept_count < self.kept.items.len) {
             defer self.kept_count += 1;
             return self.kept.items[self.kept_count];
@@ -1233,6 +1238,9 @@ pub const Database = struct {
     is_read_only: bool = false,
     /// The settings that the three above come from.
     settings_revision: ?u64 = null,
+    time_zone: time_zone.Zone = .utc,
+    /// The settings that `time_zone` is from.
+    time_zone_revision: ?u64 = null,
     /// Standby coordinator for hot standby read-only access on replicas.
     standby_coordinator: StandbyCoordinator,
     /// Runtime configuration manager for session parameters.
@@ -2114,6 +2122,18 @@ pub const Database = struct {
         self.isolation = isolationOf(level.?);
     }
 
+    /// Makes the time zone of the session the one of this thread, for the times that a statement or
+    /// a client reads and writes.
+    pub fn useTimeZone(self: *Database) void {
+        if (self.time_zone_revision != self.config.revision) {
+            const name = self.config.get("TimeZone").?;
+            // SAFETY: the setting takes nothing but the names of zones.
+            self.time_zone = time_zone.Zone.find(name) orelse unreachable;
+            self.time_zone_revision = self.config.revision;
+        }
+        time_zone.session = self.time_zone;
+    }
+
     /// How long to wait for an advisory lock. Whoever has one may well keep it for longer than a
     /// transaction takes, so the default of lock_timeout is no limit here, unless the wait would
     /// hold back everybody who wants to change something.
@@ -2154,6 +2174,7 @@ pub const Database = struct {
         const text = value orelse initial;
         const outcome =
             if (is_local) self.config.setLocal(name, text) else self.config.set(name, text);
+        defer self.useTimeZone();
         outcome catch |err| switch (err) {
             error.UnknownParameter => return self.unknownSetting(name),
             error.InvalidParameterName => {
@@ -2363,6 +2384,7 @@ pub const Database = struct {
     };
 
     fn enter(self: *Database, statement: []const u8) Scope {
+        self.useTimeZone();
         const scope: Scope = .{
             .outer_statement = self.statement,
             .outer_source = self.pages.source,
@@ -5285,22 +5307,33 @@ pub const Database = struct {
         row_names: []const []const u8,
         expr: *const ast_mod.Expr,
     ) EngineError!*const ast_mod.Expr {
+        const columns = try self.rowColumns(arena.allocator(), table, row_names);
+        return typing.shareTypesIn(arena, self.typeSource(), expr, columns) catch |err|
+            return self.typingError(err);
+    }
+
+    /// What an expression can read of a row of `table`, also under the names `row_names`.
+    pub fn rowColumns(
+        _: *const Database,
+        gpa: Allocator,
+        table: *const catalog_mod.TableInfo,
+        row_names: []const []const u8,
+    ) Allocator.Error![]const typing.Column {
         var columns: std.ArrayList(typing.Column) = .empty;
         for (table.columns) |*column| {
             const target: cast.Target = .ofColumn(column);
-            try columns.append(arena.allocator(), .{
+            try columns.append(gpa, .{
                 .table = table.name,
                 .name = column.name,
                 .type = target,
             });
-            for (row_names) |name| try columns.append(arena.allocator(), .{
+            for (row_names) |name| try columns.append(gpa, .{
                 .table = name,
                 .name = column.name,
                 .type = target,
             });
         }
-        return typing.shareTypesIn(arena, self.typeSource(), expr, columns.items) catch |err|
-            return self.typingError(err);
+        return columns.items;
     }
 
     /// The start of the bytes of a row that this statement writes.
@@ -5940,6 +5973,7 @@ pub const Database = struct {
             error.UnsupportedPattern,
             error.InvalidSearchText,
             error.UnknownSearchConfig,
+            error.UnknownTimeZone,
             error.CardinalityViolation,
             => |of_expression| of_expression,
             else => EngineError.StorageError,
@@ -6394,6 +6428,7 @@ pub const Database = struct {
             error.UnsupportedPattern => error.UnsupportedPattern,
             error.InvalidSearchText => error.InvalidSearchText,
             error.UnknownSearchConfig => error.UnknownSearchConfig,
+            error.UnknownTimeZone => error.UnknownTimeZone,
             // Of a value that a domain does not have.
             error.CheckConstraintViolation => error.CheckConstraintViolation,
             error.ConstraintViolation => error.ConstraintViolation,
@@ -6977,6 +7012,7 @@ pub const Database = struct {
                 if (ct.as_select != null) return self.createTableAs(arena.?, &ct);
 
                 try self.createTable(arena.?, &ct);
+                try stored_time.settleTable(self, arena.?, ct.name);
                 return .{ .message = "CREATE TABLE" };
             },
             .drop_table => |dt| {
@@ -7122,7 +7158,7 @@ pub const Database = struct {
                 try enum_type.checkTableName(self, cv.name);
                 self.catalog.createView(
                     cv.name,
-                    sql,
+                    try stored_time.settledView(self, arena.?, sql),
                     cv.or_replace,
                     cv.if_not_exists,
                     cv.column_names,
@@ -7245,7 +7281,8 @@ pub const Database = struct {
             },
             .create_policy => |cp| {
                 try self.checkStatement(stmt);
-                self.catalog.createPolicy(cp) catch |err| {
+                const policy = try stored_time.settledPolicy(self, arena.?, &cp);
+                self.catalog.createPolicy(policy) catch |err| {
                     return switch (err) {
                         error.TypeAlreadyExists,
                         error.TableAlreadyExists,
