@@ -12,7 +12,8 @@ Each query is one of these:
   refused  Silica has an error, or had one for a statement before it that changes the tables
   wrong    Silica has other rows
 
-Only `wrong` fails. The files have the answers of PostgreSQL where the databases do not agree.
+Only `wrong` fails. The files have the answers of PostgreSQL where the databases do not agree. Those
+that PostgreSQL 16 answers in another way are in `NEWER`.
 """
 
 import argparse
@@ -43,6 +44,11 @@ FILES = [
     *["index/in/10/slt_good_0", "index/orderby/10/slt_good_0", "index/random/10/slt_good_0"],
     *["index/orderby_nosort/10/slt_good_0"],
 ]
+# The rows that PostgreSQL 16 gives where the files have others, by the line of the query.
+NEWER = {
+    # NULLIF of an INTEGER and a NUMERIC is a NUMERIC. In the file it is the INTEGER.
+    ("random/expr/slt_good_0", 46601): ["58"],
+}
 
 Record = collections.namedtuple("Record", "line kind sql types sort rows")
 Finding = collections.namedtuple("Finding", "kind name record answer")
@@ -160,6 +166,9 @@ def judge(record, answer, is_changed):
 def run_file(session, name):
     """How many answers of each kind there are, and those that are not right."""
     wanted = list(records(read(name).replace("\r", "").split("\n")))
+    for i, record in enumerate(wanted):
+        if rows := NEWER.get((name, record.line)):
+            wanted[i] = record._replace(rows=rows)
     with tempfile.TemporaryDirectory() as directory:
         script = os.path.join(directory, "session.sql")
         with open(script, "w", encoding="utf-8") as file:
