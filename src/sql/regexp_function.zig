@@ -29,6 +29,7 @@ pub const functions = [_]Entry{
     .{ "regexp_match", optional(&.{ .text, .text, .text }, 2, firstMatch) },
     // The fourth one is the options or the place at which the search begins.
     .{ "regexp_replace", optional(&.{ .text, .text, .text, .any, .integer, .text }, 3, replace) },
+    .{ "regexp_split_to_array", optional(&.{ .text, .text, .text }, 2, split) },
     .{ "regexp_substr", optional(
         &.{ .text, .text, .integer, .integer, .text, .integer },
         2,
@@ -192,6 +193,40 @@ fn firstMatch(gpa: Allocator, arguments: []const Value) Error!Value {
             .{ .text = try gpa.dupe(u8, matches.textOf(part)) }
         else
             .null_value;
+        count += 1;
+    }
+    return .{ .array = values };
+}
+
+/// The parts of a text between the matches. An empty match at an end of the text, or right behind
+/// another match, divides nothing.
+fn split(gpa: Allocator, arguments: []const Value) Error!Value {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const flags: Flags = try .parseWithoutGlobal(textAt(arguments, 2));
+    var matches: Matches =
+        try .init(arena, arguments[0].text, arguments[1].text, flags.options, 1, .not_needed);
+    const text_end = matches.characters.codes.len;
+    var parts: std.ArrayList(Match) = .empty;
+    var part_start: usize = 0;
+    var last_end: usize = 0;
+    while (try matches.next()) |match| {
+        defer last_end = match.end;
+        if (match.start >= text_end or match.end <= last_end) continue;
+        try parts.append(arena, .{ .start = part_start, .end = match.start });
+        part_start = match.end;
+    }
+    try parts.append(arena, .{ .start = part_start, .end = text_end });
+
+    const values = try gpa.alloc(Value, parts.items.len);
+    var count: usize = 0;
+    errdefer {
+        for (values[0..count]) |value| value.free(gpa);
+        gpa.free(values);
+    }
+    for (parts.items, values) |part, *value| {
+        value.* = .{ .text = try gpa.dupe(u8, matches.textOf(part)) };
         count += 1;
     }
     return .{ .array = values };

@@ -16,7 +16,6 @@ const arrange_mod = @import("arrange.zig");
 const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
-const json_function = @import("json_function.zig");
 const select_plan = @import("select_plan.zig");
 const using_mod = @import("using.zig");
 const with_query = @import("with_query.zig");
@@ -244,6 +243,8 @@ pub const PlanNode = union(enum) {
     aggregate: Aggregate,
     /// Limit — restrict output row count.
     limit: Limit,
+    /// The rows that functions like `unnest` in a SELECT list make of each row.
+    unfold: Unfold,
     /// Values — literal row set (for INSERT VALUES).
     values: Values,
     /// Set operation — UNION, UNION ALL, INTERSECT, EXCEPT.
@@ -417,6 +418,16 @@ pub const PlanNode = union(enum) {
         /// For DISTINCT ON: the expressions to compare for uniqueness.
         /// Empty slice means plain DISTINCT (compare all columns).
         on_exprs: []const *const ast.Expr = &.{},
+    };
+
+    pub const Unfold = struct {
+        input: *const PlanNode,
+        /// They can read the row, and each gives one column.
+        calls: []const TableFunctionScan,
+        /// The columns with what they give.
+        names: []const []const u8,
+        /// Whether nothing reads a row any more once the next one comes.
+        lends_rows: bool,
     };
 
     pub const Window = struct {
@@ -653,6 +664,7 @@ fn findScanTable(node: *const PlanNode) ?[]const u8 {
         .sort => |s| findScanTable(s.input),
         .limit => |l| findScanTable(l.input),
         .distinct => |d| findScanTable(d.input),
+        .unfold => |u| findScanTable(u.input),
         .aggregate => |a| findScanTable(a.input),
         .window => |w| findScanTable(w.input),
         .match_recognize => |mr| findScanTable(mr.input),
@@ -842,11 +854,9 @@ fn deriveOutputSchemaFromNode(
             };
         },
         // For other plan types (filter, sort, limit, etc.), recurse into child
-        .filter => |f| return deriveOutputSchemaFromNode(f.input, schema, allocator),
-        .sort => |s| return deriveOutputSchemaFromNode(s.input, schema, allocator),
-        .limit => |l| return deriveOutputSchemaFromNode(l.input, schema, allocator),
-        .distinct => |d| return deriveOutputSchemaFromNode(d.input, schema, allocator),
-        .subquery_scan => |s| return deriveOutputSchemaFromNode(s.input, schema, allocator),
+        inline .filter, .sort, .limit, .distinct, .unfold, .subquery_scan => |above| {
+            return deriveOutputSchemaFromNode(above.input, schema, allocator);
+        },
         .set_op => |s| return deriveOutputSchemaFromNode(s.left, schema, allocator),
         .join => {
             // JOIN should have been wrapped in a Project node
@@ -1629,6 +1639,7 @@ pub fn planColumns(
         .limit => |l| return planColumns(arena, l.input),
         .aggregate => |a| return planColumns(arena, a.input),
         .distinct => |d| return planColumns(arena, d.input),
+        .unfold => |u| return planColumns(arena, u.input),
         .window => |w| return planColumns(arena, w.input),
         .match_recognize => |mr| return matchColumns(arena, mr),
         .set_op => |s| return planColumns(arena, s.left),
@@ -1648,12 +1659,6 @@ fn withTable(
         if (i < names.len) column.column = names[i];
     }
     return result;
-}
-
-pub fn isTableFunction(name: []const u8) bool {
-    const others = [_][]const u8{ "unnest", "generate_series" };
-    for (others) |other| if (std.mem.eql(u8, name, other)) return true;
-    return json_function.TableFunction.find(name) != null;
 }
 
 /// The names of the columns of a table function. Caller owns the slice, but not the names.
@@ -1782,6 +1787,7 @@ pub fn formatPlan(node: *const PlanNode, writer: anytype, depth: usize) !void {
             try formatPlan(s.right, writer, depth + 1);
         },
         .distinct => |d| try formatPlan(d.input, writer, depth + 1),
+        .unfold => |u| try formatPlan(u.input, writer, depth + 1),
         .window => |w| try formatPlan(w.input, writer, depth + 1),
         .match_recognize => |mr| try formatPlan(mr.input, writer, depth + 1),
     }
@@ -1834,6 +1840,7 @@ fn formatPlanHeader(node: *const PlanNode, writer: anytype) !void {
             }
         },
         .window => |w| try writer.print("Window ({d} funcs)\n", .{w.funcs.len}),
+        .unfold => |u| try writer.print("Unfold ({d} sets)\n", .{u.calls.len}),
         .match_recognize => |mr| {
             try writer.print(
                 "MatchRecognize (rows_per_match={s}, skip={s})\n",

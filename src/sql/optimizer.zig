@@ -130,6 +130,7 @@ pub const Optimizer = struct {
             .aggregate => |a| try self.collectScanNames(a.input, scan_names, allocator),
             .limit => |l| try self.collectScanNames(l.input, scan_names, allocator),
             .distinct => |d| try self.collectScanNames(d.input, scan_names, allocator),
+            .unfold => |u| try self.collectScanNames(u.input, scan_names, allocator),
             .window => |w| try self.collectScanNames(w.input, scan_names, allocator),
             .match_recognize => |mr| try self.collectScanNames(mr.input, scan_names, allocator),
             .join => |j| {
@@ -260,6 +261,12 @@ pub const Optimizer = struct {
                     try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
                 }
             },
+            .unfold => |u| {
+                try self.collectColumnRefsFromNode(u.input, allocator, scan_names, result);
+                for (u.calls) |call| for (call.args) |arg| {
+                    try self.collectColumnRefsFromExpr(arg, allocator, scan_names, result);
+                };
+            },
             .scan, .values_table_scan, .values, .empty => {},
         }
     }
@@ -356,6 +363,11 @@ pub const Optimizer = struct {
                 var optimized = w;
                 optimized.input = try self.optimizeNode(w.input);
                 return self.createNode(.{ .window = optimized });
+            },
+            .unfold => |u| {
+                var optimized = u;
+                optimized.input = try self.optimizeNode(u.input);
+                return self.createNode(.{ .unfold = optimized });
             },
             .match_recognize => |mr| {
                 const opt_input = try self.optimizeNode(mr.input);

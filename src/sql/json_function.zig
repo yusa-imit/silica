@@ -749,32 +749,40 @@ pub fn isJson(value: Value, wanted: ast.JsonTypeCheck) bool {
 
 // ── Table functions ──
 
-/// `json_each`, `json_array_elements`, and the ones for JSONB and for texts.
+/// `json_each`, `json_array_elements`, `json_object_keys`, and the ones for JSONB and for texts.
 pub const TableFunction = struct {
-    /// Rows with a key and a value, and not only with an element.
-    has_keys: bool,
+    gives: Gives,
     as_text: bool,
     is_jsonb: bool,
+
+    /// What its rows have.
+    const Gives = enum { keys_and_values, keys, elements };
+
+    const names = std.StaticStringMap(Gives).initComptime(.{
+        .{ "each", .keys_and_values },
+        .{ "object_keys", .keys },
+        .{ "array_elements", .elements },
+    });
 
     pub fn find(name: []const u8) ?TableFunction {
         const as_text = std.mem.endsWith(u8, name, "_text");
         const base = if (as_text) name[0 .. name.len - "_text".len] else name;
-        const is_each = std.mem.eql(u8, base, "json_each") or std.mem.eql(u8, base, "jsonb_each");
-        const is_elements = std.mem.eql(u8, base, "json_array_elements") or
-            std.mem.eql(u8, base, "jsonb_array_elements");
-        if (!is_each and !is_elements) return null;
         const is_jsonb = std.mem.startsWith(u8, base, "jsonb_");
-        return .{ .has_keys = is_each, .as_text = as_text, .is_jsonb = is_jsonb };
+        const prefix = if (is_jsonb) "jsonb_" else "json_";
+        const base_name = std.mem.cutPrefix(u8, base, prefix) orelse return null;
+        const gives = names.get(base_name) orelse return null;
+        if (gives == .keys and as_text) return null;
+        return .{ .gives = gives, .as_text = as_text or gives == .keys, .is_jsonb = is_jsonb };
     }
 
     pub fn columnType(self: TableFunction, column: usize) catalog.ColumnType {
         assert(column < self.columnCount());
-        if (self.as_text or (self.has_keys and column == 0)) return .text;
+        if (self.as_text or (self.gives == .keys_and_values and column == 0)) return .text;
         return if (self.is_jsonb) .jsonb else .json;
     }
 
     pub fn columnCount(self: TableFunction) usize {
-        return if (self.has_keys) 2 else 1;
+        return if (self.gives == .keys_and_values) 2 else 1;
     }
 };
 
@@ -797,7 +805,7 @@ pub const TableRows = struct {
     /// `document` has to stay.
     pub fn init(table_function: TableFunction, document: Value) Error!TableRows {
         const text = try documentOf(document);
-        const wanted: json.Kind = if (table_function.has_keys) .object else .array;
+        const wanted: json.Kind = if (table_function.gives == .elements) .array else .object;
         if (json.kindOf(text) != wanted) return error.InvalidArgument;
         return .{ .function = table_function, .document = document, .items = .init(text) };
     }
@@ -806,11 +814,12 @@ pub const TableRows = struct {
     pub fn next(self: *TableRows, gpa: Allocator, row: []Value) Error!bool {
         assert(row.len == self.function.columnCount());
         var part = self.items.next() orelse return false;
-        if (self.function.has_keys) {
+        if (self.function.gives != .elements) {
             row[0] = .{ .text = try json.stringBytes(gpa, part) };
             part = self.items.next() orelse "null";
         }
-        errdefer if (self.function.has_keys) row[0].free(gpa);
+        if (self.function.gives == .keys) return true;
+        errdefer if (row.len > 1) row[0].free(gpa);
         row[row.len - 1] = if (self.function.as_text)
             try textOf(gpa, part)
         else

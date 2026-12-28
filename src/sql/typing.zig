@@ -19,6 +19,7 @@ const ColumnType = catalog.ColumnType;
 const Enumeration = @import("enumeration.zig").Enumeration;
 const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
+const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
@@ -1485,6 +1486,9 @@ const Typing = struct {
     ) Error!Target {
         var buffer: [32]u8 = undefined;
         const lower = if (name.len <= buffer.len) std.ascii.lowerString(&buffer, name) else name;
+        if (set_function.find(lower) != null) {
+            return rowFunctionType(lower, 0, try self.typesOf(args, scope));
+        }
         const result = function_results.get(lower) orelse {
             _ = try self.typesOf(args, scope);
             const columns = try self.returnedColumns(name) orelse return untyped;
@@ -1887,6 +1891,7 @@ const function_results = std.StaticStringMap(Result).initComptime(.{
     .{ "regexp_instr", gives_integer },
     .{ "regexp_like", gives(.boolean) },
     .{ "regexp_match", .text_array },
+    .{ "regexp_split_to_array", .text_array },
     .{ "regexp_replace", gives(.text) },
     .{ "regexp_substr", gives(.text) },
     .{ "repeat", gives(.text) },
