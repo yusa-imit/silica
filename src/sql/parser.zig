@@ -2228,10 +2228,9 @@ pub const Parser = struct {
 
         while (!self.check(.right_paren) and !self.check(.eof)) {
             if (self.peekIsTableConstraint()) {
-                table_constraints.append(
-                    a,
-                    try self.parseTableConstraint(),
-                ) catch return error.OutOfMemory;
+                var constraint = try self.parseTableConstraint();
+                constraint.flags.is_not_valid = false; // No row is older.
+                try table_constraints.append(a, constraint);
             } else {
                 columns.append(a, try self.parseColumnDef()) catch return error.OutOfMemory;
             }
@@ -2585,7 +2584,14 @@ pub const Parser = struct {
     fn parseColumnConstraint(self: *Parser) Error!?ast.ColumnConstraint {
         const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
         if (self.match(.kw_null)) return null;
-        return .{ .name = name, .rule = try self.parseColumnRule() };
+        const rule = try self.parseColumnRule();
+        const kind: ConstraintKind = switch (rule) {
+            .not_null, .default => return .{ .name = name, .rule = rule },
+            .primary_key, .unique => .key,
+            .check => .check,
+            .foreign_key => .foreign_key,
+        };
+        return .{ .name = name, .rule = rule, .flags = try self.parseConstraintFlags(kind, false) };
     }
 
     fn parseColumnRule(self: *Parser) Error!ast.ColumnRule {
@@ -2659,19 +2665,57 @@ pub const Parser = struct {
                 return error.ParseFailed;
             }
         }
-        try self.parseWhenChecked();
         return references;
     }
 
-    /// Each statement checks what it changes. To check at the end of the transaction is another
-    /// rule, which would let more in.
-    fn parseWhenChecked(self: *Parser) Error!void {
-        _ = self.matchWords(&.{ "not", "deferrable" });
-        if (self.checkWord("deferrable")) {
-            const text = "a foreign key cannot be DEFERRABLE yet";
-            return self.refuse(self.peek(), not_supported, text, .{});
+    const ConstraintKind = enum { key, check, foreign_key };
+
+    /// `[NOT] DEFERRABLE`, `INITIALLY DEFERRED`, `INITIALLY IMMEDIATE` and `NOT VALID`, in any
+    /// order.
+    fn parseConstraintFlags(
+        self: *Parser,
+        kind: ConstraintKind,
+        takes_not_valid: bool,
+    ) Error!ast.ConstraintFlags {
+        const first = self.peek();
+        var is_deferrable: ?bool = null;
+        var is_deferred: ?bool = null;
+        var is_not_valid = false;
+        while (true) {
+            const word = self.peek();
+            if (takes_not_valid and self.matchWords(&.{ "not", "valid" })) {
+                is_not_valid = true;
+            } else if (self.matchWords(&.{ "not", "deferrable" })) {
+                is_deferrable = try self.sayOnce(word, is_deferrable, false);
+            } else if (self.matchWord("deferrable")) {
+                is_deferrable = try self.sayOnce(word, is_deferrable, true);
+            } else if (self.matchWords(&.{ "initially", "deferred" })) {
+                is_deferred = try self.sayOnce(word, is_deferred, true);
+            } else if (self.matchWords(&.{ "initially", "immediate" })) {
+                is_deferred = try self.sayOnce(word, is_deferred, false);
+            } else break;
         }
-        if (self.matchWord("initially")) try self.expectWord("immediate");
+        if (is_deferred == true) is_deferrable = try self.sayOnce(first, is_deferrable, true);
+        if (is_deferrable == true and kind != .foreign_key) {
+            const text = "only a foreign key can be DEFERRABLE";
+            return self.refuse(first, not_supported, text, .{});
+        }
+        if (is_not_valid and kind == .key) {
+            const text = "a PRIMARY KEY or a UNIQUE cannot be NOT VALID";
+            return self.refuse(first, not_supported, text, .{});
+        }
+        return .{
+            .is_deferrable = is_deferrable orelse false,
+            .is_deferred = is_deferred orelse false,
+            .is_not_valid = is_not_valid,
+        };
+    }
+
+    fn sayOnce(self: *Parser, word: Token, before: ?bool, now: bool) Error!bool {
+        if (before orelse now == now) return now;
+        try self.addError(word, "a constraint cannot be DEFERRABLE and NOT DEFERRABLE, or " ++
+            "DEFERRED and IMMEDIATE");
+        return error.ParseFailed;
     }
 
     /// Like `parseColumnNames`, but the names have to be there.
@@ -2707,7 +2751,13 @@ pub const Parser = struct {
 
     fn parseTableConstraint(self: *Parser) Error!ast.TableConstraint {
         const name = if (self.match(.kw_constraint)) try self.expectIdentifier() else null;
-        return .{ .name = name, .rule = try self.parseTableRule() };
+        const rule = try self.parseTableRule();
+        const kind: ConstraintKind = switch (rule) {
+            .primary_key, .unique => .key,
+            .check => .check,
+            .foreign_key => .foreign_key,
+        };
+        return .{ .name = name, .rule = rule, .flags = try self.parseConstraintFlags(kind, true) };
     }
 
     fn parseTableRule(self: *Parser) Error!ast.TableRule {
@@ -3425,6 +3475,10 @@ pub const Parser = struct {
         if (self.match(.kw_add)) return self.parseAddToTable();
         if (self.match(.kw_drop)) return self.parseDropFromTable();
         if (self.match(.kw_alter)) return self.parseAlterColumn();
+        if (self.matchWord("validate")) {
+            _ = try self.expect(.kw_constraint);
+            return .{ .validate_constraint = try self.expectIdentifier() };
+        }
         const token = self.peek();
         const change: ast.RowSecurity = if (self.match(.kw_enable))
             .enable
@@ -3436,8 +3490,8 @@ pub const Parser = struct {
             _ = try self.expect(.kw_force);
             break :no .no_force;
         } else {
-            try self.addError(token, "expected ADD, DROP, ALTER, RENAME, ENABLE, DISABLE, FORCE " ++
-                "or NO FORCE after ALTER TABLE");
+            try self.addError(token, "expected ADD, DROP, ALTER, RENAME, VALIDATE, ENABLE, " ++
+                "DISABLE, FORCE or NO FORCE after ALTER TABLE");
             return error.ParseFailed;
         };
         _ = try self.expect(.kw_row);
@@ -3478,6 +3532,10 @@ pub const Parser = struct {
     }
 
     fn parseAlterColumn(self: *Parser) Error!ast.AlterTableAction {
+        if (self.match(.kw_constraint)) return .{ .alter_constraint = .{
+            .name = try self.expectIdentifier(),
+            .flags = try self.parseConstraintFlags(.foreign_key, false),
+        } };
         _ = self.match(.kw_column);
         const name = try self.expectIdentifier();
         return .{ .alter_column = .{
@@ -4099,6 +4157,9 @@ pub const Parser = struct {
         if (self.match(.kw_transaction)) {
             return .{ .transaction = .{ .set = try self.parseCharacteristics() } };
         }
+        if (self.matchWord("CONSTRAINTS")) {
+            return .{ .transaction = .{ .set_constraints = try self.parseSetConstraints() } };
+        }
         const is_local = self.match(.kw_local);
         if (!is_local and self.matchWord("SESSION") and self.matchWord("CHARACTERISTICS")) {
             _ = try self.expect(.kw_as);
@@ -4129,6 +4190,21 @@ pub const Parser = struct {
         }
         const value = try self.parseSettingValue();
         return .{ .set = .{ .parameter = parameter, .value = value, .is_local = is_local } };
+    }
+
+    fn parseSetConstraints(self: *Parser) Error!ast.SetConstraints {
+        var names: std.ArrayList([]const u8) = .empty;
+        const is_all = self.match(.kw_all);
+        while (!is_all) {
+            try names.append(self.alloc(), try self.expectRelation());
+            if (!self.match(.comma)) break;
+        }
+        const is_deferred = self.matchWord("deferred");
+        if (!is_deferred and !self.matchWord("immediate")) {
+            try self.addError(self.peek(), "expected DEFERRED or IMMEDIATE");
+            return error.ParseFailed;
+        }
+        return .{ .names = if (is_all) null else names.items, .is_deferred = is_deferred };
     }
 
     /// One value or a list of them, as one text. Null for DEFAULT.

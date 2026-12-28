@@ -41,6 +41,8 @@ const changed_rows = @import("changed_rows.zig");
 const ChangedRows = changed_rows.ChangedRows;
 const TargetScanOp = changed_rows.TargetScanOp;
 const csv = @import("csv.zig");
+const deferred_mod = @import("deferred.zig");
+const Deferred = deferred_mod.Deferred;
 const foreign_key = @import("foreign_key.zig");
 const rewrite = @import("rewrite.zig");
 const select_plan = @import("select_plan.zig");
@@ -570,6 +572,7 @@ pub const Savepoint = struct {
     number: ?u32,
     /// Its place among the changes of the settings.
     settings: usize,
+    deferred: Deferred.Mark,
 };
 
 /// The transaction of a session, from BEGIN on or for one statement that changes something.
@@ -587,6 +590,7 @@ pub const TransactionContext = struct {
     lease: ?*Lease = null,
     /// The last one is the innermost.
     savepoints: std.ArrayList(Savepoint) = .empty,
+    deferred: Deferred,
     /// READ ONLY
     is_read_only: bool = false,
     /// Whether a statement has looked at data, so that it is too late for SET TRANSACTION.
@@ -601,6 +605,7 @@ pub const TransactionContext = struct {
         if (self.lease) |lease| pages.releaseLease(lease);
         self.forgetSavepoints(0);
         self.savepoints.deinit(self.allocator);
+        self.deferred.deinit();
     }
 
     /// Forget all savepoints but the first `count`.
@@ -1690,6 +1695,7 @@ pub const Database = struct {
             .allocator = self.allocator,
             .isolation = isolation,
             .is_read_only = self.is_read_only,
+            .deferred = .init(self.allocator),
         };
         if (isolation != .read_committed) txn.lease = try self.newestLease();
         self.current_txn = txn;
@@ -1793,9 +1799,16 @@ pub const Database = struct {
     /// After an error the transaction has ended and none of its changes are left.
     /// `TransactionError` means that a statement of the transaction could not be taken back before.
     pub fn commitTransaction(self: *Database) EngineError!void {
-        const txn = self.current_txn orelse return EngineError.NoActiveTransaction;
+        const txn = &(self.current_txn orelse return EngineError.NoActiveTransaction);
         defer self.finishTransaction();
         if (txn.is_failed) return EngineError.TransactionError;
+        if (txn.deferred.broken.items.len > 0) {
+            const outer_source = self.pages.source;
+            defer self.pages.source = outer_source;
+            self.pages.source = .{ .transaction = self.pages.transaction_count };
+            try self.advanceStatement();
+            try txn.deferred.check(self);
+        }
         if (self.pages.is_writing) self.pages.commit() catch |err| {
             log.warn("commit failed: {t}", .{err});
             return storageError(err);
@@ -1844,6 +1857,7 @@ pub const Database = struct {
             .name = owned_name,
             .number = number,
             .settings = self.config.mark(),
+            .deferred = txn.deferred.mark(),
         });
     }
 
@@ -1863,6 +1877,7 @@ pub const Database = struct {
         try self.keepOpenRows();
         if (txn.savepoints.items[place].number) |number| try self.takeBackTo(number);
         self.config.rollbackTo(txn.savepoints.items[place].settings);
+        txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
         txn.forgetSavepoints(place + 1);
     }
 
@@ -2230,7 +2245,8 @@ pub const Database = struct {
 
     fn accessOf(stmt: *const ast_mod.Stmt) Access {
         return switch (stmt.*) {
-            .transaction, .set, .show, .reset => .none,
+            .transaction => |*txn| if (txn.* == .set_constraints) .read else .none,
+            .set, .show, .reset => .none,
             .explain, .vacuum => .read,
             .select => |*select| access: {
                 for (select.with.queries) |cte| if (cte.body == .change) break :access .write;
@@ -6183,6 +6199,15 @@ pub const Database = struct {
                             try self.setSetting("default_transaction_read_only", value, false);
                         }
                         return .{ .message = "SET" };
+                    },
+                    .set_constraints => |*given| {
+                        if (given.names) |names| try deferred_mod.checkNames(self, names);
+                        const current = &(self.current_txn orelse return .{
+                            .message = "WARNING: SET CONSTRAINTS can only be used in a transaction",
+                        });
+                        try self.advanceStatement();
+                        try current.deferred.set(self, given);
+                        return .{ .message = "SET CONSTRAINTS" };
                     },
                     .commit => {
                         self.commitTransaction() catch |err| switch (err) {

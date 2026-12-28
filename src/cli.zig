@@ -1128,9 +1128,7 @@ fn printStmtInfo(writer: anytype, stmt: silica.ast.Stmt) void {
                 .{ s.table, s.assignments.len },
             ) catch {};
         },
-        .delete => |s| {
-            writer.print("Parsed: DELETE FROM {s}\n", .{s.table}) catch {};
-        },
+        .delete => |s| writer.print("Parsed: DELETE FROM {s}\n", .{s.table}) catch {},
         .create_table => |s| {
             writer.print(
                 "Parsed: CREATE TABLE {s} ({d} columns)\n",
@@ -1150,6 +1148,7 @@ fn printStmtInfo(writer: anytype, stmt: silica.ast.Stmt) void {
             switch (t) {
                 .begin => writer.writeAll("Parsed: BEGIN\n") catch {},
                 .set, .set_session => writer.writeAll("Parsed: SET TRANSACTION\n") catch {},
+                .set_constraints => writer.writeAll("Parsed: SET CONSTRAINTS\n") catch {},
                 .commit => writer.writeAll("Parsed: COMMIT\n") catch {},
                 .rollback => writer.writeAll("Parsed: ROLLBACK\n") catch {},
                 .savepoint => |n| writer.print("Parsed: SAVEPOINT {s}\n", .{n}) catch {},

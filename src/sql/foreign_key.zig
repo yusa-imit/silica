@@ -19,6 +19,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const ForeignKey = catalog.ForeignKey;
 const IndexInfo = catalog.IndexInfo;
+const StoredEntry = Database.RowScan.StoredEntry;
 const table_index = @import("table_index.zig");
 const TableInfo = catalog.TableInfo;
 const Value = @import("executor.zig").Value;
@@ -45,8 +46,11 @@ pub fn ofTable(
     for (stmt.table_constraints) |constraint| {
         if (constraint.rule != .foreign_key) continue;
         const key = try resolve(db, gpa, &table, constraint.rule.foreign_key);
-        const rule: Constraint.Rule = .{ .foreign_key = key };
-        try keys.append(gpa, .{ .name = constraint.name orelse "", .rule = rule });
+        try keys.append(gpa, .{
+            .name = constraint.name orelse "",
+            .rule = .{ .foreign_key = key },
+            .flags = constraint.flags,
+        });
     }
     return keys.items;
 }
@@ -65,8 +69,11 @@ pub fn ofColumn(
             .columns = try gpa.dupe([]const u8, &.{definition.name}),
             .references = constraint.rule.foreign_key,
         });
-        const rule: Constraint.Rule = .{ .foreign_key = key };
-        try keys.append(gpa, .{ .name = constraint.name orelse "", .rule = rule });
+        try keys.append(gpa, .{
+            .name = constraint.name orelse "",
+            .rule = .{ .foreign_key = key },
+            .flags = constraint.flags,
+        });
     }
     return keys.items;
 }
@@ -215,6 +222,7 @@ fn isSameType(a: *const ColumnInfo, b: *const ColumnInfo) bool {
 pub const Reference = struct {
     /// The name of the constraint.
     name: []const u8,
+    flags: ast.ConstraintFlags,
     key: ForeignKey,
     child: *const TableInfo,
     parent: *const TableInfo,
@@ -250,6 +258,7 @@ pub const Reference = struct {
         }
         return .{
             .name = constraint.name,
+            .flags = constraint.flags,
             .key = key,
             .child = child,
             .parent = parent,
@@ -339,6 +348,45 @@ pub const Reference = struct {
     ) EngineError!void {
         const key = try self.keyOfChild(db, gpa, row) orelse return;
         if (!try self.hasParent(db, key)) return self.noParent(db, gpa, row);
+    }
+
+    /// The rows of the child that name the row with `key`, but not more than `count_max`. `old` is
+    /// that row, of which only the key matters. `gpa` is an arena.
+    pub fn rowsWith(
+        self: *const Reference,
+        db: *Database,
+        gpa: Allocator,
+        key: []const u8,
+        old: []const Value,
+        count_max: usize,
+    ) EngineError![]const StoredEntry {
+        var rows: std.ArrayList(StoredEntry) = .empty;
+        var scan: Database.RowScan = undefined;
+        try scan.init(db, self.child);
+        defer scan.deinit();
+        const found = self.child_index orelse {
+            while (try scan.next()) |row| {
+                const own = try self.keyOfChild(db, scan.scratch.allocator(), row.values);
+                if (!std.mem.eql(u8, own orelse continue, key)) continue;
+                try rows.append(gpa, try row.dupe(gpa));
+                if (rows.items.len == count_max) break;
+            }
+            return rows.items;
+        };
+
+        const values = try gpa.alloc(Value, found.parent_places.len);
+        for (values, found.parent_places) |*value, place| value.* = old[place];
+        const column_count = found.index.columnCount();
+        const child_key = table_index.keyOf(gpa, db.pages, values, column_count) catch |err|
+            return Database.rowWriteError(err);
+        const root = found.index.root_page_id;
+        const row_keys = table_index.findRows(gpa, db.pages, root, child_key, count_max) catch |err|
+            return Database.rowWriteError(err);
+        for (row_keys) |row_key| {
+            const row = try scan.find(row_key) orelse continue;
+            try rows.append(gpa, try row.dupe(gpa));
+        }
+        return rows.items;
     }
 
     /// The error for a row of the child.
@@ -438,13 +486,6 @@ pub const Added = struct {
             try reference.check(db, gpa, row);
         }
     }
-
-    fn checkRows(self: *const Added, db: *Database, child: *const TableInfo) EngineError!void {
-        var scan: Database.RowScan = undefined;
-        try scan.init(db, child);
-        defer scan.deinit();
-        while (try scan.next()) |row| try self.check(db, scan.scratch.allocator(), row.values);
-    }
 };
 
 /// ALTER TABLE ... ADD FOREIGN KEY. The rows that are there have to follow it.
@@ -454,14 +495,33 @@ pub fn addToTable(
     table: *const TableInfo,
     name: []const u8,
     definition: ast.ForeignKey,
+    flags: ast.ConstraintFlags,
 ) EngineError!void {
     const key = try resolve(db, gpa, table, definition);
-    var keys = [_]Constraint{.{ .name = name, .rule = .{ .foreign_key = key } }};
+    var keys = [_]Constraint{
+        .{ .name = name, .rule = .{ .foreign_key = key }, .flags = flags },
+    };
     try giveNames(db, gpa, table, &keys);
-    const added: Added = try .init(db, gpa, table, &keys);
-    defer added.deinit(db);
-    try added.checkRows(db, table);
+    try checkRows(db, gpa, table, &keys);
     try add(db, gpa, table.name, &keys);
+}
+
+/// The rows that are there have to follow the foreign keys, but not those that are NOT VALID.
+pub fn checkRows(
+    db: *Database,
+    gpa: Allocator,
+    child: *const TableInfo,
+    keys: []const Constraint,
+) EngineError!void {
+    var valid: std.ArrayList(Constraint) = .empty;
+    for (keys) |key| if (!key.flags.is_not_valid) try valid.append(gpa, key);
+    if (valid.items.len == 0) return;
+    const added: Added = try .init(db, gpa, child, valid.items);
+    defer added.deinit(db);
+    var scan: Database.RowScan = undefined;
+    try scan.init(db, child);
+    defer scan.deinit();
+    while (try scan.next()) |row| try added.check(db, scan.scratch.allocator(), row.values);
 }
 
 /// For a table with columns that have got another type: their foreign keys, and those that name
@@ -514,7 +574,7 @@ fn checkKeys(
             if (!canName(column, wanted)) return cannotName(db, column, wanted, reference.parent);
         }
     }
-    try added.checkRows(db, child);
+    try checkRows(db, gpa, child, keys.items);
 }
 
 pub fn giveNames(

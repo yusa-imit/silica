@@ -37,6 +37,7 @@ pub fn execute(
             return Database.catalogError(err);
         if (!is_there) return;
     }
+    try db.current_txn.?.deferred.checkTable(db, stmt.table_name);
     const actions = try arena.allocator().dupe(ast.AlterTableAction, stmt.actions);
     std.mem.sort(ast.AlterTableAction, actions, stmt, comesBefore);
     var rest: []const ast.AlterTableAction = actions;
@@ -84,7 +85,7 @@ fn passOf(stmt: *const ast.AlterTableStmt, action: *const ast.AlterTableAction) 
             .set_default => .add_constraint,
             .restart => .others,
         },
-        .row_security => .others,
+        .validate_constraint, .alter_constraint, .row_security => .others,
         .rename_column, .rename_constraint, .rename_to => .others, // Alone in their statement.
     };
 }
@@ -128,6 +129,10 @@ fn alterTable(
         .add_column => |*add| addColumn(db, arena, table, &add.col_def, add.if_not_exists),
         .add_constraint => |*definition| constraint_mod.add(db, arena, table, definition),
         .drop_constraint => |*dropped| constraint_mod.drop(db, gpa, table, dropped),
+        .validate_constraint => |name| constraint_mod.validate(db, arena, table, name),
+        .alter_constraint => |*alter| {
+            return constraint_mod.alter(db, gpa, table, alter.name, alter.flags);
+        },
         .rename_constraint => |*names| constraint_mod.rename(db, gpa, table, names),
         .drop_column => |*dropped| dropColumn(db, arena, table, dropped),
         .rename_column => |*names| renameColumn(db, arena, table, names),
@@ -492,7 +497,7 @@ fn setTypes(
         const sql = constraint.rule.check;
         for (names) |name| if (column_names.isIn(sql, name)) {
             try table_rules.checkCondition(db, arena, &altered, sql);
-            break try checked.append(gpa, constraint);
+            break if (!constraint.flags.is_not_valid) try checked.append(gpa, constraint);
         };
     }
     if (converted.items.len == 0) {
