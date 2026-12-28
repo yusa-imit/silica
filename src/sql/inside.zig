@@ -138,6 +138,11 @@ pub fn runText(db: *Database, sql: []const u8) EngineError!u64 {
         db.schema_arena.deinit();
         db.schema_arena = outer_schemas;
     }
+    // The rows of a SELECT are read after its scope has ended. Without this, the text would be the
+    // statement of the user, which forgets the function that is running.
+    const outer_statement = db.statement;
+    if (outer_statement == null) db.statement = "";
+    defer db.statement = outer_statement;
     var result = try db.execSQLUnlocked(sql);
     defer result.close(db.allocator);
     return result.rows_affected;
