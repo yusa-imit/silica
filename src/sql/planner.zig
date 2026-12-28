@@ -18,6 +18,7 @@ const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
 const json_function = @import("json_function.zig");
 const select_plan = @import("select_plan.zig");
+const using_mod = @import("using.zig");
 const with_query = @import("with_query.zig");
 
 const ColumnInfo = catalog_mod.ColumnInfo;
@@ -108,6 +109,8 @@ pub const ColumnRef = struct {
     col_type: ValueType = .null_type,
     /// Whether the column is the whole primary key of its table.
     is_key: bool = false,
+    /// Whether the type of a column of a table has a size, as NUMERIC(6, 2) has.
+    has_modifier: bool = false,
 };
 
 // ── Aggregate Function ───────────────────────
@@ -230,6 +233,8 @@ pub const PlanNode = union(enum) {
     join: Join,
     /// Arrange — the rows of joins with their columns in the order of FROM.
     arrange: Arrange,
+    /// The rows of a join with the columns that USING makes of two others.
+    shared_columns: SharedColumns,
     /// Sort — order rows by specified columns.
     sort: Sort,
     /// Aggregate — group and aggregate rows.
@@ -333,8 +338,21 @@ pub const PlanNode = union(enum) {
         on_condition: ?*const ast.Expr = null,
         /// Whether the right side reads the row of the left side, so that it runs for each of them.
         is_lateral: bool = false,
+        /// The columns that USING makes one. It tells `*` what to take.
+        using: ?using_mod.Using = null,
         /// Join algorithm chosen by optimizer (default: nested_loop)
         algorithm: JoinAlgorithm = .nested_loop,
+    };
+
+    /// See `using.zig`.
+    pub const SharedColumns = struct {
+        input: *const PlanNode,
+        /// The first of the new columns in the row.
+        place: usize,
+        table: []const u8,
+        /// Their values. Each has an alias.
+        columns: []const ProjectColumn,
+        types: []const ValueType,
     };
 
     /// See `arrange.zig`.
@@ -908,6 +926,8 @@ pub const Planner = struct {
     common: ?*const with_query.CommonTable = null,
     /// Why the statement has no plan, after an error.
     mistake: ?Mistake = null,
+    /// How many joins have shared columns of their own in the row, see `using.zig`.
+    using_count: usize = 0,
 
     const Cte = struct { name: []const u8, columns: []const ColumnRef };
 
@@ -1219,6 +1239,7 @@ pub const Planner = struct {
                             .column = col.name,
                             .col_type = ValueType.fromColumnType(col.column_type),
                             .is_key = col.flags.primary_key and key_columns == 1,
+                            .has_modifier = col.flags.has_modifier,
                         }) catch return error.OutOfMemory;
                     }
                     columns = cols.toOwnedSlice(alloc) catch return error.OutOfMemory;
@@ -1585,6 +1606,7 @@ pub fn planColumns(
             return std.mem.concat(arena, ColumnRef, &.{ left, try planColumns(arena, j.right) });
         },
         .arrange => |a| return arrange_mod.columnsOf(arena, a),
+        .shared_columns => |shared| return using_mod.columnsOf(arena, shared),
         .filter => |f| return planColumns(arena, f.input),
         .sort => |s| return planColumns(arena, s.input),
         .limit => |l| return planColumns(arena, l.input),
@@ -1720,12 +1742,14 @@ fn setOpDisplayName(op: ast.SetOpType) []const u8 {
 
 /// Format a logical plan as indented text (for EXPLAIN output).
 pub fn formatPlan(node: *const PlanNode, writer: anytype, depth: usize) !void {
+    // What only moves columns is not shown.
     if (node.* == .arrange) return formatPlan(node.arrange.input, writer, depth);
+    if (node.* == .shared_columns) return formatPlan(node.shared_columns.input, writer, depth);
     for (0..depth) |_| try writer.writeAll("  ");
     try formatPlanHeader(node, writer);
     switch (node.*) {
         .scan, .table_function_scan, .values_table_scan, .values, .empty => {},
-        .arrange => unreachable, // SAFETY: it returned above.
+        .arrange, .shared_columns => unreachable, // SAFETY: they returned above.
         .filter => |f| try formatPlan(f.input, writer, depth + 1),
         .project => |p| try formatPlan(p.input, writer, depth + 1),
         .subquery_scan => |s| try formatPlan(s.input, writer, depth + 1),
@@ -1771,7 +1795,7 @@ fn formatPlanHeader(node: *const PlanNode, writer: anytype) !void {
         .project => |p| try writer.print("Project ({d} columns)\n", .{p.columns.len}),
         .subquery_scan => |s| try writer.print("Subquery Scan: {s}\n", .{s.alias}),
         .join => |j| try writer.print("Join ({s})\n", .{@tagName(j.join_type)}),
-        .arrange => unreachable, // SAFETY: `formatPlan` leaves it out.
+        .arrange, .shared_columns => unreachable, // SAFETY: `formatPlan` leaves them out.
         .sort => |s| try writer.print("Sort ({d} keys)\n", .{s.order_by.len}),
         .aggregate => |a| {
             try writer.print(

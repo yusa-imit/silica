@@ -16,6 +16,7 @@ const PlanError = planner_mod.PlanError;
 const PlanNode = planner_mod.PlanNode;
 const ColumnRef = planner_mod.ColumnRef;
 const rewrite = @import("rewrite.zig");
+const using = @import("using.zig");
 
 /// The first byte of the names of slots. `SELECT *` leaves these columns out.
 pub const slot_mark = 0;
@@ -233,7 +234,7 @@ fn placeOfNumber(
 /// The tables of FROM, or of a part of it.
 pub fn planJoins(planner: *Planner, tables: ast.JoinedTables) PlanError!*const PlanNode {
     var node = try planner.planTableRef(tables.first);
-    for (tables.joins) |join| node = try planJoin(planner, node, join);
+    for (tables.joins) |join| node = try planJoin(planner, node, join, 0);
     return node;
 }
 
@@ -261,7 +262,7 @@ pub fn planBeside(
             beside.first
         else
             try planner.arena.create(ast.TableRef, .{ .joined = beside }),
-    });
+    }, 0);
 }
 
 /// `items` with columns in the place of each `*`. `rows` is what the statement reads.
@@ -277,6 +278,8 @@ pub fn expandStars(
         .stmt = &.{ .columns = items },
         .is_whole = true,
         .input = try planner_mod.planColumns(arena, rows),
+        .stars = try using.starPlaces(arena, rows),
+        .origins = try using.originPlaces(arena, rows),
     };
     const outputs = try self.expandOutputs();
     const result = try arena.alloc(ast.ResultColumn, outputs.len);
@@ -286,10 +289,13 @@ pub fn expandStars(
     return result;
 }
 
+/// `start` is the place in the rows of `left` where the left side of the JOIN begins. The tables
+/// before that stand before a comma.
 fn planJoin(
     planner: *Planner,
     left: *const PlanNode,
     join: ast.JoinClause,
+    start: usize,
 ) PlanError!*const PlanNode {
     if (join.on_condition) |condition| try refuseCalls(planner, condition, "ON");
     const is_product = join.join_type == .cross and join.on_condition == null;
@@ -297,20 +303,22 @@ fn planJoin(
         // `a, b JOIN c` has the rows of `a, b` joined to `c`. That way, each table has all tables
         // before it on its left, where a LATERAL one reads them.
         const inner = join.table.joined;
-        var node = try planJoin(planner, left, .{ .join_type = .cross, .table = inner.first });
-        for (inner.joins) |next| node = try planJoin(planner, node, next);
+        const width = (try planner_mod.planColumns(planner.arena.allocator(), left)).len;
+        const first: ast.JoinClause = .{ .join_type = .cross, .table = inner.first };
+        var node = try planJoin(planner, left, first, start);
+        for (inner.joins) |next| node = try planJoin(planner, node, next, width);
         return node;
     }
-    return planner.createNode(.{
-        .join = .{
-            .left = left,
-            .right = try planner.planTableRef(join.table),
-            .join_type = join.join_type,
-            .on_condition = join.on_condition,
-            // A row of the right side without a partner has no row to read.
-            .is_lateral = isLateral(join.table) and !keepsRight(&.{join}),
-        },
-    });
+    const plan: PlanNode.Join = .{
+        .left = left,
+        .right = try planner.planTableRef(join.table),
+        .join_type = join.join_type,
+        .on_condition = join.on_condition,
+        // A row of the right side without a partner has no row to read.
+        .is_lateral = isLateral(join.table) and !keepsRight(&.{join}),
+    };
+    if (join.using) |shared| return using.planJoin(planner, plan, shared, start);
+    return planner.createNode(.{ .join = plan });
 }
 
 /// Whether a table can read the tables before it. A function does that without the word LATERAL.
@@ -345,6 +353,10 @@ const SelectPlan = struct {
     is_whole: bool,
     /// The columns of the rows that WHERE lets through.
     input: []const ColumnRef,
+    /// The places of those that `*` gives, in its order.
+    stars: []const usize,
+    /// For each of `input` the place of the one that it is a copy of. Most are their own.
+    origins: []const usize,
     /// The SELECT list with columns in the place of `*`.
     outputs: []const Output = &.{},
     is_grouped: bool = false,
@@ -366,6 +378,8 @@ const SelectPlan = struct {
             .stmt = stmt,
             .is_whole = is_whole,
             .input = try planner_mod.planColumns(arena, from),
+            .stars = try using.starPlaces(arena, from),
+            .origins = try using.originPlaces(arena, from),
         };
         if (is_whole and stmt.with_ties and stmt.order_by.len == 0) return refuseTies(planner);
         if (stmt.where) |condition| try refuseCalls(planner, condition, "WHERE");
@@ -413,15 +427,24 @@ const SelectPlan = struct {
                 });
                 continue;
             };
-            for (self.input, 0..) |column, place| {
-                if (!starTakes(star, column)) continue;
-                try outputs.append(self.arena, .{
-                    .expr = try self.columnAt(place),
-                    .alias = column.column,
-                });
-            }
+            for (try self.placesOfStar(star)) |place| try outputs.append(self.arena, .{
+                .expr = try self.columnAt(place),
+                .alias = self.input[place].column,
+            });
         }
         return outputs.items;
+    }
+
+    fn placesOfStar(self: *const SelectPlan, star: ast.Name) PlanError![]const usize {
+        var places: std.ArrayList(usize) = .empty;
+        if (star.prefix == null) {
+            for (self.stars) |place| {
+                if (starTakes(star, self.input[place])) try places.append(self.arena, place);
+            }
+        } else for (self.input, 0..) |column, place| {
+            if (starTakes(star, column)) try places.append(self.arena, place);
+        }
+        return places.items;
     }
 
     fn columnAt(self: *const SelectPlan, place: usize) PlanError!*const Expr {
@@ -448,14 +471,19 @@ const SelectPlan = struct {
         return null;
     }
 
+    /// The same place for the columns that JOIN ... USING makes one.
+    fn originOf(self: *const SelectPlan, name: ast.Name) ?usize {
+        return self.origins[self.placeOf(name) orelse return null];
+    }
+
     /// Whether two expressions mean the same: `x` and `(a.x)` do.
     pub fn same(self: *const SelectPlan, a: *const Expr, b: *const Expr) bool {
         const x = rewrite.bare(a);
         const y = rewrite.bare(b);
         if (x == y) return true;
         if (x.* == .column_ref and y.* == .column_ref) {
-            const place = self.placeOf(x.column_ref);
-            const other = self.placeOf(y.column_ref);
+            const place = self.originOf(x.column_ref);
+            const other = self.originOf(y.column_ref);
             if (place != null or other != null) return std.meta.eql(place, other);
         }
         return rewrite.equal(self, Expr, x.*, y.*);
@@ -597,10 +625,10 @@ const SelectPlan = struct {
     /// group have the same value then.
     fn dependsOnKey(self: *const SelectPlan, place: usize) bool {
         if (self.grouping_sets != null) return false;
-        const table = self.input[place].table;
+        const table = self.input[self.origins[place]].table;
         for (self.keys.items) |key| {
             if (key.expr.* != .column_ref) continue;
-            const column = self.input[self.placeOf(key.expr.column_ref) orelse continue];
+            const column = self.input[self.originOf(key.expr.column_ref) orelse continue];
             if (column.is_key and std.mem.eql(u8, column.table, table)) return true;
         }
         return false;
@@ -774,7 +802,7 @@ const SelectPlan = struct {
         pub fn expr(self: *Reader, from: *const Expr) Error!*const Expr {
             const select = self.select;
             if (select.findKey(from)) |key| {
-                return select.keys.items[key].slot orelse rewrite.bare(from);
+                return select.keys.items[key].slot orelse select.keys.items[key].expr;
             }
             switch (from.*) {
                 .function_call => |call| if (planner_mod.aggFuncFromName(call.name) != null) {
@@ -1135,9 +1163,12 @@ const SelectPlan = struct {
         var columns = std.ArrayListUnmanaged(PlanNode.ProjectColumn).empty;
         var next: usize = 0;
         for (self.stmt.columns) |item| {
-            const width = self.widthOf(item);
+            const star_or_null = starTable(item);
+            const width = if (star_or_null) |star| (try self.placesOfStar(star)).len else 1;
             defer next += width;
-            if (!self.is_grouped) if (starTable(item)) |star| {
+            // With USING, `*` is not the row as it is.
+            const is_row = !self.is_grouped and self.stars.len == self.input.len;
+            if (is_row) if (star_or_null) |star| {
                 const expr = try self.newExpr(.{ .column_ref = star });
                 try columns.append(self.arena, .{ .expr = expr });
                 continue;
@@ -1155,13 +1186,6 @@ const SelectPlan = struct {
             .input = input,
             .columns = columns.items,
         } });
-    }
-
-    fn widthOf(self: *const SelectPlan, item: ast.ResultColumn) usize {
-        const star = starTable(item) orelse return 1;
-        var width: usize = 0;
-        for (self.input) |column| width += @intFromBool(starTakes(star, column));
-        return width;
     }
 
     // ── Helpers ──────────────────────────

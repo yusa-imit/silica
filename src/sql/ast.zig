@@ -162,6 +162,16 @@ pub const JoinClause = struct {
     join_type: JoinType = .inner,
     table: *const TableRef,
     on_condition: ?*const Expr = null,
+    /// USING and NATURAL, in the place of ON.
+    using: ?Using = null,
+};
+
+/// The columns that a JOIN makes one.
+pub const Using = struct {
+    /// Null for NATURAL: all names that both sides have.
+    columns: ?[]const []const u8,
+    /// `USING (id) AS shared`
+    alias: ?[]const u8 = null,
 };
 
 /// TABLESAMPLE sampling method (SQL:2003).

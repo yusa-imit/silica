@@ -867,7 +867,12 @@ class Generator:
     def joined_tables(self, depth, joins):
         """A table, and as many others that are joined to it."""
         node, scope = self.table()
+        has_one_id = True  # Whether `id` alone means one column, so that USING can take it.
         for _ in range(joins):
+            if has_one_id and self.random.random() < 0.15:
+                node, scope = self.join_using(node, scope)
+                continue
+            has_one_id = False
             if self.random.random() < 0.1:
                 right, columns = self.lateral(depth, scope)
                 join = self.random.choice([" CROSS JOIN ", " JOIN ", " LEFT JOIN "])
@@ -893,6 +898,15 @@ class Generator:
                 node = Node("from", "{0} " + join + " {1} ON {2}", [node, right, on])
             scope = scope + columns
         return node, scope
+
+    def join_using(self, node, scope):
+        """`node` with one more table, and the column that both share."""
+        right, columns = self.table()
+        self.names += 1
+        shared = f"j{self.names}"
+        join = self.random.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+        text = f"{{0}} {join} {{1}} USING (id) AS {shared}"
+        return Node("from", text, [node, right]), scope + columns + [Node("integer", f"{shared}.id")]
 
     def lateral(self, depth, scope):
         """A query or a function that reads the tables in `scope`, and its columns."""

@@ -123,6 +123,7 @@ pub const Optimizer = struct {
             },
             .filter => |f| try self.collectScanNames(f.input, scan_names, allocator),
             .arrange => |a| try self.collectScanNames(a.input, scan_names, allocator),
+            .shared_columns => |s| try self.collectScanNames(s.input, scan_names, allocator),
             .project => |p| try self.collectScanNames(p.input, scan_names, allocator),
             .subquery_scan => |s| try self.collectScanNames(s.input, scan_names, allocator),
             .sort => |s| try self.collectScanNames(s.input, scan_names, allocator),
@@ -157,6 +158,12 @@ pub const Optimizer = struct {
             },
             .arrange => |a| {
                 try self.collectColumnRefsFromNode(a.input, allocator, scan_names, result);
+            },
+            .shared_columns => |s| {
+                try self.collectColumnRefsFromNode(s.input, allocator, scan_names, result);
+                // Its columns have a place in the whole row.
+                var required = result.valueIterator();
+                while (required.next()) |columns| columns.all = true;
             },
             .project => |p| {
                 try self.collectColumnRefsFromNode(p.input, allocator, scan_names, result);
@@ -338,6 +345,11 @@ pub const Optimizer = struct {
             .aggregate => |a| self.optimizeAggregate(a),
             .limit => |l| self.optimizeLimit(l),
             .arrange => self.optimizePushed(node),
+            .shared_columns => |s| {
+                var optimized = s;
+                optimized.input = try self.optimizeNode(s.input);
+                return self.createNode(.{ .shared_columns = optimized });
+            },
             .set_op => |s| self.optimizeSetOp(s),
             .distinct => |d| self.optimizeDistinct(d),
             .window => |w| {

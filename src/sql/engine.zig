@@ -124,6 +124,7 @@ const MaterializedOp = executor_mod.MaterializedOp;
 const with_query = @import("with_query.zig");
 const table_record = @import("table_record.zig");
 const table_rules = @import("table_rules.zig");
+const using_mod = @import("using.zig");
 const upgrade = @import("upgrade.zig");
 const CommonScanOp = with_query.CommonScanOp;
 const CommonTable = with_query.CommonTable;
@@ -786,6 +787,7 @@ pub const OperatorChain = struct {
     /// LATERAL join operator.
     lateral_join: ?*LateralJoinOp = null,
     arrange: ?*ArrangeOp = null,
+    shared_columns: ?*using_mod.SharedColumnsOp = null,
     /// Outer row for correlated subquery evaluation (non-owning reference).
     outer_row: ?*const executor_mod.Row = null,
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
@@ -914,6 +916,7 @@ pub const OperatorChain = struct {
         if (self.distinct) |d| allocator.destroy(d);
         if (self.set_op) |s| allocator.destroy(s);
         if (self.arrange) |arrange| arrange.destroy();
+        if (self.shared_columns) |shared| shared.destroy();
         if (self.window) |w| allocator.destroy(w);
         if (self.match_recognize) |mr| allocator.destroy(mr);
         if (self.stat_activity_scan) |s| allocator.destroy(s);
@@ -2582,6 +2585,12 @@ pub const Database = struct {
             .aggregate => |a| self.buildAggregate(a, ops),
             .join => |j| self.buildJoin(j, ops),
             .arrange => |a| self.buildArrange(a, ops),
+            .shared_columns => |shared| {
+                const input = try self.buildIterator(shared.input, try self.childChain(ops));
+                const op = try using_mod.SharedColumnsOp.create(self, shared, input);
+                ops.shared_columns = op;
+                return op.iterator();
+            },
             .set_op => |s| self.buildSetOp(s, ops),
             .distinct => |d| self.buildDistinct(d, ops),
             .window => |w| self.buildWindow(w, ops),

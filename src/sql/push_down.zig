@@ -51,9 +51,10 @@ fn place(
     return product.join(parts);
 }
 
-/// Whether it is a join of pairs and nothing else, whose sides do not read each other.
+/// Whether it is a join of pairs and nothing else, whose sides do not read each other. One with
+/// USING keeps its order: a name without a table means the column that comes first.
 fn isProduct(node: *const PlanNode) bool {
-    if (node.* != .join or node.join.is_lateral) return false;
+    if (node.* != .join or node.join.is_lateral or node.join.using != null) return false;
     return node.join.join_type == .inner or node.join.join_type == .cross;
 }
 
@@ -424,6 +425,7 @@ fn writeNode(writer: *std.Io.Writer, node: *const PlanNode) !void {
     switch (node.*) {
         .scan => |scan| try writer.writeAll(scan.alias orelse scan.table),
         .arrange => |arrange| try writeNode(writer, arrange.input),
+        .shared_columns => |shared| try writeNode(writer, shared.input),
         .subquery_scan => |query| try writer.writeAll(query.alias),
         .filter => |f| {
             try writeNode(writer, f.input);

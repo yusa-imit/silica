@@ -1694,11 +1694,7 @@ pub const Parser = struct {
 
     fn parseJoin(self: *Parser) Error!ast.JoinClause {
         var join_type: ast.JoinType = .inner;
-
-        if (self.check(.kw_natural)) {
-            const text = "NATURAL JOIN is not supported, name the columns with ON";
-            return self.refuse(self.peek(), not_supported, text, .{});
-        }
+        const is_natural = self.match(.kw_natural);
 
         if (self.match(.kw_inner)) {
             join_type = .inner;
@@ -1711,7 +1707,7 @@ pub const Parser = struct {
         } else if (self.match(.kw_full)) {
             _ = self.match(.kw_outer);
             join_type = .full;
-        } else if (self.match(.kw_cross)) {
+        } else if (!is_natural and self.match(.kw_cross)) {
             join_type = .cross;
         }
 
@@ -1719,19 +1715,39 @@ pub const Parser = struct {
 
         const table = try self.parseTableRef();
         var on_condition: ?*const ast.Expr = null;
-        if (self.match(.kw_on)) {
+        var using: ?ast.Using = null;
+        if (is_natural) {
+            using = .{ .columns = null };
+        } else if (self.match(.kw_on)) {
             on_condition = try self.parseExpr(0);
         } else if (join_type != .cross) {
-            const text = "expected 'ON' and a condition after the table of a JOIN";
-            try self.addError(self.peek(), text);
-            return error.ParseFailed;
+            if (!self.match(.kw_using)) {
+                const text = "expected 'ON' and a condition, or 'USING', after the table of a JOIN";
+                try self.addError(self.peek(), text);
+                return error.ParseFailed;
+            }
+            using = try self.parseUsing();
         }
 
         return .{
             .join_type = join_type,
             .table = table,
             .on_condition = on_condition,
+            .using = using,
         };
+    }
+
+    /// `(column, ...) [AS alias]`
+    fn parseUsing(self: *Parser) Error!ast.Using {
+        _ = try self.expect(.left_paren);
+        var columns: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            try columns.append(self.alloc(), try self.expectIdentifier());
+            if (!self.match(.comma)) break;
+        }
+        _ = try self.expect(.right_paren);
+        const alias = if (self.match(.kw_as)) try self.expectIdentifier() else null;
+        return .{ .columns = columns.items, .alias = alias };
     }
 
     // ── INSERT ──────────────────────────

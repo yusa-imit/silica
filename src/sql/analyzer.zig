@@ -118,6 +118,14 @@ const ScopeTable = struct {
     table_name: []const u8,
     /// Column metadata from the catalog.
     columns: []const ColumnInfo,
+    /// The names of columns that USING has put into a table of their own. Only `alias.name` still
+    /// means the one of this table.
+    shared: []const []const u8 = &.{},
+
+    fn showsAlone(self: *const ScopeTable, column: []const u8) bool {
+        for (self.shared) |name| if (std.ascii.eqlIgnoreCase(name, column)) return false;
+        return true;
+    }
 };
 
 // ── Analyzer ───────────────────────────
@@ -422,6 +430,7 @@ pub const Analyzer = struct {
             }
             for (table.columns, 0..) |column, i| {
                 if (!std.ascii.eqlIgnoreCase(column.name, name.name)) continue;
+                if (name.prefix == null and !table.showsAlone(column.name)) continue;
                 if (result == .column) return .ambiguous;
                 result = .{ .column = .{
                     .table = table.alias,
@@ -739,11 +748,94 @@ pub const Analyzer = struct {
         first: *const ast.TableRef,
         joins: []const ast.JoinClause,
     ) void {
+        const start = self.scope_tables.items.len;
         self.resolveTableRef(first);
         for (joins) |join| {
+            const middle = self.scope_tables.items.len;
             self.resolveTableRef(join.table);
             if (join.on_condition) |condition| self.analyzeCondition(condition);
+            if (join.using) |using| self.shareColumns(using, start, middle);
         }
+    }
+
+    /// Gives the columns that a JOIN makes one a table of their own. The left side begins at
+    /// `start` in `scope_tables`, and the right one at `middle`.
+    fn shareColumns(self: *Analyzer, using: ast.Using, start: usize, middle: usize) void {
+        self.addSharedColumns(using, start, middle) catch self.noteOutOfMemory();
+    }
+
+    fn addSharedColumns(
+        self: *Analyzer,
+        using: ast.Using,
+        start: usize,
+        middle: usize,
+    ) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        const left = self.scope_tables.items[start..middle];
+        const right = self.scope_tables.items[middle..];
+        var names: std.ArrayList([]const u8) = .empty;
+        if (using.columns) |given| {
+            try names.appendSlice(arena, given);
+        } else for (left) |table| for (table.columns) |column| {
+            if (!table.showsAlone(column.name)) continue;
+            if (findShared(right, column.name) == .no_column) continue;
+            try names.append(arena, column.name);
+        };
+
+        var columns: std.ArrayList(ColumnInfo) = .empty;
+        for (names.items, 0..) |name, i| {
+            for (names.items[0..i]) |other| if (std.ascii.eqlIgnoreCase(name, other)) {
+                if (using.columns == null) break; // Twice in the left side, which is told below.
+                const text = "column name \"{s}\" appears more than once in USING clause";
+                return self.addErrorAt(name, .duplicate_column, text, .{name});
+            };
+            const a = self.columnToShare(left, name, "left") orelse return;
+            const b = self.columnToShare(right, name, "right") orelse return;
+            self.checkComparableTypes(name, a.column_type, b.column_type);
+            try columns.append(arena, .{
+                .name = a.column,
+                .column_type = if (a.column_type == b.column_type) a.column_type else .untyped,
+                .flags = .{},
+            });
+        }
+        for (self.scope_tables.items[start..]) |*table| {
+            table.shared = try std.mem.concat(arena, []const u8, &.{ table.shared, names.items });
+        }
+        if (using.alias) |alias| {
+            if (!self.addToScope(alias, "", &.{})) return;
+            _ = self.scope_tables.pop();
+        }
+        try self.scope_tables.insert(self.allocator, start, .{
+            .alias = using.alias orelse "",
+            .table_name = "",
+            .columns = columns.items,
+        });
+    }
+
+    fn findShared(tables: []const ScopeTable, name: []const u8) Lookup {
+        return findColumnIn(tables, .{ .name = name });
+    }
+
+    fn columnToShare(
+        self: *Analyzer,
+        tables: []const ScopeTable,
+        name: []const u8,
+        comptime side: []const u8,
+    ) ?ResolvedColumn {
+        switch (findShared(tables, name)) {
+            .column => |column| return column,
+            .ambiguous => {
+                const text = "common column name \"{s}\" appears more than once in " ++ side ++
+                    " table";
+                self.addErrorAt(name, .ambiguous_column, text, .{name});
+            },
+            else => {
+                const text = "column \"{s}\" specified in USING clause does not exist in " ++
+                    side ++ " table";
+                self.addErrorAt(name, .column_not_found, text, .{name});
+            },
+        }
+        return null;
     }
 
     /// The columns that a SELECT gives, with the tables of its FROM in the current scope.
@@ -752,8 +844,9 @@ pub const Analyzer = struct {
         var columns = std.ArrayListUnmanaged(ColumnInfo).empty;
         for (items) |item| {
             switch (item) {
-                .all_columns => for (self.currentTables()) |table| {
-                    columns.appendSlice(arena, table.columns) catch return &.{};
+                .all_columns => for (self.currentTables()) |table| for (table.columns) |column| {
+                    if (!table.showsAlone(column.name)) continue;
+                    columns.append(arena, column) catch return &.{};
                 },
                 .table_all_columns => |name| for (self.currentTables()) |table| {
                     if (!std.mem.eql(u8, table.alias, name)) continue;
@@ -1712,7 +1805,9 @@ pub const Analyzer = struct {
         const start = self.scope_tables.items.len;
         self.resolveTableRef(joined.first);
         for (joined.joins) |join| {
+            const middle = self.scope_tables.items.len;
             self.resolveTableRef(join.table);
+            if (join.using) |using| self.shareColumns(using, start, middle);
             const condition = join.on_condition orelse continue;
             const around = &self.scopes[self.scopes_len - 1];
             if (!self.openScope()) return;

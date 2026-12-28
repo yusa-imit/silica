@@ -46,6 +46,7 @@ pub const parser = @import("sql/parser.zig");
 pub const parser_fuzz = @import("sql/parser_fuzz.zig");
 pub const catalog = @import("sql/catalog.zig");
 pub const arrange = @import("sql/arrange.zig");
+pub const using = @import("sql/using.zig");
 pub const cascade = @import("sql/cascade.zig");
 pub const cast = @import("sql/cast.zig");
 pub const csv = @import("sql/csv.zig");
@@ -127,6 +128,7 @@ pub const with_query_test = @import("sql/with_query_test.zig");
 pub const name_test = @import("sql/name_test.zig");
 pub const change_test = @import("sql/change_test.zig");
 pub const with_change_test = @import("sql/with_change_test.zig");
+pub const using_test = @import("sql/using_test.zig");
 pub const query_form_test = @import("sql/query_form_test.zig");
 pub const arithmetic_test = @import("sql/arithmetic_test.zig");
 

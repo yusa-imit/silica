@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WITH before INSERT, UPDATE, DELETE and MERGE**, and INSERT, UPDATE and DELETE as queries of WITH:
   `WITH old AS (DELETE FROM posts WHERE ... RETURNING *) INSERT INTO archive SELECT * FROM old`. All parts read
   the tables as they were before the statement.
+- **`JOIN ... USING (id)` and `NATURAL JOIN`**, for all kinds of joins. `*` has the shared columns once and first, and
+  `id` alone is the value of the side that has one. `USING (id) AS k` gives them the table name `k`.
 
 ### Fixed
 - `ON CONFLICT DO UPDATE` with a column that is not there was no error as long as no row was in conflict. DEFAULT
