@@ -184,6 +184,19 @@ pub fn build(b: *std.Build) void {
     pipe_test.expectStdOutEqual("a,b\n1,x\nc\n2\n");
     pipe_test.expectStdErrEqual("");
 
+    const output_options = b.addOptions();
+    output_options.addOptionPath("shell_exe", cli_exe.getEmittedBin());
+    const output_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/shell/output_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "options", .module = output_options.createModule() }},
+        }),
+        .filters = test_filters,
+    });
+    const run_output_tests = b.addRunArtifact(output_tests);
+
     const examples_step = b.step("test-examples", "Run the examples, which must not fail");
     addExamples(b, mod, cli_exe, examples_step);
 
@@ -191,6 +204,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(examples_step);
     test_step.dependOn(&shell_test.step);
     test_step.dependOn(&pipe_test.step);
+    test_step.dependOn(&run_output_tests.step);
     test_step.dependOn(&run_cli_unit_tests.step);
     test_step.dependOn(&run_server_tests.step);
     test_step.dependOn(&run_reopen_tests.step);
@@ -198,6 +212,11 @@ pub fn build(b: *std.Build) void {
 
     const server_test_step = b.step("test-server", "Run the server query tests only");
     server_test_step.dependOn(&run_server_tests.step);
+
+    const shell_test_step = b.step("test-shell", "Run the tests of the shell only");
+    for ([_]*std.Build.Step{ &shell_test.step, &pipe_test.step, &run_output_tests.step }) |step| {
+        shell_test_step.dependOn(step);
+    }
 
     const reopen_test_step = b.step("test-reopen", "Run the tests of reopened databases only");
     reopen_test_step.dependOn(&run_reopen_tests.step);

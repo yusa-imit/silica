@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subquery that has one took columns of the other for its own.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
+- **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >
+  log` lost the date, and `silica my.db > log 2>&1` mixed the errors into the answers.
 
 ### Changed
 - **A name without quotes is one in small letters**, as in PostgreSQL: `CREATE TABLE Users` makes `users`, which

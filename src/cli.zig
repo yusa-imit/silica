@@ -177,14 +177,16 @@ fn allocatorOf(init: std.process.Init) std.mem.Allocator {
     return if (builtin.mode == .debug) init.gpa else std.heap.smp_allocator;
 }
 
+/// stdout and stderr can be one file, and one that others write to. So their writers are streaming:
+/// one with a place of its own would write over the others.
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = allocatorOf(init);
 
     var stderr_buf: [4096]u8 = undefined;
     var stdout_buf: [4096]u8 = undefined;
-    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+    var stderr_writer = Io.File.stderr().writerStreaming(io, &stderr_buf);
+    var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stderr = &stderr_writer.interface;
     const stdout = &stdout_writer.interface;
     has_color = Io.File.stderr().isTty(io) catch false;
