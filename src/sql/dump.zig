@@ -56,7 +56,7 @@ pub const Dump = struct {
             .function => for (try self.entries(kind)) |entry| try self.writeFunction(entry.name),
             .table => {
                 for (tables) |entry| try self.writeTable(entry.name);
-                for (tables) |entry| try self.writeForeignKeys(entry.name);
+                for (tables) |entry| try self.writeLateConstraints(entry.name);
             },
             .view => for (try self.entries(kind)) |entry| try self.writeView(entry.name),
             .permission => for (try self.entries(kind)) |entry| try self.writePermission(entry),
@@ -98,31 +98,35 @@ pub const Dump = struct {
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
         try self.out.writeAll("\n");
-        try self.writeDefinition(&table, try self.withoutForeignKeys(&table));
+        try self.writeDefinition(&table, try self.withoutLate(&table));
         try self.writeRows(&table);
         try self.writeIndexes(&table);
         try self.writeSequences(&table);
     }
 
-    fn withoutForeignKeys(
+    /// Whether the constraint comes behind all rows of all tables: a row can name one that comes
+    /// after it, or be older than a constraint that is NOT VALID.
+    fn isLate(constraint: *const Constraint) bool {
+        return constraint.rule == .foreign_key or constraint.flags.is_not_valid;
+    }
+
+    fn withoutLate(
         self: *Dump,
         table: *const TableInfo,
     ) Allocator.Error![]const Constraint {
         var constraints: std.ArrayList(Constraint) = .empty;
         for (table.constraints) |constraint| {
-            if (constraint.rule == .foreign_key) continue;
-            try constraints.append(self.arena.allocator(), constraint);
+            if (!isLate(&constraint)) try constraints.append(self.arena.allocator(), constraint);
         }
         return constraints.items;
     }
 
-    /// Only after all rows of all tables, because a row can name one that comes after it.
-    fn writeForeignKeys(self: *Dump, name: []const u8) anyerror!void {
+    fn writeLateConstraints(self: *Dump, name: []const u8) anyerror!void {
         self.object = name;
         const table = try self.db.catalog.getTable(name);
         defer table.deinit(self.db.allocator);
         for (table.constraints) |*constraint| {
-            if (constraint.rule != .foreign_key) continue;
+            if (!isLate(constraint)) continue;
             try self.out.writeAll("ALTER TABLE ");
             try self.writeName(table.name);
             try self.out.writeAll(" ADD");
@@ -194,6 +198,9 @@ pub const Dump = struct {
             .foreign_key => |*key| try self.writeForeignKey(key),
         }
         if (constraint.keyColumns()) |names| try self.writeNames(names);
+        if (constraint.flags.is_deferrable) try self.out.writeAll(" DEFERRABLE");
+        if (constraint.flags.is_deferred) try self.out.writeAll(" INITIALLY DEFERRED");
+        if (constraint.flags.is_not_valid) try self.out.writeAll(" NOT VALID");
     }
 
     fn writeConstraintName(
@@ -216,6 +223,7 @@ pub const Dump = struct {
         kind: std.meta.Tag(Constraint.Rule),
     ) bool {
         if (constraints.len == 0 or constraints[0].rule != kind) return false;
+        if (constraints[0].flags.is_not_valid) return false; // PostgreSQL does not take it there.
         const only = switch (constraints[0].rule) {
             .primary_key, .unique => |names| if (names.len == 1) names[0] else return false,
             .check => |sql| constraint_mod.onlyColumn(table, sql),
@@ -895,6 +903,19 @@ test "a dump keeps the names of constraints" {
         \\ALTER TABLE s DROP CONSTRAINT pair;
         \\ALTER TABLE u ADD PRIMARY KEY (b);
         \\ALTER TABLE u RENAME CONSTRAINT u_pkey TO by_b;
+    );
+}
+
+test "a dump says when constraints are checked" {
+    try expectRoundTrip(
+        \\CREATE TABLE p (id INTEGER PRIMARY KEY);
+        \\CREATE TABLE c (a INTEGER REFERENCES p DEFERRABLE,
+        \\  b INTEGER REFERENCES p INITIALLY DEFERRED, d INTEGER,
+        \\  CONSTRAINT "both" FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE DEFERRABLE);
+        \\INSERT INTO p VALUES (1);
+        \\INSERT INTO c VALUES (1, 1, -1);
+        \\ALTER TABLE c ADD CHECK (d > 0) NOT VALID, ADD CONSTRAINT late CHECK (d > 1) NOT VALID,
+        \\  ADD FOREIGN KEY (d) REFERENCES p DEFERRABLE INITIALLY DEFERRED NOT VALID;
     );
 }
 

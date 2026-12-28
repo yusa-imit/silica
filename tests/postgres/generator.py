@@ -110,6 +110,7 @@ VALUES = {
     ],
 }
 
+ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
 COMPARISONS = ["=", "<>", "<", "<=", ">", ">="]
 
 
@@ -839,9 +840,20 @@ class Generator:
             rule = f"DROP CONSTRAINT IF EXISTS c{self.random.randint(1, self.names + 1)}"
         else:
             self.names += 1
-            make = self.random.choice([self.unique, self.check])
+            make = self.random.choice([self.unique, self.check, self.foreign_key])
             rule = f"ADD CONSTRAINT c{self.names} {make(table.columns)}"
         return Node("run", f"ALTER TABLE {table.name} {rule}")
+
+    def foreign_key(self, columns):
+        numbers = [name for name, kind in columns if kind == "integer"]
+        rule = f"FOREIGN KEY ({self.random.choice(numbers)})"
+        rule += f" REFERENCES {self.random.choice(self.tables).name} (id)"
+        for event in ("DELETE", "UPDATE"):
+            if self.random.random() < 0.5:
+                rule += f" ON {event} {self.random.choice(ACTIONS)}"
+        rule += self.random.choice(["", " DEFERRABLE", " DEFERRABLE INITIALLY DEFERRED"])
+        # Most of the rows that are there break it.
+        return rule + (" NOT VALID" if self.random.random() < 0.8 else "")
 
     def new_values(self):
         """ALTER COLUMN ... TYPE for columns that keep their type and get other values."""
@@ -1368,6 +1380,9 @@ class Generator:
             chance = self.random.random()
             if chance < 0.02:
                 statements.append(Node("run", "BEGIN"))
+                if self.random.random() < 0.2:
+                    time = self.random.choice(["DEFERRED", "IMMEDIATE"])
+                    statements.append(Node("run", f"SET CONSTRAINTS ALL {time}"))
                 statements += [self.change() for _ in range(self.random.randint(1, 4))]
                 statements.append(Node("run", self.random.choice(["COMMIT", "ROLLBACK"])))
             elif chance < 0.03:

@@ -8,6 +8,7 @@
 //!   0xffff: u16, version: u8, count: u16, indexes
 //!   count: u16, names of the tables with a foreign key to this one: from version 2 on
 //!   count: u16, names of the constraints: from version 3 on
+//!   flags of each constraint: u8, from version 4 on
 //!
 //! Older records have the count of the indexes at once, and indexes of one column. Before version
 //! 3, PRIMARY KEY and UNIQUE behind a column are flags of the column, and the indexes of all keys
@@ -31,7 +32,7 @@ const IndexType = catalog.IndexType;
 const TableInfo = catalog.TableInfo;
 
 const versioned_mark = 0xffff;
-const version_now = 3;
+const version_now = 4;
 
 const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
 
@@ -82,6 +83,7 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
     try writeNames(out, table.children);
     try writeCount(out, table.constraints.len);
     for (table.constraints) |constraint| try writeText(out, constraint.name);
+    for (table.constraints) |constraint| try out.writeByte(@bitCast(constraint.flags));
 }
 
 fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
@@ -227,6 +229,12 @@ const Record = struct {
         if (self.version > 2) {
             if (try self.count() != self.constraints.items.len) return error.InvalidSchemaData;
             for (self.constraints.items) |*constraint| constraint.name = try self.text();
+        }
+        if (self.version > 3) {
+            for (self.constraints.items) |*constraint| {
+                constraint.flags = @bitCast(try self.in.takeByte());
+                if (constraint.flags._ != 0) return error.InvalidSchemaData;
+            }
         }
     }
 

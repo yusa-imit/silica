@@ -28,6 +28,7 @@ pub const Constraint = struct {
     /// Empty only until `giveNames` has run.
     name: []const u8 = "",
     rule: Rule,
+    flags: ast.ConstraintFlags = .{},
 
     pub const Rule = union(enum) {
         primary_key: []const []const u8,
@@ -48,7 +49,7 @@ pub const Constraint = struct {
     pub fn dupe(self: *const Constraint, gpa: Allocator) Allocator.Error!Constraint {
         const name = try gpa.dupe(u8, self.name);
         errdefer gpa.free(name);
-        return .{ .name = name, .rule = switch (self.rule) {
+        return .{ .name = name, .flags = self.flags, .rule = switch (self.rule) {
             .primary_key => |names| .{ .primary_key = try dupeNames(gpa, names) },
             .unique => |names| .{ .unique = try dupeNames(gpa, names) },
             .check => |sql| .{ .check = try gpa.dupe(u8, sql) },
@@ -145,7 +146,8 @@ pub const List = struct {
             .check => |check| .{ .check = check.sql },
             .foreign_key => return,
         };
-        try self.add(.{ .name = definition.name orelse "", .rule = rule });
+        const flags = definition.flags;
+        try self.add(.{ .name = definition.name orelse "", .rule = rule, .flags = flags });
     }
 
     /// A UNIQUE with the columns of another key says nothing new. As in PostgreSQL, one of the two
@@ -404,7 +406,8 @@ pub fn add(
     }
     const name = definition.name orelse "";
     if (definition.rule == .foreign_key) {
-        return foreign_key.addToTable(db, gpa, table, name, definition.rule.foreign_key);
+        const key = definition.rule.foreign_key;
+        return foreign_key.addToTable(db, gpa, table, name, key, definition.flags);
     }
     var list: List = .{ .arena = gpa };
     try list.addRule(definition);
@@ -421,7 +424,10 @@ pub fn add(
             altered.columns = try withoutNull(db, gpa, table, names);
         },
         .unique => |names| try table_rules.checkKey(db, table, names),
-        .check => |sql| try checkRows(db, arena, table, new[0].name, sql),
+        .check => |sql| if (definition.flags.is_not_valid)
+            try table_rules.checkCondition(db, arena, table, sql)
+        else
+            try checkRows(db, arena, table, new[0].name, sql),
         .foreign_key => unreachable, // Has its own list.
     }
     const planned = indexOf(gpa, table.columns, &new[0]) catch |err|
@@ -520,6 +526,65 @@ pub fn drop(
     }
     db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
     try foreign_key.forget(db, gpa, table, altered.constraints);
+}
+
+/// VALIDATE CONSTRAINT looks at the rows that NOT VALID has passed over.
+pub fn validate(
+    db: *Database,
+    arena: *ast.AstArena,
+    table: *const TableInfo,
+    name: []const u8,
+) EngineError!void {
+    const constraint = table.findConstraint(name) orelse return notFound(db, table.name, name);
+    if (constraint.keyColumns() != null) {
+        const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key or check " ++
+            "constraint";
+        return db.refuse("42809", name, text, .{ name, table.name });
+    }
+    if (!constraint.flags.is_not_valid) return;
+    var changed = constraint.*;
+    changed.flags.is_not_valid = false;
+    switch (constraint.rule) {
+        .primary_key, .unique => unreachable,
+        .check => |sql| try checkRows(db, arena, table, name, sql),
+        .foreign_key => try foreign_key.checkRows(db, arena.allocator(), table, &.{changed}),
+    }
+    try replace(db, arena.allocator(), table, changed);
+}
+
+/// ALTER CONSTRAINT
+pub fn alter(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    name: []const u8,
+    flags: ast.ConstraintFlags,
+) EngineError!void {
+    const constraint = table.findConstraint(name) orelse return notFound(db, table.name, name);
+    if (constraint.rule != .foreign_key) {
+        const text = "constraint \"{s}\" of relation \"{s}\" is not a foreign key constraint";
+        return db.refuse("42809", name, text, .{ name, table.name });
+    }
+    var changed = constraint.*;
+    changed.flags.is_deferrable = flags.is_deferrable;
+    changed.flags.is_deferred = flags.is_deferred;
+    try replace(db, gpa, table, changed);
+}
+
+/// Put a constraint in the place of the one with the same name.
+fn replace(
+    db: *Database,
+    gpa: Allocator,
+    table: *const TableInfo,
+    changed: Constraint,
+) EngineError!void {
+    const constraints = try gpa.dupe(Constraint, table.constraints);
+    for (constraints) |*constraint| {
+        if (std.mem.eql(u8, constraint.name, changed.name)) constraint.* = changed;
+    }
+    var altered = table.*;
+    altered.constraints = constraints;
+    db.catalog.replaceTable(&altered) catch |err| return Database.catalogError(err);
 }
 
 pub fn rename(

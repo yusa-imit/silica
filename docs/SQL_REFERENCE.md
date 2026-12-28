@@ -83,8 +83,14 @@ What happens to the rows that name a row, if it is deleted or gets another key:
 | `SET DEFAULT` | Their columns get their DEFAULT, which has to name a row again |
 
 All is checked at the end of a statement, so a row can name one that the same statement writes. In
-the file of a COPY, a row can only name one that comes before it. `DEFERRABLE` and `MATCH FULL` are not
-supported. An action fires the triggers of the other table, and row security does not hold it back.
+the file of a COPY, a row can only name one that comes before it. An action fires the triggers of the
+other table, and row security does not hold it back. `MATCH FULL` is not supported.
+
+A foreign key that is `DEFERRABLE INITIALLY DEFERRED` is checked when the transaction commits. Until
+then, a row can name one that is not there yet, and a row that others name can go and come back. If a
+key is still broken at the end, COMMIT is an error and takes the transaction back. With `DEFERRABLE`
+alone, that is so after `SET CONSTRAINTS`, see below. The actions `CASCADE`, `RESTRICT`, `SET NULL` and
+`SET DEFAULT` never wait. No other constraint can be `DEFERRABLE`.
 
 An action looks for the rows that name a row. Make an index on the columns of a foreign key if the
 table is large: there is none by itself, and without one, each deleted row costs a look at the whole
@@ -128,8 +134,10 @@ ALTER [COLUMN] column_name [SET DATA] TYPE data_type [USING expression]
 ALTER [COLUMN] column_name { SET DEFAULT value | DROP DEFAULT | SET NOT NULL | DROP NOT NULL }
 ALTER [COLUMN] serial_column RESTART [WITH next_number]
 ADD [CONSTRAINT name] { PRIMARY KEY (column_name, ...) | UNIQUE (column_name, ...)
-    | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... }
+    | CHECK (expression) | FOREIGN KEY (column_name, ...) REFERENCES other_table ... } [NOT VALID]
 DROP CONSTRAINT [IF EXISTS] name [CASCADE | RESTRICT]
+VALIDATE CONSTRAINT name
+ALTER CONSTRAINT foreign_key_name [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}]
 { ENABLE | DISABLE } ROW LEVEL SECURITY
 ```
 
@@ -149,7 +157,8 @@ first if its value cannot. The column of a policy, of the condition of a trigger
 keeps its type.
 
 `ADD CONSTRAINT` looks at all rows first, and changes nothing if one of them breaks it. `ADD PRIMARY KEY`
-makes its columns NOT NULL. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
+makes its columns NOT NULL. A CHECK or a foreign key that is `NOT VALID` holds for new and changed rows,
+and `VALIDATE CONSTRAINT` looks at the others later. `DROP CONSTRAINT` of a key that a foreign key needs is an error, unless
 `CASCADE` drops the foreign key too.
 
 **Examples:**
@@ -864,6 +873,16 @@ INSERT INTO users VALUES (2, 'bob');
 ROLLBACK TO SAVEPOINT sp1;  -- Bob not inserted
 COMMIT;  -- Only alice committed
 ```
+
+### SET CONSTRAINTS
+
+```text
+SET CONSTRAINTS {ALL | name, ...} {DEFERRED | IMMEDIATE};
+```
+
+Says for the rest of the transaction when foreign keys that are `DEFERRABLE` are checked: at its end, or
+after each statement. `IMMEDIATE` checks at once what has been put off, and is an error if a key is
+broken.
 
 ---
 

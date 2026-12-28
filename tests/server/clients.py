@@ -232,6 +232,29 @@ def check_constraint_names(server):
             client.query("ALTER TABLE people ALTER mail TYPE INTEGER")
 
 
+def check_deferred_constraints(server):
+    with server.connect() as client:
+        client.query("CREATE TABLE teams (id INTEGER PRIMARY KEY)")
+        client.query("CREATE TABLE members (id INTEGER, team INTEGER, CONSTRAINT members_team "
+                     "FOREIGN KEY (team) REFERENCES teams DEFERRABLE INITIALLY DEFERRED)")
+        client.query("BEGIN")
+        client.query("INSERT INTO members VALUES ($1, $2)", 1, 7)
+        client.query("INSERT INTO teams VALUES ($1)", 7)
+        client.query("COMMIT")
+        client.query("BEGIN")
+        client.query("INSERT INTO members VALUES ($1, $2)", 2, 8)
+        with expect_error(
+            "23503",
+            detail='Key (team)=(8) is not present in table "teams".',
+            schema="public",
+            table="members",
+            constraint="members_team",
+        ):
+            client.query("COMMIT")
+        expect(client.status, IDLE)
+        expect(client.query("SELECT id FROM members"), [("1",)])
+
+
 def check_transactions(server):
     with server.connect() as a, server.connect() as b:
         a.query("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -460,6 +483,7 @@ class Server:
 CHECKS = [
     check_values,
     check_constraint_names,
+    check_deferred_constraints,
     check_transactions,
     check_waiting,
     check_lost_client,

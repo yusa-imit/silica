@@ -59,9 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Several actions in one `ALTER TABLE`**, such as `ADD COLUMN a INTEGER, DROP COLUMN b`. All are done, or none.
 - `ALTER TABLE IF EXISTS`, `ALTER TABLE ONLY`, `ADD COLUMN IF NOT EXISTS`, `DROP COLUMN IF EXISTS`, and ADD, ALTER,
   DROP and RENAME without the word COLUMN.
+- **`DEFERRABLE INITIALLY DEFERRED`** for foreign keys, which Django writes for each of them. They are checked when
+  the transaction commits, so rows that name each other can come in any order. `SET CONSTRAINTS` and
+  `ALTER CONSTRAINT` change that.
+- `ADD CONSTRAINT ... NOT VALID` for CHECK and foreign keys, and `VALIDATE CONSTRAINT`.
 - Errors can have a hint, `HINT` in the shell and the field `H` for clients.
-- `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `NOT DEFERRABLE`,
-  `INITIALLY IMMEDIATE` and `MATCH SIMPLE`, which say what is so anyway.
+- `REFERENCES` and CHECK behind `GENERATED ... STORED`, `NULL` as a constraint, and `MATCH SIMPLE`, which say what
+  is so anyway.
 
 ### Fixed
 - **`ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` switched the policies of the table off**, so that everybody saw all

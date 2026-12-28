@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 
 const ast = @import("ast.zig");
 const cast = @import("cast.zig");
+const deferred = @import("deferred.zig");
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
@@ -20,7 +21,6 @@ const foreign_key = @import("foreign_key.zig");
 const Reference = foreign_key.Reference;
 const PlanNode = @import("planner.zig").PlanNode;
 const StoredEntry = Database.RowScan.StoredEntry;
-const table_index = @import("table_index.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
 const trigger = @import("trigger.zig");
 const ChangedRow = trigger.ChangedRow;
@@ -257,21 +257,21 @@ const Cascade = struct {
         const key = try reference.keyOfParent(self.db, scratch, old) orelse return;
         const actions = &reference.key;
         switch (if (change.new == null) actions.on_delete else actions.on_update) {
-            .no_action => try self.refuse(reference, key, old, .if_gone),
+            .no_action => try self.refuse(reference, key, old, .if_gone_at_the_end),
             .restrict => try self.refuse(reference, key, old, .always),
             .cascade => {
-                const rows = try self.rowsWith(reference, key, old, std.math.maxInt(usize));
+                const rows = try self.allRowsWith(reference, key, old);
                 if (change.new) |new|
                     try self.updateRows(child, rows, .{ .of_parent = new })
                 else
                     try self.deleteRows(child, rows);
             },
             .set_null => {
-                const rows = try self.rowsWith(reference, key, old, std.math.maxInt(usize));
+                const rows = try self.allRowsWith(reference, key, old);
                 try self.updateRows(child, rows, .null);
             },
             .set_default => {
-                const rows = try self.rowsWith(reference, key, old, std.math.maxInt(usize));
+                const rows = try self.allRowsWith(reference, key, old);
                 try self.updateRows(child, rows, .default);
                 // The default can be the key that is gone.
                 try self.refuse(reference, key, old, .if_gone);
@@ -285,58 +285,39 @@ const Cascade = struct {
         reference: *const Reference,
         key: []const u8,
         old: []const Value,
-        when: enum { always, if_gone },
+        when: enum { always, if_gone, if_gone_at_the_end },
     ) EngineError!void {
         // Another row can have got the key in the same statement.
-        if (when == .if_gone and try reference.hasParent(self.db, key)) return;
-        const rows = try self.rowsWith(reference, key, old, 1);
-        if (rows.len > 0) return reference.isNamed(self.db, self.scratch.allocator(), old);
+        if (when != .always and try reference.hasParent(self.db, key)) return;
+        const scratch = self.scratch.allocator();
+        const rows = try reference.rowsWith(self.db, scratch, key, old, 1);
+        if (rows.len == 0) return;
+        if (when == .if_gone_at_the_end and try self.waits(reference, .parent, old)) return;
+        return reference.isNamed(self.db, scratch, old);
     }
 
-    /// The rows of the child that name the row with `key`, but not more than `count_max`. `old` is
-    /// that row.
-    fn rowsWith(
+    /// Whether a broken key is left to the end of the transaction. `row` is of the table that has
+    /// changed.
+    fn waits(
+        self: *Cascade,
+        reference: *const Reference,
+        changed: deferred.Side,
+        row: []const Value,
+    ) EngineError!bool {
+        const waiting = &self.db.current_txn.?.deferred;
+        if (!waiting.waits(reference.name, reference.flags)) return false;
+        try waiting.keep(reference, changed, row);
+        return true;
+    }
+
+    fn allRowsWith(
         self: *Cascade,
         reference: *const Reference,
         key: []const u8,
         old: []const Value,
-        count_max: usize,
     ) EngineError![]const StoredEntry {
-        const gpa = self.arena.allocator();
-        var rows: std.ArrayList(StoredEntry) = .empty;
-        var scan: Database.RowScan = undefined;
-        try scan.init(self.db, reference.child);
-        defer scan.deinit();
-        const found = reference.child_index orelse {
-            while (try scan.next()) |row| {
-                const own = try reference.keyOfChild(self.db, scan.scratch.allocator(), row.values);
-                if (!std.mem.eql(u8, own orelse continue, key)) continue;
-                try rows.append(gpa, try row.dupe(gpa));
-                if (rows.items.len == count_max) break;
-            }
-            return rows.items;
-        };
-
-        const scratch = self.scratch.allocator();
-        const values = try scratch.alloc(Value, found.parent_places.len);
-        for (values, found.parent_places) |*value, place| value.* = old[place];
-        const pages = self.db.pages;
-        const column_count = found.index.columnCount();
-        const child_key = table_index.keyOf(scratch, pages, values, column_count) catch |err|
-            return Database.rowWriteError(err);
-        const root = found.index.root_page_id;
-        const row_keys = table_index.findRows(
-            scratch,
-            pages,
-            root,
-            child_key,
-            count_max,
-        ) catch |err| return Database.rowWriteError(err);
-        for (row_keys) |row_key| {
-            const row = try scan.find(row_key) orelse continue;
-            try rows.append(gpa, try row.dupe(gpa));
-        }
-        return rows.items;
+        const all = std.math.maxInt(usize);
+        return reference.rowsWith(self.db, self.arena.allocator(), key, old, all);
     }
 
     // ── Actions ──
@@ -469,6 +450,8 @@ const Cascade = struct {
         defer scan.deinit();
         const row = try scan.find(change.key) orelse return;
         const key_now = try reference.keyOfChild(self.db, scratch, row.values) orelse return;
-        if (std.mem.eql(u8, key, key_now)) return reference.noParent(self.db, scratch, new);
+        if (!std.mem.eql(u8, key, key_now)) return;
+        if (try self.waits(reference, .child, new)) return;
+        return reference.noParent(self.db, scratch, new);
     }
 };

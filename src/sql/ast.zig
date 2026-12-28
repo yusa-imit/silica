@@ -71,11 +71,23 @@ pub const Check = struct {
     sql: []const u8 = "",
 };
 
+/// When a constraint is checked. The bits are in the database file.
+pub const ConstraintFlags = packed struct(u8) {
+    /// SET CONSTRAINTS can put the check off to the end of the transaction.
+    is_deferrable: bool = false,
+    /// The check is there without SET CONSTRAINTS.
+    is_deferred: bool = false,
+    /// NOT VALID: rows that are older than the constraint may break it.
+    is_not_valid: bool = false,
+    _: u5 = 0,
+};
+
 /// What stands behind the type of a column in CREATE TABLE and ALTER TABLE.
 pub const ColumnConstraint = struct {
     /// Null if the statement gives none.
     name: ?[]const u8 = null,
     rule: ColumnRule,
+    flags: ConstraintFlags = .{},
 };
 
 pub const ColumnRule = union(enum) {
@@ -134,6 +146,7 @@ pub const TableConstraint = struct {
     /// Null if the statement gives none.
     name: ?[]const u8 = null,
     rule: TableRule,
+    flags: ConstraintFlags = .{},
 };
 
 pub const TableRule = union(enum) {
@@ -956,12 +969,20 @@ pub const TransactionStmt = union(enum) {
     set: TransactionCharacteristics,
     /// SET SESSION CHARACTERISTICS, for the ones from now on.
     set_session: TransactionCharacteristics,
+    set_constraints: SetConstraints,
     commit,
     rollback: struct {
         savepoint: ?[]const u8 = null,
     },
     savepoint: []const u8,
     release: []const u8,
+};
+
+/// SET CONSTRAINTS
+pub const SetConstraints = struct {
+    /// Null for ALL.
+    names: ?[]const []const u8,
+    is_deferred: bool,
 };
 
 /// Null for what the statement does not say.
@@ -1315,6 +1336,9 @@ pub const AlterTableAction = union(enum) {
     add_constraint: TableConstraint,
     drop_column: DroppedPart,
     drop_constraint: DroppedPart,
+    validate_constraint: []const u8,
+    /// ALTER CONSTRAINT, which says when it is checked.
+    alter_constraint: struct { name: []const u8, flags: ConstraintFlags },
     alter_column: struct {
         col_name: []const u8,
         action: AlterColumnAction,
