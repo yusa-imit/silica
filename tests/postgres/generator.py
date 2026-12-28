@@ -532,6 +532,9 @@ INDEXED = {
     "date": [("({0} + 1)", "date")],
 }
 
+# The types with values that a GIN index takes apart.
+LISTED = ("integer[]", "text[]", "mood[]", "jsonb")
+
 
 class Table:
     def __init__(self, name, columns, sizes=None):
@@ -763,6 +766,8 @@ class Generator:
             column = Node(kind, text, [column])
         kind = column.type
         value = lambda: self.literal(kind)
+        if kind in LISTED and self.random.random() < 0.5:
+            return Node("boolean", "{0} @> {1}", [column, value()])
         choice = self.random.randrange(8)
         if choice < 4:
             sides = [column, value()]
@@ -927,19 +932,22 @@ class Generator:
 
     def index(self, table):
         """An index of a column or of expressions, for all rows or for some."""
-        simple = [pair for pair in table.columns[1:] if "[]" not in pair[1] and pair[1] != "jsonb"]
-        if not simple:
+        lists = [name for name, kind in table.columns if kind in LISTED]
+        simple = [pair for pair in table.columns[1:] if pair[1] not in LISTED]
+        is_list = bool(lists) and (not simple or self.random.random() < 0.3)
+        if not is_list and not simple:
             return []
         self.names += 1
         parts = []
-        for name, kind in self.random.sample(simple, min(len(simple), self.random.choice([1, 1, 2]))):
+        width = min(len(simple), self.random.choice([1, 1, 2]))
+        for name, kind in [] if is_list else self.random.sample(simple, width):
             if kind in INDEXED and self.random.random() < 0.4:
                 name = self.random.choice(INDEXED[kind])[0].format(name)
             parts.append(name)
         # A part of the primary key makes a unique index that has some rows left.
-        if self.random.random() < 0.3:
+        if not is_list and self.random.random() < 0.3:
             parts.append("(id % 4)")
-        columns = f"({', '.join(parts)})"
+        columns = f"USING gin ({self.random.choice(lists)})" if is_list else f"({', '.join(parts)})"
         condition = None
         if self.random.random() < 0.5:
             name, kind = self.random.choice(table.columns)
@@ -947,7 +955,7 @@ class Generator:
             table.conditions.append(condition)
         where = " WHERE ({0})" if condition else ""
         children = [condition] if condition else []
-        unique = "UNIQUE " if self.random.random() < 0.3 else ""
+        unique = "UNIQUE " if not is_list and self.random.random() < 0.3 else ""
         if unique:
             table.unique.append((columns + where, children))
         text = f"CREATE {unique}INDEX i{self.names} ON {table.name} {columns}{where}"

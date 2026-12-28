@@ -1726,7 +1726,7 @@ ASC, DESC, NULLS, a COLLATE, an operator class and `WITH (...)` are kept, and ch
 - `BTREE` (default) — B+Tree index
 - `HASH`, `GIST` — The same as `BTREE`
 - `GIN` — Generalized Inverted Index for `@>` of arrays and JSONB, and for `@@` of full-text search. It
-  has room for a few dozen different elements. An INSERT after that fails with `StorageError`
+  has an entry for each element of each row, so it can be larger than the table
 
 **Examples:**
 ```sql

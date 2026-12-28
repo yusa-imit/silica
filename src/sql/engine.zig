@@ -34,6 +34,7 @@ const parser_mod = @import("parser.zig");
 const ast_mod = @import("ast.zig");
 const analyzer_mod = @import("analyzer.zig");
 const arrange_mod = @import("arrange.zig");
+const array_entries = @import("array_entries.zig");
 const ArrangeOp = arrange_mod.ArrangeOp;
 const cast = @import("cast.zig");
 const cascade = @import("cascade.zig");
@@ -168,7 +169,7 @@ const view_depth_max = planner_mod.view_depth_max;
 /// Must only be called with a non-.none opclass.
 pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
     return switch (op) {
-        .array_ops => gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        .array_ops => array_entries.class,
         .jsonb_ops => gin_index_mod.JsonbOpsOpClass.getOpClass(),
         .tsvector_ops => gin_index_mod.TsvectorOpsOpClass.getOpClass(),
         .none => unreachable,
@@ -3603,6 +3604,10 @@ pub const Database = struct {
         ops: *OperatorChain,
     ) EngineError!?RowIterator {
         const lookup = try condition.findList() orelse return null;
+        // The first change of the table makes a new one of it.
+        const is_old = gin_index_mod.isOld(self.pages, lookup.index.root_page_id) catch
+            return EngineError.StorageError;
+        if (is_old) return null;
         const class = lookup.index.gin_opclass;
         const op: ast_mod.BinaryOp = if (class == .tsvector_ops) .ts_match else .json_contains;
         if (lookup.op != op) return null;
@@ -3641,7 +3646,6 @@ pub const Database = struct {
             lookup.index.root_page_id,
             implementation,
             query_value,
-            0,
             names,
         );
         // Rows can have fewer columns than the table has now.
@@ -4876,7 +4880,8 @@ pub const Database = struct {
         if (!idx.hasRowEntries()) {
             // NULL contains nothing that the index could list.
             if (values[0] == .null_value) return;
-            return self.insertGinEntry(idx, values[0], row_key[0..8]);
+            try self.renewList(table_info, idx);
+            return self.changeList(.insert, idx, values[0], row_key[0..8]);
         }
         const gpa = self.allocator;
         const key = try self.indexKey(values);
@@ -4999,30 +5004,41 @@ pub const Database = struct {
         return index_entry_mod.encodeIndexEntry(self.allocator, row_key, header, values);
     }
 
-    /// Add a row to a native GIN index (`gin_opclass` is not `.none`).
-    fn insertGinEntry(
+    /// Add a row to an index that lists what is in the values, or remove it.
+    fn changeList(
         self: *Database,
+        change: enum { insert, delete },
         idx: *const catalog_mod.IndexInfo,
         val: Value,
-        row_key: *const [8]u8,
+        row_key: *const gin_index_mod.RowKey,
     ) !void {
-        assert(idx.index_type == .gin);
-        assert(idx.gin_opclass != .none);
+        assert(!idx.hasRowEntries());
+        const bytes = try executor_mod.serializeValueBytes(self.allocator, val);
+        defer self.allocator.free(bytes);
+        const implementation = ginOpClassImpl(idx.gin_opclass);
+        var gin: gin_index_mod.GIN =
+            .init(self.allocator, self.pages, idx.root_page_id, implementation);
+        switch (change) {
+            .insert => try gin.insert(bytes, row_key),
+            .delete => try gin.delete(bytes, row_key),
+        }
+    }
 
-        var gin = gin_index_mod.GIN.init(
-            self.allocator,
-            self.pages,
-            idx.root_page_id,
-            ginOpClassImpl(idx.gin_opclass),
-        ) catch return error.StorageError;
-        const col_bytes = executor_mod.serializeValueBytes(
-            self.allocator,
-            val,
-        ) catch return error.OutOfMemory;
-        defer self.allocator.free(col_bytes);
-
-        const tid = gin_index_mod.ItemPointer.fromU64(std.mem.readInt(u64, row_key, .big));
-        gin.insert(col_bytes, tid) catch return error.StorageError;
+    /// Build a GIN index again if it still has the form of Silica 2.0.
+    fn renewList(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        idx: *const catalog_mod.IndexInfo,
+    ) EngineError!void {
+        const root = idx.root_page_id;
+        const is_old = gin_index_mod.isOld(self.pages, root) catch return error.StorageError;
+        if (!is_old) return;
+        gin_index_mod.renew(self.pages, self.allocator, root) catch |err| return catalogError(err);
+        try self.fillIndex(table_info, idx.*, .keep_duplicates);
+        // Silica 2.0 would find nothing in it. It refuses a table with a record of this version.
+        const stored = self.catalog.getTable(table_info.name) catch |err| return catalogError(err);
+        defer stored.deinit(self.allocator);
+        self.catalog.replaceTable(&stored) catch |err| return catalogError(err);
     }
 
     /// Remove index entries for all indexed columns of a row being deleted.
@@ -5051,35 +5067,12 @@ pub const Database = struct {
         const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
         if (!idx.hasRowEntries()) {
             if (values[0] == .null_value) return;
-            return self.deleteGinEntry(idx, values[0], row_key[0..8]);
+            try self.renewList(table_info, idx);
+            return self.changeList(.delete, idx, values[0], row_key[0..8]);
         }
         const key = try self.indexKey(values);
         defer self.allocator.free(key);
         try table_index.delete(self.allocator, self.pages, idx.root_page_id, key, row_key);
-    }
-
-    /// Remove a row from a native GIN index (`gin_opclass` is not `.none`).
-    fn deleteGinEntry(
-        self: *Database,
-        idx: *const catalog_mod.IndexInfo,
-        val: Value,
-        row_key: *const [8]u8,
-    ) !void {
-        assert(idx.index_type == .gin);
-
-        var gin = try gin_index_mod.GIN.init(
-            self.allocator,
-            self.pages,
-            idx.root_page_id,
-            ginOpClassImpl(idx.gin_opclass),
-        );
-        const col_bytes = try executor_mod.serializeValueBytes(self.allocator, val);
-        defer self.allocator.free(col_bytes);
-
-        const tid = gin_index_mod.ItemPointer.fromU64(std.mem.readInt(u64, row_key, .big));
-        gin.delete(col_bytes, tid) catch |err| {
-            if (err != error.EntryNotFound) return err;
-        };
     }
 
     /// Decode a row of a table. Columns that were added to the table after the row was written
@@ -39555,16 +39548,15 @@ test "GIN native storage — array_ops INSERT populates native GIN posting list"
 
     // Search the native GIN index directly.
     const GIN = gin_index_mod.GIN;
-    const ArrayOpsOpClass = gin_index_mod.ArrayOpsOpClass;
 
-    var gin = try GIN.init(
+    var gin = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
-        ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
     );
 
-    const results = try gin.search(&query_buf, 0);
+    const results = try gin.search(&query_buf);
     defer testing.allocator.free(results);
 
     try testing.expectEqual(@as(usize, 1), results.len);
@@ -39600,13 +39592,12 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
     const idx = table_info.findIndex("labels").?;
 
     const GIN = gin_index_mod.GIN;
-    const ArrayOpsOpClass = gin_index_mod.ArrayOpsOpClass;
 
-    var gin = try GIN.init(
+    var gin = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
-        ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
     );
 
     // Search for each element separately; each should find row 1
@@ -39617,7 +39608,7 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
     query1[5] = 0x01;
     std.mem.writeInt(i64, query1[6..14], 10, .little);
 
-    const results1 = try gin.search(&query1, 0);
+    const results1 = try gin.search(&query1);
     defer testing.allocator.free(results1);
     try testing.expectEqual(@as(usize, 1), results1.len);
 
@@ -39628,7 +39619,7 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
     query2[5] = 0x01;
     std.mem.writeInt(i64, query2[6..14], 20, .little);
 
-    const results2 = try gin.search(&query2, 0);
+    const results2 = try gin.search(&query2);
     defer testing.allocator.free(results2);
     try testing.expectEqual(@as(usize, 1), results2.len);
 
@@ -39639,7 +39630,7 @@ test "GIN native storage — array_ops multi-key fan-out (1 row → 3 entries)" 
     query3[5] = 0x01;
     std.mem.writeInt(i64, query3[6..14], 30, .little);
 
-    const results3 = try gin.search(&query3, 0);
+    const results3 = try gin.search(&query3);
     defer testing.allocator.free(results3);
     try testing.expectEqual(@as(usize, 1), results3.len);
 }
@@ -39695,7 +39686,7 @@ test "GIN native storage — jsonb_ops INSERT populates native GIN posting list"
     const GIN = gin_index_mod.GIN;
     const JsonbOpsOpClass = gin_index_mod.JsonbOpsOpClass;
 
-    var gin = try GIN.init(
+    var gin = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
@@ -39710,7 +39701,7 @@ test "GIN native storage — jsonb_ops INSERT populates native GIN posting list"
     std.mem.writeInt(u32, query_buf[1..5], query_text.len, .little);
     @memcpy(query_buf[5..][0..query_text.len], query_text);
 
-    const results = try gin.search(&query_buf, 0);
+    const results = try gin.search(&query_buf);
     defer testing.allocator.free(results);
 
     try testing.expectEqual(@as(usize, 1), results.len);
@@ -39802,14 +39793,13 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     const idx = table_info.findIndex("labels").?;
 
     const GIN = gin_index_mod.GIN;
-    const ArrayOpsOpClass = gin_index_mod.ArrayOpsOpClass;
 
     // Before delete: search for key=10 should find row 1
-    var gin1 = try GIN.init(
+    var gin1 = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
-        ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
     );
 
     var query1: [1 + 4 + 1 + 8]u8 = undefined;
@@ -39818,7 +39808,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     query1[5] = 0x01;
     std.mem.writeInt(i64, query1[6..14], 10, .little);
 
-    const results1 = try gin1.search(&query1, 0);
+    const results1 = try gin1.search(&query1);
     defer testing.allocator.free(results1);
     try testing.expectEqual(@as(usize, 1), results1.len);
 
@@ -39827,23 +39817,23 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     defer r5.close(testing.allocator);
 
     // After delete: search for key=10 should find nothing
-    var gin2 = try GIN.init(
+    var gin2 = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
-        ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
     );
 
-    const results2 = try gin2.search(&query1, 0);
+    const results2 = try gin2.search(&query1);
     defer testing.allocator.free(results2);
     try testing.expectEqual(@as(usize, 0), results2.len);
 
     // Search for key=20 should still find row 2
-    var gin3 = try GIN.init(
+    var gin3 = GIN.init(
         testing.allocator,
         db.pages,
         idx.root_page_id,
-        ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
     );
 
     var query2: [1 + 4 + 1 + 8]u8 = undefined;
@@ -39852,7 +39842,7 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
     query2[5] = 0x01;
     std.mem.writeInt(i64, query2[6..14], 20, .little);
 
-    const results3 = try gin3.search(&query2, 0);
+    const results3 = try gin3.search(&query2);
     defer testing.allocator.free(results3);
     try testing.expectEqual(@as(usize, 1), results3.len);
 }
@@ -39860,8 +39850,8 @@ test "GIN native storage — DELETE removes from array_ops posting list" {
 // ── GinIndexScanOp Tests (Step 6 of GIN Native Storage Wiring) ──────────
 // Tests for the GinIndexScanOp executor operator: Scans GIN indexes via native
 // posting list search, returning multiple matching rows instead of single index lookup.
-// Tests verify: basic single/multiple matches, no-match cases, MVCC visibility filtering,
-// orphaned entry skipping, and strategy-aware (AND/OR) search delegation.
+// Tests verify: basic single/multiple matches, no-match cases, MVCC visibility filtering and
+// orphaned entry skipping.
 
 test "GinIndexScanOp basic single match — returns matching row" {
     if (!ENABLE_TESTS) return error.SkipZigTest;
@@ -39925,9 +39915,8 @@ test "GinIndexScanOp basic single match — returns matching row" {
         db.pages,
         data_root,
         idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
         &query_buf,
-        0, // strategy: 0 = AND/contains
         &col_names,
     );
     defer gin_scan.close();
@@ -39995,9 +39984,8 @@ test "GinIndexScanOp multiple matches — returns all matching rows" {
         db.pages,
         data_root,
         idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
         &query_buf,
-        0, // strategy: AND
         &col_names,
     );
     defer gin_scan.close();
@@ -40061,9 +40049,8 @@ test "GinIndexScanOp no match — returns null immediately" {
         db.pages,
         data_root,
         idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
         &query_buf,
-        0,
         &col_names,
     );
     defer gin_scan.close();
@@ -40115,9 +40102,8 @@ test "GinIndexScanOp skips rows of the running statement" {
         db.pages,
         data_root,
         idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
         &query_buf,
-        0,
         &col_names,
     );
     // As the statement that has written the row. It is the first one with a transaction ID.
@@ -40182,9 +40168,8 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
         db.pages,
         data_root,
         idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
+        array_entries.class,
         &query_buf,
-        0,
         &col_names,
     );
     defer gin_scan.close();
@@ -40199,82 +40184,6 @@ test "GinIndexScanOp orphaned posting entry — skips missing row without error"
 
     // Should return exactly 1 row (the orphaned entry for row 1 should be skipped)
     try testing.expectEqual(@as(usize, 1), result_count);
-}
-
-test "GinIndexScanOp strategy 1 (overlaps/OR) — returns union of matches" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const allocator = testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
-    defer testing.allocator.free(dir_path);
-
-    var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(
-        &path_buf,
-        "{s}/test_gin_indexscan_strategy1.db",
-        .{dir_path},
-    );
-
-    var db = try createTestDb(allocator, path);
-    defer cleanupTestDb(&db, path);
-
-    var r1 = try db.execSQL("CREATE TABLE tags (id INTEGER PRIMARY KEY, labels INTEGER[])");
-    defer r1.close(allocator);
-
-    var r2 = try db.execSQL("CREATE INDEX idx_tags_labels ON tags (labels) USING GIN");
-    defer r2.close(allocator);
-
-    // Insert rows with different elements
-    var r3 = try db.execSQL("INSERT INTO tags (id, labels) VALUES (1, ARRAY[10])");
-    defer r3.close(allocator);
-    var r4 = try db.execSQL("INSERT INTO tags (id, labels) VALUES (2, ARRAY[20])");
-    defer r4.close(allocator);
-    var r5 = try db.execSQL("INSERT INTO tags (id, labels) VALUES (3, ARRAY[10, 20])");
-    defer r5.close(allocator);
-
-    var table_info = try db.catalog.getTable("tags");
-    defer table_info.deinit(allocator);
-    const idx = table_info.findIndex("labels").?;
-    const data_root = table_info.data_root_page_id;
-
-    // Query for 10 OR 20 (strategy 1 = overlaps)
-    // Build: ARRAY[10, 20]
-    var query_buf: [1 + 4 + 1 + 8 + 1 + 8]u8 = undefined;
-    query_buf[0] = 0x0C;
-    std.mem.writeInt(u32, query_buf[1..5], 2, .little); // count = 2
-    query_buf[5] = 0x01;
-    std.mem.writeInt(i64, query_buf[6..14], 10, .little);
-    query_buf[14] = 0x01;
-    std.mem.writeInt(i64, query_buf[15..23], 20, .little);
-
-    const col_names = [_][]const u8{ "id", "labels" };
-
-    var gin_scan = executor_mod.GinIndexScanOp.init(
-        allocator,
-        db.pages,
-        data_root,
-        idx.root_page_id,
-        gin_index_mod.ArrayOpsOpClass.getOpClass(),
-        &query_buf,
-        1, // strategy: 1 = OR/overlaps
-        &col_names,
-    );
-    defer gin_scan.close();
-
-    var result_count: usize = 0;
-    var found_ids = std.ArrayListUnmanaged(i64).empty;
-    defer found_ids.deinit(allocator);
-
-    while (try gin_scan.next()) |row| : (result_count += 1) {
-        var r = row;
-        defer r.deinit();
-        try found_ids.append(allocator, r.values[0].integer);
-    }
-
-    // Strategy 1 (overlaps) should return all rows containing either 10 or 20: rows 1, 2, 3
-    try testing.expectEqual(@as(usize, 3), result_count);
 }
 
 test "multiple rows with gist index — all found" {

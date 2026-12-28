@@ -1127,7 +1127,11 @@ pub fn serializeValueBytes(allocator: Allocator, v: Value) ![]u8 {
     return buf;
 }
 
-/// Deserialize a row's values from B+Tree storage bytes.
+/// The value of the bytes that `serializeValueBytes` gave. The caller owns it.
+pub fn deserializeValueBytes(allocator: Allocator, bytes: []const u8) !Value {
+    return (try deserializeValue(allocator, bytes, 0)).value;
+}
+
 const DeserializeResult = struct {
     value: Value,
     bytes_read: usize,
@@ -3629,10 +3633,7 @@ pub const IndexOnlyScanOp = struct {
     }
 };
 
-/// GIN index scan: searches posting lists via native GIN storage and returns
-/// multiple matching rows (unlike IndexScanOp which returns one row).
-/// The search is lazy: GIN.search is invoked on first next() call, and results
-/// are cached for iteration across subsequent calls.
+/// The rows that a GIN index finds for a query. The first call of `next` searches all of them.
 pub const GinIndexScanOp = struct {
     allocator: Allocator,
     pages: *Pages,
@@ -3640,17 +3641,14 @@ pub const GinIndexScanOp = struct {
     gin_root_page_id: u32,
     opclass: gin_index_mod.OpClass,
     query_value: []const u8,
-    strategy: u8,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     reader: stored_row.Reader = .{},
 
-    /// Cached candidates from GIN.search (lazily initialized).
-    candidates: ?[]gin_index_mod.ItemPointer = null,
-    /// Current position in candidates list.
+    /// What the index has found, once it has been asked.
+    found: ?[]gin_index_mod.RowKey = null,
+    /// How many of them have been read.
     cursor: usize = 0,
-    /// Whether search has been performed.
-    search_done: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -3659,7 +3657,6 @@ pub const GinIndexScanOp = struct {
         gin_root_page_id: u32,
         opclass: gin_index_mod.OpClass,
         query_value: []const u8,
-        strategy: u8,
         col_names: []const []const u8,
     ) GinIndexScanOp {
         return .{
@@ -3669,61 +3666,37 @@ pub const GinIndexScanOp = struct {
             .gin_root_page_id = gin_root_page_id,
             .opclass = opclass,
             .query_value = query_value,
-            .strategy = strategy,
             .col_names = col_names,
         };
     }
 
     pub fn next(self: *GinIndexScanOp) ExecError!?Row {
-        // Lazy initialization: perform search on first call
-        if (!self.search_done) {
-            self.search_done = true;
-            var gin = gin_index_mod.GIN.init(
-                self.allocator,
-                self.pages,
-                self.gin_root_page_id,
-                self.opclass,
-            ) catch return ExecError.StorageError;
-            self.candidates = gin.search(
-                self.query_value,
-                self.strategy,
-            ) catch return ExecError.StorageError;
-        }
-
-        // Iterate through candidates until we find a visible row
-        const candidates: []const gin_index_mod.ItemPointer = self.candidates orelse &.{};
-        while (self.cursor < candidates.len) {
-            const candidate = candidates[self.cursor];
+        const found = self.found orelse found: {
+            var gin: gin_index_mod.GIN =
+                .init(self.allocator, self.pages, self.gin_root_page_id, self.opclass);
+            self.found = gin.search(self.query_value) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
+            break :found self.found.?;
+        };
+        var tree: BTree = .init(self.pages, self.data_root_page_id);
+        while (self.cursor < found.len) {
+            const key = &found[self.cursor];
             self.cursor += 1;
+            const read = tree.get(self.allocator, key) catch return ExecError.StorageError;
+            const row_data = read orelse continue;
+            defer self.allocator.free(row_data);
 
-            // Unpack the row_key from the ItemPointer (treated as opaque 8-byte handle).
-            // Convert the ItemPointer's page_id/offset back to row_key via big-endian u64.
-            var row_key_bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &row_key_bytes, candidate.toU64(), .big);
-
-            // Fetch the row from the data B+Tree
-            var data_tree = BTree.init(self.pages, self.data_root_page_id);
-            const row_data =
-                data_tree.get(self.allocator, &row_key_bytes) catch return ExecError.StorageError;
-            if (row_data == null) {
-                // Orphaned posting-list entry: skip and continue to next candidate
-                continue;
-            }
-            defer self.allocator.free(row_data.?);
-
-            const stored = stored_row.split(row_data.?);
+            const stored = stored_row.split(row_data);
             if (!self.reader.sees(stored.header)) continue;
             return try readStored(self.allocator, stored.values, self.col_names, self.col_defaults);
         }
 
-        return null; // No more candidates or no visible rows found
+        return null;
     }
 
     pub fn close(self: *GinIndexScanOp) void {
-        if (self.candidates) |cands| {
-            self.allocator.free(cands);
-            self.candidates = null;
-        }
+        self.allocator.free(self.found orelse return);
+        self.found = null;
     }
 
     pub fn columns(self: *GinIndexScanOp, gpa: Allocator) Allocator.Error![]const []const u8 {

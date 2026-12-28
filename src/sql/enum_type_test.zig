@@ -270,6 +270,11 @@ test "arrays" {
         .{ "SELECT id FROM t WHERE 'nope' = ANY (a)", "! 22P02" },
         .{ "SELECT id FROM t WHERE a = '{ok,happy}'", "1" },
         .{ "SELECT id FROM t WHERE a > '{ok}' ORDER BY id", "1;3" },
+        .{ "SELECT id FROM t WHERE a @> '{ok}' ORDER BY id", "1;2" },
+        .{ "SELECT id FROM t WHERE '{sad}' <@ a ORDER BY id", "2;3" },
+        .{ "SELECT id FROM t WHERE a <@ '{sad,ok}' ORDER BY id", "2" },
+        .{ "SELECT id FROM t WHERE a @> '{nope}'", "! 22P02" },
+        .{ "SELECT id FROM t WHERE a @> ARRAY['ok']", "! 42883" },
         .{ "SELECT array_length(a, 1), array_append(a, 'sad'), a || 'ok' FROM t " ++
             "WHERE id = 1", "! 22P02" },
         .{ "SELECT array_append(a, 'nope') FROM t WHERE id = 1", "! 22P02" },

@@ -1114,7 +1114,7 @@ pub const Cursor = struct {
         return .{ .key = key, .value = value };
     }
 
-    fn freeEntry(self: *Cursor, entry: Entry) void {
+    pub fn freeEntry(self: *Cursor, entry: Entry) void {
         self.allocator.free(entry.key);
         self.allocator.free(entry.value);
     }

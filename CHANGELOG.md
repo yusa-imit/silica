@@ -169,6 +169,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and gives the left one of these. `NULLIF('5', 4)` is an INTEGER for the same reason.
 - Two tables whose names differ only in their letters, `"Order"` and `"order"`, could not be in one FROM, and a
   subquery that has one took columns of the other for its own.
+- **A GIN index has room for any number of elements.** After a few dozen different ones, or about 500 rows with the
+  same one, each INSERT failed. Such an index of Silica 2.0 is built again with the first change of its table,
+  and queries read the table until then.
+- **A GIN index left out rows with equal elements that look different**: `WHERE prices @> '{1.00}'` did not find
+  a row with 1.0, nor `'{0}'` one with -0.
+- `moods @> '{ok}'` for an array of an enum type was the error "the value has the wrong type". A parameter in
+  `tags @> $1` has the type of the array now, and one in `document @> $1` is JSONB.
 - **`WHERE tags @> ARRAY['a'] AND id > 5` read the whole table**, though `tags` has a GIN index. It was used only for
   a condition that is nothing else. A value that has to be computed, as in `name = lower('ABC')` or
   `day = current_date`, kept any index from its use, and does not now.
@@ -176,7 +183,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name: ALTER COLUMN TYPE, `CREATE TABLE ... (LIKE t)` and a dump failed.
 - **Something longer than 65,535 bytes ended the server or the shell**: a text in a table for ANALYZE, a text in the
   array or the document for a GIN index, a CHECK, and the name of a column, a constraint or an index. ANALYZE
-  works, and the others are errors with the SQLSTATE 54000 and 58030.
+  and the GIN index work, and the others are errors with the SQLSTATE 54000.
 - INSERT into a table with a GIN index on a column of `JSON[]` or `JSONB[]` failed with "reading or writing the
   database file failed".
 - **The shell wrote over what was in the file** when it was not the only one to write there. `{ date; silica my.db; } >

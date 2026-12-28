@@ -10,10 +10,14 @@ On macOS, Silica calls `fsync`, which does not wait for the cache of the drive (
 power cut can take the last commits. The power cut tests simulate a disk that keeps what an fsync has
 reported. On macOS and Windows, CI only checks the build.
 
+## In v2.0.0
+
 ### GIN indexes are small
 
 A GIN index has room for a few dozen different elements, and for one element in about 500 rows. An INSERT
-that goes over that fails. Drop the index then: queries work without it.
+that goes over that fails, and one with an element of more than 65,535 bytes ends the server. A query that uses
+the index also misses equal elements that look different, such as 1.0 for `prices @> '{1.00}'`. Drop the index
+then: queries work without it.
 
 ## In v1.0.0 and v1.0.1
 

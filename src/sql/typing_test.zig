@@ -420,6 +420,9 @@ test "a parameter has the type of what it is used with" {
         .{ &.{ .integer, .integer }, "SELECT id FROM t WHERE id IN ($1, 2, $2)" },
         .{ &.{.text}, "SELECT id FROM t WHERE name LIKE $1" },
         .{ &.{.integer}, "SELECT id FROM t WHERE id = ANY (ARRAY[1, $1])" },
+        .{ &.{ .array, .array }, "SELECT id FROM t WHERE a @> $1 AND $2 <@ a" },
+        .{ &.{ .jsonb, .text, .array }, "SELECT j @> $1, j ? $2, j ?| $3 FROM (SELECT " ++
+            "to_jsonb(id) AS j FROM t) s" },
         .{ &.{.boolean}, "SELECT id FROM t WHERE $1" },
         .{ &.{.integer}, "SELECT CAST($1 AS INTEGER)" },
         .{ &.{.untyped}, "SELECT $1" },
