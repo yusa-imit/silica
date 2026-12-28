@@ -24,12 +24,19 @@ pub const Owner = union(enum) {
     default: OfTable,
     generated: OfTable,
     check: OfTable,
+    index: OfIndex,
     policy: OfTable,
     view: []const u8,
     trigger: []const u8,
     function: []const u8,
 
     pub const OfTable = struct { table: []const u8, name: []const u8 };
+    pub const OfIndex = struct {
+        table: []const u8,
+        name: []const u8,
+        /// Which of its expressions it is, or null for the condition.
+        expression: ?usize,
+    };
 
     /// As PostgreSQL calls it.
     pub fn format(owner: Owner, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -40,6 +47,7 @@ pub const Owner = union(enum) {
             },
             .generated => |of| try writer.print("column {s} of table {s}", .{ of.name, of.table }),
             .check => |of| try writer.print("constraint {s} on table {s}", .{ of.name, of.table }),
+            .index => |of| try writer.print("index {s}", .{of.name}),
             .policy => |of| try writer.print("policy {s} on table {s}", .{ of.name, of.table }),
             inline .view, .trigger, .function => |name, kind| {
                 try writer.print("{t} {s}", .{ kind, name });
@@ -109,6 +117,16 @@ fn addOfTable(
         const own: Owner.OfTable = .{ .table = name, .name = try arena.dupe(u8, constraint.name) };
         try add(arena, texts, constraint.rule.check, .{ .check = own });
     }
+    for (table.indexes) |*index| {
+        if (index.isPlain()) continue;
+        const own = try arena.dupe(u8, index.index_name);
+        for (index.expressions, 0..) |sql, i| {
+            const place: Owner.OfIndex = .{ .table = name, .name = own, .expression = i };
+            try add(arena, texts, sql, .{ .index = place });
+        }
+        const place: Owner.OfIndex = .{ .table = name, .name = own, .expression = null };
+        try add(arena, texts, index.condition, .{ .index = place });
+    }
     for (try catalog.listPoliciesForTable(arena, name)) |policy_name| {
         const policy = catalog.getPolicy(name, policy_name) catch |err|
             if (isDamage(err)) continue else return err;
@@ -134,8 +152,9 @@ fn add(
     });
 }
 
-/// Gives a view another text, and a table other ones for its columns and constraints. A column
-/// without a text has no DEFAULT. The texts of a policy, a trigger and a function cannot change.
+/// Gives a view another text, and a table other ones for its columns, constraints and indexes. A
+/// column without a text has no DEFAULT. The texts of a policy, a trigger and a function cannot
+/// change.
 pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u8) !void {
     switch (owner) {
         .view => |name| {
@@ -166,6 +185,20 @@ pub fn replace(catalog: *Catalog, arena: Allocator, owner: Owner, sql: []const u
             }
             var altered = table;
             altered.constraints = constraints;
+            try catalog.replaceTable(&altered);
+        },
+        .index => |of| {
+            const table = try catalog.getTable(of.table);
+            defer table.deinit(catalog.allocator);
+            const indexes = try arena.dupe(catalog_mod.IndexInfo, table.indexes);
+            for (indexes) |*index| {
+                if (!std.mem.eql(u8, index.index_name, of.name)) continue;
+                const expressions = try arena.dupe([]const u8, index.expressions);
+                if (of.expression) |i| expressions[i] = sql else index.condition = sql;
+                index.expressions = expressions;
+            }
+            var altered = table;
+            altered.indexes = indexes;
             try catalog.replaceTable(&altered);
         },
         .policy, .trigger, .function => unreachable,

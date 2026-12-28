@@ -12,6 +12,7 @@ const Constraint = catalog.Constraint;
 const engine = @import("engine.zig");
 const Database = engine.Database;
 const EngineError = engine.EngineError;
+const index_rule = @import("index_rule.zig");
 const settings = @import("../config/parameters.zig");
 const system_catalog = @import("system_catalog.zig");
 const Counter = system_catalog.Counter;
@@ -282,15 +283,9 @@ const Rows = struct {
             },
             .index => |index| {
                 const info = index.info;
-                for (0..info.columnCount()) |i| {
-                    const column = &index.table.columns[info.columnAt(i)];
-                    try self.addAttribute(
-                        relation.number,
-                        i + 1,
-                        column.name,
-                        .ofColumn(column),
-                        .{},
-                    );
+                const columns = try self.indexColumns(index);
+                for (columns.names, columns.types, 1..) |name, column_type, number| {
+                    try self.addAttribute(relation.number, number, name, column_type, .{});
                 }
                 for (info.included_columns, info.columnCount() + 1..) |name, number| {
                     const place = index.table.columnIndex(name) orelse continue;
@@ -390,23 +385,32 @@ const Rows = struct {
             if (relation.kind != .index) continue;
             const table = relation.kind.index.table;
             const index = relation.kind.index.info;
+            const columns = try self.indexColumns(relation.kind.index);
             const key_count = index.columnCount();
             const count = key_count + index.included_columns.len;
             const places = try self.arena.alloc(u32, count);
-            for (places[0..key_count], 0..) |*place, i| place.* = index.columnAt(i) + 1;
+            for (places[0..key_count], 0..) |*place, i| place.* = switch (index.partAt(i)) {
+                .column => |column| column + 1,
+                .expression => 0,
+            };
             for (places[key_count..], index.included_columns) |*place, name| {
                 place.* = (table.columnIndex(name) orelse 0) + 1;
             }
             const collations = try self.arena.alloc(u32, key_count);
             const classes = try self.arena.alloc(u32, key_count);
-            for (collations, classes, places[0..key_count]) |*collation, *class, place| {
-                const target: cast.Target = .ofColumn(&table.columns[place - 1]);
-                const type_number = self.snapshot.typeNumber(target);
-                collation.* = Shape.of(type_number).collation;
-                class.* = system_operators.numberFor(index.index_type, type_number);
-            }
             const options = try self.arena.alloc(u32, key_count);
-            @memset(options, 0);
+            for (collations, classes, options, 0..) |*collation, *class, *option, i| {
+                const type_number = self.snapshot.typeNumber(columns.types[i]);
+                collation.* = Shape.of(type_number).collation;
+                const method = index.index_type;
+                class.* = if (index.classAt(i)) |name|
+                    (system_operators.find(method, name) orelse continue).number
+                else
+                    system_operators.numberFor(method, type_number);
+                const order = index.orderAt(i);
+                option.* = @as(u32, @intFromBool(order.is_descending)) |
+                    @as(u32, @intFromBool(order.has_nulls_first)) << 1;
+            }
             const constraint = table.findConstraint(index.index_name);
             const is_deferrable = if (constraint) |found| found.flags.is_deferrable else false;
             try self.add(.pg_index, .{
@@ -424,8 +428,38 @@ const Rows = struct {
                 .indcollation = collations,
                 .indclass = classes,
                 .indoption = options,
+                .indexprs = if (index.expressions.len > 0)
+                    try std.mem.join(self.arena, ", ", index.expressions)
+                else
+                    null,
+                .indpred = try self.conditionOf(index),
             });
         }
+    }
+
+    fn conditionOf(self: *Rows, index: *const catalog.IndexInfo) Allocator.Error!?[]const u8 {
+        if (index.condition.len == 0) return null;
+        var text: std.Io.Writer.Allocating = .init(self.arena);
+        system_text.writeCondition(&text.writer, index.condition) catch return error.OutOfMemory;
+        return text.written();
+    }
+
+    const IndexColumns = struct { names: []const []const u8, types: []const cast.Target };
+
+    /// The columns of an index without the included ones.
+    fn indexColumns(self: *Rows, index: Relation.Index) EngineError!IndexColumns {
+        const db = self.snapshot.db;
+        const rule: *index_rule.Rule = try .open(db, index.table, index.info);
+        defer rule.release();
+        const types = try self.arena.alloc(cast.Target, rule.expressions.len);
+        for (types, rule.expressions, 0..) |*target, expression, i| {
+            target.* = if (expression) |typed|
+                typed.type
+            else
+                .ofColumn(&index.table.columns[index.info.columnAt(i)]);
+        }
+        const names = try index_rule.columnNames(self.arena, index.table, index.info, rule);
+        return .{ .names = names, .types = types };
     }
 
     fn addConstraints(self: *Rows) !void {
@@ -521,7 +555,8 @@ const Rows = struct {
         places: []const u16,
     ) u32 {
         for (table.indexes) |*index| {
-            if (!index.allowsOne() or index.columnCount() != places.len) continue;
+            if (!index.allowsOne() or !index.isPlain()) continue;
+            if (index.columnCount() != places.len) continue;
             const has_all = for (places) |place| {
                 if (!index.hasColumn(place - 1)) break false;
             } else true;

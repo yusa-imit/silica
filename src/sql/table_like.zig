@@ -11,6 +11,7 @@ const Database = @import("engine.zig").Database;
 const Dump = @import("dump.zig").Dump;
 const EngineError = @import("engine.zig").EngineError;
 const IndexInfo = catalog.IndexInfo;
+const index_rule = @import("index_rule.zig");
 const Parser = @import("parser.zig").Parser;
 const relation = @import("relation.zig");
 const sequence = @import("sequence.zig");
@@ -214,23 +215,10 @@ fn copyIndex(
     new_table: []const u8,
 ) EngineError!?[]const u8 {
     if (table.isOfConstraint(index)) return null;
-    const gpa = arena.allocator();
-    const items = try gpa.alloc(ast.OrderByItem, index.columnCount());
-    const names = try gpa.alloc([]const u8, items.len);
-    for (items, names, 0..) |*item, *name, i| {
-        name.* = table.columns[index.columnAt(i)].name;
-        item.* = .{ .expr = try arena.create(ast.Expr, .{ .column_ref = .{ .name = name.* } }) };
-    }
-    const all = try std.mem.concat(gpa, []const u8, &.{ names, index.included_columns });
-    const name = try relation.madeIndexName(db, gpa, new_table, all);
-    const result = try db.executeCreateIndex(&.{
-        .name = name,
-        .table = new_table,
-        .unique = index.is_unique,
-        .columns = items,
-        .included_columns = index.included_columns,
-        .index_type = @tagName(index.index_type),
-    });
+    var stmt = try index_rule.statementOf(db, arena, table, index);
+    stmt.table = new_table;
+    stmt.name = try relation.nameForIndex(db, arena.allocator(), &stmt);
+    const result = try db.executeCreateIndex(&stmt);
     std.debug.assert(result.rows == null);
-    return name;
+    return stmt.name;
 }

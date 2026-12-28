@@ -11,6 +11,7 @@ const constraint_mod = @import("constraint.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
 const foreign_key = @import("foreign_key.zig");
+const index_rule = @import("index_rule.zig");
 const hasName = foreign_key.hasTable;
 const sequence = @import("sequence.zig");
 const system_catalog = @import("system_catalog.zig");
@@ -324,7 +325,8 @@ pub fn nameForIndex(
 ) EngineError![]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     for (stmt.columns) |*item| {
-        if (item.expr.* == .column_ref) try names.append(arena, item.expr.column_ref.name);
+        const name = ast.indexedName(item.expr);
+        try names.append(arena, try index_rule.uniqueName(arena, names.items, name));
     }
     try names.appendSlice(arena, stmt.included_columns);
     return madeIndexName(db, arena, stmt.table, names.items);

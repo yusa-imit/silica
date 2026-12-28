@@ -1503,12 +1503,15 @@ fn showAllIndexes(
 
 /// Print one index as `name (type [UNIQUE] on table.column)[ state]`.
 fn printIndexLine(stdout: anytype, table: *const TableInfo, index: *const IndexInfo) void {
-    stdout.print("{s} ({t}{s} on {s}.{f}){s}\n", .{
+    const has_condition = index.condition.len > 0;
+    stdout.print("{s} ({t}{s} on {s}.{f}{s}{s}){s}\n", .{
         index.index_name,
         index.index_type,
         if (index.is_unique) " UNIQUE" else "",
         table.name,
         table.indexColumns(index),
+        if (has_condition) " WHERE " else "",
+        index.condition,
         switch (index.state) {
             .valid => "",
             .building => " (BUILDING)",

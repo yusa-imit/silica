@@ -1314,9 +1314,8 @@ pub const Analyzer = struct {
 
         _ = self.addTableToScope(stmt.table, null);
 
-        for (stmt.columns) |col| {
-            self.analyzeExpr(col.expr);
-        }
+        for (stmt.columns) |*column| self.analyzeExpr(column.expr);
+        if (stmt.condition) |condition| self.analyzeExpr(condition.expr);
     }
 
     fn analyzeCreateFunction(self: *Analyzer, stmt: *const ast.CreateFunctionStmt) void {

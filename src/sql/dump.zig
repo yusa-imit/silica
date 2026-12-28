@@ -347,13 +347,22 @@ pub const Dump = struct {
                 try writeUpper(self.out, @tagName(index.index_type));
             }
             try self.out.writeAll(" ");
-            const names = try self.arena.allocator().alloc([]const u8, index.columnCount());
-            for (names, 0..) |*name, i| name.* = table.columns[index.columnAt(i)].name;
-            try self.writeNames(names);
+            try self.out.writeAll("(");
+            for (0..index.columnCount()) |i| {
+                if (i > 0) try self.out.writeAll(", ");
+                switch (index.partAt(i)) {
+                    .column => |place| try self.writeName(table.columns[place].name),
+                    .expression => |sql| try self.writeExpression("", sql, ""),
+                }
+                if (index.classAt(i)) |class| try self.out.print(" {s}", .{class});
+                try self.out.print("{f}", .{index.orderAt(i)});
+            }
+            try self.out.writeAll(")");
             if (index.included_columns.len > 0) {
                 try self.out.writeAll(" INCLUDE ");
                 try self.writeNames(index.included_columns);
             }
+            try self.writeExpression(" WHERE ", index.condition, "");
             try self.out.writeAll(";\n");
         }
     }
@@ -1197,6 +1206,18 @@ test "a dump makes constraints and indexes of several columns again" {
         \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
         \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
         \\
+    );
+}
+
+test "a dump makes indexes with expressions and conditions again" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (a INTEGER, "B b" TEXT, c JSONB, d BOOLEAN);
+        \\CREATE UNIQUE INDEX i ON t (lower("B b"), a DESC, (a + 1) NULLS FIRST)
+        \\  INCLUDE (d) WHERE t.d;
+        \\CREATE INDEX "by words" ON t USING gin (string_to_array("B b", ' '));
+        \\CREATE INDEX ON t USING gin (c jsonb_path_ops) WHERE a > 3 AND "B b" LIKE 'it''s%';
+        \\INSERT INTO t VALUES (1, 'x y', '{}', true), (1, 'X Y', '{}', false);
+        \\ALTER TABLE t RENAME TO "The table";
     );
 }
 

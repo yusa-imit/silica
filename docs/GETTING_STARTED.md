@@ -115,6 +115,13 @@ CREATE INDEX posts_user ON posts (user_id);
 DELETE FROM posts WHERE user_id = 2;
 ```
 
+It can have the value of an expression, and only some of the rows:
+
+```sql
+CREATE UNIQUE INDEX users_name ON users (lower(name));
+CREATE INDEX posts_long ON posts (user_id) WHERE length(title) > 100;
+```
+
 ## In a Program
 
 [The README](../README.md#a-database-in-your-program) shows how to add Silica to a project, and a whole

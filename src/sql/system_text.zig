@@ -324,10 +324,9 @@ pub fn writeIndex(
     is_pretty: bool,
 ) Writer.Error!void {
     const info = index.info;
-    const columns = index.table.columns;
     const key_count = info.columnCount();
     if (number > 0) {
-        if (number <= key_count) return writeName(out, columns[info.columnAt(number - 1)].name);
+        if (number <= key_count) return writePart(out, index, number - 1, true);
         const place = number - key_count - 1;
         if (place < info.included_columns.len) try writeName(out, info.included_columns[place]);
         return;
@@ -339,13 +338,40 @@ pub fn writeIndex(
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
     for (0..key_count) |i| {
         if (i > 0) try out.writeAll(", ");
-        try writeName(out, columns[info.columnAt(i)].name);
+        try writePart(out, index, i, is_pretty);
+        if (info.classAt(i)) |class| try out.print(" {s}", .{class});
+        try out.print("{f}", .{info.orderAt(i)});
     }
     try out.writeAll(")");
-    if (info.included_columns.len == 0) return;
-    try out.writeAll(" INCLUDE (");
-    try writeNames(out, info.included_columns);
-    try out.writeAll(")");
+    if (info.included_columns.len > 0) {
+        try out.writeAll(" INCLUDE (");
+        try writeNames(out, info.included_columns);
+        try out.writeAll(")");
+    }
+    if (info.condition.len == 0) return;
+    try out.writeAll(" WHERE ");
+    if (is_pretty) return out.writeAll(info.condition);
+    try writeCondition(out, info.condition);
+}
+
+/// The condition of an index with parentheses, which only the name of a column does without.
+pub fn writeCondition(out: *Writer, sql: []const u8) Writer.Error!void {
+    var tokens: tokenizer.Tokenizer = .init(sql);
+    _ = tokens.next();
+    const is_name = tokens.next().type == .eof;
+    const before, const after = if (is_name) .{ "", "" } else .{ "(", ")" };
+    try out.print("{s}{s}{s}", .{ before, sql, after });
+}
+
+fn writePart(out: *Writer, index: Relation.Index, i: usize, is_pretty: bool) Writer.Error!void {
+    switch (index.info.partAt(i)) {
+        .column => |place| try writeName(out, index.table.columns[place].name),
+        // Its own parentheses are in the text.
+        .expression => |sql| if (is_pretty or sql[0] != '(')
+            try out.writeAll(sql)
+        else
+            try out.print("({s})", .{sql}),
+    }
 }
 
 // ── Views and functions ──

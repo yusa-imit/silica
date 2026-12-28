@@ -22,6 +22,7 @@ const dump = @import("dump.zig");
 const executor = @import("executor.zig");
 const foreign_key = @import("foreign_key.zig");
 const IndexInfo = catalog.IndexInfo;
+const index_rule = @import("index_rule.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
 const sequence = @import("sequence.zig");
@@ -330,14 +331,23 @@ fn indexesWithout(
     var rest: std.ArrayList(IndexInfo) = .empty;
     for (indexes) |index| {
         if (index.hasColumn(dropped) or column_names.has(index.included_columns, column)) continue;
+        const reads_it = for (index.expressions) |sql| {
+            if (column_names.isIn(sql, column)) break true;
+        } else column_names.isIn(index.condition, column);
+        if (reads_it) continue;
         const others = try gpa.dupe(u16, index.other_columns);
-        for (others) |*place| place.* -= @intFromBool(place.* > dropped);
+        for (others) |*place| place.* = placeWithout(place.*, dropped);
         var moved = index;
-        moved.column_index -= @intFromBool(moved.column_index > dropped);
+        moved.column_index = placeWithout(moved.column_index, dropped);
         moved.other_columns = others;
         try rest.append(gpa, moved);
     }
     return rest.items;
+}
+
+fn placeWithout(place: u16, dropped: u16) u16 {
+    const is_moved = place != IndexInfo.expression_place and place > dropped;
+    return place - @intFromBool(is_moved);
 }
 
 /// What `rewriteTable` does to each row.
@@ -420,6 +430,9 @@ fn rewriteTable(
     };
     try table_rewrite.copyRows();
 
+    // What is known of the indexes is about the old columns.
+    db.index_rules.forget();
+    defer db.index_rules.forget();
     const indexes = try gpa.dupe(IndexInfo, altered.indexes);
     for (indexes) |*index| {
         index.* = try db.emptyIndex(index.*);
@@ -551,7 +564,7 @@ fn setTypes(
         try converted.append(gpa, .{ .place = place, .using = using });
         if (column.flags.not_null) try not_null.append(gpa, place);
     }
-    for (altered.indexes) |*index| try checkIndex(db, &altered, index, names);
+    for (altered.indexes) |*index| try checkIndex(db, arena, &altered, index, names);
 
     var checked: std.ArrayList(Constraint) = .empty;
     for (table.constraints) |constraint| {
@@ -706,13 +719,23 @@ fn isValueOf(
     };
 }
 
-/// A GIN index knows a few types only.
+/// An expression or a condition of an index can need the old type of a column, and a GIN index
+/// knows a few types only.
 fn checkIndex(
     db: *Database,
+    arena: *ast.AstArena,
     table: *const TableInfo,
     index: *const IndexInfo,
     names: []const []const u8,
 ) EngineError!void {
+    if (!index.isPlain()) {
+        const stmt = try index_rule.statementOf(db, arena, table, index);
+        const method = index.index_type;
+        const now = (try index_rule.define(db, arena, table, &stmt, method)).first_type.column_type;
+        if (index.gin_opclass == .none or catalog.GinOpClass.of(now) == index.gin_opclass) return;
+        const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
+        return db.refuse("42704", names[0], text, .{ index.index_name, now });
+    }
     if (index.gin_opclass == .none or !column_names.has(names, index.column_name)) return;
     const column = &table.columns[index.column_index];
     if (catalog.GinOpClass.of(column.column_type) == index.gin_opclass) return;
@@ -862,6 +885,13 @@ fn renameColumn(
         if (index.column_index == renamed) index.column_name = new_name;
         index.included_columns =
             try column_names.renamed(gpa, index.included_columns, old_name, new_name);
+        const expressions = try gpa.dupe([]const u8, index.expressions);
+        for (expressions) |*sql| {
+            sql.* = try column_names.renamedInSql(gpa, sql.*, old_name, new_name);
+        }
+        index.expressions = expressions;
+        index.condition =
+            try column_names.renamedInSql(gpa, index.condition, old_name, new_name);
     }
 
     var altered = table.*;

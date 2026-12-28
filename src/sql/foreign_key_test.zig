@@ -1002,7 +1002,7 @@ test "a record keeps the foreign keys of a table, and an older one has none" {
     // Before the end are the version and the numbers of the indexes, the children and the names of
     // the constraints.
     const old = new[0 .. new.len - 4];
-    try testing.expectEqual(4, old[old.len - 3]);
+    try testing.expectEqual(5, old[old.len - 3]);
     old[old.len - 3] = 1;
     const read = try table_record.read(gpa, "t", old);
     defer read.deinit(gpa);

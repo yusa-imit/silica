@@ -344,12 +344,21 @@ pub const Numbering = struct {
 pub const IndexInfo = struct {
     /// Name of the index.
     index_name: []const u8 = "",
-    /// Name of the indexed column, or of the first of them.
+    /// Name of the indexed column, or of the first of them. Empty for an expression.
     column_name: []const u8,
-    /// Column index in the table's column list.
+    /// Column index in the table's column list, or `expression_place`.
     column_index: u16,
     /// The places of the other columns, in the order in which the index has them.
     other_columns: []const u16 = &.{},
+    /// The SQL of the columns of the index that are at `expression_place`, in their order.
+    expressions: []const []const u8 = &.{},
+    /// The SQL of the condition that rows have to meet to be in the index, or empty for all rows.
+    condition: []const u8 = "",
+    /// How CREATE INDEX wants the columns sorted. It is only kept for those who ask: an index
+    /// here finds rows, and does not sort them.
+    orders: []const Order = &.{},
+    /// The operator classes of the columns, for those who ask too. Empty names for the usual ones.
+    classes: []const []const u8 = &.{},
     /// B+Tree root page ID for this index (maps column_value → row_key).
     root_page_id: u32,
     /// Non-indexed columns included in the index for covering (index-only) scans
@@ -363,8 +372,35 @@ pub const IndexInfo = struct {
     /// Native GIN storage strategy (`.none` for non-GIN or legacy B+Tree-fallback GIN indexes)
     gin_opclass: GinOpClass = .none,
 
-    /// A native GIN index lists what is in the values. All others have an entry for each row
-    /// (`table_index.zig`).
+    /// What `column_index` and `other_columns` have for an expression.
+    pub const expression_place = std.math.maxInt(u16);
+
+    pub const Order = packed struct(u8) {
+        is_descending: bool = false,
+        has_nulls_first: bool = false,
+        _: u6 = 0,
+
+        pub fn of(item: *const ast.IndexItem) Order {
+            const is_descending = item.direction == .desc;
+            return .{
+                .is_descending = is_descending,
+                .has_nulls_first = if (item.nulls) |nulls| nulls == .first else is_descending,
+            };
+        }
+
+        /// As it is behind a column in CREATE INDEX.
+        pub fn format(self: Order, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.is_descending) try writer.writeAll(" DESC");
+            if (self.is_descending == self.has_nulls_first) return;
+            try writer.writeAll(if (self.has_nulls_first) " NULLS FIRST" else " NULLS LAST");
+        }
+    };
+
+    /// What one column of an index has.
+    pub const Part = union(enum) { column: u16, expression: []const u8 };
+
+    /// A native GIN index lists what is in the values. All others have an entry for each row that
+    /// meets the condition (`table_index.zig`).
     pub fn hasRowEntries(self: *const IndexInfo) bool {
         return self.gin_opclass == .none;
     }
@@ -372,21 +408,50 @@ pub const IndexInfo = struct {
     /// Whether the entries have the values of the columns, so that a query that needs only these
     /// does not have to read the table.
     pub fn isCovering(self: *const IndexInfo) bool {
-        return self.hasRowEntries() and self.included_columns.len > 0;
+        return self.hasRowEntries() and self.isPlain() and self.included_columns.len > 0;
     }
 
-    /// Whether no two rows can have the same values in its columns.
+    /// Whether no two rows of the index can have the same values in its columns.
     pub fn allowsOne(self: *const IndexInfo) bool {
         // CREATE INDEX of today refuses a unique index that only lists what is in the values.
         return self.is_unique and self.hasRowEntries();
+    }
+
+    /// Whether it has all rows, and columns of the table alone.
+    pub fn isPlain(self: *const IndexInfo) bool {
+        return self.expressions.len == 0 and self.condition.len == 0;
     }
 
     pub fn columnCount(self: *const IndexInfo) usize {
         return 1 + self.other_columns.len;
     }
 
-    /// The place in the table of a column of the index.
+    pub fn partAt(self: *const IndexInfo, i: usize) Part {
+        const place = self.placeAt(i);
+        if (place != expression_place) return .{ .column = place };
+        var number: usize = 0;
+        for (0..i) |before| number += @intFromBool(self.placeAt(before) == expression_place);
+        return .{ .expression = self.expressions[number] };
+    }
+
+    pub fn orderAt(self: *const IndexInfo, i: usize) Order {
+        return if (i < self.orders.len) self.orders[i] else .{};
+    }
+
+    /// The name of the operator class of a column, or null for the usual one.
+    pub fn classAt(self: *const IndexInfo, i: usize) ?[]const u8 {
+        return if (i < self.classes.len and self.classes[i].len > 0) self.classes[i] else null;
+    }
+
+    /// The place in the table of a column of the index, which is no expression.
     pub fn columnAt(self: *const IndexInfo, i: usize) u16 {
+        const place = self.placeAt(i);
+        std.debug.assert(place != expression_place);
+        return place;
+    }
+
+    /// The place in the table of a column of the index, or `expression_place`.
+    pub fn placeAt(self: *const IndexInfo, i: usize) u16 {
         return if (i == 0) self.column_index else self.other_columns[i - 1];
     }
 
@@ -396,16 +461,18 @@ pub const IndexInfo = struct {
             std.mem.findScalar(u16, self.other_columns, place) != null;
     }
 
-    /// Whether both have the same columns, in any order.
+    /// Whether both have the same columns, in any order. No for one with a condition or an
+    /// expression.
     pub fn hasSameColumns(self: *const IndexInfo, other: *const IndexInfo) bool {
+        if (!self.isPlain() or !other.isPlain()) return false;
         if (self.columnCount() != other.columnCount()) return false;
         for (0..self.columnCount()) |i| if (!other.hasColumn(self.columnAt(i))) return false;
         return true;
     }
 
-    /// Whether the index has these columns and no others, in any order.
+    /// Whether the index has these columns and no others, in any order, and all rows.
     pub fn hasColumns(self: *const IndexInfo, places: []const u16) bool {
-        if (places.len != self.columnCount()) return false;
+        if (!self.isPlain() or places.len != self.columnCount()) return false;
         for (places) |place| if (!self.hasColumn(place)) return false;
         return true;
     }
@@ -414,6 +481,12 @@ pub const IndexInfo = struct {
         gpa.free(self.index_name);
         gpa.free(self.column_name);
         gpa.free(self.other_columns);
+        for (self.expressions) |sql| gpa.free(sql);
+        gpa.free(self.expressions);
+        gpa.free(self.condition);
+        gpa.free(self.orders);
+        for (self.classes) |name| gpa.free(name);
+        gpa.free(self.classes);
         for (self.included_columns) |name| gpa.free(name);
         gpa.free(self.included_columns);
     }
@@ -518,7 +591,10 @@ pub const TableInfo = struct {
         pub fn format(self: IndexColumns, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             for (0..self.index.columnCount()) |i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.writeAll(self.table.columns[self.index.columnAt(i)].name);
+                try writer.writeAll(switch (self.index.partAt(i)) {
+                    .column => |place| self.table.columns[place].name,
+                    .expression => |sql| sql,
+                });
             }
         }
     };
@@ -564,6 +640,8 @@ pub const Catalog = struct {
     transaction: u64 = 0,
     /// When the transaction began, in microseconds since 1970, for now(). Set by `Database`.
     transaction_time: ?i64 = null,
+    /// How often a table has changed its columns or its indexes, or could have.
+    table_version: u64 = 0,
     /// Whether a view or a function that takes numbers from a sequence, or sets one, has been named
     /// since `Database` has set this to false.
     changes_sequences: bool = false,
@@ -609,6 +687,7 @@ pub const Catalog = struct {
         if (try self.tableExists(table.name)) return CatalogError.TableAlreadyExists;
         const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
+        self.table_version += 1;
         try self.tree.insert(table.name, value);
         for (table.columns) |*column| try self.storeColumnEntries(table.name, column);
     }
@@ -651,6 +730,7 @@ pub const Catalog = struct {
         try self.disableRLS(name);
         try self.dropPoliciesOf(name);
         try self.dropTriggersOf(name);
+        self.table_version += 1;
         try self.tree.delete(name);
         if (table) |*info| try self.freeUnused(info, null);
     }
@@ -713,6 +793,7 @@ pub const Catalog = struct {
     pub fn storeTable(self: *Catalog, table: *const TableInfo) !void {
         const value = try table_record.write(self.allocator, table);
         defer self.allocator.free(value);
+        self.table_version += 1;
         try self.tree.delete(table.name);
         try self.tree.insert(table.name, value);
     }
@@ -794,6 +875,7 @@ pub const Catalog = struct {
         const value = try table_record.write(self.allocator, &table);
         defer self.allocator.free(value);
         try self.tree.insert(new_name, value);
+        self.table_version += 1;
         try self.tree.delete(old_name);
         for (table.columns) |column| {
             try self.moveColumnEntries(old_name, column.name, new_name, column.name);
@@ -8294,8 +8376,8 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
     };
     // A record of today has a mark before the indexes, and the names of other tables and of the
     // constraints after them.
-    // Each index has the count of its other columns behind its first one, and a byte more at its
-    // end.
+    // Each index has the count of its other columns behind its first one, and at its end the class
+    // of a GIN index and the lengths of four more parts.
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(allocator);
     const without_indexes = try table_record.write(allocator, &.{
@@ -8320,7 +8402,7 @@ test "backward compatibility: every index of a table in the format of v1.0.x" {
         const today = table[without_indexes.len - 4 .. table.len - 4];
         const count_at = 2 + index.index_name.len + 2 + index.column_name.len + 2;
         try data.appendSlice(allocator, today[0..count_at]);
-        try data.appendSlice(allocator, today[count_at + 2 .. today.len - 1]);
+        try data.appendSlice(allocator, today[count_at + 2 .. today.len - 9]);
     }
 
     const table = try table_record.read(allocator, "t", data.items);

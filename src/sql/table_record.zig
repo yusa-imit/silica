@@ -10,6 +10,9 @@
 //!   count: u16, names of the constraints: from version 3 on
 //!   flags of each constraint: u8, from version 4 on
 //!
+//! From version 5 on, an index ends with its expressions, its condition, and the order and the
+//! operator class of each column.
+//!
 //! Older records have the count of the indexes at once, and indexes of one column. Before version
 //! 3, PRIMARY KEY and UNIQUE behind a column are flags of the column, and the indexes of all keys
 //! have no name.
@@ -33,7 +36,7 @@ const TableInfo = catalog.TableInfo;
 const TypeModifier = catalog.TypeModifier;
 
 const versioned_mark = 0xffff;
-const version_now = 4;
+const version_now = 5;
 
 const ConstraintTag = enum(u8) { primary_key = 1, unique = 2, check = 3, foreign_key = 4 };
 
@@ -117,6 +120,11 @@ fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
     try out.writeByte(@backingInt(index.state));
     try writeNames(out, index.included_columns);
     try out.writeByte(@backingInt(index.gin_opclass));
+    try writeNames(out, index.expressions);
+    try writeText(out, index.condition);
+    try writeCount(out, index.orders.len);
+    for (index.orders) |order| try out.writeByte(@bitCast(order));
+    try writeNames(out, index.classes);
 }
 
 fn writeCount(out: *Writer, count: usize) Writer.Error!void {
@@ -338,7 +346,26 @@ const Record = struct {
         if (format.has(.gin_opclass)) index.gin_opclass = try self.takeEnum(GinOpClass);
         if (old != null and format.has(.covering_storage)) _ = try self.in.takeByte();
         if (old != null and format.has(.composite_key)) _ = try self.in.takeByte();
+        if (old == null and self.version > 4) try self.readIndexRules(&index);
         self.indexes.appendAssumeCapacity(index);
+    }
+
+    fn readIndexRules(self: *Record, index: *IndexInfo) Error!void {
+        index.expressions = try self.names();
+        index.condition = try self.text();
+        const orders = try self.gpa.alloc(IndexInfo.Order, try self.count());
+        index.orders = orders;
+        for (orders) |*order| {
+            order.* = @bitCast(try self.in.takeByte());
+            if (order._ != 0) return error.InvalidSchemaData;
+        }
+        index.classes = try self.names();
+        var expression_count: usize = 0;
+        for (0..index.columnCount()) |i| {
+            const is_expression = index.placeAt(i) == IndexInfo.expression_place;
+            expression_count += @intFromBool(is_expression);
+        }
+        if (expression_count != index.expressions.len) return error.InvalidSchemaData;
     }
 
     fn count(self: *Record) Error!u16 {

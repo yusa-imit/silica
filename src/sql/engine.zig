@@ -66,6 +66,8 @@ const optimizer_mod = @import("optimizer.zig");
 const executor_mod = @import("executor.zig");
 const failure_mod = @import("failure.zig");
 const index_entry_mod = @import("index_entry.zig");
+const index_lookup = @import("index_lookup.zig");
+const index_rule = @import("index_rule.zig");
 const table_index = @import("table_index.zig");
 const value_key = @import("value_key.zig");
 const change_mod = @import("change.zig");
@@ -173,140 +175,6 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
     };
 }
 
-/// `column = constant`. The value belongs to the statement.
-const EqualityPredicate = struct { column_name: []const u8, constant: Value };
-
-/// The column and the constant of `column = constant` or `constant = column`. Null for any other
-/// condition, also for one about another table than `table`.
-fn extractEqualityPredicate(expr: *const ast_mod.Expr, table: []const u8) ?EqualityPredicate {
-    if (expr.* != .binary_op or expr.binary_op.op != .equal) return null;
-    const op = expr.binary_op;
-    const column, const constant = if (op.left.* == .column_ref)
-        .{ op.left.column_ref, op.right }
-    else if (op.right.* == .column_ref)
-        .{ op.right.column_ref, op.left }
-    else
-        return null;
-    if (!isOfTable(column, table)) return null;
-    return .{
-        .column_name = column.name,
-        .constant = literalValue(constant) orelse return null,
-    };
-}
-
-/// Whether a column can be one of the table that a statement calls `table`.
-fn isOfTable(column: ast_mod.Name, table: []const u8) bool {
-    return std.mem.eql(u8, column.prefix orelse return true, table);
-}
-
-/// The value of a number or a text of the statement, also under a CAST if the value needs no memory
-/// of its own: `'2024-01-31'::date`, or a parameter that is a date.
-fn literalValue(expr: *const ast_mod.Expr) ?Value {
-    const conversion = switch (expr.*) {
-        .integer_literal => |number| return .{ .integer = number },
-        .string_literal => |text| return .{ .text = text },
-        .cast => |conversion| conversion,
-        else => return null,
-    };
-    const value = literalValue(conversion.expr) orelse return null;
-    const target: cast.Target = .fromAst(conversion.target_type, conversion.modifier);
-    if (target.column_type == .@"enum") {
-        const enumeration = target.modifier.enumeration orelse return null;
-        if (value != .text) return null;
-        return .{ .@"enum" = enumeration.find(value.text) orelse return null };
-    }
-    var no_memory: [0]u8 = .{};
-    var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
-    return cast.cast(no_allocator.allocator(), value, target, .explicit) catch null;
-}
-
-/// The value to look for in an index of the column to find the rows that are equal to the
-/// constant. Null if the index cannot tell. The value belongs to the statement.
-fn indexLookupValue(column: *const catalog_mod.ColumnInfo, constant: Value) ?Value {
-    switch (column.column_type) {
-        .untyped => return constant,
-        .text => return if (constant == .text) constant else null,
-        .@"enum" => return if (constant == .@"enum") constant else null,
-        // A number that is too large for the column is in no row, and so not in the index either.
-        .integer => if (constant == .integer) return constant,
-        // These need memory for their value.
-        .json, .jsonb, .blob, .array, .tsvector, .tsquery => return null,
-        else => {},
-    }
-    // No type that is left allocates memory.
-    var no_memory: [0]u8 = .{};
-    var no_allocator: std.heap.FixedBufferAllocator = .init(&no_memory);
-    const gpa = no_allocator.allocator();
-    const any: cast.Target = .{ .column_type = column.column_type };
-    const exact = cast.cast(gpa, constant, any, .assignment) catch return null;
-    const value = cast.cast(gpa, exact, .ofColumn(column), .assignment) catch return null;
-    // A number that the column cannot hold, such as 1.5 for an INTEGER, was rounded.
-    const is_same = value.eql(exact) and (constant == .text or value.eql(constant));
-    return if (is_same) value else null;
-}
-
-/// Result of extracting a GIN-indexable predicate `column <op> constant_expr`.
-const GinPredicate = struct {
-    column_name: []const u8,
-    op: ast_mod.BinaryOp,
-    rhs: *const ast_mod.Expr,
-};
-
-/// Extract a `column_ref <op> expr` pattern for GIN-supported operators
-/// (`@>` containment, `@@` full-text match) from a predicate. The RHS is
-/// returned unevaluated — the caller must confirm it's a constant expression
-/// (no column references) before using it as a GIN search key.
-fn extractGinPredicate(expr: *const ast_mod.Expr, table: []const u8) ?GinPredicate {
-    if (expr.* != .binary_op) return null;
-    const op = expr.binary_op;
-    if (op.op != .json_contains and op.op != .ts_match) return null;
-    if (op.left.* != .column_ref) return null;
-    const col = op.left.column_ref;
-    if (!isOfTable(col, table)) return null;
-    return .{ .column_name = col.name, .op = op.op, .rhs = op.right };
-}
-
-/// What each column of a table has to be equal to for a condition, in the form that an index of the
-/// column has. Null for a column that the condition says nothing about. The statement calls the
-/// table `name`.
-fn collectEqualities(
-    table: *const TableInfo,
-    name: []const u8,
-    condition: *const ast_mod.Expr,
-    values: []?Value,
-) void {
-    assert(values.len == table.columns.len);
-    if (condition.* == .binary_op and condition.binary_op.op == .@"and") {
-        collectEqualities(table, name, condition.binary_op.left, values);
-        return collectEqualities(table, name, condition.binary_op.right, values);
-    }
-    const equality = extractEqualityPredicate(condition, name) orelse return;
-    const place = table.columnIndex(equality.column_name) orelse return;
-    values[place] = indexLookupValue(&table.columns[place], equality.constant) orelse return;
-}
-
-/// The index that finds the rows with the most of `values`, and how many of its columns have one.
-/// Best is one that allows only one row with them.
-fn bestIndex(
-    table: *const TableInfo,
-    values: []const ?Value,
-) struct { index: ?*const catalog_mod.IndexInfo, column_count: usize } {
-    var best: ?*const catalog_mod.IndexInfo = null;
-    var best_count: usize = 0;
-    for (table.indexes) |*index| {
-        if (index.state != .valid or !index.hasRowEntries()) continue;
-        var count: usize = 0;
-        while (count < index.columnCount() and values[index.columnAt(count)] != null) count += 1;
-        if (count == index.columnCount() and index.allowsOne()) {
-            return .{ .index = index, .column_count = count };
-        }
-        if (count <= best_count) continue;
-        best = index;
-        best_count = count;
-    }
-    return .{ .index = best, .column_count = best_count };
-}
-
 /// Equality predicate with associated index information for bitmap scan planning.
 const BitmapEqualityPredicate = struct {
     value: Value,
@@ -345,13 +213,14 @@ fn indexedEquality(
     expr: *const ast_mod.Expr,
     scan: PlanNode.Scan,
 ) ?BitmapEqualityPredicate {
-    const equality = extractEqualityPredicate(expr, scan.name()) orelse return null;
+    const equality = index_lookup.equalityOf(expr, scan.name()) orelse return null;
     var table = db.catalog.getTable(scan.table) catch return null;
     defer table.deinit(db.allocator);
     const place = table.columnIndex(equality.column_name) orelse return null;
-    const value = indexLookupValue(&table.columns[place], equality.constant) orelse return null;
+    const target: cast.Target = .ofColumn(&table.columns[place]);
+    const value = index_lookup.valueToFind(target, equality.constant) orelse return null;
     for (table.indexes) |*index| {
-        if (index.state != .valid or !index.hasRowEntries()) continue;
+        if (index.state != .valid or !index.hasRowEntries() or !index.isPlain()) continue;
         if (index.column_index != place) continue;
         return .{
             .value = value,
@@ -1310,6 +1179,7 @@ pub const Database = struct {
     has_too_many_views: bool = false,
     /// What the last statement that asked for it has found in the catalog.
     system_snapshot: ?*Snapshot = null,
+    index_rules: index_rule.Rules,
     /// See `typing.Source`. The statement owns the text.
     wrong_label: ?typing.WrongLabel = null,
     /// Currently active transaction (null = auto-commit mode).
@@ -1405,6 +1275,7 @@ pub const Database = struct {
             .storage = storage,
             .pages = pages,
             .catalog = .open(allocator, pages),
+            .index_rules = .init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
             .lock_manager = LockManager.init(io, allocator),
             .standby_coordinator = try StandbyCoordinator.init(io, allocator, opts.standby_mode),
@@ -1457,6 +1328,7 @@ pub const Database = struct {
     pub fn close(self: *Database) void {
         self.finishTransaction();
         if (self.system_snapshot) |snapshot| snapshot.release();
+        self.index_rules.deinit();
         self.standby_coordinator.deinit();
         self.lock_manager.deinit();
         self.sequences.deinit(self.allocator);
@@ -2321,7 +2193,10 @@ pub const Database = struct {
             .outer_source = self.pages.source,
             .failure_count = self.pages.failure_count,
         };
-        if (self.statement == null) self.detail = .{};
+        if (self.statement == null) {
+            self.detail = .{};
+            self.index_rules.forget();
+        }
         self.statement = statement;
         return scope;
     }
@@ -3587,44 +3462,13 @@ pub const Database = struct {
         filter: PlanNode.Filter,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        // Try index selection: if the predicate is `col = literal` and the
-        // input is a table scan on a table with an index that begins with that column,
-        // use IndexScanOp for a direct B+Tree lookup instead of full scan.
         // A WITH query can have the name of a table, but it has none of its indexes.
         // A sample is a part of the rows, and an index would find the others too.
         const is_table = filter.input.* == .scan and !filter.input.scan.is_cte and
             filter.input.scan.command == null and filter.input.scan.tablesample == null;
-        const has_policies = is_table and try self.hasPolicies(filter.input.scan);
-        const is_equality = is_table and
-            extractEqualityPredicate(filter.predicate, filter.input.scan.name()) != null;
-        if (is_equality) {
-            if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
-                return if (has_policies) self.readableRows(filter.input.scan, iter, ops) else iter;
-            }
-        }
-        // The indexes below give rows that the condition reads again. It must not read rows that
-        // the policies hide, because its errors tell what is in them.
-        if (is_table and !has_policies) {
-            // An index of several columns finds what an AND says of them. The rest of the AND is
-            // for the condition.
-            if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 2, ops)) |iter| {
-                return self.filterRows(iter, filter.predicate, ops);
-            }
-            // GIN `consistent` can be lossy, so the scan is always wrapped in a
-            // FilterOp recheck of the original predicate — never optimize this away.
-            if (self.tryBuildGinIndexScan(filter.input.scan, filter.predicate, ops)) |iter| {
-                return self.filterRows(iter, filter.predicate, ops);
-            }
-            // Bitmap index scan for AND/OR predicates with indexed equalities.
-            // Always wrapped in a FilterOp recheck since bitmap operations may drop
-            // non-indexed leaves, requiring mandatory re-validation.
-            if (self.tryBuildBitmapScan(filter.input.scan, filter.predicate, ops)) |iter| {
-                return self.filterRows(iter, filter.predicate, ops);
-            }
-            // One equality of an AND is enough: `id = 5 AND deleted_at IS NULL`.
-            if (self.tryBuildIndexScan(filter.input.scan, filter.predicate, 1, ops)) |iter| {
-                return self.filterRows(iter, filter.predicate, ops);
-            }
+        if (is_table) {
+            const scan = filter.input.scan;
+            if (try self.buildIndexedRows(scan, filter.predicate, ops)) |rows| return rows;
         }
 
         const is_target = filter.input.* == .scan and filter.input.scan.command != null;
@@ -3648,156 +3492,161 @@ pub const Database = struct {
         return filter.iterator();
     }
 
-    /// Try to use an index for the equalities of a predicate on a scan. The rows fulfil those that
-    /// are about columns of the index.
-    /// Returns a RowIterator if successful, null if index scan is not applicable.
-    fn tryBuildIndexScan(
+    /// The rows of a table that a condition is true for, if an index finds them, or null.
+    fn buildIndexedRows(
         self: *Database,
         scan: PlanNode.Scan,
         predicate: *const ast_mod.Expr,
-        /// How many columns of the index have to be in the predicate. All of a unique index are
-        /// always enough.
-        column_count_min: usize,
         ops: *OperatorChain,
-    ) ?RowIterator {
-        // Look up the table to find index info
-        var table_info = self.catalog.getTable(scan.table) catch return null;
-        defer table_info.deinit(self.allocator);
+    ) EngineError!?RowIterator {
+        const has_policies = try self.hasPolicies(scan);
+        const is_equality = index_lookup.equalityOf(predicate, scan.name()) != null;
+        // The indexes below give rows that the condition reads again. It must not read rows that
+        // the policies hide, because its errors tell what is in them.
+        if (has_policies and !is_equality) return null;
 
-        // Register SSI read for SERIALIZABLE transactions
-        // OOM here falls through to full table scan which also registers read
-
-        const equalities = self.allocator.alloc(?Value, table_info.columns.len) catch return null;
-        defer self.allocator.free(equalities);
-        @memset(equalities, null);
-        collectEqualities(&table_info, scan.name(), predicate, equalities);
-        const best = bestIndex(&table_info, equalities);
-        const idx_info = best.index orelse return null;
-        const finds_one = idx_info.allowsOne() and best.column_count == idx_info.columnCount();
-        if (best.column_count < column_count_min and !finds_one) return null;
-
-        const key_values = self.allocator.alloc(Value, best.column_count) catch return null;
-        defer self.allocator.free(key_values);
-        for (key_values, 0..) |*value, i| value.* = equalities[idx_info.columnAt(i)].?;
-        const idx_key = table_index.keyOf(
-            self.allocator,
-            self.pages,
-            key_values,
-            idx_info.columnCount(),
-        ) catch return null;
-
-        // Build column names for the scan
-        const col_names = self.allocator.alloc(
-            []const u8,
-            table_info.columns.len,
-        ) catch return null;
-        for (table_info.columns, 0..) |col, i| {
-            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
-                return null;
-        }
-
-        // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = self.columnDefaults(&table_info) catch return null;
-
-        const idx_op = self.allocator.create(IndexScanOp) catch return null;
-        idx_op.* = IndexScanOp.init(
-            self.allocator,
-            self.pages,
-            table_info.data_root_page_id,
-            idx_info.root_page_id,
-            idx_key,
-            col_names,
+        const table = self.catalog.getTable(scan.table) catch return null;
+        defer table.deinit(self.allocator);
+        if (table.indexes.len == 0) return null;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const condition: index_lookup.Condition = try .read(
+            self,
+            &arena,
+            &table,
+            scan.name(),
+            predicate,
         );
-        idx_op.col_defaults = col_defaults;
-        // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
-        idx_op.reader = self.rowReader();
-
-        ops.index_scan = idx_op;
-        return idx_op.iterator();
+        const lookup = try condition.findIndex();
+        if (is_equality) {
+            if (lookup) |found| {
+                const rows = try self.buildIndexScan(scan, &table, &found, ops);
+                return if (has_policies) try self.readableRows(scan, rows, ops) else rows;
+            }
+            if (has_policies) return null;
+        }
+        // One equality of an AND finds more rows than the other ways, so it comes last.
+        if (lookup) |found| if (found.values.len > 1 or found.findsOne()) {
+            const rows = try self.buildIndexScan(scan, &table, &found, ops);
+            return try self.filterRows(rows, predicate, ops);
+        };
+        // What an index of lists has, or a bitmap of several indexes, can be more than the
+        // condition wants.
+        if (try self.buildGinIndexScan(scan, &table, &condition, ops)) |rows| {
+            return try self.filterRows(rows, predicate, ops);
+        }
+        if (self.tryBuildBitmapScan(scan, predicate, ops)) |rows| {
+            return try self.filterRows(rows, predicate, ops);
+        }
+        const found = lookup orelse return null;
+        const rows = try self.buildIndexScan(scan, &table, &found, ops);
+        return try self.filterRows(rows, predicate, ops);
     }
 
-    /// Try to use a native GIN index for a containment/full-text predicate on a scan.
-    /// Returns a RowIterator if successful, null if a GIN index scan isn't applicable
-    /// (falls through to full scan + FilterOp in that case).
-    ///
-    /// Wires operators whose FilterOp recheck (applied by the caller, mandatory
-    /// since `consistent` can be lossy) is known to evaluate correctly: jsonb_ops `@>`,
-    /// array_ops `@>`, and tsvector_ops `@@`.
-    fn tryBuildGinIndexScan(
+    /// The rows that an index finds for its columns.
+    fn buildIndexScan(
         self: *Database,
         scan: PlanNode.Scan,
-        predicate: *const ast_mod.Expr,
+        table: *const TableInfo,
+        lookup: *const index_lookup.Lookup,
         ops: *OperatorChain,
-    ) ?RowIterator {
-        const pred = extractGinPredicate(predicate, scan.name()) orelse return null;
+    ) EngineError!RowIterator {
+        const gpa = self.allocator;
+        const key = lookup.key(gpa, self) catch |err| return rowWriteError(err);
+        errdefer gpa.free(key);
+        const names = try self.scannedNames(scan, table);
+        errdefer freeNames(gpa, names);
+        const defaults = try self.columnDefaults(table);
+        errdefer freeValues(gpa, defaults);
+        const rows = try gpa.create(IndexScanOp);
+        rows.* = .init(
+            gpa,
+            self.pages,
+            table.data_root_page_id,
+            lookup.index.root_page_id,
+            key,
+            names,
+        );
+        // Rows can have fewer columns than the table has now.
+        rows.col_defaults = defaults;
+        rows.reader = self.rowReader();
+        ops.index_scan = rows;
+        return rows.iterator();
+    }
 
-        var table_info = self.catalog.getTable(scan.table) catch return null;
-        defer table_info.deinit(self.allocator);
+    /// The names of the columns of a table in the rows of a scan.
+    fn scannedNames(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+    ) EngineError![]const []const u8 {
+        const names = try self.allocator.alloc([]const u8, table.columns.len);
+        @memset(names, "");
+        errdefer freeNames(self.allocator, names);
+        for (names, table.columns) |*name, *column| {
+            name.* = try scanColumn(self.allocator, scan, column.name);
+        }
+        return names;
+    }
 
-        // Register SSI read for SERIALIZABLE transactions
-
-        const place = table_info.columnIndex(pred.column_name) orelse return null;
-        const idx_info = for (table_info.indexes) |index| {
-            if (index.state != .valid or index.hasRowEntries()) continue;
-            if (index.column_index == place) break index;
-        } else return null;
-
-        const strategy: u8 = switch (idx_info.gin_opclass) {
-            .jsonb_ops => if (pred.op == .json_contains) @as(u8, 0) else return null,
-            .array_ops => if (pred.op == .json_contains) @as(u8, 0) else return null,
-            .tsvector_ops => if (pred.op == .ts_match) @as(u8, 0) else return null,
-            .none => return null,
-        };
-        const opclass_impl = ginOpClassImpl(idx_info.gin_opclass);
+    /// The rows that a native GIN index finds, or null. They can be more than the condition wants.
+    ///
+    /// The operators are those that the condition can ask again of a row: jsonb_ops `@>`,
+    /// array_ops `@>`, and tsvector_ops `@@`.
+    fn buildGinIndexScan(
+        self: *Database,
+        scan: PlanNode.Scan,
+        table: *const TableInfo,
+        condition: *const index_lookup.Condition,
+        ops: *OperatorChain,
+    ) EngineError!?RowIterator {
+        const lookup = try condition.findList() orelse return null;
+        const class = lookup.index.gin_opclass;
+        const op: ast_mod.BinaryOp = if (class == .tsvector_ops) .ts_match else .json_contains;
+        if (lookup.op != op) return null;
 
         // RHS must evaluate as a constant (no column references) to serve as a search key.
         const empty_row = Row{ .columns = &.{}, .values = &.{}, .allocator = self.allocator };
-        const rhs_val = evalExpr(self.io, self.allocator, pred.rhs, &empty_row, null) catch
+        const given = evalExpr(self.io, self.allocator, lookup.wanted, &empty_row, null) catch
             return null;
-        defer rhs_val.free(self.allocator);
-        if (rhs_val == .null_value) return null;
+        defer given.free(self.allocator);
+        if (given == .null_value) return null;
         // The keys of the index are those of the type of the column: 1.0 is no key in INTEGER[].
-        const target: cast.Target = if (idx_info.gin_opclass == .tsvector_ops)
+        const target: cast.Target = if (class == .tsvector_ops)
             .{ .column_type = .tsquery }
         else
-            .ofColumn(&table_info.columns[place]);
-        const wanted = cast.cast(self.allocator, rhs_val, target, .assignment) catch return null;
+            lookup.type;
+        const wanted = cast.cast(self.allocator, given, target, .assignment) catch return null;
         defer wanted.free(self.allocator);
-        const query_value = executor_mod.serializeValueBytes(self.allocator, wanted) catch
-            return null;
-        if (!hasGinKeys(self.allocator, opclass_impl, query_value)) {
-            self.allocator.free(query_value);
+        const gpa = self.allocator;
+        const query_value = try executor_mod.serializeValueBytes(gpa, wanted);
+        errdefer gpa.free(query_value);
+        const implementation = ginOpClassImpl(class);
+        if (!hasGinKeys(gpa, implementation, query_value)) {
+            gpa.free(query_value);
             return null;
         }
 
-        // Build column names for the scan
-        const col_names = self.allocator.alloc(
-            []const u8,
-            table_info.columns.len,
-        ) catch return null;
-        for (table_info.columns, 0..) |col, i| {
-            col_names[i] = scanColumn(self.allocator, scan, col.name) catch
-                return null;
-        }
-
-        // Build default values for columns (needed when old rows have fewer columns than schema)
-        const col_defaults = self.columnDefaults(&table_info) catch return null;
-
-        const gin_op = self.allocator.create(executor_mod.GinIndexScanOp) catch return null;
-        gin_op.* = executor_mod.GinIndexScanOp.init(
-            self.allocator,
+        const names = try self.scannedNames(scan, table);
+        errdefer freeNames(gpa, names);
+        const defaults = try self.columnDefaults(table);
+        errdefer freeValues(gpa, defaults);
+        const rows = try gpa.create(executor_mod.GinIndexScanOp);
+        rows.* = .init(
+            gpa,
             self.pages,
-            table_info.data_root_page_id,
-            idx_info.root_page_id,
-            opclass_impl,
+            table.data_root_page_id,
+            lookup.index.root_page_id,
+            implementation,
             query_value,
-            strategy,
-            col_names,
+            0,
+            names,
         );
-        gin_op.col_defaults = col_defaults;
-        gin_op.reader = self.rowReader();
-        ops.gin_index_scan = gin_op;
-        return gin_op.iterator();
+        // Rows can have fewer columns than the table has now.
+        rows.col_defaults = defaults;
+        rows.reader = self.rowReader();
+        ops.gin_index_scan = rows;
+        return rows.iterator();
     }
 
     /// Whether an index can find the rows for a query. All of them can contain `{}`, and none has a
@@ -4987,12 +4836,27 @@ pub const Database = struct {
         row_key: []const u8,
         header: RowHeader,
     ) !void {
-        for (table_info.indexes) |idx| {
-            if (try self.hasValue(idx, vals)) {
-                return self.duplicateKey(table_info, &idx, vals, .writing_row);
-            }
-            try self.insertIndexEntry(table_info, idx, vals, row_key, header);
+        for (table_info.indexes) |*idx| {
+            try self.addToIndex(table_info, idx, vals, row_key, header);
         }
+    }
+
+    fn addToIndex(
+        self: *Database,
+        table_info: *const catalog_mod.TableInfo,
+        idx: *const catalog_mod.IndexInfo,
+        row: []const Value,
+        row_key: []const u8,
+        header: RowHeader,
+    ) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
+        if (try self.hasValues(idx, values)) {
+            return self.duplicateKey(table_info, idx, values, .writing_row);
+        }
+        try self.insertIndexEntry(table_info, idx, values, row, row_key, header);
     }
 
     /// Add the entry of a row to an index. Every writer of entries goes through here (INSERT,
@@ -5000,83 +4864,86 @@ pub const Database = struct {
     fn insertIndexEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
-        idx: catalog_mod.IndexInfo,
-        vals: []const Value,
+        idx: *const catalog_mod.IndexInfo,
+        /// Those of the columns of the index, see `index_rule.valuesOf`.
+        values: []const Value,
+        row: []const Value,
         row_key: []const u8,
         header: RowHeader,
     ) !void {
         if (!idx.hasRowEntries()) {
-            const value = vals[idx.column_index];
             // NULL contains nothing that the index could list.
-            if (value == .null_value) return;
-            return self.insertGinEntry(idx, value, row_key[0..8]);
+            if (values[0] == .null_value) return;
+            return self.insertGinEntry(idx, values[0], row_key[0..8]);
         }
         const gpa = self.allocator;
-        const key = try self.indexKey(idx, vals);
+        const key = try self.indexKey(values);
         defer gpa.free(key);
         if (!idx.isCovering()) {
             return table_index.insert(gpa, self.pages, idx.root_page_id, key, row_key, "");
         }
-        const entry = try self.encodeCoveringEntry(table_info, idx, vals, row_key, header);
+        const entry = try self.encodeCoveringEntry(table_info, idx, row, row_key, header);
         defer gpa.free(entry);
         try table_index.insert(gpa, self.pages, idx.root_page_id, key, row_key, entry);
     }
 
-    /// The key of the entry for a row. Caller owns the returned slice.
-    pub fn indexKey(self: *Database, idx: catalog_mod.IndexInfo, vals: []const Value) ![]u8 {
-        assert(idx.hasRowEntries());
-        const values = try self.allocator.alloc(Value, idx.columnCount());
-        defer self.allocator.free(values);
-        for (values, 0..) |*value, i| value.* = vals[idx.columnAt(i)];
+    /// The key of the entry for the values of all columns of an index. Caller owns the returned
+    /// slice.
+    pub fn indexKey(self: *Database, values: []const Value) ![]u8 {
         return table_index.keyOf(self.allocator, self.pages, values, values.len);
     }
 
-    /// Whether there is a row already with the values that `vals` have in a unique index.
-    fn hasValue(
-        self: *Database,
-        idx: catalog_mod.IndexInfo,
-        vals: []const Value,
-    ) !bool {
+    /// Whether there is a row already with these values in the columns of a unique index.
+    fn hasValues(self: *Database, idx: *const catalog_mod.IndexInfo, values: []const Value) !bool {
         if (!idx.allowsOne()) return false;
-        const row_key = try self.findEqualRow(idx, vals) orelse return false;
+        const row_key = try self.findEqualRow(idx, values) orelse return false;
         self.allocator.free(row_key);
         return true;
     }
 
-    /// The key of a row that has the same values as `vals` in the columns of an index, or null. No
-    /// row has them if one is NULL, because NULL is not equal to NULL. Caller owns the returned
-    /// slice.
-    fn findEqualRow(self: *Database, idx: catalog_mod.IndexInfo, vals: []const Value) !?[]u8 {
-        for (0..idx.columnCount()) |i| if (vals[idx.columnAt(i)] == .null_value) return null;
-        const key = try self.indexKey(idx, vals);
+    /// The key of a row that has these values in the columns of an index, or null. No row has
+    /// them if one is NULL, because NULL is not equal to NULL. Caller owns the returned slice.
+    fn findEqualRow(
+        self: *Database,
+        idx: *const catalog_mod.IndexInfo,
+        values: []const Value,
+    ) !?[]u8 {
+        for (values) |value| if (value == .null_value) return null;
+        const key = try self.indexKey(values);
         defer self.allocator.free(key);
         return table_index.findRow(self.allocator, self.pages, idx.root_page_id, key);
     }
 
-    /// The key of a row that has one of `vals` in a unique index already, or null. Caller owns
-    /// the returned slice.
+    /// The key of a row that has the values of `row` in a unique index already, or null. Caller
+    /// owns the returned slice.
     fn findConflictingRow(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
-        vals: []const Value,
+        row: []const Value,
         /// Null means any index.
         conflict_target: ?ast_mod.ConflictTarget,
     ) !?[]u8 {
-        for (table_info.indexes) |idx| {
-            if (!isTarget(table_info, idx, conflict_target)) continue;
-            if (try self.findEqualRow(idx, vals)) |row_key| return row_key;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        for (table_info.indexes) |*idx| {
+            if (!try self.isTarget(&arena, table_info, idx, conflict_target)) continue;
+            const gpa = arena.allocator();
+            const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse continue;
+            if (try self.findEqualRow(idx, values)) |row_key| return row_key;
         }
         return null;
     }
 
     fn isTarget(
+        self: *Database,
+        arena: *AstArena,
         table: *const TableInfo,
-        index: catalog_mod.IndexInfo,
+        index: *const catalog_mod.IndexInfo,
         conflict_target: ?ast_mod.ConflictTarget,
-    ) bool {
+    ) EngineError!bool {
         if (!index.allowsOne()) return false;
         return switch (conflict_target orelse return true) {
-            .columns => |names| isIndexOf(table, index, names),
+            .index => |*wanted| index_lookup.isMeant(self, arena, table, index, wanted),
             .constraint => |name| std.mem.eql(u8, index.index_name, name),
         };
     }
@@ -5099,25 +4966,14 @@ pub const Database = struct {
             const text = "constraint in ON CONFLICT clause has no associated index";
             return self.refuse("42809", name, text, .{});
         }
-        for (table_info.indexes) |idx| if (isTarget(table_info, idx, target)) return;
-        const names = target.columns;
-        const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
-        const part = if (names.len > 0) names[0] else "";
-        return self.refuse("42P10", part, text, .{table_info.name});
-    }
-
-    /// Whether an index has these columns and no others.
-    pub fn isIndexOf(
-        table_info: *const catalog_mod.TableInfo,
-        idx: catalog_mod.IndexInfo,
-        names: []const []const u8,
-    ) bool {
-        if (names.len != idx.columnCount()) return false;
-        for (names) |name| {
-            const place = table_info.columnIndex(name) orelse return false;
-            if (!idx.hasColumn(place)) return false;
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        for (table_info.indexes) |*idx| {
+            if (try self.isTarget(&arena, table_info, idx, target)) return;
         }
-        return true;
+        const text = "\"{s}\" has no PRIMARY KEY or UNIQUE with the columns of ON CONFLICT";
+        const part = rewrite.nameIn(target.index.items[0].expr) orelse "";
+        return self.refuse("42P10", part, text, .{table_info.name});
     }
 
     /// What an index-only scan needs of a row: its header, the values of the indexed columns and
@@ -5125,7 +4981,7 @@ pub const Database = struct {
     fn encodeCoveringEntry(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
-        idx: catalog_mod.IndexInfo,
+        idx: *const catalog_mod.IndexInfo,
         vals: []const Value,
         row_key: []const u8,
         header: RowHeader,
@@ -5144,7 +5000,7 @@ pub const Database = struct {
     /// Add a row to a native GIN index (`gin_opclass` is not `.none`).
     fn insertGinEntry(
         self: *Database,
-        idx: catalog_mod.IndexInfo,
+        idx: *const catalog_mod.IndexInfo,
         val: Value,
         row_key: *const [8]u8,
     ) !void {
@@ -5174,24 +5030,28 @@ pub const Database = struct {
         vals: []const Value,
         row_key: []const u8,
     ) !void {
-        for (table_info.indexes) |idx| {
-            try self.deleteIndexEntry(idx, vals, row_key);
+        for (table_info.indexes) |*idx| {
+            try self.deleteIndexEntry(table_info, idx, vals, row_key);
         }
     }
 
     /// Remove the entry of a row from an index. It is no error if the row has none.
     fn deleteIndexEntry(
         self: *Database,
-        idx: catalog_mod.IndexInfo,
-        vals: []const Value,
+        table_info: *const catalog_mod.TableInfo,
+        idx: *const catalog_mod.IndexInfo,
+        row: []const Value,
         row_key: []const u8,
     ) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const values = try index_rule.valuesOf(self, gpa, table_info, idx, row) orelse return;
         if (!idx.hasRowEntries()) {
-            const value = vals[idx.column_index];
-            if (value == .null_value) return;
-            return self.deleteGinEntry(idx, value, row_key[0..8]);
+            if (values[0] == .null_value) return;
+            return self.deleteGinEntry(idx, values[0], row_key[0..8]);
         }
-        const key = try self.indexKey(idx, vals);
+        const key = try self.indexKey(values);
         defer self.allocator.free(key);
         try table_index.delete(self.allocator, self.pages, idx.root_page_id, key, row_key);
     }
@@ -5199,7 +5059,7 @@ pub const Database = struct {
     /// Remove a row from a native GIN index (`gin_opclass` is not `.none`).
     fn deleteGinEntry(
         self: *Database,
-        idx: catalog_mod.IndexInfo,
+        idx: *const catalog_mod.IndexInfo,
         val: Value,
         row_key: *const [8]u8,
     ) !void {
@@ -5329,9 +5189,9 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         update: RowUpdate,
     ) !void {
-        for (table_info.indexes) |idx| {
-            if (try self.indexEntryStays(idx, update)) continue;
-            try self.deleteIndexEntry(idx, update.old_values, update.key);
+        for (table_info.indexes) |*idx| {
+            if (try self.indexEntryStays(table_info, idx, update)) continue;
+            try self.deleteIndexEntry(table_info, idx, update.old_values, update.key);
         }
 
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
@@ -5345,34 +5205,32 @@ pub const Database = struct {
         table_info: *const catalog_mod.TableInfo,
         update: RowUpdate,
     ) !void {
-        for (table_info.indexes) |idx| {
-            if (try self.indexEntryStays(idx, update)) continue;
-            if (try self.hasValue(idx, update.new_values)) {
-                return self.duplicateKey(table_info, &idx, update.new_values, .writing_row);
-            }
-            try self.insertIndexEntry(
-                table_info,
-                idx,
-                update.new_values,
-                update.key,
-                update.new_header,
-            );
+        for (table_info.indexes) |*idx| {
+            if (try self.indexEntryStays(table_info, idx, update)) continue;
+            const header = update.new_header;
+            try self.addToIndex(table_info, idx, update.new_values, update.key, header);
         }
     }
 
     /// Whether an update leaves a row's entry in an index as it is.
-    fn indexEntryStays(self: *Database, idx: catalog_mod.IndexInfo, update: RowUpdate) !bool {
+    fn indexEntryStays(
+        self: *Database,
+        table: *const TableInfo,
+        idx: *const catalog_mod.IndexInfo,
+        update: RowUpdate,
+    ) !bool {
         // The entry contains the tuple header, which every update changes.
         if (idx.isCovering()) return false;
 
-        for (0..idx.columnCount()) |i| {
-            const place = idx.columnAt(i);
-            const old = update.old_values[place];
-            const old_bytes = try executor_mod.serializeValueBytes(self.allocator, old);
-            defer self.allocator.free(old_bytes);
-            const new = update.new_values[place];
-            const new_bytes = try executor_mod.serializeValueBytes(self.allocator, new);
-            defer self.allocator.free(new_bytes);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const old = try index_rule.valuesOf(self, gpa, table, idx, update.old_values);
+        const new = try index_rule.valuesOf(self, gpa, table, idx, update.new_values);
+        if (old == null or new == null) return old == null and new == null;
+        for (old.?, new.?) |x, y| {
+            const old_bytes = try executor_mod.serializeValueBytes(gpa, x);
+            const new_bytes = try executor_mod.serializeValueBytes(gpa, y);
             if (!std.mem.eql(u8, old_bytes, new_bytes)) return false;
         }
         return true;
@@ -5490,6 +5348,16 @@ pub const Database = struct {
         return switch (err) {
             error.UniqueConstraintViolation => EngineError.UniqueConstraintViolation,
             error.OutOfMemory => EngineError.OutOfMemory,
+            // The expressions of an index are for all rows, and one of them has none for this row.
+            error.InvalidValue,
+            error.ValueOutOfRange,
+            error.TypeMismatch,
+            error.DivisionByZero,
+            error.InvalidArgument,
+            error.InvalidPattern,
+            error.UnsupportedPattern,
+            error.CardinalityViolation,
+            => |of_expression| of_expression,
             else => EngineError.StorageError,
         };
     }
@@ -5687,25 +5555,15 @@ pub const Database = struct {
         name: []const u8,
         condition: *const ast_mod.Expr,
     ) EngineError!?[][]u8 {
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        var arena: AstArena = .init(self.allocator);
         defer arena.deinit();
-        const equalities = try arena.allocator().alloc(?Value, table.columns.len);
-        @memset(equalities, null);
-        collectEqualities(table, name, condition, equalities);
-        const best = bestIndex(table, equalities);
-        const index = best.index orelse return null;
-        const values = try arena.allocator().alloc(Value, best.column_count);
-        for (values, 0..) |*value, place| value.* = equalities[index.columnAt(place)].?;
-        const key = table_index.keyOf(
-            arena.allocator(),
-            self.pages,
-            values,
-            index.columnCount(),
-        ) catch |err| return rowWriteError(err);
+        const parts: index_lookup.Condition = try .read(self, &arena, table, name, condition);
+        const lookup = try parts.findIndex() orelse return null;
+        const key = lookup.key(arena.allocator(), self) catch |err| return rowWriteError(err);
         return table_index.findRows(
             self.allocator,
             self.pages,
-            index.root_page_id,
+            lookup.index.root_page_id,
             key,
             std.math.maxInt(usize),
         ) catch |err| return rowWriteError(err);
@@ -6363,18 +6221,18 @@ pub const Database = struct {
         self: *Database,
         table: *const TableInfo,
         index: *const catalog_mod.IndexInfo,
-        row: []const Value,
+        /// Those of the columns of the index.
+        values: []const Value,
         when: enum { writing_row, making_index },
     ) EngineError {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const count = index.columnCount();
-        const names = try arena.allocator().alloc([]const u8, count);
-        const values = try arena.allocator().alloc(Value, count);
-        for (names, values, 0..) |*name, *value, i| {
-            name.* = table.columns[index.columnAt(i)].name;
-            value.* = row[index.columnAt(i)];
-        }
+        const names = try arena.allocator().alloc([]const u8, values.len);
+        const gpa = arena.allocator();
+        for (names, 0..) |*name, i| name.* = switch (index.partAt(i)) {
+            .column => |place| try column_names.quoted(gpa, table.columns[place].name),
+            .expression => |sql| sql,
+        };
         const key: KeyText = try .init(arena.allocator(), names, values);
         const name = index.index_name;
         const violation = EngineError.UniqueConstraintViolation;
@@ -7388,65 +7246,34 @@ pub const Database = struct {
             }
         else
             .btree;
-        const places = try self.indexedColumns(&table_info, stmt.columns);
-        defer self.allocator.free(places);
-        try self.checkIndexWidth(places.len);
+        try self.checkIndexWidth(stmt.columns.len);
+        var arena: AstArena = .init(self.allocator);
+        defer arena.deinit();
+        const definition = try index_rule.define(self, &arena, &table_info, stmt, index_type);
         for (stmt.included_columns) |name| {
             if (table_info.columnIndex(name) == null) return self.noColumn(stmt.table, name);
         }
-        const first = &table_info.columns[places[0]];
         const gin_opclass: catalog_mod.GinOpClass = if (index_type == .gin)
-            .of(first.column_type)
+            .of(definition.first_type.column_type)
         else
             .none;
         // It lists what is in the values, and does not know the values themselves.
         const is_list = gin_opclass != .none;
-        if (is_list and (stmt.unique or places.len > 1)) return EngineError.ExecutionError;
+        if (is_list and (stmt.unique or stmt.columns.len > 1)) return EngineError.ExecutionError;
 
-        const index: catalog_mod.IndexInfo = .{
-            .index_name = stmt.name,
-            .column_name = first.name,
-            .column_index = places[0],
-            .other_columns = places[1..],
-            .root_page_id = try self.createIndexRootPage(gin_opclass),
-            .included_columns = stmt.included_columns,
-            .index_type = index_type,
-            .is_unique = stmt.unique,
-            .state = .valid,
-            .gin_opclass = gin_opclass,
-        };
+        var index = definition.index;
+        index.index_name = stmt.name;
+        index.root_page_id = try self.createIndexRootPage(gin_opclass);
+        index.included_columns = stmt.included_columns;
+        index.index_type = index_type;
+        index.is_unique = stmt.unique;
+        index.gin_opclass = gin_opclass;
         // The table gets the index only once the entries of all rows are in it. Until then,
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
         try self.fillIndex(&table_info, index, .refuse_duplicates);
         try self.addIndexToTable(&table_info, index);
 
         return .{ .message = message };
-    }
-
-    /// The places of the columns that CREATE INDEX names.
-    fn indexedColumns(
-        self: *Database,
-        table: *const catalog_mod.TableInfo,
-        items: []const ast_mod.OrderByItem,
-    ) EngineError![]const u16 {
-        if (items.len == 0) return EngineError.ExecutionError;
-        const places = try self.allocator.alloc(u16, items.len);
-        errdefer self.allocator.free(places);
-        for (places, items, 0..) |*place, item, i| {
-            const name = switch (item.expr.*) {
-                .column_ref => |ref| ref.name,
-                else => {
-                    const text = "an index of an expression is not supported";
-                    return self.refuse("0A000", "", text, .{});
-                },
-            };
-            place.* = table.columnIndex(name) orelse return self.noColumn(table.name, name);
-            if (std.mem.findScalar(u16, places[0..i], place.*) != null) {
-                const text = "column \"{s}\" specified more than once";
-                return self.refuse("42701", name, text, .{name});
-            }
-        }
-        return places;
     }
 
     /// Whether an entry has room for so many columns.
@@ -7635,8 +7462,7 @@ pub const Database = struct {
         return root_page_id catch return EngineError.StorageError;
     }
 
-    /// Add an entry for every row of the table to `index`.
-    ///
+    /// Add an entry to `index` for every row of the table that belongs there.
     pub fn fillIndex(
         self: *Database,
         table_info: *const catalog_mod.TableInfo,
@@ -7650,27 +7476,32 @@ pub const Database = struct {
 
         cursor.seekFirst() catch return EngineError.StorageError;
 
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
         while (cursor.next() catch return EngineError.StorageError) |entry| {
             defer {
                 self.allocator.free(entry.key);
                 self.allocator.free(entry.value);
             }
+            defer _ = arena.reset(.retain_capacity);
 
-            const row = readRow(self.allocator, table_info, entry.value) catch
+            const row = readRow(gpa, table_info, entry.value) catch
                 return EngineError.StorageError;
-            defer row.deinit(self.allocator);
-
-            const has_value = self.hasValue(index, row.values) catch |err|
+            const values = try index_rule.valuesOf(self, gpa, table_info, &index, row.values) orelse
+                continue;
+            const has_values = self.hasValues(&index, values) catch |err|
                 return rowWriteError(err);
-            if (has_value) switch (duplicates) {
+            if (has_values) switch (duplicates) {
                 .refuse_duplicates => {
-                    return self.duplicateKey(table_info, &index, row.values, .making_index);
+                    return self.duplicateKey(table_info, &index, values, .making_index);
                 },
                 .keep_duplicates => duplicate_count += 1,
             };
             self.insertIndexEntry(
                 table_info,
-                index,
+                &index,
+                values,
                 row.values,
                 entry.key,
                 row.header,
@@ -10258,58 +10089,6 @@ test "index scan: persistence across close/reopen" {
             }
         }
     }
-}
-
-test "extractEqualityPredicate: column = integer" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const left = ast_mod.Expr{ .column_ref = .{ .name = "id" } };
-    const right = ast_mod.Expr{ .integer_literal = 42 };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr, "t");
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("id", result.?.column_name);
-    try testing.expectEqual(@as(i64, 42), result.?.constant.integer);
-}
-
-test "extractEqualityPredicate: integer = column (reversed)" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const left = ast_mod.Expr{ .integer_literal = 7 };
-    const right = ast_mod.Expr{ .column_ref = .{ .name = "age" } };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr, "t");
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("age", result.?.column_name);
-    try testing.expectEqual(@as(i64, 7), result.?.constant.integer);
-}
-
-test "extractEqualityPredicate: column = string" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const left = ast_mod.Expr{ .column_ref = .{ .name = "name" } };
-    const right = ast_mod.Expr{ .string_literal = "Alice" };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    const result = extractEqualityPredicate(&expr, "t");
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("name", result.?.column_name);
-    try testing.expectEqualStrings("Alice", result.?.constant.text);
-}
-
-test "extractEqualityPredicate: returns null for non-equality" {
-    if (!ENABLE_TESTS) return error.SkipZigTest;
-    const left = ast_mod.Expr{ .column_ref = .{ .name = "id" } };
-    const right = ast_mod.Expr{ .integer_literal = 5 };
-    const expr = ast_mod.Expr{
-        .binary_op = .{ .op = .greater_than, .left = &left, .right = &right },
-    };
-    const result = extractEqualityPredicate(&expr, "t");
-    try testing.expect(result == null);
-}
-
-test "extractEqualityPredicate: a column with the name of its table" {
-    const left = ast_mod.Expr{ .column_ref = .{ .name = "id", .prefix = "t" } };
-    const right = ast_mod.Expr{ .integer_literal = 5 };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &left, .right = &right } };
-    try testing.expectEqual(5, extractEqualityPredicate(&expr, "t").?.constant.integer);
-    try testing.expectEqual(null, extractEqualityPredicate(&expr, "u"));
 }
 
 test "catalog index serialization roundtrip" {
@@ -26233,9 +26012,8 @@ test "REINDEX skips the row that a rejected INSERT left behind" {
         try testing.expectEqual(1, try fixture.countEntries(idx.root_page_id));
     }
     const mail_index = table_info.findIndex("mail").?;
-    var values: [3]Value = @splat(.null_value);
-    values[mail_index.column_index] = .{ .text = "a@x" };
-    try index_check.expectIndexPointsAt(&fixture.db, mail_index, &values, &@as([8]u8, @splat(0)));
+    const values = [_]Value{.{ .text = "a@x" }};
+    try index_check.expectIndexPointsAt(&fixture.db, &mail_index, &values, &@as([8]u8, @splat(0)));
 }
 
 test "REINDEX INDEX builds a new index and leaves the others alone" {
@@ -42464,56 +42242,6 @@ test "GIN cutover — array_ops @> uses native GIN scan and excludes non-matchin
     try testing.expectEqual(@as(usize, 2), ids.items.len);
     try testing.expectEqual(@as(i64, 1), ids.items[0]);
     try testing.expectEqual(@as(i64, 3), ids.items[1]);
-}
-
-test "extractGinPredicate: recognizes json_contains on unqualified column" {
-    var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = null } };
-    var lit = ast_mod.Expr{ .string_literal = "{}" };
-    const expr = ast_mod.Expr{
-        .binary_op = .{ .op = .json_contains, .left = &col_ref, .right = &lit },
-    };
-    const result = extractGinPredicate(&expr, "t");
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("data", result.?.column_name);
-    try testing.expectEqual(ast_mod.BinaryOp.json_contains, result.?.op);
-}
-
-test "extractGinPredicate: recognizes ts_match on unqualified column" {
-    var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "body", .prefix = null } };
-    var lit = ast_mod.Expr{ .string_literal = "term" };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .ts_match, .left = &col_ref, .right = &lit } };
-    const result = extractGinPredicate(&expr, "t");
-    try testing.expect(result != null);
-    try testing.expectEqualStrings("body", result.?.column_name);
-    try testing.expectEqual(ast_mod.BinaryOp.ts_match, result.?.op);
-}
-
-test "extractGinPredicate: returns null for unsupported operator" {
-    var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = null } };
-    var lit = ast_mod.Expr{ .string_literal = "{}" };
-    const expr = ast_mod.Expr{ .binary_op = .{ .op = .equal, .left = &col_ref, .right = &lit } };
-    const result = extractGinPredicate(&expr, "t");
-    try testing.expect(result == null);
-}
-
-test "extractGinPredicate: a column with the name of its table" {
-    var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = "t" } };
-    var lit = ast_mod.Expr{ .string_literal = "{}" };
-    const expr = ast_mod.Expr{
-        .binary_op = .{ .op = .json_contains, .left = &col_ref, .right = &lit },
-    };
-    try testing.expect(extractGinPredicate(&expr, "t") != null);
-    try testing.expect(extractGinPredicate(&expr, "u") == null);
-}
-
-test "extractGinPredicate: returns null when column is on the right" {
-    var col_ref = ast_mod.Expr{ .column_ref = .{ .name = "data", .prefix = null } };
-    var lit = ast_mod.Expr{ .string_literal = "{}" };
-    const expr = ast_mod.Expr{
-        .binary_op = .{ .op = .json_contains, .left = &lit, .right = &col_ref },
-    };
-    const result = extractGinPredicate(&expr, "t");
-    try testing.expect(result == null);
 }
 
 // Step 6/7: Index-Only Scan Cutover Tests — optimizer selects index-only scan when possible (TDD
