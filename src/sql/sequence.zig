@@ -354,6 +354,17 @@ pub fn plain(sequence_type: ast.SequenceType, increment: i64) Sequence {
     };
 }
 
+/// The type of the sequence for a column of a type.
+pub fn typeFor(column: cast.Target) ast.SequenceType {
+    assert(column.column_type == .integer);
+    return switch (column.modifier.precision) {
+        0 => .bigint,
+        2 => .smallint,
+        4 => .integer,
+        else => unreachable,
+    };
+}
+
 fn limitsOf(sequence_type: ast.SequenceType) struct { i64, i64 } {
     return switch (sequence_type) {
         inline else => |tag| limits: {
@@ -665,8 +676,10 @@ pub fn checkColumn(
 ) EngineError!void {
     const identity = &(definition.identity orelse return);
     const name = definition.name;
-    const is_serial = definition.data_type == .type_serial or
-        definition.data_type == .type_bigserial;
+    const is_serial = if (definition.data_type) |data_type| switch (data_type) {
+        .type_smallserial, .type_serial, .type_bigserial => true,
+        else => false,
+    } else false;
     const has_default = for (definition.constraints) |constraint| {
         if (constraint.rule == .default) break true;
     } else false;
@@ -722,6 +735,7 @@ pub fn addToColumn(
     var sequence: Sequence = .{
         .id = newId(db),
         .owner = .{ .table = table, .column = column.name },
+        .type = typeFor(.ofColumn(column)),
     };
     try apply(db, &sequence, &options, true);
     try storeAltered(db, name, &sequence);

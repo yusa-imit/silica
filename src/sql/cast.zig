@@ -42,18 +42,18 @@ pub const Target = struct {
     pub fn fromAst(data_type: ast.DataType, modifier: ast.TypeModifier) Target {
         return .{
             .column_type = catalog.columnTypeFromAst(data_type),
-            .modifier = .fromAst(modifier),
+            .modifier = .fromAst(data_type, modifier),
         };
     }
 
     /// Null if there is no type.
     pub fn toAst(target: Target) ?ast.TypeName {
         return .{
-            .data_type = dataType(target.column_type) orelse return null,
+            .data_type = dataType(target.column_type, target.modifier) orelse return null,
             .modifier = .{
-                .element = dataType(target.modifier.element),
+                .element = dataType(target.modifier.element, target.modifier),
                 .length = target.modifier.length,
-                .precision = target.modifier.precision,
+                .precision = if (target.hasIntegers()) 0 else target.modifier.precision,
                 .scale = target.modifier.scale,
                 .enumeration = target.modifier.enumeration,
             },
@@ -74,9 +74,20 @@ pub const Target = struct {
         return !std.mem.eql(u8, left.name, right.name);
     }
 
-    fn dataType(column_type: ColumnType) ?ast.DataType {
+    /// Whether it is an INTEGER or an array of them.
+    pub fn hasIntegers(target: Target) bool {
+        return target.column_type == .integer or target.modifier.element == .integer;
+    }
+
+    fn dataType(column_type: ColumnType, modifier: TypeModifier) ?ast.DataType {
         return switch (column_type) {
             .untyped => null,
+            .integer => switch (modifier.precision) {
+                0 => .type_bigint,
+                2 => .type_smallint,
+                4 => .type_integer,
+                else => unreachable,
+            },
             inline else => |tag| @field(ast.DataType, "type_" ++ @tagName(tag)),
         };
     }
@@ -104,7 +115,7 @@ pub fn cast(gpa: Allocator, value: Value, target: Target, context: Context) Erro
     }
     return switch (target.column_type) {
         .untyped => try value.dupe(gpa),
-        .integer => .{ .integer = try toInteger(value, context) },
+        .integer => .{ .integer = try inBytes(try toInteger(value, context), target.modifier) },
         .real => .{ .real = try toReal(value) },
         .text => .{ .text = try toText(gpa, value, target.modifier.length, context) },
         .blob => .{ .blob = try toBlob(gpa, value) },
@@ -159,6 +170,8 @@ pub fn keepsAll(from: Target, to: Target) bool {
     if (from.column_type != to.column_type) return false;
     if (std.meta.eql(from.modifier, to.modifier)) return true;
     return switch (to.column_type) {
+        .integer => to.modifier.precision == 0 or
+            (from.modifier.precision != 0 and from.modifier.precision < to.modifier.precision),
         .text => to.modifier.length == 0 or
             (from.modifier.length != 0 and from.modifier.length <= to.modifier.length),
         .numeric => to.modifier.precision == 0 or (from.modifier.precision != 0 and
@@ -274,6 +287,17 @@ fn trimmed(text: []const u8) []const u8 {
 }
 
 // ── Numbers ────────────────────────
+
+/// The number, if it fits into an INTEGER with so many bytes.
+fn inBytes(number: i64, modifier: TypeModifier) Error!i64 {
+    const is_in_range = switch (modifier.precision) {
+        0 => true,
+        2 => std.math.cast(i16, number) != null,
+        4 => std.math.cast(i32, number) != null,
+        else => unreachable,
+    };
+    return if (is_in_range) number else Error.ValueOutOfRange;
+}
 
 fn toInteger(value: Value, context: Context) Error!i64 {
     switch (value) {
@@ -575,8 +599,10 @@ fn scalarOfJsonb(jsonb: []const u8, target: Target) Error!?Value {
         .boolean => .{ .boolean = try toBoolean(text, .explicit) },
         .real => .{ .real = try toReal(text) },
         .numeric => .{ .numeric = try toNumeric(text, target.modifier) },
-        else => .{
-            .integer = try toInteger(.{ .numeric = try toNumeric(text, .{}) }, .explicit),
+        else => integer: {
+            const number: Value = .{ .numeric = try toNumeric(text, .{}) };
+            const whole = try toInteger(number, .explicit);
+            break :integer .{ .integer = try inBytes(whole, target.modifier) };
         },
     };
 }

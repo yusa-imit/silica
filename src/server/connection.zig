@@ -54,6 +54,7 @@ const Portal = struct {
     query: []const u8 = "",
     is_empty: bool = false,
     parameters: []const Value = &.{},
+    parameter_types: []const Target = &.{},
     columns: ?[]const Column = null,
     /// The format of each column.
     formats: []const Format = &.{},
@@ -677,6 +678,9 @@ pub const Connection = struct {
         const arena = portal.arena.allocator();
         portal.query = try arena.dupe(u8, statement.query);
         portal.parameters = try readParameters(arena, statement.parameter_oids, message);
+        const types = try arena.alloc(Target, statement.parameter_oids.len);
+        for (types, statement.parameter_oids) |*to, type_oid| to.* = value_format.typeOf(type_oid);
+        portal.parameter_types = types;
         if (statement.columns) |columns| {
             const own_columns = try arena.dupe(Column, columns);
             for (own_columns) |*column| column.name = try arena.dupe(u8, column.name);
@@ -855,7 +859,7 @@ pub const Connection = struct {
         const query = portal.query;
         const held = try self.db.hold();
         defer held.letGo();
-        prepared.* = try self.db.prepare(self.allocator, query);
+        prepared.* = try self.db.prepareFor(self.allocator, query, portal.parameter_types);
         const statement = &prepared.*.?;
         for (0..statement.param_count) |i| try statement.bind(i, portal.parameters[i]);
         return statement.execute();

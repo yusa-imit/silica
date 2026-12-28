@@ -299,7 +299,11 @@ pub const Dump = struct {
         try self.out.writeAll("  ");
         try self.writeName(column.name);
         if (is_serial) {
-            try self.out.writeAll(" SERIAL");
+            try self.out.writeAll(switch (sequence.typeFor(.ofColumn(column))) {
+                .smallint => " SMALLSERIAL",
+                .integer => " SERIAL",
+                .bigint => " BIGSERIAL",
+            });
         } else if (column.column_type != .untyped) {
             try self.out.writeAll(" ");
             try writeType(self.out, .ofColumn(column));
@@ -422,7 +426,9 @@ pub const Dump = struct {
         self.object = lone.name;
         try self.out.writeAll("CREATE SEQUENCE ");
         try self.writeName(lone.name);
-        for (try self.optionsOf(&lone.sequence)) |option| try self.out.print(" {s}", .{option});
+        for (try self.optionsOf(&lone.sequence, .bigint)) |option| {
+            try self.out.print(" {s}", .{option});
+        }
         try self.out.writeAll(";\n");
         const restart = try self.restartOf(lone.name, &lone.sequence) orelse return;
         if (restart == .setval) return self.out.writeAll(restart.setval);
@@ -443,11 +449,16 @@ pub const Dump = struct {
     }
 
     /// What the sequence has beside the type and the increment that it would not have by itself.
-    fn optionsOf(self: *Dump, own: *const Sequence) ![]const []const u8 {
+    fn optionsOf(
+        self: *Dump,
+        own: *const Sequence,
+        /// The type that it has if nobody says which.
+        usual_type: ast.SequenceType,
+    ) ![]const []const u8 {
         const gpa = self.arena.allocator();
         const plain = sequence.plain(own.type, own.increment);
         var options: std.ArrayList([]const u8) = .empty;
-        if (own.type != .bigint) {
+        if (own.type != usual_type) {
             try options.append(gpa, try std.fmt.allocPrint(gpa, "AS {t}", .{own.type}));
         }
         const start = if (own.increment > 0) own.min else own.max;
@@ -501,7 +512,7 @@ pub const Dump = struct {
         });
         const usual = try sequence.madeName(gpa, table.name, column.name, 0);
         const has_usual_name = std.mem.eql(u8, usual, found.name);
-        const options = try self.optionsOf(&found.sequence);
+        const options = try self.optionsOf(&found.sequence, sequence.typeFor(.ofColumn(column)));
         if (has_usual_name and options.len == 0) return;
         try self.out.writeAll(" (");
         if (!has_usual_name) {
@@ -527,8 +538,9 @@ pub const Dump = struct {
             const is_serial = column.numbering.identity == null;
             const usual = try sequence.madeName(gpa, table.name, column.name, 0);
             const has_other_name = is_serial and !std.mem.eql(u8, usual, found.name);
-            const options =
-                if (is_serial) try self.optionsOf(&found.sequence) else &.{};
+            const usual_type = sequence.typeFor(.ofColumn(column));
+            const options: []const []const u8 =
+                if (is_serial) try self.optionsOf(&found.sequence, usual_type) else &.{};
             // The rows have advanced it.
             const is_moved = is_serial and restart == null and try self.hasRows(table);
             if (with != null or has_other_name or options.len > 0 or is_moved) {
@@ -983,9 +995,20 @@ fn writeType(out: *Writer, target: cast.Target) Writer.Error!void {
             const quote = if (tokenizer.isPlainName(name)) "" else "\"";
             try out.print("{s}{s}{s}", .{ quote, name, quote });
         },
+        .integer => try out.writeAll(integerName(modifier.precision)),
         .untyped => unreachable,
         else => |found| try writeUpper(out, @tagName(found)),
     }
+}
+
+/// The name of the type for whole numbers with so many bytes, where 0 stands for the most.
+pub fn integerName(bytes: u8) []const u8 {
+    return switch (bytes) {
+        0 => "BIGINT",
+        2 => "SMALLINT",
+        4 => "INTEGER",
+        else => unreachable,
+    };
 }
 
 /// A text as a statement has it, in quotes.
@@ -1231,7 +1254,7 @@ test "a dump makes foreign keys again" {
 
 test "a dump makes values of all types again" {
     try expectRoundTrip(
-        \\CREATE TABLE every (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN, d DATE, m TIME,
+        \\CREATE TABLE every (i BIGINT, r REAL, t TEXT, b BLOB, o BOOLEAN, d DATE, m TIME,
         \\  s TIMESTAMP, v INTERVAL, n NUMERIC, u UUID, j JSON, jb JSONB, tv TSVECTOR, tq TSQUERY);
         \\INSERT INTO every VALUES (-9223372036854775807 - 1, 1e300, 'it''s; -- "not" a comment
         \\second line', X'00FF27', TRUE, '2024-02-29', '23:59:59.123456', '1999-12-31 23:59:59.5',
@@ -1259,7 +1282,7 @@ test "a dump makes values of all types again" {
         \\  (CAST('2024-01-31 10:00+09' AS TIMESTAMPTZ)),
         \\  (CAST('1.50' AS NUMERIC)), (CAST('1 day' AS INTERVAL)),
         \\  (CAST('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' AS UUID)),
-        \\  (CAST(-9223372036854775808 AS INTEGER));
+        \\  (CAST(-9223372036854775808 AS BIGINT));
     );
 }
 
@@ -1280,11 +1303,11 @@ test "a dump makes the definitions of tables again" {
         \\CREATE INDEX two_b ON "Two words" USING HASH (b);
         \\CREATE TABLE only_generated (g INTEGER GENERATED ALWAYS AS (1) STORED);
         \\INSERT INTO only_generated DEFAULT VALUES;
-        \\CREATE TABLE numbers (n SERIAL, last SERIAL);
+        \\CREATE TABLE numbers (n SMALLSERIAL, last BIGSERIAL, i SERIAL);
         \\ALTER TABLE numbers ALTER COLUMN n DROP NOT NULL;
-        \\INSERT INTO numbers VALUES (7, 9223372036854775807);
+        \\INSERT INTO numbers VALUES (7, 9223372036854775807, 2147483647);
         \\DELETE FROM numbers WHERE n = 7;
-        \\INSERT INTO numbers VALUES (1, 9223372036854775807);
+        \\INSERT INTO numbers VALUES (1, 9223372036854775807, 2147483647);
     );
 }
 

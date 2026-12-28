@@ -206,7 +206,7 @@ test "values come as text or in binary" {
         \\.. (3, '', '1999-12-31', false, -12345.67)
         \\=> C INSERT 0 3 ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 name:25 d:1082 ok:16 n:1700 ; D 1|a|2024-02-29|t|1.50 ; D
+        \\=> T id:23 name:25 d:1082 ok:16 n:1700 ; D 1|a|2024-02-29|t|1.50 ; D
         \\.. 2|NULL|NULL|NULL|NULL ; D 3||1999-12-31|f|-12345.67 ; C SELECT 3 ; Z I
         \\P ~SELECT * FROM t ORDER BY id~
         \\D S
@@ -214,7 +214,7 @@ test "values come as text or in binary" {
         \\D P
         \\E
         \\S
-        \\=> 1 ; t ; T id:20 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:20 name:25 d:1082 ok:16
+        \\=> 1 ; t ; T id:23 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:23 name:25 d:1082 ok:16
         \\.. n:1700 ; D 1|a|2024-02-29|t|1.50 ; D 2|NULL|NULL|NULL|NULL ; D
         \\.. 3||1999-12-31|f|-12345.67 ; C SELECT 3 ; Z I
         \\P ~SELECT * FROM t WHERE id <> $1 ORDER BY id~20
@@ -223,15 +223,15 @@ test "values come as text or in binary" {
         \\D P
         \\E
         \\S
-        \\=> 1 ; t 20 ; T id:20 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:20:b name:25:b d:1082:b
-        \\.. ok:16:b n:1700:b ; D x0000000000000001|x61|x00002279|x01|x000200000000000200011388 ;
-        \\.. D x0000000000000003|x|xffffffff|x00|x0003000140000002000109291a2c ; C SELECT 2 ; Z I
+        \\=> 1 ; t 20 ; T id:23 name:25 d:1082 ok:16 n:1700 ; 2 ; T id:23:b name:25:b d:1082:b
+        \\.. ok:16:b n:1700:b ; D x00000001|x61|x00002279|x01|x000200000000000200011388 ;
+        \\.. D x00000003|x|xffffffff|x00|x0003000140000002000109291a2c ; C SELECT 2 ; Z I
         \\P ~SELECT id, d FROM t WHERE id = $1~
         \\B ~~~1~0,1
         \\D P
         \\E
         \\S
-        \\=> 1 ; 2 ; T id:20 d:1082:b ; D 1|x00002279 ; C SELECT 1 ; Z I
+        \\=> 1 ; 2 ; T id:23 d:1082:b ; D 1|x00002279 ; C SELECT 1 ; Z I
     );
 }
 
@@ -240,17 +240,17 @@ test "a column has a type also without rows" {
         \\Q CREATE TABLE t (id INTEGER, d DATE)
         \\=> C CREATE TABLE ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 d:1082 ; C SELECT 0 ; Z I
+        \\=> T id:23 d:1082 ; C SELECT 0 ; Z I
         \\Q SELECT id AS a, d, count(*) FROM t GROUP BY id, d
-        \\=> T a:20 d:1082 count:20 ; C SELECT 0 ; Z I
+        \\=> T a:23 d:1082 count:20 ; C SELECT 0 ; Z I
         \\Q INSERT INTO t VALUES (NULL, NULL), (1, '2024-01-01')
         \\=> C INSERT 0 2 ; Z I
         \\Q SELECT d, id FROM t ORDER BY id DESC
-        \\=> T d:1082 id:20 ; D NULL|NULL ; D 2024-01-01|1 ; C SELECT 2 ; Z I
+        \\=> T d:1082 id:23 ; D NULL|NULL ; D 2024-01-01|1 ; C SELECT 2 ; Z I
         \\Q SELECT NULL
         \\=> T ?column?:25 ; D NULL ; C SELECT 1 ; Z I
         \\Q SELECT 1 WHERE false
-        \\=> T ?column?:20 ; C SELECT 0 ; Z I
+        \\=> T ?column?:23 ; C SELECT 0 ; Z I
     );
 }
 
@@ -274,9 +274,9 @@ test "the statement gives the types of its parameters" {
         \\P g~DELETE FROM t WHERE id = $1 RETURNING name, d~
         \\D S g
         \\S
-        \\=> 1 ; t 20 25 1082 701 16 ; n ; 1 ; t 25 1082 20 701 ; n ; 1 ; t 20 20 1082 1082 16 20
-        \\.. 20 ; T id:20 ; 1 ; t 20 25 1082 25 ; T ?column?:20 coalesce:25 case:1082 ; 1 ; 1
-        \\.. ; t 21 25 ; T id:20 ; 1 ; t 20 ; T name:25 d:1082 ; Z I
+        \\=> 1 ; t 23 25 1082 701 16 ; n ; 1 ; t 25 1082 23 701 ; n ; 1 ; t 23 23 1082 1082 16 20
+        \\.. 20 ; T id:23 ; 1 ; t 23 25 1082 25 ; T ?column?:23 coalesce:25 case:1082 ; 1 ; 1
+        \\.. ; t 21 25 ; T id:23 ; 1 ; t 23 ; T name:25 d:1082 ; Z I
     );
 }
 
@@ -299,7 +299,7 @@ test "text is not taken for a number or for NULL" {
         \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ;
         \\.. C INSERT 0 1 ; Z I
         \\Q SELECT id, name, name IS NULL FROM t ORDER BY id
-        \\=> T id:20 name:25 ?column?:16 ; D 1|007|f ; D 2|null|f ; D 3|NULL|t ; D 4||f ; D
+        \\=> T id:23 name:25 ?column?:16 ; D 1|007|f ; D 2|null|f ; D 3|NULL|t ; D 4||f ; D
         \\.. 5|true|f ; C SELECT 5 ; Z I
     );
 }
@@ -309,7 +309,7 @@ test "an error has the place of the mistake in the text of the client" {
         \\Q SELECT nme
         \\=> E 42703 at 8 ; Z I
         \\Q SELECT 1; SELECT nme
-        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; E 42703 at 18 ; Z I
+        \\=> T ?column?:23 ; D 1 ; C SELECT 1 ; E 42703 at 18 ; Z I
         \\Q SELECT '한글', nme
         \\=> E 42703 at 14 ; Z I
         \\Q SELECT 1 FORM t
@@ -357,7 +357,7 @@ test "nothing runs after an error until Sync" {
         \\S
         \\=> E 34000 ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z I
+        \\=> T id:23 ; D 1 ; C SELECT 1 ; Z I
     );
 }
 
@@ -377,7 +377,7 @@ test "statements up to Sync are one transaction" {
         \\S
         \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; 2 ; E 23505 ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\P ~INSERT INTO t VALUES ($1)~
         \\B ~~~1~
         \\E
@@ -386,7 +386,7 @@ test "statements up to Sync are one transaction" {
         \\S
         \\=> 1 ; 2 ; C INSERT 0 1 ; 2 ; C INSERT 0 1 ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\=> T id:23 ; D 1 ; D 2 ; C SELECT 2 ; Z I
         \\P ~INSERT INTO t VALUES ($1)~
         \\B ~~~3~
         \\E
@@ -398,7 +398,7 @@ test "statements up to Sync are one transaction" {
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\=> T id:23 ; D 1 ; D 2 ; C SELECT 2 ; Z I
         \\Q BEGIN
         \\=> C BEGIN ; Z T
         \\P ~INSERT INTO t VALUES ($1)~
@@ -465,9 +465,9 @@ test "tags tell how many rows a statement changed" {
         \\Q UPDATE t SET x = 0 WHERE id > 9
         \\=> C UPDATE 0 ; Z I
         \\Q DELETE FROM t WHERE id = 1 RETURNING id, x
-        \\=> T id:20 x:20 ; D 1|1 ; C DELETE 1 ; Z I
+        \\=> T id:23 x:23 ; D 1|1 ; C DELETE 1 ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 x:20 ; D 2|2 ; D 3|0 ; D 4|0 ; C SELECT 3 ; Z I
+        \\=> T id:23 x:23 ; D 2|2 ; D 3|0 ; D 4|0 ; C SELECT 3 ; Z I
         \\Q MERGE INTO t USING (VALUES (2), (9)) AS s (id) ON t.id = s.id WHEN MATCHED THEN
         \\.. DELETE WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
         \\=> C MERGE 2 ; Z I
@@ -486,9 +486,9 @@ test "tags tell how many rows a statement changed" {
         \\Q ROLLBACK
         \\=> N 25P01 ; C ROLLBACK ; Z I
         \\Q SELECT 1; SELECT 'x' AS b
-        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; T b:25 ; D x ; C SELECT 1 ; Z I
+        \\=> T ?column?:23 ; D 1 ; C SELECT 1 ; T b:25 ; D x ; C SELECT 1 ; Z I
         \\Q SELECT 1; SELECT 1 / 0; SELECT 2
-        \\=> T ?column?:20 ; D 1 ; C SELECT 1 ; E 22012 ; Z I
+        \\=> T ?column?:23 ; D 1 ; C SELECT 1 ; E 22012 ; Z I
         \\Q
         \\=> I ; Z I
         \\P ~~
@@ -507,13 +507,13 @@ test "the statement behind WITH has the tag" {
         \\Q WITH q (a) AS (VALUES (1), (2)) INSERT INTO t SELECT a, a FROM q
         \\=> C INSERT 0 2 ; Z I
         \\Q WITH q AS (SELECT 2 AS a) UPDATE t SET x = 0 FROM q WHERE id >= a RETURNING id
-        \\=> T id:20 ; D 2 ; C UPDATE 1 ; Z I
+        \\=> T id:23 ; D 2 ; C UPDATE 1 ; Z I
         \\Q WITH q AS (INSERT INTO t VALUES (3, 3), (4, 4) RETURNING id) SELECT max(id) FROM q
-        \\=> T max:20 ; D 4 ; C SELECT 1 ; Z I
+        \\=> T max:23 ; D 4 ; C SELECT 1 ; Z I
         \\Q WITH q AS (DELETE FROM t WHERE id = 4 RETURNING *) SELECT 1 FROM t LIMIT 0 FOR UPDATE
-        \\=> T ?column?:20 ; C SELECT 0 ; Z I
+        \\=> T ?column?:23 ; C SELECT 0 ; Z I
         \\Q WITH q AS (SELECT 3 AS a) (SELECT a FROM q) FOR UPDATE
-        \\=> T a:20 ; D 3 ; C SELECT 1 ; Z I
+        \\=> T a:23 ; D 3 ; C SELECT 1 ; Z I
         \\Q WITH q AS (SELECT 3 AS a) MERGE INTO t USING q ON a = id WHEN MATCHED THEN DELETE
         \\=> C MERGE 1 ; Z I
         \\P ~WITH q AS (DELETE FROM t WHERE id = $1 RETURNING x) DELETE FROM t USING q RETURNING 1~
@@ -521,11 +521,11 @@ test "the statement behind WITH has the tag" {
         \\D P
         \\E
         \\S
-        \\=> 1 ; 2 ; T ?column?:20 ; D 1 ; C DELETE 1 ; Z I
+        \\=> 1 ; 2 ; T ?column?:23 ; D 1 ; C DELETE 1 ; Z I
         \\Q VALUES (1), (2)
-        \\=> T column1:20 ; D 1 ; D 2 ; C SELECT 2 ; Z I
+        \\=> T column1:23 ; D 1 ; D 2 ; C SELECT 2 ; Z I
         \\Q TABLE t
-        \\=> T id:20 x:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 x:23 ; C SELECT 0 ; Z I
     );
 }
 
@@ -560,7 +560,7 @@ test "names of statements and portals" {
         \\D P
         \\E
         \\S
-        \\=> 1 ; 2 ; T x:20 ; D 3 ; C SELECT 1 ; Z I
+        \\=> 1 ; 2 ; T x:23 ; D 3 ; C SELECT 1 ; Z I
         \\Q DEALLOCATE nothing
         \\=> E 26000 ; Z I
         \\Q DEALLOCATE PREPARE ALL
@@ -604,7 +604,7 @@ test "a portal changes rows only once" {
         \\S
         \\=> 1 ; 2 ; C INSERT 0 1 ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z I
+        \\=> T id:23 ; D 1 ; C SELECT 1 ; Z I
         \\P ~INSERT INTO t VALUES ($1)~
         \\B p~~~2~
         \\E p
@@ -619,7 +619,7 @@ test "a portal changes rows only once" {
         \\S
         \\=> 1 ; 2 ; D 3 ; s ; D 4 ; C INSERT 0 1 ; C INSERT 0 0 ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 ; D 1 ; D 3 ; D 4 ; C SELECT 3 ; Z I
+        \\=> T id:23 ; D 1 ; D 3 ; D 4 ; C SELECT 3 ; Z I
         \\P ~SELECT 'a'~
         \\B p~~~~
         \\E p~1
@@ -644,11 +644,11 @@ test "a transaction that the client begins outlives Sync" {
         \\S
         \\=> 1 ; 2 ; C BEGIN ; 1 ; 2 ; C INSERT 0 1 ; Z T
         \\Q SELECT * FROM t
-        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z T
+        \\=> T id:23 ; D 1 ; C SELECT 1 ; Z T
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\P ~INSERT INTO t VALUES (2)~
         \\B ~~~~
         \\E
@@ -660,7 +660,7 @@ test "a transaction that the client begins outlives Sync" {
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\E
         \\S
         \\=> E 34000 ; Z I
@@ -694,7 +694,7 @@ test "a statement that fails ends what its transaction can do" {
         \\Q COMMIT
         \\=> C ROLLBACK ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\Q BEGIN
         \\=> C BEGIN ; Z T
         \\Q SELECT 1 / 0
@@ -743,13 +743,13 @@ test "a savepoint is a way back after an error" {
         \\Q ROLLBACK TO SAVEPOINT a
         \\=> C ROLLBACK ; Z T
         \\Q SELECT * FROM t
-        \\=> T id:20 ; D 1 ; C SELECT 1 ; Z T
+        \\=> T id:23 ; D 1 ; C SELECT 1 ; Z T
         \\Q INSERT INTO t VALUES (3)
         \\=> C INSERT 0 1 ; Z T
         \\Q COMMIT
         \\=> C COMMIT ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 ; D 1 ; D 3 ; C SELECT 2 ; Z I
+        \\=> T id:23 ; D 1 ; D 3 ; C SELECT 2 ; Z I
     );
 }
 
@@ -786,13 +786,13 @@ test "an error in the extended protocol ends a transaction too" {
         \\=> E 25P02 ; Z E
         \\D S i
         \\S
-        \\=> t 20 ; n ; Z E
+        \\=> t 23 ; n ; Z E
         \\B ~c~~~
         \\E
         \\S
         \\=> 2 ; C ROLLBACK ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\Q BEGIN
         \\=> C BEGIN ; Z T
         \\B ~unknown~~~
@@ -804,7 +804,7 @@ test "an error in the extended protocol ends a transaction too" {
         \\S
         \\=> 1 ; 2 ; C ROLLBACK ; Z I
         \\Q SELECT * FROM t
-        \\=> T id:20 ; C SELECT 0 ; Z I
+        \\=> T id:23 ; C SELECT 0 ; Z I
         \\Q BEGIN
         \\=> C BEGIN ; Z T
         \\B ~i~~7~
@@ -826,7 +826,7 @@ test "an error in the extended protocol ends a transaction too" {
         \\S
         \\=> 1 ; 2 ; C ROLLBACK ; 2 ; C INSERT 0 1 ; 2 ; C COMMIT ; Z I
         \\Q SELECT * FROM t ORDER BY id
-        \\=> T id:20 ; D 7 ; D 8 ; C SELECT 2 ; Z I
+        \\=> T id:23 ; D 7 ; D 8 ; C SELECT 2 ; Z I
     );
 }
 
@@ -890,16 +890,16 @@ test "a transaction can only read, and says so before its first query" {
         \\=> C ROLLBACK ; Z I
         \\Q BEGIN; SET TRANSACTION READ ONLY, ISOLATION LEVEL REPEATABLE READ; SELECT id FROM t;
         \\.. SHOW transaction_isolation; DELETE FROM t
-        \\=> C BEGIN ; C SET ; T id:20 ; D 1 ; C SELECT 1 ; T transaction_isolation:25 ; D
+        \\=> C BEGIN ; C SET ; T id:23 ; D 1 ; C SELECT 1 ; T transaction_isolation:25 ; D
         \\.. repeatable read ; C SHOW ; E 25006 ; Z E
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\Q BEGIN; SELECT id FROM t; SET TRANSACTION READ ONLY; SET TRANSACTION READ WRITE
-        \\=> C BEGIN ; T id:20 ; D 1 ; C SELECT 1 ; C SET ; E 25001 ; Z E
+        \\=> C BEGIN ; T id:23 ; D 1 ; C SELECT 1 ; C SET ; E 25001 ; Z E
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\Q BEGIN; SELECT id FROM t; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
-        \\=> C BEGIN ; T id:20 ; D 1 ; C SELECT 1 ; E 25001 ; Z E
+        \\=> C BEGIN ; T id:23 ; D 1 ; C SELECT 1 ; E 25001 ; Z E
         \\Q ROLLBACK
         \\=> C ROLLBACK ; Z I
         \\P ~BEGIN~
@@ -1056,7 +1056,7 @@ test "a parameter has the type of its argument" {
         \\B ~~~abc,2,2024,2,29,banana,an~
         \\E 
         \\S
-        \\=> 1 ; t 25 20 20 20 20 25 25 ; T left:25 make_date:1082 regexp_count:20 ; 2 ; D
+        \\=> 1 ; t 25 23 23 23 23 25 25 ; T left:25 make_date:1082 regexp_count:23 ; 2 ; D
         \\.. ab|2024-02-29|2 ; C SELECT 1 ; Z I
     );
 }
@@ -1070,7 +1070,7 @@ test "a client gets the values of an enum as texts, and sends them so" {
         \\B ~~~1,ok,{sad}~
         \\E 
         \\S
-        \\=> 1 ; t 20 25 1009 ; n ; 2 ; C INSERT 0 1 ; Z I
+        \\=> 1 ; t 23 25 1009 ; n ; 2 ; C INSERT 0 1 ; Z I
         \\P ~SELECT m, a FROM t WHERE m = $1 OR $2 = ANY (a)~
         \\D S 
         \\B ~~~ok,ok~1

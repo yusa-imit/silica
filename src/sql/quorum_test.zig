@@ -131,6 +131,9 @@ const Pair = struct {
     }
 };
 
+/// The sum of a BIGINT is a NUMERIC.
+const sum_of_n = "SELECT CAST(sum(n) AS BIGINT) FROM t";
+
 test "servers that lead in turn change the same rows" {
     var pair: Pair = undefined;
     try pair.open();
@@ -149,7 +152,7 @@ test "servers that lead in turn change the same rows" {
             expected += 5;
         }
         for (0..2) |index| {
-            try std.testing.expectEqual(expected, try pair.number(index, "SELECT sum(n) FROM t"));
+            try std.testing.expectEqual(expected, try pair.number(index, sum_of_n));
         }
         pair.turn();
     }

@@ -162,7 +162,7 @@ test "a function runs its query with the arguments" {
             "count(*) FROM n WHERE n.id = id'",
         "CREATE FUNCTION summed(k INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT " ++
             "sum(id * $1 + k) FROM n'",
-        "CREATE FUNCTION fact(k INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT CASE " ++
+        "CREATE FUNCTION fact(k INTEGER) RETURNS BIGINT LANGUAGE sql AS 'SELECT CASE " ++
             "WHEN k <= 1 THEN 1 ELSE k * fact(k - 1) END'",
     });
     defer session.deinit();

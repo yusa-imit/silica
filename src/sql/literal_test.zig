@@ -241,10 +241,10 @@ test "the names of results without an alias" {
     var session = try Session.init(&.{"CREATE TABLE t (id INTEGER, a TEXT, tags TEXT[])"});
     defer session.deinit();
     const cases = [_][2][]const u8{
-        .{ "id::text, count(*)::integer, count(*) + 1, '1'::integer", "id count ?column? int8" },
+        .{ "id::text, count(*)::integer, count(*) + 1, '1'::integer", "id count ?column? int4" },
         .{ "'x'::varchar(3), (a), (a)::numeric, tags[1]::date", "varchar a a tags" },
         .{ "CASE WHEN true THEN 1 END, CASE WHEN true THEN 1 ELSE id END", "case id" },
-        .{ "(CASE WHEN true THEN 1 END)::text, ARRAY[1]::text[], '{1}'::int[]", "text array int8" },
+        .{ "(CASE WHEN true THEN 1 END)::text, ARRAY[1]::text[], '{1}'::int[]", "text array int4" },
         .{ "ROW(1, 2), EXISTS (SELECT 1), NOT EXISTS (SELECT 1)", "row exists ?column?" },
         .{ "(SELECT 1), (SELECT 1 AS one)::text, (SELECT max(id) FROM t)", "?column? one max" },
         .{ "(SELECT 1::bool), coalesce(a, 'x'), DATE '2024-01-01'", "bool coalesce date" },

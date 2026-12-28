@@ -54,7 +54,7 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
     try writeCount(out, table.columns.len);
     for (table.columns) |*column| {
         try writeText(out, column.name);
-        try out.writeByte(@backingInt(column.column_type));
+        try out.writeByte(typeByte(column));
         try out.writeByte(@bitCast(column.flags));
     }
     try writeCount(out, table.constraints.len);
@@ -84,6 +84,20 @@ fn writeTable(out: *Writer, table: *const TableInfo) Writer.Error!void {
     try writeCount(out, table.constraints.len);
     for (table.constraints) |constraint| try writeText(out, constraint.name);
     for (table.constraints) |constraint| try out.writeByte(@bitCast(constraint.flags));
+}
+
+/// The bytes for the types that are a `ColumnType` and something more. The others are the number of
+/// their `ColumnType`.
+const TypeByte = enum(u8) { integer = 0x13, smallint = 0x14 };
+
+fn typeByte(column: *const ColumnInfo) u8 {
+    if (column.column_type == .integer) switch (column.modifier.precision) {
+        0 => {}, // As all of them were until Silica 2.0.
+        2 => return @backingInt(TypeByte.smallint),
+        4 => return @backingInt(TypeByte.integer),
+        else => unreachable,
+    };
+    return @backingInt(column.column_type);
 }
 
 fn writeIndex(out: *Writer, index: *const IndexInfo) Writer.Error!void {
@@ -194,7 +208,7 @@ const Record = struct {
                 .flags = .{},
             };
             errdefer self.gpa.free(column.name);
-            column.column_type = try self.takeEnum(ColumnType);
+            try self.takeType(column);
             column.flags = @bitCast(try self.in.takeByte());
         }
         for (0..try self.count()) |_| {
@@ -324,6 +338,20 @@ const Record = struct {
 
     fn count(self: *Record) Error!u16 {
         return self.in.takeInt(u16, .little);
+    }
+
+    fn takeType(self: *Record, column: *ColumnInfo) Error!void {
+        const byte = try self.in.takeByte();
+        if (std.enums.fromInt(TypeByte, byte)) |found| {
+            column.column_type = .integer;
+            column.modifier.precision = switch (found) {
+                .integer => 4,
+                .smallint => 2,
+            };
+        } else {
+            column.column_type = std.enums.fromInt(ColumnType, byte) orelse
+                return error.InvalidSchemaData;
+        }
     }
 
     fn takeEnum(self: *Record, comptime Enum: type) Error!Enum {

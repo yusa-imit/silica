@@ -125,7 +125,7 @@ pub const ColumnType = enum(u8) {
 pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
     const t = dt orelse return .untyped;
     return switch (t) {
-        .type_integer, .type_int => .integer,
+        .type_bigint, .type_old_int, .type_integer, .type_smallint => .integer,
         .type_real => .real,
         .type_text, .type_varchar => .text,
         .type_blob => .blob,
@@ -137,7 +137,7 @@ pub fn columnTypeFromAst(dt: ?ast.DataType) ColumnType {
         .type_interval => .interval,
         .type_numeric, .type_decimal => .numeric,
         .type_uuid => .uuid,
-        .type_serial, .type_bigserial => .integer,
+        .type_smallserial, .type_serial, .type_bigserial => .integer,
         .type_array => .array,
         .type_json => .json,
         .type_jsonb => .jsonb,
@@ -168,6 +168,7 @@ pub const ConstraintFlags = packed struct(u8) {
 pub const TypeModifier = struct {
     element: ColumnType = .untyped,
     length: u32 = 0,
+    /// For an INTEGER, how many bytes it has: 2, 4, or 0 for the 8 of a BIGINT.
     precision: u8 = 0,
     scale: u8 = 0,
     /// The type of an enum, or of the elements of an array of them. The catalog that gave it owns
@@ -177,14 +178,24 @@ pub const TypeModifier = struct {
     /// The name of the enumeration stands behind them.
     const size = 7;
 
-    pub fn fromAst(modifier: ast.TypeModifier) TypeModifier {
+    pub fn fromAst(data_type: ?ast.DataType, modifier: ast.TypeModifier) TypeModifier {
         return .{
             .element = columnTypeFromAst(modifier.element),
             .length = modifier.length,
-            .precision = modifier.precision,
+            .precision = switch (modifier.element orelse data_type orelse .type_array) {
+                .type_integer, .type_serial => 4,
+                .type_smallint, .type_smallserial => 2,
+                else => modifier.precision,
+            },
             .scale = modifier.scale,
             .enumeration = modifier.enumeration,
         };
+    }
+
+    /// Whether the catalog has to keep the modifier of a column. The record of the table has the
+    /// bytes of an INTEGER.
+    pub fn needsEntry(modifier: TypeModifier, column_type: ColumnType) bool {
+        return column_type != .integer and !std.meta.eql(modifier, .{});
     }
 
     fn toBytes(modifier: TypeModifier) [size]u8 {
@@ -248,7 +259,7 @@ pub const ColumnInfo = struct {
         var flags = constraintFlagsFromAst(definition.constraints);
         var column_numbering: Numbering = .{};
         const is_serial = if (definition.data_type) |data_type| switch (data_type) {
-            .type_serial, .type_bigserial => true,
+            .type_smallserial, .type_serial, .type_bigserial => true,
             else => false,
         } else false;
         if (is_serial) {
@@ -261,11 +272,12 @@ pub const ColumnInfo = struct {
             column_numbering = .{ .identity = identity.kind };
         }
         flags.is_generated = definition.generated_expr_sql != null;
-        const modifier: TypeModifier = .fromAst(definition.modifier);
-        flags.has_modifier = !std.meta.eql(modifier, .{});
+        const column_type = columnTypeFromAst(definition.data_type);
+        const modifier: TypeModifier = .fromAst(definition.data_type, definition.modifier);
+        flags.has_modifier = modifier.needsEntry(column_type);
         var column: ColumnInfo = .{
             .name = definition.name,
-            .column_type = columnTypeFromAst(definition.data_type),
+            .column_type = column_type,
             .flags = flags,
             .modifier = modifier,
             .generated_expr = definition.generated_expr_sql orelse "",
@@ -3578,7 +3590,7 @@ pub const Catalog = struct {
 
 test "ColumnType from AST DataType" {
     try std.testing.expectEqual(ColumnType.integer, columnTypeFromAst(.type_integer));
-    try std.testing.expectEqual(ColumnType.integer, columnTypeFromAst(.type_int));
+    try std.testing.expectEqual(ColumnType.integer, columnTypeFromAst(.type_old_int));
     try std.testing.expectEqual(ColumnType.real, columnTypeFromAst(.type_real));
     try std.testing.expectEqual(ColumnType.text, columnTypeFromAst(.type_text));
     try std.testing.expectEqual(ColumnType.text, columnTypeFromAst(.type_varchar));

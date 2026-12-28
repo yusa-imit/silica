@@ -222,6 +222,8 @@ fn indexLookupValue(column: *const catalog_mod.ColumnInfo, constant: Value) ?Val
         .untyped => return constant,
         .text => return if (constant == .text) constant else null,
         .@"enum" => return if (constant == .@"enum") constant else null,
+        // A number that is too large for the column is in no row, and so not in the index either.
+        .integer => if (constant == .integer) return constant,
         // These need memory for their value.
         .json, .jsonb, .blob, .array, .tsvector, .tsquery => return null,
         else => {},
@@ -1455,7 +1457,7 @@ pub const Database = struct {
 
         /// See `Database.prepare`.
         pub fn prepare(self: Exclusive, allocator: Allocator, sql: []const u8) !PreparedStatement {
-            return self.db.prepareUnlocked(allocator, sql);
+            return self.db.prepareUnlocked(allocator, sql, &.{});
         }
 
         /// See `PreparedStatement.execute`.
@@ -1500,9 +1502,20 @@ pub const Database = struct {
     /// Returns a PreparedStatement that can be executed multiple times with
     /// different bound parameter values, avoiding expensive parse/analyze steps.
     pub fn prepare(self: *Database, allocator: Allocator, sql: []const u8) !PreparedStatement {
+        return self.prepareFor(allocator, sql, &.{});
+    }
+
+    /// As `prepare`, for parameters of these types. `untyped` stands for one that is not known, and
+    /// so does the end of the list.
+    pub fn prepareFor(
+        self: *Database,
+        allocator: Allocator,
+        sql: []const u8,
+        types: []const cast.Target,
+    ) !PreparedStatement {
         self.exec_mutex.lockUncancelable(self.io);
         defer self.exec_mutex.unlock(self.io);
-        return self.prepareUnlocked(allocator, sql);
+        return self.prepareUnlocked(allocator, sql, types);
     }
 
     /// Unlocked implementation of prepare, for callers that hold exec_mutex.
@@ -1510,6 +1523,7 @@ pub const Database = struct {
         self: *Database,
         allocator: Allocator,
         sql: []const u8,
+        types: []const cast.Target,
     ) EngineError!PreparedStatement {
         var scope = self.enter(sql);
         defer self.leave(&scope);
@@ -1525,7 +1539,7 @@ pub const Database = struct {
         try self.restoreNames(&parser);
         const stmt = try self.parseText(&parser);
         const param_count = countParameters(&stmt);
-        const plan = try self.planOf(arena, stmt);
+        const plan = try self.planOf(arena, stmt, types);
 
         const text: ?[]const u8 = switch (plan.plan_type) {
             .select_query, .insert, .update, .delete, .merge => null,
@@ -2553,7 +2567,7 @@ pub const Database = struct {
         // The query sees what the statements before it in the transaction have done.
         try self.advanceStatement();
         const gpa = arena.allocator();
-        const typed = try self.withSharedTypes(arena, query, try self.hasEnums());
+        const typed = try self.withSharedTypes(arena, query, try self.hasEnums(), &.{});
         const found = try self.readSelect(arena, &typed.select, &.{});
         const rows = try gpa.alloc(ChangedRow, found.rows.len);
         for (rows, found.rows) |*row, from| {
@@ -3089,7 +3103,8 @@ pub const Database = struct {
 
         var plnr = Planner.init(&view_arena, self.schemaProvider());
         const has_enums = try self.hasEnums();
-        const typed = try self.withSharedTypes(&view_arena, .{ .select = view_select }, has_enums);
+        const query: ast_mod.Stmt = .{ .select = view_select };
+        const typed = try self.withSharedTypes(&view_arena, query, has_enums, &.{});
         const view_plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
         var opt = Optimizer.init(&view_arena);
         const optimized = opt.optimize(view_plan) catch return EngineError.PlanError;
@@ -6088,7 +6103,7 @@ pub const Database = struct {
         arena: *AstArena,
         stmt: ast_mod.Stmt,
     ) EngineError!ast_mod.Stmt {
-        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt));
+        return self.withSharedTypes(arena, stmt, try self.checkedStatement(stmt), &.{});
     }
 
     /// Fails with the first mistake that the analyzer has found.
@@ -6754,7 +6769,7 @@ pub const Database = struct {
                 const has_enums = try self.checkedStatement(ex.stmt.*);
 
                 var plnr = Planner.init(arena.?, provider);
-                const typed = try self.withSharedTypes(arena.?, ex.stmt.*, has_enums);
+                const typed = try self.withSharedTypes(arena.?, ex.stmt.*, has_enums, &.{});
                 const plan = plnr.plan(typed) catch |err| return self.planError(&plnr, err);
 
                 var opt = Optimizer.initWithCatalog(arena.?, &self.catalog);
@@ -6856,7 +6871,7 @@ pub const Database = struct {
             else => {},
         }
 
-        const plan = try self.planOf(arena.?, stmt);
+        const plan = try self.planOf(arena.?, stmt, &.{});
         if (plan.changes_sequences and scope.access != .write) {
             scope.has_to_write = true;
             return EngineError.ReadOnlyTransaction;
@@ -6890,11 +6905,16 @@ pub const Database = struct {
     }
 
     /// The plan of a query, or of a statement that changes rows. `arena` owns it.
-    fn planOf(self: *Database, arena: *AstArena, stmt: ast_mod.Stmt) EngineError!LogicalPlan {
+    fn planOf(
+        self: *Database,
+        arena: *AstArena,
+        stmt: ast_mod.Stmt,
+        parameters: []const cast.Target,
+    ) EngineError!LogicalPlan {
         self.catalog.changes_sequences = false;
         const has_enums = try self.checkedStatement(stmt);
         var planner = Planner.init(arena, self.schemaProvider());
-        const typed = try self.withSharedTypes(arena, stmt, has_enums);
+        const typed = try self.withSharedTypes(arena, stmt, has_enums, parameters);
         const plan = planner.plan(typed) catch |err| return self.planError(&planner, err);
         var optimizer = Optimizer.initWithCatalog(arena, &self.catalog);
         var best = optimizer.optimize(plan) catch return EngineError.PlanError;
@@ -6909,8 +6929,16 @@ pub const Database = struct {
         stmt: ast_mod.Stmt,
         /// Whether a table of the statement can have values of an enum.
         has_enums: bool,
+        parameters: []const cast.Target,
     ) EngineError!ast_mod.Stmt {
-        return typing.shareTypes(arena, self.typeSource(), stmt, &.{}, has_enums) catch |err|
+        const own = try arena.allocator().dupe(cast.Target, parameters);
+        for (own) |*parameter| switch (parameter.column_type) {
+            .integer, .real, .numeric => {},
+            // What the client sends as a text becomes what it stands beside, such as a label.
+            else => parameter.* = .{ .column_type = .untyped },
+        };
+        const known: typing.Known = .{ .parameters = own };
+        return typing.shareTypes(arena, self.typeSource(), stmt, known, has_enums) catch |err|
             return self.typingError(err);
     }
 
@@ -6948,7 +6976,8 @@ pub const Database = struct {
         const stmt: ast_mod.Stmt = .{ .select = body.* };
         const source = self.typeSource();
         const has_enums = try self.hasEnums();
-        const typed = typing.shareTypes(arena, source, stmt, columns, has_enums) catch |err|
+        const known: typing.Known = .{ .outer = columns };
+        const typed = typing.shareTypes(arena, source, stmt, known, has_enums) catch |err|
             return self.typingError(err);
         return typed.select;
     }
@@ -7001,7 +7030,7 @@ pub const Database = struct {
 
         const arena = try self.allocator.create(AstArena);
         arena.* = .init(self.allocator);
-        const plan = self.planOf(arena, stmt) catch |err| {
+        const plan = self.planOf(arena, stmt, &.{}) catch |err| {
             arena.deinit();
             self.allocator.destroy(arena);
             return err;
