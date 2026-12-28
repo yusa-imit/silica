@@ -793,6 +793,34 @@ A subquery that reads no column of the query around it runs once, as in PostgreS
 `nextval()`. One that reads a column, such as `users.id` above, runs for each row, so an index on what it compares
 with that column makes it much faster.
 
+### Whole Rows
+
+The name of a table, or its alias, is a value too: its row, with all columns. `u.*` is the same inside a function and
+beside an operator.
+
+```sql
+-- Each user with its posts as JSON
+SELECT u.id, json_agg(p ORDER BY p.id) FILTER (WHERE p.id IS NOT NULL) AS posts
+FROM users u LEFT JOIN posts p ON p.user_id = u.id
+GROUP BY u.id;
+
+-- A row as an object, with one key more
+SELECT to_jsonb(u) || '{"kind": "user"}' FROM users u;
+
+-- How many users have a post
+SELECT count(p) FROM users u LEFT JOIN posts p ON p.user_id = u.id;
+
+SELECT u FROM users u;                                   -- (1,ann)
+SELECT * FROM users u WHERE u IS NOT NULL;               -- no column of it is NULL
+SELECT DISTINCT u FROM users u;
+```
+
+- A column with that name comes first: in a table `tag` with a column `tag`, the name is the column.
+- Where an outer join finds no row, the whole row is NULL, so `count(p)` leaves it out and `json_agg(p)` has a `null`
+  for it. Without the FILTER above, a user without posts has `[null]`.
+- `ROW(u.*, 1)` and `VALUES (u.*)` take the columns one by one.
+- CHECK, generated columns and indexes take columns only, and not the row as a whole.
+
 ### Common Table Expressions (CTEs)
 
 ```text
@@ -1778,7 +1806,8 @@ The functions whose name begins with `jsonb_` give a JSONB, those with `json_` a
 | `json_build_object(key, value, ...)` | An object | `jsonb_build_object('a', 1)` → `{"a": 1}` |
 | `json_build_array(value, ...)` | An array | `json_build_array(1, 'x')` → `[1, "x"]` |
 | `json_object(texts)`, `json_object(keys, values)` | An object of strings | `jsonb_object('{a,1}')` → `{"a": "1"}` |
-| `row_to_json(table)` | A row as an object | `SELECT row_to_json(t) FROM t` |
+| `row_to_json(row)` | A row as an object, as `to_json(row)` | `SELECT row_to_json(t) FROM t` |
+| `array_to_json(array)` | An array, as `to_json(array)` | `array_to_json(ARRAY[1,2])` → `[1,2]` |
 | `json_typeof(json)` | `object`, `array`, `string`, `number`, `boolean` or `null` | `jsonb_typeof('[1]')` → `array` |
 | `json_array_length(json)` | How many elements | `jsonb_array_length('[1,2]')` → `2` |
 | `json_extract_path(json, key, ...)`, `json_extract_path_text` | As `#>` and `#>>` | `jsonb_extract_path('{"a":[5]}', 'a', '0')` → `5` |

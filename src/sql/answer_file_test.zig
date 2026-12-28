@@ -123,3 +123,11 @@ test "the context of an error has the place in each function" {
 test "functions and triggers of the reference" {
     try expectAnswers("routine");
 }
+
+test "the name of a table is a row of it" {
+    try expectAnswers("whole_row");
+}
+
+test "rows of tables in all places" {
+    try expectAnswers("whole_row_places");
+}

@@ -183,6 +183,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OLD.* IS DISTINCT FROM NEW.*`, `to_jsonb(NEW)` and `ROW(NEW.*)` in triggers, and `pg_trigger_depth()`.
 - **Rows are values of their own**: `ROW(1, 'a')` is `(1,a)`, can be compared, sorted and made to JSON, and
   `(r).name` reads a part of one.
+- **The whole row of a table as a value**: `SELECT u FROM users u`, `json_agg(p)`, `to_jsonb(u)`, `count(p)`,
+  `u.*` in a function, and `u IS NOT NULL`. The row of a table that an outer join finds nothing in is NULL.
+  Only `row_to_json(u)` worked.
+- `array_to_json(array)`.
 
 ### Fixed
 - **COPY from a file ran an INSERT for each row.** It fired the statement triggers for each of them, refused a row

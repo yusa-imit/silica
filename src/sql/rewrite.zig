@@ -20,7 +20,7 @@ fn isOwnType(comptime T: type) bool {
 /// queries inside expressions belong to it. With `setOperation`, it gets the set operations too,
 /// after the queries inside them. With `resultColumns`, it can give the whole list behind SELECT
 /// or RETURNING, or null to be asked about the expressions, and with `rowOfValues` each row behind
-/// VALUES.
+/// VALUES. With `tableRef`, it has the last word on each table in FROM.
 pub fn map(
     arena: Allocator,
     mapper: anytype,
@@ -38,6 +38,9 @@ pub fn map(
                 const is_set = pointer.child == ast.SetOperation;
                 if (is_set and @hasDecl(@TypeOf(mapper.*), "setOperation")) {
                     try mapper.setOperation(value, copy);
+                }
+                if (T == *const ast.TableRef and @hasDecl(@TypeOf(mapper.*), "tableRef")) {
+                    return mapper.tableRef(value, copy);
                 }
                 return copy;
             }

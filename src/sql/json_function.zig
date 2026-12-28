@@ -18,10 +18,14 @@ pub const Error = function.Error;
 const Node = json.Node;
 const executor = @import("executor.zig");
 const Record = @import("record.zig").Record;
-const Row = executor.Row;
 const Value = executor.Value;
 
 pub const functions = [_]Entry{
+    .{ "array_to_json", .{
+        .arguments = &.{ .array, .boolean },
+        .required = 1,
+        .call = Built(oneArray, .json).call,
+    } },
     .{ "json_array_length", .{ .arguments = &.{.json}, .required = 1, .call = arrayLength } },
     .{ "json_build_array", builder(buildArray, .json) },
     .{ "json_build_object", builder(buildObject, .json) },
@@ -64,6 +68,8 @@ pub const functions = [_]Entry{
     .{ "jsonb_set", inserter(setPath) },
     .{ "jsonb_strip_nulls", .{ .arguments = &.{.jsonb}, .required = 1, .call = stripNulls } },
     .{ "jsonb_typeof", .{ .arguments = &.{.jsonb}, .required = 1, .call = typeName } },
+    .{ "row_to_json", rowMaker(.json) },
+    .{ "row_to_jsonb", rowMaker(.jsonb) },
     .{ "to_json", .{
         .arguments = &.{.any},
         .required = 1,
@@ -77,6 +83,14 @@ pub const functions = [_]Entry{
 };
 
 const Kind = enum { json, jsonb };
+
+fn rowMaker(comptime kind: Kind) function.Function {
+    return .{
+        .arguments = &.{ .any, .boolean },
+        .required = 1,
+        .call = Built(oneRow, kind).call,
+    };
+}
 
 fn builder(comptime write: WriteFn, comptime kind: Kind) function.Function {
     return .{
@@ -195,29 +209,6 @@ pub fn writeRecord(
     try writer.writeByte('}');
 }
 
-/// Writes the columns of a table that a row has, as an object. False if it has none.
-pub fn writeRow(
-    gpa: Allocator,
-    writer: *Writer,
-    table: []const u8,
-    row: *const Row,
-    is_pretty: bool,
-) (Writer.Error || Error)!bool {
-    var has_columns = false;
-    try writer.writeByte('{');
-    for (row.columns, row.values) |column, value| {
-        const point = std.mem.findScalar(u8, column, '.') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(column[0..point], table)) continue;
-        if (has_columns) try writer.writeAll(if (is_pretty) ",\n " else ",");
-        has_columns = true;
-        try json.writeString(writer, column[point + 1 ..]);
-        try writer.writeByte(':');
-        try writeValue(gpa, writer, value);
-    }
-    try writer.writeByte('}');
-    return has_columns;
-}
-
 const WriteFn = fn (Allocator, *Writer, []const Value) (Writer.Error || Error)!void;
 
 /// A function whose result is what `write` writes.
@@ -240,6 +231,24 @@ fn Built(comptime write: WriteFn, comptime kind: Kind) type {
 
 fn oneValue(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Error || Error)!void {
     try writeValue(gpa, writer, args[0]);
+}
+
+/// `row_to_json(row, is_pretty)`
+fn oneRow(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Error || Error)!void {
+    if (args[0] != .record) return error.TypeError;
+    try writeRecord(gpa, writer, args[0].record, args.len > 1 and args[1].boolean);
+}
+
+/// `array_to_json(array, is_pretty)`
+fn oneArray(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Error || Error)!void {
+    if (args[0] != .array) return error.TypeError;
+    const is_pretty = args.len > 1 and args[1].boolean;
+    try writer.writeByte('[');
+    for (args[0].array, 0..) |element, i| {
+        if (i > 0) try writer.writeAll(if (is_pretty) ",\n " else ",");
+        try writeValue(gpa, writer, element);
+    }
+    try writer.writeByte(']');
 }
 
 fn buildArray(gpa: Allocator, writer: *Writer, args: []const Value) (Writer.Error || Error)!void {

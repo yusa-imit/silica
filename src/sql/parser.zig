@@ -1246,9 +1246,13 @@ pub const Parser = struct {
         const star_at: u32 = if (has_schema) 4 else 2;
         const is_name = self.check(.identifier) or self.check(.quoted_identifier);
         if (is_name and self.checkAhead(.dot, star_at - 1) and self.checkAhead(.star, star_at)) {
+            const start = self.pos;
             const name = if (has_schema) try self.expectRelation() else try self.expectIdentifier();
             self.pos += 2;
-            return .{ .table_all_columns = name };
+            // In `u.* IS NULL`, it is the row.
+            const has_operator = self.currentPrecedence() > 0 or self.check(.type_cast);
+            if (!has_operator) return .{ .table_all_columns = name };
+            self.pos = start;
         }
 
         const expr = try self.parseExpr(0);
